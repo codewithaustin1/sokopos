@@ -18,6 +18,9 @@ import {
   ArrowUpDown,
   Wrench,
   ChevronDown,
+  ChevronLeft,
+  ChevronRight,
+  Loader2,
   MoreHorizontal,
   Copy,
   Eye,
@@ -63,6 +66,11 @@ export const InventoryView: React.FC = () => {
     fetchFreshInventoryFromServer,
     isInventoryLoading,
     inventoryLastFetchedAt,
+    hasMoreCloudProducts,
+    isLoadingMoreProducts,
+    isSearchingCloudProducts,
+    loadNextProductsPage,
+    searchProductsInCloud,
     can,
     refreshTenantSuppliers,
     entitlements,
@@ -83,7 +91,8 @@ export const InventoryView: React.FC = () => {
     refreshTenantSuppliers(false).catch(() => {});
   }, [refreshTenantSuppliers]);
 
-  // Search, Filter & Sort State
+  // Search, Filter, Sort & Pagination State
+  const INVENTORY_PAGE_SIZE = 25;
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedCategory, setSelectedCategory] = useState('All Categories');
   const [selectedSupplierFilter, setSelectedSupplierFilter] = useState('all');
@@ -91,6 +100,7 @@ export const InventoryView: React.FC = () => {
   const [showMultiLocationColumns, setShowMultiLocationColumns] = useState(false);
   const [sortField, setSortField] = useState<SortField>('name');
   const [sortDirection, setSortDirection] = useState<SortDirection>('asc');
+  const [currentPage, setCurrentPage] = useState<number>(1);
 
   // Menus & Drawers
   const [isToolsMenuOpen, setIsToolsMenuOpen] = useState(false);
@@ -250,6 +260,78 @@ export const InventoryView: React.FC = () => {
     sortField,
     sortDirection,
   ]);
+
+  // Reset to page 1 when filters, sorting, or branch change
+  useEffect(() => {
+    setCurrentPage(1);
+  }, [
+    searchQuery,
+    selectedCategory,
+    selectedSupplierFilter,
+    stockFilter,
+    sortField,
+    sortDirection,
+    currentLocation.id,
+  ]);
+
+  // Debounced targeted Firestore lookup when searching unpaged SKUs/names
+  useEffect(() => {
+    const trimmed = searchQuery.trim();
+    if (trimmed.length < 2) return;
+    const timer = window.setTimeout(() => {
+      void searchProductsInCloud(trimmed);
+    }, 300);
+    return () => window.clearTimeout(timer);
+  }, [searchQuery, searchProductsInCloud]);
+
+  const totalFilteredCount = filteredProducts.length;
+  const totalPages = Math.max(1, Math.ceil(totalFilteredCount / INVENTORY_PAGE_SIZE));
+  const safePage = Math.min(currentPage, totalPages);
+  const pageStartIndex = (safePage - 1) * INVENTORY_PAGE_SIZE;
+  const pageEndIndex = Math.min(pageStartIndex + INVENTORY_PAGE_SIZE, totalFilteredCount);
+
+  const paginatedProducts = useMemo(
+    () => filteredProducts.slice(pageStartIndex, pageStartIndex + INVENTORY_PAGE_SIZE),
+    [filteredProducts, pageStartIndex]
+  );
+
+  const pageNumbers = useMemo(() => {
+    const items: Array<number | 'ellipsis-left' | 'ellipsis-right'> = [];
+    if (totalPages <= 7) {
+      for (let i = 1; i <= totalPages; i += 1) items.push(i);
+      return items;
+    }
+    items.push(1);
+    const windowStart = Math.max(2, safePage - 1);
+    const windowEnd = Math.min(totalPages - 1, safePage + 1);
+    if (windowStart > 2) items.push('ellipsis-left');
+    for (let i = windowStart; i <= windowEnd; i += 1) items.push(i);
+    if (windowEnd < totalPages - 1) items.push('ellipsis-right');
+    items.push(totalPages);
+    return items;
+  }, [totalPages, safePage]);
+
+  const scrollInventoryToTop = () => {
+    productsTableScrollRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
+    const mobileContainer = document.getElementById('inventory-scroll-container');
+    mobileContainer?.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
+  const handleGoToPage = async (targetPage: number) => {
+    if (targetPage < 1) return;
+    if (targetPage <= totalPages) {
+      setCurrentPage(targetPage);
+      scrollInventoryToTop();
+      return;
+    }
+    if (hasMoreCloudProducts && !isLoadingMoreProducts) {
+      const added = await loadNextProductsPage();
+      if (added > 0) {
+        setCurrentPage(totalPages + 1);
+        scrollInventoryToTop();
+      }
+    }
+  };
 
   const toggleSort = (field: SortField) => {
     if (sortField === field) {
@@ -830,8 +912,18 @@ export const InventoryView: React.FC = () => {
           </div>
 
           <div className="flex items-center justify-between lg:justify-end gap-2 shrink-0">
-            <span className="text-xs text-slate-500 tabular-nums whitespace-nowrap">
-              Showing {filteredProducts.length} of {products.length}
+            <span className="text-xs text-slate-500 tabular-nums whitespace-nowrap flex items-center gap-1.5">
+              {isSearchingCloudProducts && (
+                <Loader2 className="w-3 h-3 animate-spin text-blue-600 shrink-0" />
+              )}
+              <span>
+                {totalFilteredCount === 0
+                  ? 'Showing 0 items'
+                  : `Showing ${pageStartIndex + 1}–${pageEndIndex} of ${totalFilteredCount}`}
+              </span>
+              {hasMoreCloudProducts && (
+                <span className="text-slate-400">· Cloud paged</span>
+              )}
             </span>
             {locations.length > 1 && (
               <button
@@ -883,7 +975,7 @@ export const InventoryView: React.FC = () => {
               )}
             </div>
           ) : (
-            filteredProducts.map((p) => {
+            paginatedProducts.map((p) => {
               const currentStock = p.stockByLocation[currentLocation.id] ?? 0;
               const isOutOfStock = currentStock === 0;
               const isLowStock = currentStock > 0 && currentStock <= p.reorderPoint;
@@ -1045,6 +1137,42 @@ export const InventoryView: React.FC = () => {
               );
             })
           )}
+
+          {/* Mobile Classic Pagination Bar (< md) */}
+          {(totalFilteredCount > 0 || hasMoreCloudProducts) && (
+            <div className="bg-white rounded-xl border border-slate-200 px-3 py-2.5 flex items-center justify-between gap-2">
+              <button
+                type="button"
+                onClick={() => void handleGoToPage(safePage - 1)}
+                disabled={safePage <= 1 || isLoadingMoreProducts}
+                className="min-h-[44px] px-3 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 disabled:opacity-45 disabled:cursor-not-allowed text-xs font-semibold text-slate-700 inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
+              >
+                <ChevronLeft className="w-4 h-4" />
+                <span>Prev</span>
+              </button>
+
+              <div className="text-xs text-slate-600 font-mono tabular-nums text-center">
+                Page {safePage} of {totalPages}
+                {hasMoreCloudProducts && !hasActiveFilters ? '+' : ''}
+              </div>
+
+              <button
+                type="button"
+                onClick={() => void handleGoToPage(safePage + 1)}
+                disabled={(safePage >= totalPages && !hasMoreCloudProducts) || isLoadingMoreProducts}
+                className="min-h-[44px] px-3 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 disabled:opacity-45 disabled:cursor-not-allowed text-xs font-semibold text-slate-700 inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
+              >
+                {isLoadingMoreProducts ? (
+                  <Loader2 className="w-4 h-4 animate-spin text-blue-600" />
+                ) : (
+                  <>
+                    <span>{safePage >= totalPages && hasMoreCloudProducts ? 'Next 25' : 'Next'}</span>
+                    <ChevronRight className="w-4 h-4" />
+                  </>
+                )}
+              </button>
+            </div>
+          )}
         </div>
 
         {/* Desktop View: Sortable Product Grid with Right-Side Vertical Scroller (md and up) */}
@@ -1205,7 +1333,7 @@ export const InventoryView: React.FC = () => {
                     </td>
                   </tr>
                 ) : (
-                  filteredProducts.map((p) => {
+                  paginatedProducts.map((p) => {
                     const currentStock = p.stockByLocation[currentLocation.id] ?? 0;
                     const isOutOfStock = currentStock === 0;
                     const isLowStock = currentStock > 0 && currentStock <= p.reorderPoint;
@@ -1536,6 +1664,96 @@ export const InventoryView: React.FC = () => {
               </tbody>
             </table>
           </div>
+
+          {/* Desktop Classic Pagination Footer (25 items/page) */}
+          {(totalFilteredCount > 0 || hasMoreCloudProducts) && (
+            <div className="shrink-0 border-t border-slate-200 bg-slate-50/90 px-4 py-2.5 flex items-center justify-between gap-4">
+              <div className="text-xs text-slate-600 tabular-nums flex items-center gap-2 whitespace-nowrap">
+                <span>
+                  {totalFilteredCount === 0
+                    ? '0 items'
+                    : `Showing ${pageStartIndex + 1}–${pageEndIndex} of ${totalFilteredCount}`}
+                </span>
+                <span className="text-slate-300" aria-hidden="true">·</span>
+                <span className="font-mono text-slate-700">
+                  Page {safePage} of {totalPages}
+                </span>
+                {hasMoreCloudProducts && (
+                  <>
+                    <span className="text-slate-300" aria-hidden="true">·</span>
+                    <button
+                      type="button"
+                      onClick={() => void loadNextProductsPage()}
+                      disabled={isLoadingMoreProducts}
+                      className="text-xs font-semibold text-blue-600 hover:text-blue-700 hover:underline disabled:opacity-50 inline-flex items-center gap-1 cursor-pointer"
+                    >
+                      {isLoadingMoreProducts && <Loader2 className="w-3 h-3 animate-spin" />}
+                      <span>Load next 25 from cloud</span>
+                    </button>
+                  </>
+                )}
+              </div>
+
+              <div className="flex items-center gap-1 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => void handleGoToPage(safePage - 1)}
+                  disabled={safePage <= 1 || isLoadingMoreProducts}
+                  className="h-9 px-2.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 disabled:opacity-45 disabled:cursor-not-allowed text-xs font-semibold text-slate-700 inline-flex items-center gap-1 transition cursor-pointer whitespace-nowrap"
+                >
+                  <ChevronLeft className="w-3.5 h-3.5" />
+                  <span>Prev</span>
+                </button>
+
+                <div className="flex items-center gap-1">
+                  {pageNumbers.map((token) =>
+                    typeof token === 'number' ? (
+                      <button
+                        key={token}
+                        type="button"
+                        onClick={() => void handleGoToPage(token)}
+                        aria-current={token === safePage ? 'page' : undefined}
+                        className={`min-w-[36px] h-9 px-2 rounded-lg text-xs font-mono font-semibold tabular-nums transition cursor-pointer ${
+                          token === safePage
+                            ? 'bg-blue-600 text-white border border-blue-600'
+                            : 'bg-white border border-slate-200 text-slate-700 hover:bg-slate-100'
+                        }`}
+                      >
+                        {token}
+                      </button>
+                    ) : (
+                      <span
+                        key={token}
+                        className="px-1.5 text-xs text-slate-400 select-none"
+                        aria-hidden="true"
+                      >
+                        …
+                      </span>
+                    )
+                  )}
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => void handleGoToPage(safePage + 1)}
+                  disabled={(safePage >= totalPages && !hasMoreCloudProducts) || isLoadingMoreProducts}
+                  className="h-9 px-2.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 disabled:opacity-45 disabled:cursor-not-allowed text-xs font-semibold text-slate-700 inline-flex items-center gap-1 transition cursor-pointer whitespace-nowrap"
+                >
+                  {isLoadingMoreProducts ? (
+                    <>
+                      <Loader2 className="w-3.5 h-3.5 animate-spin text-blue-600" />
+                      <span>Loading...</span>
+                    </>
+                  ) : (
+                    <>
+                      <span>{safePage >= totalPages && hasMoreCloudProducts ? 'Next 25' : 'Next'}</span>
+                      <ChevronRight className="w-3.5 h-3.5" />
+                    </>
+                  )}
+                </button>
+              </div>
+            </div>
+          )}
         </div>
       </div>
 

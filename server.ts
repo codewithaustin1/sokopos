@@ -78,11 +78,11 @@ async function startServer() {
       'Content-Security-Policy',
       [
         "default-src 'self'",
-        "script-src 'self' 'unsafe-inline' 'unsafe-eval' https://js.paystack.co https://apis.google.com https://www.gstatic.com https://accounts.google.com",
+        "script-src 'self' 'unsafe-inline' 'unsafe-eval' https://js.paystack.co https://apis.google.com https://www.gstatic.com https://accounts.google.com https://static.cloudflareinsights.com https://cloudflareinsights.com",
         "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
         "font-src 'self' data: https://fonts.gstatic.com",
         "img-src 'self' data: blob: https:",
-        "connect-src 'self' https://*.googleapis.com https://*.firebaseio.com https://*.firebaseapp.com https://identitytoolkit.googleapis.com https://securetoken.googleapis.com https://firestore.googleapis.com https://api.paystack.co https://api.digitax.tech https://sandbox.safaricom.co.ke https://api.safaricom.co.ke",
+        "connect-src 'self' https://*.googleapis.com https://*.firebaseio.com https://*.firebaseapp.com https://identitytoolkit.googleapis.com https://securetoken.googleapis.com https://firestore.googleapis.com https://api.paystack.co https://api.digitax.tech https://sandbox.safaricom.co.ke https://api.safaricom.co.ke https://cloudflareinsights.com https://static.cloudflareinsights.com",
         "frame-src 'self' https://checkout.paystack.com https://*.firebaseapp.com https://accounts.google.com",
         "object-src 'none'",
         "base-uri 'self'",

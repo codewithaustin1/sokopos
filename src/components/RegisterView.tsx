@@ -13,8 +13,10 @@ import {
   Star,
   X,
   ShoppingCart,
+  ChevronLeft,
   ChevronRight,
   ChevronDown,
+  Loader2,
   PackagePlus,
   MoreHorizontal,
   Keyboard,
@@ -70,6 +72,12 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
     cartTotal,
     currentBusiness,
     handleBarcodeScanned,
+    lookupProductByCodeInCloud,
+    searchProductsInCloud,
+    loadNextProductsPage,
+    hasMoreCloudProducts,
+    isLoadingMoreProducts,
+    isSearchingCloudProducts,
     openUnknownBarcodeModal,
     can,
     openReturnsModal,
@@ -99,8 +107,10 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
   const canUseStoreCredit = isSuperAdmin || entitlements.capabilities.loyaltyAndStoreCredit;
   const canRedeemLoyalty = can('manageLoyalty');
 
+  const REGISTER_PAGE_SIZE = 24;
   const [selectedCategory, setSelectedCategory] = useState<string>('All Items');
   const [searchQuery, setSearchQuery] = useState<string>('');
+  const [registerPage, setRegisterPage] = useState<number>(1);
   const [mobileActiveView, setMobileActiveView] = useState<'catalog' | 'cart'>('catalog');
   const [selectedDiscountItem, setSelectedDiscountItem] = useState<CartItem | null>(null);
   const [isDiscountModalOpen, setIsDiscountModalOpen] = useState<boolean>(false);
@@ -179,6 +189,7 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
 
   const searchInputRef = useRef<HTMLInputElement>(null);
   const searchContainerRef = useRef<HTMLDivElement>(null);
+  const catalogScrollRef = useRef<HTMLDivElement>(null);
   const quickActionsRef = useRef<HTMLDivElement>(null);
   const heldOrdersRef = useRef<HTMLDivElement>(null);
 
@@ -311,19 +322,72 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
     };
   }, []);
 
-  // Filtered products (Unconditional Hook at Top Level)
+  // Filtered products:
+  // - Browse Preview (empty search): strictly limit to in-stock items (stock > 0) at active branch.
+  // - Active Search: surface all matching items including 0-stock so cashiers see an explicit Out of stock badge.
+  const isSearchingCatalog = searchQuery.trim().length > 0;
   const filteredProducts = useMemo(() => {
+    const trimmed = searchQuery.trim();
+    const lowered = trimmed.toLowerCase();
     return (products || []).filter((p) => {
       const matchCategory =
         selectedCategory === 'All Items' || p.category === selectedCategory;
-      const matchSearch =
-        !searchQuery.trim() ||
-        p.name.toLowerCase().includes(searchQuery.toLowerCase()) ||
-        p.sku.toLowerCase().includes(searchQuery.toLowerCase()) ||
-        p.barcode.includes(searchQuery.trim());
-      return matchCategory && matchSearch;
+      if (!matchCategory) return false;
+
+      if (!trimmed) {
+        const stock = p.stockByLocation?.[currentLocation.id] ?? 0;
+        return stock > 0;
+      }
+
+      return (
+        p.name.toLowerCase().includes(lowered) ||
+        p.sku.toLowerCase().includes(lowered) ||
+        p.barcode.includes(trimmed)
+      );
     });
-  }, [products, selectedCategory, searchQuery]);
+  }, [products, selectedCategory, searchQuery, currentLocation.id]);
+
+  // Reset register page when category, search, view mode, or branch change
+  useEffect(() => {
+    setRegisterPage(1);
+  }, [selectedCategory, searchQuery, catalogViewMode, currentLocation.id]);
+
+  // Debounced targeted Firestore lookup when cashier searches for unpaged products
+  useEffect(() => {
+    const trimmed = searchQuery.trim();
+    if (trimmed.length < 2) return;
+    const timer = window.setTimeout(() => {
+      void searchProductsInCloud(trimmed);
+    }, 300);
+    return () => window.clearTimeout(timer);
+  }, [searchQuery, searchProductsInCloud]);
+
+  const totalRegisterItems = filteredProducts.length;
+  const totalRegisterPages = Math.max(1, Math.ceil(totalRegisterItems / REGISTER_PAGE_SIZE));
+  const safeRegisterPage = Math.min(registerPage, totalRegisterPages);
+  const registerPageStart = (safeRegisterPage - 1) * REGISTER_PAGE_SIZE;
+  const registerPageEnd = Math.min(registerPageStart + REGISTER_PAGE_SIZE, totalRegisterItems);
+
+  const paginatedRegisterProducts = useMemo(
+    () => filteredProducts.slice(registerPageStart, registerPageStart + REGISTER_PAGE_SIZE),
+    [filteredProducts, registerPageStart]
+  );
+
+  const handleGoToRegisterPage = async (targetPage: number) => {
+    if (targetPage < 1) return;
+    if (targetPage <= totalRegisterPages) {
+      setRegisterPage(targetPage);
+      catalogScrollRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
+      return;
+    }
+    if (hasMoreCloudProducts && !isLoadingMoreProducts) {
+      const added = await loadNextProductsPage();
+      if (added > 0) {
+        setRegisterPage(totalRegisterPages + 1);
+        catalogScrollRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
+      }
+    }
+  };
 
   const totalCartCount = (cart || []).reduce((acc, item) => acc + item.quantity, 0);
 
@@ -346,7 +410,7 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
     });
   };
 
-  const handleSearchKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+  const handleSearchKeyDown = async (e: React.KeyboardEvent<HTMLInputElement>) => {
     if (e.key === 'Escape') {
       e.preventDefault();
       if (searchQuery) {
@@ -364,18 +428,43 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
         saveRecentSearch(term);
         setIsSearchFocused(false);
 
-        // 1. Direct barcode or SKU lookup
-        const res = handleBarcodeScanned(term);
+        // 1. Direct barcode or SKU lookup (local cache first, then targeted Firestore lookup)
+        let res = handleBarcodeScanned(term);
         if (res.success) {
           setSearchQuery('');
           return;
         }
-        // 2. If exactly one product matches the search query, add it directly to cart
+
+        if (res.reason === 'not_found' && filteredProducts.length === 0) {
+          const cloudMatch = await lookupProductByCodeInCloud(term);
+          if (cloudMatch) {
+            res = handleBarcodeScanned(term, cloudMatch);
+            if (res.success) {
+              setSearchQuery('');
+              return;
+            }
+            if (res.reason === 'out_of_stock') {
+              return;
+            }
+          }
+        }
+
+        // 2. If exactly one in-stock product matches the search query, add it directly to cart
         if (filteredProducts.length === 1) {
-          addToCart(filteredProducts[0], 1);
-          setSearchQuery('');
+          const singleProd = filteredProducts[0];
+          const singleStock = singleProd.stockByLocation?.[currentLocation.id] ?? 0;
+          if (singleStock > 0) {
+            addToCart(singleProd, 1);
+            setSearchQuery('');
+          } else {
+            showToast(
+              `Cannot sell "${singleProd.name}": Out of stock (0 units at ${currentLocation.name}).`,
+              'error'
+            );
+          }
           return;
         }
+
         // 3. Unrecognized barcode/SKU with zero catalog matches -> open unified Quick-Add / Restricted notice
         if (res.reason === 'not_found' && filteredProducts.length === 0) {
           openUnknownBarcodeModal(term, { source: 'search' });
@@ -879,14 +968,21 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
         </div>
 
         {/* Catalog Viewport: Product Cards Grid OR High-Density Express Table */}
-        <div className="flex-1 overflow-y-auto pr-0.5 sm:pr-1 pb-20 md:pb-0">
+        <div
+          ref={catalogScrollRef}
+          className="flex-1 overflow-y-auto pr-0.5 sm:pr-1 pb-4 md:pb-1 min-h-0"
+        >
           {filteredProducts.length === 0 ? (
             <div className="h-full flex flex-col items-center justify-center p-8 text-slate-500 text-center bg-white border border-slate-300 rounded-xl">
               <ShoppingBag className="w-12 h-12 mb-3 stroke-1 text-slate-400" />
               <p className="text-sm font-bold text-slate-900">
                 {searchQuery.trim()
-                  ? `No items match "${searchQuery.trim()}"`
-                  : 'No items match your criteria'}
+                  ? isSearchingCloudProducts
+                    ? `Searching catalog for "${searchQuery.trim()}"...`
+                    : `No items match "${searchQuery.trim()}"`
+                  : selectedCategory !== 'All Items'
+                  ? `No in-stock items in "${selectedCategory}"`
+                  : 'No in-stock items available in preview'}
               </p>
               <p className="text-xs text-slate-600 mt-1 max-w-sm">
                 {searchQuery.trim()
@@ -895,36 +991,61 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
                     : isSellingMode
                     ? 'Try another category or clear the search query.'
                     : 'Try another category, clear the search query, or ask a manager to add missing stock.'
-                  : 'Try another category or clear the search query.'}
+                  : 'Zero-stock products are hidden from browse preview. Search by name, SKU, or barcode to check out-of-stock items.'}
               </p>
-              {searchQuery.trim() && (
-                <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
-                  {!isSellingMode && canManageInventory && (
+              <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
+                {searchQuery.trim() ? (
+                  <>
+                    {!isSellingMode && canManageInventory && (
+                      <button
+                        type="button"
+                        onClick={() => openUnknownBarcodeModal(searchQuery.trim(), { source: 'search' })}
+                        className="min-h-[44px] px-4 py-2 rounded-xl bg-[#1d4ed8] hover:bg-[#1e40af] text-white text-xs font-bold inline-flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap"
+                      >
+                        <PackagePlus className="w-4 h-4" />
+                        <span>Add &quot;{searchQuery.trim()}&quot; to Inventory</span>
+                      </button>
+                    )}
                     <button
                       type="button"
-                      onClick={() => openUnknownBarcodeModal(searchQuery.trim(), { source: 'search' })}
-                      className="min-h-[44px] px-4 py-2 rounded-xl bg-[#1d4ed8] hover:bg-[#1e40af] text-white text-xs font-bold inline-flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap"
+                      onClick={() => {
+                        setSearchQuery('');
+                        searchInputRef.current?.focus();
+                      }}
+                      className="min-h-[44px] px-4 py-2 rounded-xl bg-white border border-slate-300 hover:bg-slate-100 text-slate-900 text-xs font-bold transition cursor-pointer whitespace-nowrap"
                     >
-                      <PackagePlus className="w-4 h-4" />
-                      <span>Add &quot;{searchQuery.trim()}&quot; to Inventory</span>
+                      Clear Search
                     </button>
-                  )}
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setSearchQuery('');
-                      searchInputRef.current?.focus();
-                    }}
-                    className="min-h-[44px] px-4 py-2 rounded-xl bg-white border border-slate-300 hover:bg-slate-100 text-slate-900 text-xs font-bold transition cursor-pointer whitespace-nowrap"
-                  >
-                    Clear Search
-                  </button>
-                </div>
-              )}
+                  </>
+                ) : (
+                  <>
+                    {selectedCategory !== 'All Items' && (
+                      <button
+                        type="button"
+                        onClick={() => setSelectedCategory('All Items')}
+                        className="min-h-[44px] px-4 py-2 rounded-xl bg-white border border-slate-300 hover:bg-slate-100 text-slate-900 text-xs font-bold transition cursor-pointer whitespace-nowrap"
+                      >
+                        Show All Categories
+                      </button>
+                    )}
+                    {hasMoreCloudProducts && (
+                      <button
+                        type="button"
+                        onClick={() => void loadNextProductsPage()}
+                        disabled={isLoadingMoreProducts}
+                        className="min-h-[44px] px-4 py-2 rounded-xl bg-[#1d4ed8] hover:bg-[#1e40af] disabled:opacity-50 text-white text-xs font-bold inline-flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap"
+                      >
+                        {isLoadingMoreProducts && <Loader2 className="w-4 h-4 animate-spin" />}
+                        <span>Load Next 25 from Cloud</span>
+                      </button>
+                    )}
+                  </>
+                )}
+              </div>
             </div>
           ) : catalogViewMode === 'cards' ? (
             <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5 sm:gap-3">
-              {filteredProducts.map((prod) => {
+              {paginatedRegisterProducts.map((prod) => {
                 const stock = prod.stockByLocation[currentLocation.id] ?? 0;
                 const isOutOfStock = stock <= 0;
                 const isLowStock = stock > 0 && stock <= prod.reorderPoint;
@@ -1008,7 +1129,7 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-200 text-xs sm:text-[13px]">
-                    {filteredProducts.map((prod) => {
+                    {paginatedRegisterProducts.map((prod) => {
                       const stock = prod.stockByLocation[currentLocation.id] ?? 0;
                       const isOutOfStock = stock <= 0;
                       const isLowStock = stock > 0 && stock <= prod.reorderPoint;
@@ -1130,6 +1251,67 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
             </div>
           )}
         </div>
+
+        {/* Register Catalog Pagination Bar (44px touch-friendly controls) */}
+        {(totalRegisterItems > 0 || hasMoreCloudProducts) && (
+          <div
+            className={`shrink-0 pt-2 border-t border-slate-300 flex items-center justify-between gap-2 ${
+              cart.length > 0 && mobileActiveView === 'catalog' ? 'mb-16 md:mb-0' : ''
+            }`}
+          >
+            <div className="text-xs text-slate-700 font-medium tabular-nums flex items-center gap-1.5 min-w-0 truncate">
+              {isSearchingCloudProducts && (
+                <Loader2 className="w-3.5 h-3.5 animate-spin text-[#1d4ed8] shrink-0" />
+              )}
+              <span className="truncate">
+                {totalRegisterItems === 0
+                  ? '0 items'
+                  : `${registerPageStart + 1}–${registerPageEnd} of ${totalRegisterItems}`}
+              </span>
+              {!isSearchingCatalog && (
+                <span className="hidden sm:inline text-slate-500 whitespace-nowrap">
+                  · In-stock preview
+                </span>
+              )}
+            </div>
+
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                onClick={() => void handleGoToRegisterPage(safeRegisterPage - 1)}
+                disabled={safeRegisterPage <= 1 || isLoadingMoreProducts}
+                className="min-h-[44px] px-3 rounded-xl border border-slate-300 bg-white hover:bg-slate-100 disabled:opacity-45 disabled:cursor-not-allowed text-xs font-bold text-slate-900 inline-flex items-center gap-1 transition cursor-pointer whitespace-nowrap touch-manipulation"
+              >
+                <ChevronLeft className="w-4 h-4" />
+                <span>Prev</span>
+              </button>
+
+              <span className="min-w-[68px] text-center text-xs font-mono font-bold tabular-nums text-slate-900 whitespace-nowrap">
+                {safeRegisterPage} / {totalRegisterPages}
+                {hasMoreCloudProducts ? '+' : ''}
+              </span>
+
+              <button
+                type="button"
+                onClick={() => void handleGoToRegisterPage(safeRegisterPage + 1)}
+                disabled={(safeRegisterPage >= totalRegisterPages && !hasMoreCloudProducts) || isLoadingMoreProducts}
+                className="min-h-[44px] px-3 rounded-xl border border-slate-300 bg-white hover:bg-slate-100 disabled:opacity-45 disabled:cursor-not-allowed text-xs font-bold text-slate-900 inline-flex items-center gap-1 transition cursor-pointer whitespace-nowrap touch-manipulation"
+              >
+                {isLoadingMoreProducts ? (
+                  <>
+                    <Loader2 className="w-4 h-4 animate-spin text-[#1d4ed8]" />
+                    <span>Loading</span>
+                  </>
+                ) : (
+                  <>
+                    <span>{safeRegisterPage >= totalRegisterPages && hasMoreCloudProducts ? 'More' : 'Next'}</span>
+                    <ChevronRight className="w-4 h-4" />
+                  </>
+                )}
+              </button>
+            </div>
+          </div>
+        )}
       </div>
 
       {/* Order Summary & Checkout Rail (Right / 38% on desktop, full screen on mobile cart view) */}

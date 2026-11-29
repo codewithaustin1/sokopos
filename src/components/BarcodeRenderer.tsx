@@ -1,5 +1,4 @@
 import React, { useEffect, useRef, useState } from 'react';
-import JsBarcode from 'jsbarcode';
 
 interface BarcodeRendererProps {
   value: string;
@@ -30,7 +29,9 @@ export const BarcodeRenderer: React.FC<BarcodeRendererProps> = ({
   const [renderError, setRenderError] = useState<string | null>(null);
 
   useEffect(() => {
-    if (!svgRef.current) return;
+    let cancelled = false;
+    const svgEl = svgRef.current;
+    if (!svgEl) return;
 
     const trimmed = (value || '').trim();
     if (!trimmed) {
@@ -38,41 +39,56 @@ export const BarcodeRenderer: React.FC<BarcodeRendererProps> = ({
       return;
     }
 
-    try {
-      setRenderError(null);
-      // Attempt with the specified format
-      JsBarcode(svgRef.current, trimmed, {
-        format,
-        lineColor: '#000000',
-        width,
-        height,
-        displayValue,
-        fontSize,
-        font,
-        margin,
-        background: '#ffffff',
-      });
-    } catch (primaryErr) {
-      // If specified format failed (e.g. invalid checksum or characters for EAN13),
-      // fall back to CODE128 which supports any ASCII characters.
+    const renderBarcode = async () => {
       try {
-        JsBarcode(svgRef.current, trimmed, {
-          format: 'CODE128',
-          lineColor: '#000000',
-          width,
-          height,
-          displayValue,
-          fontSize,
-          font,
-          margin,
-          background: '#ffffff',
-        });
+        const mod: any = await import('jsbarcode');
+        if (cancelled || !svgRef.current) return;
+        const jsBarcodeFn = typeof mod === 'function' ? mod : mod?.default;
+        if (typeof jsBarcodeFn !== 'function') {
+          setRenderError('Renderer unavailable');
+          return;
+        }
+
         setRenderError(null);
-      } catch (fallbackErr) {
-        console.warn('Barcode generation failed for value:', value, fallbackErr);
-        setRenderError('Invalid code');
+        try {
+          jsBarcodeFn(svgRef.current, trimmed, {
+            format,
+            lineColor: '#000000',
+            width,
+            height,
+            displayValue,
+            fontSize,
+            font,
+            margin,
+            background: '#ffffff',
+          });
+        } catch {
+          jsBarcodeFn(svgRef.current, trimmed, {
+            format: 'CODE128',
+            lineColor: '#000000',
+            width,
+            height,
+            displayValue,
+            fontSize,
+            font,
+            margin,
+            background: '#ffffff',
+          });
+          setRenderError(null);
+        }
+      } catch (err) {
+        if (!cancelled) {
+          console.warn('Barcode generation failed for value:', value, err);
+          setRenderError('Invalid code');
+        }
       }
-    }
+    };
+
+    void renderBarcode();
+
+    return () => {
+      cancelled = true;
+    };
   }, [value, format, width, height, displayValue, fontSize, font, margin]);
 
   if (renderError) {

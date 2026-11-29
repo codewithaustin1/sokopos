@@ -83,6 +83,7 @@ function PosAppContent() {
     currentBusiness,
     updateBusinessStatus,
     handleBarcodeScanned,
+    lookupProductByCodeInCloud,
     unknownBarcodePrompt,
     openUnknownBarcodeModal,
     closeUnknownBarcodeModal,
@@ -605,7 +606,13 @@ function PosAppContent() {
       }
       const res = handleBarcodeScanned(barcode);
       if (!res.success && res.reason === 'not_found') {
-        openUnknownBarcodeModal(barcode, { metadata: meta, source: 'hardware' });
+        void lookupProductByCodeInCloud(barcode).then((cloudMatch) => {
+          if (cloudMatch) {
+            handleBarcodeScanned(barcode, cloudMatch);
+          } else {
+            openUnknownBarcodeModal(barcode, { metadata: meta, source: 'hardware' });
+          }
+        });
       }
     },
     // Only enable background scanner listener when logged into POS terminal and initial legal consent is recorded
@@ -613,7 +620,19 @@ function PosAppContent() {
     enableQuickCheckHUD: !isSellingMode,
     products,
     onUnrecognizedBarcode: (barcode, meta) => {
-      openUnknownBarcodeModal(barcode, { metadata: meta, source: 'hardware' });
+      void lookupProductByCodeInCloud(barcode).then((cloudMatch) => {
+        if (cloudMatch) {
+          closeQuickCheck();
+          if (activeShift && activeShift.status === 'open') {
+            if (currentTab !== 'register') {
+              setCurrentTab('register');
+            }
+            handleBarcodeScanned(barcode, cloudMatch);
+          }
+        } else {
+          openUnknownBarcodeModal(barcode, { metadata: meta, source: 'hardware' });
+        }
+      });
     },
     maxInterKeyLatencyMs: 55,
     enableInputRestoration: true,
@@ -999,12 +1018,14 @@ function PosAppContent() {
 
       {/* Global Modals & Safeguards */}
       {isScannerOpen && (
-        <Suspense fallback={null}>
-          <BarcodeScannerModal
-            isOpen={isScannerOpen}
-            onClose={() => setIsScannerOpen(false)}
-          />
-        </Suspense>
+        <SilentLazyBoundary>
+          <Suspense fallback={null}>
+            <BarcodeScannerModal
+              isOpen={isScannerOpen}
+              onClose={() => setIsScannerOpen(false)}
+            />
+          </Suspense>
+        </SilentLazyBoundary>
       )}
 
       {isPaymentOpen && (

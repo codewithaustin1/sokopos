@@ -56,7 +56,7 @@ export default defineConfig(() => {
             'assets/vendor-firebase-*.js',
             'assets/vendor-icons-*.js',
           ],
-          globIgnores: ['**/*.jpg', '**/assets/aistudio/**', '**/assets/*vendor-pdf*', '**/assets/*vendor-charts*', '**/assets/*vendor-scanner*'],
+          globIgnores: ['**/*.jpg', '**/assets/aistudio/**', '**/assets/*vendor-pdf*', '**/assets/*vendor-charts*'],
           runtimeCaching: [
             {
               urlPattern: /\/assets\/.*\.js$/i,
@@ -122,6 +122,9 @@ export default defineConfig(() => {
       }),
     ],
     build: {
+      commonjsOptions: {
+        transformMixedEsModules: true,
+      },
       rollupOptions: {
         output: {
           manualChunks(id) {
@@ -135,11 +138,14 @@ export default defineConfig(() => {
             if (id.includes('recharts') || id.includes('d3-') || id.includes('victory-vendor')) {
               return 'vendor-charts';
             }
-            if (id.includes('jspdf') || id.includes('html2canvas') || id.includes('canvg') || id.includes('qrcode') || id.includes('dompurify')) {
+            if (
+              id.includes('jspdf') ||
+              id.includes('html2canvas') ||
+              id.includes('canvg') ||
+              /[\\/]node_modules[\\/]qrcode[\\/]/.test(id) ||
+              id.includes('dompurify')
+            ) {
               return 'vendor-pdf';
-            }
-            if (id.includes('@zxing') || id.includes('jsbarcode')) {
-              return 'vendor-scanner';
             }
             if (id.includes('lucide-react')) {
               return 'vendor-icons';

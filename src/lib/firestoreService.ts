@@ -11,10 +11,13 @@ import {
   where,
   orderBy,
   limit,
+  startAfter,
   onSnapshot,
   writeBatch,
   Unsubscribe,
   DocumentReference,
+  QueryDocumentSnapshot,
+  DocumentData,
 } from 'firebase/firestore';
 import { db, auth } from './firebase';
 import {
@@ -734,45 +737,291 @@ export interface ProductDeltaEvent {
   maxUpdatedAt?: string;
 }
 
+export interface ProductPageResult {
+  products: Product[];
+  lastDoc: QueryDocumentSnapshot<DocumentData> | null;
+  hasMore: boolean;
+}
+
 /**
- * Direct Server Fetch: Retrieves tenant products explicitly from the Firestore server,
- * strictly bypassing any local client IndexedDB or memory cache.
+ * Cursor-paginated tenant product fetch (`limit(pageSize + 1)` + `startAfter`).
+ * Reads only the requested slice instead of downloading the entire catalog upfront,
+ * with automatic fallback if the `(businessId, name)` composite index is still building.
  */
-export async function getFreshTenantProductsFromFirestore(businessId: string): Promise<Product[]> {
-  if (!db || !businessId || isDemoBusinessId(businessId) || !auth.currentUser || isFirestoreQuotaCooldownActive()) return [];
+export async function getTenantProductsPageFromFirestore(
+  businessId: string,
+  options?: {
+    pageSize?: number;
+    cursorDoc?: QueryDocumentSnapshot<DocumentData> | null;
+    useServer?: boolean;
+  }
+): Promise<ProductPageResult> {
+  const pageSize = Math.max(1, Math.min(100, options?.pageSize ?? 25));
+  const emptyResult: ProductPageResult = { products: [], lastDoc: null, hasMore: false };
+  if (!db || !businessId || isDemoBusinessId(businessId) || !auth.currentUser || isFirestoreQuotaCooldownActive()) {
+    return emptyResult;
+  }
+
   const path = 'products';
+  const fetchPage = async (withOrderByName: boolean) => {
+    const constraints: any[] = [where('businessId', '==', businessId)];
+    if (withOrderByName) {
+      constraints.push(orderBy('name', 'asc'));
+    }
+    if (options?.cursorDoc) {
+      constraints.push(startAfter(options.cursorDoc));
+    }
+    constraints.push(limit(pageSize + 1));
+
+    const q = query(collection(db, path), ...constraints);
+    return options?.useServer ? await getDocsFromServer(q) : await getDocs(q);
+  };
+
   try {
-    const q = query(collection(db, path), where('businessId', '==', businessId));
-    const snap = await getDocsFromServer(q);
-    return snap.docs.map((d) => d.data() as Product).filter((p) => !p.isDeleted);
-  } catch (error) {
+    let snap;
+    try {
+      snap = await fetchPage(true);
+    } catch (orderedErr: any) {
+      if (
+        orderedErr?.code === 'failed-precondition' ||
+        String(orderedErr?.message || '').includes('index')
+      ) {
+        console.warn('Products (businessId, name) index not ready; falling back to bounded unordered page query.');
+        snap = await fetchPage(false);
+      } else {
+        throw orderedErr;
+      }
+    }
+
+    const hasMore = snap.docs.length > pageSize;
+    const pageDocs = hasMore ? snap.docs.slice(0, pageSize) : snap.docs;
+    const products = pageDocs
+      .map((d) => ({ ...(d.data() as Product), isPendingCloudSync: false }))
+      .filter((p) => !p.isDeleted);
+
+    return {
+      products,
+      lastDoc: pageDocs.length > 0 ? pageDocs[pageDocs.length - 1] : null,
+      hasMore,
+    };
+  } catch (error: any) {
     if (!auth.currentUser) {
-      return [];
+      return emptyResult;
     }
     if (isFirestoreQuotaError(error)) {
       markFirestoreQuotaExceeded();
-      return [];
+      return emptyResult;
     }
-    console.warn('Direct server fetch from Firestore failed, falling back:', error);
-    try {
-      const fallbackSnap = await getDocs(query(collection(db, path), where('businessId', '==', businessId)));
-      return fallbackSnap.docs.map((d) => d.data() as Product).filter((p) => !p.isDeleted);
-    } catch (fallbackErr) {
-      if (!auth.currentUser || isFirestoreQuotaError(fallbackErr)) {
-        if (isFirestoreQuotaError(fallbackErr)) markFirestoreQuotaExceeded();
-        return [];
+    // If getDocsFromServer failed because offline/transient, retry cache-aware getDocs once
+    if (options?.useServer) {
+      try {
+        const qFallback = query(
+          collection(db, path),
+          where('businessId', '==', businessId),
+          ...(options?.cursorDoc ? [startAfter(options.cursorDoc)] : []),
+          limit(pageSize + 1)
+        );
+        const snap = await getDocs(qFallback);
+        const hasMore = snap.docs.length > pageSize;
+        const pageDocs = hasMore ? snap.docs.slice(0, pageSize) : snap.docs;
+        const products = pageDocs
+          .map((d) => ({ ...(d.data() as Product), isPendingCloudSync: false }))
+          .filter((p) => !p.isDeleted);
+        return {
+          products,
+          lastDoc: pageDocs.length > 0 ? pageDocs[pageDocs.length - 1] : null,
+          hasMore,
+        };
+      } catch (fallbackErr) {
+        if (!auth.currentUser || isFirestoreQuotaError(fallbackErr)) {
+          if (isFirestoreQuotaError(fallbackErr)) markFirestoreQuotaExceeded();
+          return emptyResult;
+        }
+        handleFirestoreError(fallbackErr, OperationType.LIST, path);
+        return emptyResult;
       }
-      handleFirestoreError(fallbackErr, OperationType.LIST, path);
-      return [];
     }
+    handleFirestoreError(error, OperationType.LIST, path);
+    return emptyResult;
+  }
+}
+
+/**
+ * Direct Server Fetch (Bounded): Retrieves the first page of tenant products directly
+ * from the Firestore server without pulling the entire catalog.
+ */
+export async function getFreshTenantProductsFromFirestore(
+  businessId: string,
+  pageSize = 25
+): Promise<Product[]> {
+  const result = await getTenantProductsPageFromFirestore(businessId, {
+    pageSize,
+    useServer: true,
+  });
+  return result.products;
+}
+
+/**
+ * Targeted Firestore lookup by exact barcode (including UPC-A <-> EAN-13 leading zero)
+ * or exact SKU so items not yet loaded in paged batches still ring up on scan.
+ */
+export async function lookupTenantProductByCodeFromFirestore(
+  businessId: string,
+  rawCode: string
+): Promise<Product | null> {
+  if (!db || !businessId || isDemoBusinessId(businessId) || !auth.currentUser || isFirestoreQuotaCooldownActive()) {
+    return null;
+  }
+  const cleanCode = rawCode.trim().replace(/^['"]+|['"]+$/g, '').replace(/\s+/g, '');
+  if (!cleanCode) return null;
+
+  const barcodeCandidates = [cleanCode];
+  if (cleanCode.length === 12) {
+    barcodeCandidates.push(`0${cleanCode}`);
+  } else if (cleanCode.length === 13 && cleanCode.startsWith('0')) {
+    barcodeCandidates.push(cleanCode.substring(1));
+  }
+
+  const path = 'products';
+  try {
+    for (const candidate of barcodeCandidates) {
+      const qBarcode = query(
+        collection(db, path),
+        where('businessId', '==', businessId),
+        where('barcode', '==', candidate),
+        limit(3)
+      );
+      const snap = await getDocs(qBarcode);
+      const match = snap.docs
+        .map((d) => ({ ...(d.data() as Product), isPendingCloudSync: false }))
+        .find((p) => !p.isDeleted);
+      if (match) return match;
+    }
+
+    const skuCandidates = Array.from(new Set([cleanCode, cleanCode.toUpperCase()]));
+    for (const skuVal of skuCandidates) {
+      const qSku = query(
+        collection(db, path),
+        where('businessId', '==', businessId),
+        where('sku', '==', skuVal),
+        limit(3)
+      );
+      const snap = await getDocs(qSku);
+      const match = snap.docs
+        .map((d) => ({ ...(d.data() as Product), isPendingCloudSync: false }))
+        .find((p) => !p.isDeleted);
+      if (match) return match;
+    }
+
+    return null;
+  } catch (error) {
+    if (isFirestoreQuotaError(error)) {
+      markFirestoreQuotaExceeded();
+    } else if (auth.currentUser) {
+      console.warn('Targeted product code lookup failed:', error);
+    }
+    return null;
+  }
+}
+
+/**
+ * Bounded Firestore search (`limit(maxResults)`) across barcode, SKU, and name prefixes.
+ * Lets Inventory & Register find unpaged SKUs on demand without reading the full catalog.
+ */
+export async function searchTenantProductsFromFirestore(
+  businessId: string,
+  searchTerm: string,
+  maxResults = 25
+): Promise<Product[]> {
+  if (!db || !businessId || isDemoBusinessId(businessId) || !auth.currentUser || isFirestoreQuotaCooldownActive()) {
+    return [];
+  }
+  const trimmed = searchTerm.trim();
+  if (trimmed.length < 2) return [];
+
+  const path = 'products';
+  const cleanCode = trimmed.replace(/\s+/g, '');
+  const resultsMap = new Map<string, Product>();
+
+  const collectDocs = (docs: QueryDocumentSnapshot<DocumentData>[]) => {
+    for (const d of docs) {
+      const prod = { ...(d.data() as Product), isPendingCloudSync: false };
+      if (!prod.isDeleted && prod.id) {
+        resultsMap.set(prod.id, prod);
+      }
+    }
+  };
+
+  try {
+    const queries: Promise<void>[] = [];
+
+    // 1. Exact barcode & SKU matches
+    queries.push(
+      getDocs(
+        query(
+          collection(db, path),
+          where('businessId', '==', businessId),
+          where('barcode', '==', cleanCode),
+          limit(5)
+        )
+      )
+        .then((s) => collectDocs(s.docs))
+        .catch(() => {})
+    );
+
+    const skuVariants = Array.from(new Set([cleanCode, cleanCode.toUpperCase()]));
+    for (const skuVal of skuVariants) {
+      queries.push(
+        getDocs(
+          query(
+            collection(db, path),
+            where('businessId', '==', businessId),
+            where('sku', '==', skuVal),
+            limit(5)
+          )
+        )
+          .then((s) => collectDocs(s.docs))
+          .catch(() => {})
+      );
+    }
+
+    // 2. Bounded name prefix range queries (original, Title Case, lowercase)
+    const titleCased = trimmed.replace(/\b\w/g, (c) => c.toUpperCase());
+    const namePrefixes = Array.from(new Set([trimmed, titleCased, trimmed.toLowerCase()]));
+    for (const prefix of namePrefixes) {
+      queries.push(
+        getDocs(
+          query(
+            collection(db, path),
+            where('businessId', '==', businessId),
+            orderBy('name', 'asc'),
+            where('name', '>=', prefix),
+            where('name', '<=', `${prefix}\uf8ff`),
+            limit(maxResults)
+          )
+        )
+          .then((s) => collectDocs(s.docs))
+          .catch(() => {})
+      );
+    }
+
+    await Promise.all(queries);
+    return Array.from(resultsMap.values()).slice(0, maxResults);
+  } catch (error) {
+    if (isFirestoreQuotaError(error)) {
+      markFirestoreQuotaExceeded();
+    } else {
+      console.warn('Targeted Firestore product search failed:', error);
+    }
+    return [];
   }
 }
 
 /**
  * Cursor-based incremental product listener.
- * When `sinceIso` is provided, listens only to documents updated after `(sinceIso - 60s)`
- * to eliminate full catalog re-reads across reloads. Gracefully falls back to full tenant
- * subscription if the composite index (`businessId` + `updatedAt`) is not yet deployed.
+ * Always bounds reads to incremental updates after `(sinceIso - 60s)` (defaulting to
+ * `now - 60s` when no prior cursor exists) so initial startup never triggers an
+ * unbounded full-catalog read; initial page batches come from `getTenantProductsPageFromFirestore`.
  */
 export function subscribeToTenantProductsDelta(
   businessId: string,
@@ -790,19 +1039,21 @@ export function subscribeToTenantProductsDelta(
     if (disposed || !db || !auth.currentUser || isFirestoreQuotaCooldownActive()) return;
 
     const path = 'products';
-    const sinceMs = sinceIso ? new Date(sinceIso).getTime() : NaN;
-    const canUseDelta = useDeltaQuery && Number.isFinite(sinceMs) && sinceMs > 0;
-    const effectiveSinceIso = canUseDelta
-      ? new Date(Math.max(0, sinceMs - 60_000)).toISOString()
-      : null;
+    const parsedSinceMs = sinceIso ? new Date(sinceIso).getTime() : NaN;
+    const baseMs = Number.isFinite(parsedSinceMs) && parsedSinceMs > 0 ? parsedSinceMs : Date.now();
+    const effectiveSinceIso = new Date(Math.max(0, baseMs - 60_000)).toISOString();
 
-    const q = effectiveSinceIso
+    const q = useDeltaQuery
       ? query(
           collection(db, path),
           where('businessId', '==', businessId),
           where('updatedAt', '>', effectiveSinceIso)
         )
-      : query(collection(db, path), where('businessId', '==', businessId));
+      : query(
+          collection(db, path),
+          where('businessId', '==', businessId),
+          limit(25)
+        );
 
     activeUnsub = onSnapshot(
       q,
@@ -832,7 +1083,7 @@ export function subscribeToTenantProductsDelta(
         onDelta({
           upserts,
           deletedIds,
-          isFullSync: !effectiveSinceIso,
+          isFullSync: false,
           isFromCache,
           maxUpdatedAt: maxUpdatedAt || undefined,
         });
@@ -843,10 +1094,10 @@ export function subscribeToTenantProductsDelta(
           return;
         }
         if (
-          effectiveSinceIso &&
+          useDeltaQuery &&
           (error?.code === 'failed-precondition' || String(error?.message || '').includes('index'))
         ) {
-          console.warn('Products delta index missing; falling back to standard tenant products stream.');
+          console.warn('Products delta index missing; falling back to bounded 25-item products stream.');
           if (activeUnsub) {
             activeUnsub();
             activeUnsub = null;
@@ -863,7 +1114,7 @@ export function subscribeToTenantProductsDelta(
     );
   };
 
-  attach(Boolean(sinceIso));
+  attach(true);
 
   return () => {
     disposed = true;

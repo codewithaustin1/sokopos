@@ -22,14 +22,7 @@ import {
   Trash2,
   ArrowRight,
 } from 'lucide-react';
-import {
-  BrowserMultiFormatReader,
-  DecodeHintType,
-  BarcodeFormat,
-  NotFoundException,
-  ChecksumException,
-  FormatException,
-} from '@zxing/library';
+import type { BrowserMultiFormatReader } from '@zxing/library';
 import { usePos } from '../context/PosContext';
 import { soundFx } from '../utils/audio';
 import { BarcodeVisual } from './BarcodeVisual';
@@ -59,7 +52,14 @@ interface ScanHistoryItem {
 }
 
 export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({ isOpen, onClose }) => {
-  const { products, handleBarcodeScanned, openUnknownBarcodeModal, currentLocation, cart } = usePos();
+  const {
+    products,
+    handleBarcodeScanned,
+    lookupProductByCodeInCloud,
+    openUnknownBarcodeModal,
+    currentLocation,
+    cart,
+  } = usePos();
 
   const [manualCode, setManualCode] = useState('');
   const [cameraError, setCameraError] = useState<string | null>(null);
@@ -84,6 +84,11 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({ isOpen
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const readerRef = useRef<BrowserMultiFormatReader | null>(null);
+  const zxingExceptionsRef = useRef<{
+    NotFoundException?: any;
+    ChecksumException?: any;
+    FormatException?: any;
+  }>({});
   const streamRef = useRef<MediaStream | null>(null);
   const scanTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const scanRunIdRef = useRef<number>(0);
@@ -91,23 +96,54 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({ isOpen
   const lastScannedTimeRef = useRef<number>(0);
   const feedbackTimeoutRef = useRef<NodeJS.Timeout | null>(null);
 
-  // Initialize high-speed ZXing reader instance
-  useEffect(() => {
+  // Lazily load and instantiate @zxing/library only when the camera scanner starts
+  const ensureReaderInitialized = async (): Promise<BrowserMultiFormatReader> => {
+    if (readerRef.current) {
+      return readerRef.current;
+    }
+
+    const zxingModule: any = await import('@zxing/library');
+    const resolved =
+      zxingModule?.BrowserMultiFormatReader ? zxingModule : zxingModule?.default || zxingModule;
+    const ReaderCtor = resolved?.BrowserMultiFormatReader;
+    const DecodeHintType = resolved?.DecodeHintType;
+    const BarcodeFormat = resolved?.BarcodeFormat;
+
+    if (typeof ReaderCtor !== 'function') {
+      throw new Error('Barcode scanner engine failed to initialize in this browser.');
+    }
+
+    zxingExceptionsRef.current = {
+      NotFoundException: resolved?.NotFoundException,
+      ChecksumException: resolved?.ChecksumException,
+      FormatException: resolved?.FormatException,
+    };
+
     const hints = new Map();
-    const formats = [
-      BarcodeFormat.EAN_13,
-      BarcodeFormat.EAN_8,
-      BarcodeFormat.UPC_A,
-      BarcodeFormat.UPC_E,
-      BarcodeFormat.CODE_128,
-      BarcodeFormat.CODE_39,
-      BarcodeFormat.ITF,
-      BarcodeFormat.QR_CODE,
-    ];
-    hints.set(DecodeHintType.POSSIBLE_FORMATS, formats);
+    if (DecodeHintType && BarcodeFormat) {
+      const formats = [
+        BarcodeFormat.EAN_13,
+        BarcodeFormat.EAN_8,
+        BarcodeFormat.UPC_A,
+        BarcodeFormat.UPC_E,
+        BarcodeFormat.CODE_128,
+        BarcodeFormat.CODE_39,
+        BarcodeFormat.ITF,
+        BarcodeFormat.QR_CODE,
+      ].filter((fmt) => fmt !== undefined);
 
-    readerRef.current = new BrowserMultiFormatReader(hints, 200);
+      if (formats.length > 0) {
+        hints.set(DecodeHintType.POSSIBLE_FORMATS, formats);
+      }
+    }
 
+    const readerInstance = new ReaderCtor(hints, 200);
+    readerRef.current = readerInstance;
+    return readerInstance;
+  };
+
+  // Cleanup any active scan timer or reader instance on unmount
+  useEffect(() => {
     return () => {
       if (scanTimeoutRef.current) {
         clearTimeout(scanTimeoutRef.current);
@@ -174,10 +210,11 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({ isOpen
           onBarcodeDetected(rawText);
         }
       } catch (err: any) {
+        const { NotFoundException, ChecksumException, FormatException } = zxingExceptionsRef.current;
         const isExpectedMiss =
-          err instanceof NotFoundException ||
-          err instanceof ChecksumException ||
-          err instanceof FormatException ||
+          (typeof NotFoundException === 'function' && err instanceof NotFoundException) ||
+          (typeof ChecksumException === 'function' && err instanceof ChecksumException) ||
+          (typeof FormatException === 'function' && err instanceof FormatException) ||
           err?.name === 'NotFoundException' ||
           err?.name === 'ChecksumException' ||
           err?.name === 'FormatException';
@@ -256,9 +293,9 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({ isOpen
         throw new Error('Camera media devices API is not supported in this browser or frame.');
       }
 
-      const reader = readerRef.current;
-      if (!reader) {
-        throw new Error('Barcode reader is not initialized.');
+      const reader = await ensureReaderInitialized();
+      if (scanRunIdRef.current !== runId) {
+        return;
       }
 
       // Enumerate available video inputs
@@ -438,7 +475,7 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({ isOpen
   };
 
   // Called when a barcode is detected (either via camera optical stream, hardware gun, or test button)
-  const onBarcodeDetected = (rawCode: string) => {
+  const onBarcodeDetected = async (rawCode: string) => {
     const trimmed = rawCode.trim();
     if (!trimmed) return;
 
@@ -452,7 +489,14 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({ isOpen
     lastScannedTimeRef.current = now;
 
     // Call POS barcode engine first before triggering green reticle flash
-    const res = handleBarcodeScanned(trimmed);
+    let res = handleBarcodeScanned(trimmed);
+
+    if (res.reason === 'not_found') {
+      const cloudMatch = await lookupProductByCodeInCloud(trimmed);
+      if (cloudMatch) {
+        res = handleBarcodeScanned(trimmed, cloudMatch);
+      }
+    }
 
     if (res.success && res.product) {
       // Mobile haptic vibration

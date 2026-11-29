@@ -140,6 +140,10 @@ import {
   deleteBusinessConflictsFromFirestore,
   saveUserProfileToFirestore,
   getFreshTenantProductsFromFirestore,
+  getTenantProductsPageFromFirestore,
+  lookupTenantProductByCodeFromFirestore,
+  searchTenantProductsFromFirestore,
+  ProductPageResult,
   subscribeToTenantProductsDelta,
   subscribeToTenantLocations,
   subscribeToTenantTransactions,
@@ -525,10 +529,16 @@ interface PosContextType {
   refreshTenantSuppliers: (force?: boolean) => Promise<void>;
   isSuppliersLoading: boolean;
 
-  // Fresh Inventory from Firestore Server (Bypassing Local Cache)
+  // Paginated Inventory & Bounded Cloud Lookup
   fetchFreshInventoryFromServer: (businessIdOverride?: string, showFeedback?: boolean) => Promise<Product[]>;
   isInventoryLoading: boolean;
   inventoryLastFetchedAt: string | null;
+  hasMoreCloudProducts: boolean;
+  isLoadingMoreProducts: boolean;
+  isSearchingCloudProducts: boolean;
+  loadNextProductsPage: () => Promise<number>;
+  searchProductsInCloud: (term: string) => Promise<Product[]>;
+  lookupProductByCodeInCloud: (code: string) => Promise<Product | null>;
 
   // Cart
   cart: CartItem[];
@@ -575,7 +585,7 @@ interface PosContextType {
   isCustomersLoading: boolean;
 
   // Barcode Scanning & Unified Unknown-Barcode Workflow
-  handleBarcodeScanned: (barcode: string) => {
+  handleBarcodeScanned: (barcode: string, productOverride?: Product) => {
     success: boolean;
     message: string;
     product?: Product;
@@ -3554,13 +3564,161 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     return true;
   };
 
-  // Direct Firestore Server Inventory States
+  // Direct Firestore Server Inventory & Cursor Pagination States
+  const PRODUCT_PAGE_SIZE = 25;
   const [isInventoryLoading, setIsInventoryLoading] = useState<boolean>(false);
   const [inventoryLastFetchedAt, setInventoryLastFetchedAt] = useState<string | null>(null);
+  const [hasMoreCloudProductsByBiz, setHasMoreCloudProductsByBiz] = useState<Record<string, boolean>>({});
+  const [isLoadingMoreProducts, setIsLoadingMoreProducts] = useState<boolean>(false);
+  const [isSearchingCloudProducts, setIsSearchingCloudProducts] = useState<boolean>(false);
+  const productsPageCursorRef = useRef<
+    Record<
+      string,
+      {
+        lastDoc: ProductPageResult['lastDoc'];
+        hasMore: boolean;
+        initialized: boolean;
+      }
+    >
+  >({});
+  const searchedCloudTermsRef = useRef<Record<string, number>>({});
+
+  const hasMoreCloudProducts = Boolean(
+    activeBusinessId &&
+      !isDemoBusinessId(activeBusinessId) &&
+      hasMoreCloudProductsByBiz[activeBusinessId]
+  );
+
+  const mergeCloudProductsIntoTenantCache = useCallback(
+    (targetBizId: string, incoming: Product[]) => {
+      if (!targetBizId || incoming.length === 0) return;
+      setAllProducts((prev) => {
+        const currentTenant = prev.filter((p) => p.businessId === targetBizId);
+        const otherTenants = prev.filter((p) => p.businessId !== targetBizId);
+        const map = new Map<string, Product>();
+        currentTenant.forEach((p) => map.set(p.id, p));
+        incoming.forEach((p) => {
+          const existing = map.get(p.id);
+          if (existing?.isPendingCloudSync) {
+            return;
+          }
+          map.set(p.id, { ...p, isPendingCloudSync: false });
+        });
+        return [...Array.from(map.values()), ...otherTenants];
+      });
+    },
+    []
+  );
+
+  const loadNextProductsPage = useCallback(async (): Promise<number> => {
+    const targetBizId = activeBusinessId;
+    if (!targetBizId || isDemoBusinessId(targetBizId) || !auth.currentUser || !isOnlineRef.current) {
+      return 0;
+    }
+    const meta = productsPageCursorRef.current[targetBizId];
+    if (meta && meta.initialized && !meta.hasMore) {
+      return 0;
+    }
+
+    setIsLoadingMoreProducts(true);
+    try {
+      const pageRes = await getTenantProductsPageFromFirestore(targetBizId, {
+        pageSize: PRODUCT_PAGE_SIZE,
+        cursorDoc: meta?.lastDoc || null,
+      });
+      productsPageCursorRef.current[targetBizId] = {
+        lastDoc: pageRes.lastDoc,
+        hasMore: pageRes.hasMore,
+        initialized: true,
+      };
+      setHasMoreCloudProductsByBiz((prev) => ({
+        ...prev,
+        [targetBizId]: pageRes.hasMore,
+      }));
+      if (pageRes.products.length > 0) {
+        mergeCloudProductsIntoTenantCache(targetBizId, pageRes.products);
+        setInventoryLastFetchedAt(new Date().toISOString());
+      }
+      return pageRes.products.length;
+    } catch (err) {
+      console.warn('Failed to load next products page from Firestore:', err);
+      return 0;
+    } finally {
+      setIsLoadingMoreProducts(false);
+    }
+  }, [activeBusinessId, mergeCloudProductsIntoTenantCache]);
+
+  const searchProductsInCloud = useCallback(
+    async (term: string): Promise<Product[]> => {
+      const targetBizId = activeBusinessId;
+      const normalized = term.trim().toLowerCase();
+      if (
+        !targetBizId ||
+        isDemoBusinessId(targetBizId) ||
+        !auth.currentUser ||
+        !isOnlineRef.current ||
+        normalized.length < 2
+      ) {
+        return [];
+      }
+
+      const cacheKey = `${targetBizId}:${normalized}`;
+      const lastSearchedAt = searchedCloudTermsRef.current[cacheKey];
+      if (lastSearchedAt && Date.now() - lastSearchedAt < 60_000) {
+        return [];
+      }
+
+      setIsSearchingCloudProducts(true);
+      try {
+        const matches = await searchTenantProductsFromFirestore(
+          targetBizId,
+          term,
+          PRODUCT_PAGE_SIZE
+        );
+        searchedCloudTermsRef.current[cacheKey] = Date.now();
+        if (matches.length > 0) {
+          mergeCloudProductsIntoTenantCache(targetBizId, matches);
+        }
+        return matches;
+      } catch (err) {
+        console.warn('Cloud product search failed:', err);
+        return [];
+      } finally {
+        setIsSearchingCloudProducts(false);
+      }
+    },
+    [activeBusinessId, mergeCloudProductsIntoTenantCache]
+  );
+
+  const lookupProductByCodeInCloud = useCallback(
+    async (code: string): Promise<Product | null> => {
+      const targetBizId = activeBusinessId;
+      if (
+        !targetBizId ||
+        isDemoBusinessId(targetBizId) ||
+        !auth.currentUser ||
+        !isOnlineRef.current ||
+        !code.trim()
+      ) {
+        return null;
+      }
+      try {
+        const found = await lookupTenantProductByCodeFromFirestore(targetBizId, code);
+        if (found) {
+          mergeCloudProductsIntoTenantCache(targetBizId, [found]);
+        }
+        return found;
+      } catch (err) {
+        console.warn('Cloud barcode/SKU lookup failed:', err);
+        return null;
+      }
+    },
+    [activeBusinessId, mergeCloudProductsIntoTenantCache]
+  );
 
   /**
-   * Fetches the current tenant's inventory directly from the central Firestore backend server,
-   * completely bypassing any local client cache (IndexedDB or memory) via getDocsFromServer.
+   * Fetches the first page (25 items) of the current tenant's inventory directly from the
+   * Firestore server, resetting pagination cursors without pulling the entire catalog.
    */
   const fetchFreshInventoryFromServer = useCallback(
     async (businessIdOverride?: string, showFeedback = false): Promise<Product[]> => {
@@ -3574,41 +3732,55 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
 
       setIsInventoryLoading(true);
       try {
-        const freshDocs = await getFreshTenantProductsFromFirestore(targetBizId);
-        if (Array.isArray(freshDocs)) {
-          if (freshDocs.length > 0) {
-            setAllProducts((prev) => {
-              const otherTenants = prev.filter((p) => p.businessId !== targetBizId);
-              const freshMapped = freshDocs.map((p) => ({
-                ...p,
-                isPendingCloudSync: false,
-              }));
-              return [...freshMapped, ...otherTenants];
-            });
-            const nowIso = new Date().toISOString();
-            setInventoryLastFetchedAt(nowIso);
-            void setTerminalMeta(`productDeltaCursor:${targetBizId}`, nowIso);
-            if (showFeedback) {
-              showToast('Inventory catalog updated live from Firestore server.', 'success');
+        const pageRes = await getTenantProductsPageFromFirestore(targetBizId, {
+          pageSize: PRODUCT_PAGE_SIZE,
+          cursorDoc: null,
+          useServer: true,
+        });
+        productsPageCursorRef.current[targetBizId] = {
+          lastDoc: pageRes.lastDoc,
+          hasMore: pageRes.hasMore,
+          initialized: true,
+        };
+        setHasMoreCloudProductsByBiz((prev) => ({
+          ...prev,
+          [targetBizId]: pageRes.hasMore,
+        }));
+        searchedCloudTermsRef.current = {};
+
+        const freshDocs = pageRes.products;
+        if (freshDocs.length > 0) {
+          setAllProducts((prev) => {
+            const pendingOffline = prev.filter(
+              (p) => p.businessId === targetBizId && p.isPendingCloudSync
+            );
+            const otherTenants = prev.filter((p) => p.businessId !== targetBizId);
+            const map = new Map<string, Product>();
+            freshDocs.forEach((p) => map.set(p.id, { ...p, isPendingCloudSync: false }));
+            pendingOffline.forEach((p) => map.set(p.id, p));
+            return [...Array.from(map.values()), ...otherTenants];
+          });
+          const nowIso = new Date().toISOString();
+          setInventoryLastFetchedAt(nowIso);
+          void setTerminalMeta(`productDeltaCursor:${targetBizId}`, nowIso);
+          if (showFeedback) {
+            showToast('Inventory catalog updated live from Firestore server.', 'success');
+          }
+          return freshDocs;
+        } else {
+          const defaultTemplate = INITIAL_PRODUCTS.filter((p) => p.businessId === targetBizId);
+          if (defaultTemplate.length > 0) {
+            for (const prod of defaultTemplate) {
+              await saveProductToFirestore({ ...prod, isPendingCloudSync: false }).catch(() => {});
             }
-            return freshDocs;
-          } else {
-            // If the Firestore server currently has 0 products for this tenant,
-            // check if there are initial template products to bootstrap to the server
-            const defaultTemplate = INITIAL_PRODUCTS.filter((p) => p.businessId === targetBizId);
-            if (defaultTemplate.length > 0) {
-              for (const prod of defaultTemplate) {
-                await saveProductToFirestore({ ...prod, isPendingCloudSync: false }).catch(() => {});
-              }
-              const reFresh = await getFreshTenantProductsFromFirestore(targetBizId);
-              if (reFresh && reFresh.length > 0) {
-                setAllProducts((prev) => {
-                  const otherTenants = prev.filter((p) => p.businessId !== targetBizId);
-                  return [...reFresh.map((p) => ({ ...p, isPendingCloudSync: false })), ...otherTenants];
-                });
-                setInventoryLastFetchedAt(new Date().toISOString());
-                return reFresh;
-              }
+            const reFresh = await getFreshTenantProductsFromFirestore(targetBizId, PRODUCT_PAGE_SIZE);
+            if (reFresh && reFresh.length > 0) {
+              setAllProducts((prev) => {
+                const otherTenants = prev.filter((p) => p.businessId !== targetBizId);
+                return [...reFresh.map((p) => ({ ...p, isPendingCloudSync: false })), ...otherTenants];
+              });
+              setInventoryLastFetchedAt(new Date().toISOString());
+              return reFresh;
             }
           }
         }
@@ -3619,10 +3791,10 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       }
       return [];
     },
-    [activeBusinessId, showToast]
+    [activeBusinessId, allProducts, showToast]
   );
 
-  // Manual server inventory refresh only (live onSnapshot stream handles initial & automatic updates)
+  // Manual server inventory refresh & cursor pagination (live delta stream handles subsequent updates)
 
   const addProduct = (product: Omit<Product, 'id' | 'businessId'> & { id?: string }): Product | null => {
     if (!isSuperAdmin && !can('manageInventory')) {
@@ -6639,7 +6811,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
   }, []);
 
   // Barcode Handler
-  const handleBarcodeScanned = (barcode: string): {
+  const handleBarcodeScanned = (barcode: string, productOverride?: Product): {
     success: boolean;
     message: string;
     product?: Product;
@@ -6664,8 +6836,8 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     const cleanCode = trimmed.replace(/\s+/g, '');
     const cleanLower = cleanCode.toLowerCase();
 
-    // 1. Direct match on barcode or SKU
-    let match = products.find(
+    // 1. Direct match on barcode or SKU (or freshly fetched cloud match)
+    let match = productOverride || products.find(
       (p) =>
         p.barcode === cleanCode ||
         p.sku.toLowerCase() === cleanLower ||
@@ -9860,11 +10032,36 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
 
     try {
       const cursorKey = `productDeltaCursor:${activeBusinessId}`;
+
+      // Load only the initial page (25 items) from Firestore if this session has not initialized paging yet
+      if (!productsPageCursorRef.current[activeBusinessId]?.initialized) {
+        void getTenantProductsPageFromFirestore(activeBusinessId, { pageSize: PRODUCT_PAGE_SIZE }).then((pageRes) => {
+          if (isDisposed) return;
+          productsPageCursorRef.current[activeBusinessId] = {
+            lastDoc: pageRes.lastDoc,
+            hasMore: pageRes.hasMore,
+            initialized: true,
+          };
+          setHasMoreCloudProductsByBiz((prev) => ({
+            ...prev,
+            [activeBusinessId]: pageRes.hasMore,
+          }));
+          if (pageRes.products.length > 0) {
+            mergeCloudProductsIntoTenantCache(activeBusinessId, pageRes.products);
+            setInventoryLastFetchedAt(new Date().toISOString());
+          }
+        });
+      }
+
       void getTerminalMeta<string>(cursorKey).then((storedCursor) => {
         if (isDisposed) return;
+        const effectiveDeltaStart = storedCursor || new Date().toISOString();
+        if (!storedCursor) {
+          void setTerminalMeta(cursorKey, effectiveDeltaStart);
+        }
         unsubProducts = subscribeToTenantProductsDelta(
           activeBusinessId,
-          storedCursor || null,
+          effectiveDeltaStart,
           (delta) => {
             if (isDisposed) return;
             if (!delta.isFromCache) {
@@ -9890,9 +10087,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
               }
 
               const map = new Map<string, Product>();
-              if (!delta.isFullSync) {
-                currentTenantLocal.forEach((p) => map.set(p.id, p));
-              }
+              currentTenantLocal.forEach((p) => map.set(p.id, p));
               delta.upserts.forEach((r) => map.set(r.id, { ...r, isPendingCloudSync: false }));
               delta.deletedIds.forEach((id) => map.delete(id));
               pendingOffline.forEach((p) => {
@@ -13174,6 +13369,12 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         fetchFreshInventoryFromServer,
         isInventoryLoading,
         inventoryLastFetchedAt,
+        hasMoreCloudProducts,
+        isLoadingMoreProducts,
+        isSearchingCloudProducts,
+        loadNextProductsPage,
+        searchProductsInCloud,
+        lookupProductByCodeInCloud,
 
         cart,
         addToCart,
