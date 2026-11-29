@@ -326,8 +326,7 @@ export const StaffManagementView: React.FC = () => {
           </button>
         </div>
 
-        <div className="hidden sm:flex items-center gap-2 text-xs text-slate-500">
-          <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse"></span>
+        <div className="hidden sm:flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
           <span>Takes immediate effect on Save</span>
         </div>
       </div>
@@ -358,8 +357,7 @@ export const StaffManagementView: React.FC = () => {
             {(() => {
               const appointed = systemUsers.find((u) => u.id === appointedDemoCashierId);
               return (
-                <div className="shrink-0 bg-white border border-amber-200 rounded-xl px-3 py-2 flex items-center gap-2.5 shadow-2xs">
-                  <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse"></span>
+                <div className="shrink-0 bg-white dark:bg-slate-900 border border-amber-200 dark:border-amber-800 rounded-xl px-3 py-2 flex items-center gap-2.5 shadow-2xs">
                   <div className="text-left">
                     <div className="text-[10px] uppercase font-bold text-slate-400">Current Appointed Profile</div>
                     <div className="text-xs font-black text-slate-800">

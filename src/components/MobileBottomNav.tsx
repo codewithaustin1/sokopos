@@ -46,7 +46,7 @@ export const MobileBottomNav: React.FC<MobileBottomNavProps> = ({
     <nav
       id="mobile-bottom-navigation"
       aria-label="Mobile Bottom Navigation"
-      className="fixed bottom-0 inset-x-0 z-40 bg-white/95 backdrop-blur-md border-t border-slate-200 lg:hidden flex items-center justify-around px-2 py-1 safe-bottom"
+      className="fixed bottom-0 inset-x-0 z-40 bg-white/95 dark:bg-slate-900/95 backdrop-blur-md border-t border-slate-200 dark:border-slate-800 lg:hidden flex items-center justify-around px-2 py-1 safe-bottom"
     >
       {/* Register Tab */}
       <button
@@ -54,8 +54,8 @@ export const MobileBottomNav: React.FC<MobileBottomNavProps> = ({
         onClick={() => handleNavClick('register')}
         className={`flex-1 min-h-[44px] flex flex-col items-center justify-center py-1 px-1 rounded-lg transition-colors duration-150 cursor-pointer relative ${
           currentTab === 'register'
-            ? 'text-blue-600 font-bold'
-            : 'text-slate-500 hover:text-slate-800 font-medium'
+            ? 'text-blue-600 dark:text-blue-400 font-bold'
+            : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200 font-medium'
         }`}
       >
         <div className="relative">
@@ -75,8 +75,8 @@ export const MobileBottomNav: React.FC<MobileBottomNavProps> = ({
         onClick={() => handleNavClick('inventory')}
         className={`flex-1 min-h-[44px] flex flex-col items-center justify-center py-1 px-1 rounded-lg transition-colors duration-150 cursor-pointer ${
           currentTab === 'inventory'
-            ? 'text-blue-600 font-bold'
-            : 'text-slate-500 hover:text-slate-800 font-medium'
+            ? 'text-blue-600 dark:text-blue-400 font-bold'
+            : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200 font-medium'
         }`}
       >
         <Package className={`w-5 h-5 ${currentTab === 'inventory' ? 'stroke-[2.25]' : 'stroke-[1.75]'}`} />
@@ -89,14 +89,14 @@ export const MobileBottomNav: React.FC<MobileBottomNavProps> = ({
         onClick={() => handleNavClick('analytics')}
         className={`flex-1 min-h-[44px] flex flex-col items-center justify-center py-1 px-1 rounded-lg transition-colors duration-150 cursor-pointer relative ${
           currentTab === 'analytics'
-            ? 'text-blue-600 font-bold'
-            : 'text-slate-500 hover:text-slate-800 font-medium'
+            ? 'text-blue-600 dark:text-blue-400 font-bold'
+            : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200 font-medium'
         }`}
       >
         <div className="relative">
           <BarChart3 className={`w-5 h-5 ${currentTab === 'analytics' ? 'stroke-[2.25]' : 'stroke-[1.75]'}`} />
           {!isSuperAdmin && !entitlements.capabilities.analytics && (
-            <Lock className="w-2.5 h-2.5 text-slate-400 absolute -top-1 -right-2" aria-label="Requires plan upgrade" />
+            <Lock className="w-2.5 h-2.5 text-slate-400 dark:text-slate-500 absolute -top-1 -right-2" aria-label="Requires plan upgrade" />
           )}
         </div>
         <span className="text-[10px] tracking-tight mt-0.5">{t('nav_analytics', 'Analytics')}</span>
@@ -108,15 +108,15 @@ export const MobileBottomNav: React.FC<MobileBottomNavProps> = ({
         onClick={() => handleNavClick('cloud-sync')}
         className={`flex-1 min-h-[44px] flex flex-col items-center justify-center py-1 px-1 rounded-lg transition-colors duration-150 cursor-pointer relative whitespace-nowrap ${
           currentTab === 'cloud-sync'
-            ? 'text-blue-600 font-bold'
+            ? 'text-blue-600 dark:text-blue-400 font-bold'
             : !isOnline
-            ? 'text-amber-700 font-semibold'
-            : 'text-slate-500 hover:text-slate-800 font-medium'
+            ? 'text-amber-700 dark:text-amber-400 font-semibold'
+            : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200 font-medium'
         }`}
       >
         <div className="relative">
           <RefreshCw
-            className={`w-5 h-5 ${syncStatus === 'syncing' ? 'animate-spin text-blue-600' : ''} ${
+            className={`w-5 h-5 ${syncStatus === 'syncing' ? 'animate-spin text-blue-600 dark:text-blue-400' : ''} ${
               currentTab === 'cloud-sync' ? 'stroke-[2.25]' : 'stroke-[1.75]'
             }`}
           />
@@ -137,8 +137,8 @@ export const MobileBottomNav: React.FC<MobileBottomNavProps> = ({
         onClick={toggleMobileMenu}
         className={`flex-1 min-h-[44px] flex flex-col items-center justify-center py-1 px-1 rounded-lg transition-colors duration-150 cursor-pointer whitespace-nowrap ${
           isMobileMenuOpen
-            ? 'text-blue-600 font-bold'
-            : 'text-slate-500 hover:text-slate-800 font-medium'
+            ? 'text-blue-600 dark:text-blue-400 font-bold'
+            : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200 font-medium'
         }`}
       >
         <Menu className="w-5 h-5 stroke-[1.75]" />

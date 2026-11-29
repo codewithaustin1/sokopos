@@ -148,7 +148,7 @@ export const LifecycleShowcase: React.FC<LifecycleShowcaseProps> = ({ onLaunchDe
   };
 
   return (
-    <section id="payments" className="py-12 sm:py-16">
+    <section id="payments" className="py-12 sm:py-16 scroll-mt-20">
       <div className="sp-wrap">
         <div className="rounded-3xl bg-white border border-[#e2e8f0] shadow-xs px-5 py-10 sm:px-10 sm:py-14 lg:px-14 lg:py-16 space-y-14 sm:space-y-20">
           {/* Centered Showcase Header + Single Accent CTA */}

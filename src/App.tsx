@@ -964,6 +964,7 @@ function PosAppContent() {
                 <RegisterView
                   onProceedToPayment={handleOpenPayment}
                   openBarcodeScanner={() => setIsScannerOpen(true)}
+                  onNavigateTab={handleSetCurrentTab}
                 />
               )}
               {!isSellingMode && currentTab === 'inventory' && <InventoryView />}
@@ -1141,13 +1142,15 @@ function PosAppContent() {
       )}
 
       {isAffiliateModalOpen && (
-        <Suspense fallback={null}>
-          <AffiliatePortalModal
-            isOpen={isAffiliateModalOpen}
-            onClose={() => setIsAffiliateModalOpen(false)}
-            onSwitchToPos={() => setIsAffiliateModalOpen(false)}
-          />
-        </Suspense>
+        <SilentLazyBoundary>
+          <Suspense fallback={null}>
+            <AffiliatePortalModal
+              isOpen={isAffiliateModalOpen}
+              onClose={() => setIsAffiliateModalOpen(false)}
+              onSwitchToPos={() => setIsAffiliateModalOpen(false)}
+            />
+          </Suspense>
+        </SilentLazyBoundary>
       )}
 
       {upgradePrompt && (
@@ -1160,12 +1163,14 @@ function PosAppContent() {
 
       {/* Mandatory Initial Merchant Legal Consent Gate (Blocks POS until recorded in Firestore) */}
       {requiresLegalConsent && (
-        <Suspense fallback={null}>
-          <LegalConsentModal
-            isOpen={requiresLegalConsent}
-            onRequestSignOut={() => setIsSignOutModalOpen(true)}
-          />
-        </Suspense>
+        <SilentLazyBoundary>
+          <Suspense fallback={null}>
+            <LegalConsentModal
+              isOpen={requiresLegalConsent}
+              onRequestSignOut={() => setIsSignOutModalOpen(true)}
+            />
+          </Suspense>
+        </SilentLazyBoundary>
       )}
     </div>
   );

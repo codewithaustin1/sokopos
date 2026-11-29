@@ -31,14 +31,13 @@ export class ErrorBoundary extends Component<Props, State> {
   }
 
   public componentDidCatch(error: Error, errorInfo: ErrorInfo) {
-    console.error('[SokoPoS ErrorBoundary] Uncaught runtime error caught:', error, errorInfo);
-
     // If a lazy module fetch failed (e.g. stale asset hash or dev server restart), perform one guarded reload
     if (typeof window !== 'undefined' && isChunkLoadError(error)) {
       try {
         const lastReload = Number(sessionStorage.getItem(CHUNK_RELOAD_GUARD_KEY) || '0');
         if (!Number.isFinite(lastReload) || Date.now() - lastReload > 15_000) {
           sessionStorage.setItem(CHUNK_RELOAD_GUARD_KEY, String(Date.now()));
+          console.warn('[SokoPoS ErrorBoundary] Recovering from stale module chunk via reload:', error?.message || error);
           window.location.reload();
           return;
         }
@@ -47,6 +46,7 @@ export class ErrorBoundary extends Component<Props, State> {
       }
     }
 
+    console.error('[SokoPoS ErrorBoundary] Uncaught runtime error caught:', error, errorInfo);
     this.setState({ error, errorInfo });
   }
 

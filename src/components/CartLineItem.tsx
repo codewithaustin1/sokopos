@@ -110,7 +110,7 @@ export const CartLineItem: React.FC<CartLineItemProps> = ({
   };
 
   return (
-    <div className="relative overflow-hidden group select-none border-b border-slate-200 last:border-b-0">
+    <div className="relative overflow-hidden group select-none border-b border-slate-200 dark:border-slate-800 last:border-b-0">
       {/* Background Revealed Action Layer (Swipe Left Action) */}
       <div
         className="absolute inset-y-0 right-0 w-24 bg-[#b91c1c] flex items-center justify-center text-white cursor-pointer z-0 transition-opacity"
@@ -136,7 +136,7 @@ export const CartLineItem: React.FC<CartLineItemProps> = ({
           transform: `translateX(${swipeOffset}px)`,
           transition: isDragging ? 'none' : 'transform 0.2s cubic-bezier(0.25, 1, 0.5, 1)',
         }}
-        className="relative z-10 bg-white py-3 px-1.5 flex items-center justify-between gap-2 transition-colors group-hover:bg-slate-50"
+        className="relative z-10 bg-white dark:bg-slate-900 py-3 px-1.5 flex items-center justify-between gap-2 transition-colors group-hover:bg-slate-50 dark:group-hover:bg-slate-800/70"
       >
         {/* Left: Product Name, Price, and Active Discount */}
         <div
@@ -144,11 +144,11 @@ export const CartLineItem: React.FC<CartLineItemProps> = ({
           className="flex-1 min-w-0 pr-1 cursor-pointer group/item select-none"
           title="Tap to add or edit discount"
         >
-          <h4 className="text-xs sm:text-[13px] font-bold text-slate-950 truncate group-hover/item:text-[#1d4ed8] transition-colors">
+          <h4 className="text-xs sm:text-[13px] font-bold text-slate-900 dark:text-slate-100 truncate group-hover/item:text-[#1d4ed8] dark:group-hover/item:text-blue-400 transition-colors">
             {item.productName}
           </h4>
           <div className="flex items-center flex-wrap gap-1.5 mt-0.5">
-            <span className="text-[11px] text-slate-600 font-mono tabular-nums">
+            <span className="text-[11px] text-slate-600 dark:text-slate-400 font-mono tabular-nums">
               {currency} {item.unitPrice.toFixed(2)}
             </span>
             {discountBadge ? (
@@ -158,7 +158,7 @@ export const CartLineItem: React.FC<CartLineItemProps> = ({
                   e.stopPropagation();
                   onOpenDiscountModal(item);
                 }}
-                className="inline-flex items-center gap-1 text-[11px] text-[#047857] hover:text-emerald-900 font-bold transition-colors cursor-pointer whitespace-nowrap"
+                className="inline-flex items-center gap-1 text-[11px] text-[#047857] dark:text-emerald-400 hover:text-emerald-900 dark:hover:text-emerald-300 font-bold transition-colors cursor-pointer whitespace-nowrap"
                 title="Click to edit or remove discount"
               >
                 <span aria-hidden="true">·</span>
@@ -166,7 +166,7 @@ export const CartLineItem: React.FC<CartLineItemProps> = ({
                 <span>{discountBadge}</span>
               </button>
             ) : (
-              <span className="inline-flex items-center gap-1 text-[11px] text-slate-500 group-hover/item:text-[#1d4ed8] transition-colors duration-150">
+              <span className="inline-flex items-center gap-1 text-[11px] text-slate-500 dark:text-slate-400 group-hover/item:text-[#1d4ed8] dark:group-hover/item:text-blue-400 transition-colors duration-150">
                 <span aria-hidden="true">·</span>
                 <Tag className="w-3 h-3 shrink-0" />
                 <span className="sm:hidden">Discount</span>
@@ -176,7 +176,7 @@ export const CartLineItem: React.FC<CartLineItemProps> = ({
               </span>
             )}
             {item.discountReason && (
-              <span className="text-[11px] text-slate-500 truncate max-w-[120px]">
+              <span className="text-[11px] text-slate-500 dark:text-slate-400 truncate max-w-[120px]">
                 · {item.discountReason}
               </span>
             )}
@@ -185,25 +185,25 @@ export const CartLineItem: React.FC<CartLineItemProps> = ({
 
         {/* Right: >=44x44px Touch Steppers + Tabular Line Total + Void Button */}
         <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
-          <div className="flex items-center border border-slate-300 rounded-lg bg-[#f8fafc] overflow-hidden">
+          <div className="flex items-center border border-slate-300 dark:border-slate-700 rounded-lg bg-[#f8fafc] dark:bg-slate-800 overflow-hidden">
             <button
               type="button"
               onClick={handleMinusClick}
-              className="w-11 h-11 flex items-center justify-center text-slate-900 hover:bg-slate-200 active:bg-blue-100 active:scale-95 font-bold transition-all duration-150 cursor-pointer touch-manipulation select-none"
+              className="w-11 h-11 flex items-center justify-center text-slate-900 dark:text-slate-100 hover:bg-slate-200 dark:hover:bg-slate-700 active:bg-blue-100 dark:active:bg-blue-900/40 active:scale-95 font-bold transition-all duration-150 cursor-pointer touch-manipulation select-none"
               title="Decrease quantity"
               aria-label={`Decrease quantity of ${item.productName}`}
             >
               <Minus className="w-4 h-4" />
             </button>
 
-            <span className="min-w-[30px] text-center text-xs sm:text-sm font-bold text-slate-950 font-mono tabular-nums select-none px-1">
+            <span className="min-w-[30px] text-center text-xs sm:text-sm font-bold text-slate-900 dark:text-slate-100 font-mono tabular-nums select-none px-1">
               {item.quantity}
             </span>
 
             <button
               type="button"
               onClick={handlePlusClick}
-              className="w-11 h-11 flex items-center justify-center text-slate-900 hover:bg-slate-200 active:bg-blue-100 active:scale-95 font-bold transition-all duration-150 cursor-pointer touch-manipulation select-none"
+              className="w-11 h-11 flex items-center justify-center text-slate-900 dark:text-slate-100 hover:bg-slate-200 dark:hover:bg-slate-700 active:bg-blue-100 dark:active:bg-blue-900/40 active:scale-95 font-bold transition-all duration-150 cursor-pointer touch-manipulation select-none"
               title="Increase quantity"
               aria-label={`Increase quantity of ${item.productName}`}
             >
@@ -212,11 +212,11 @@ export const CartLineItem: React.FC<CartLineItemProps> = ({
           </div>
 
           <div className="text-right min-w-[66px] sm:min-w-[74px]">
-            <div className="text-xs sm:text-sm font-bold text-slate-950 font-mono tabular-nums">
+            <div className="text-xs sm:text-sm font-bold text-slate-900 dark:text-slate-100 font-mono tabular-nums">
               {currency} {lineTotal.toFixed(2)}
             </div>
             {discountBadge && (
-              <div className="text-[10px] text-slate-500 line-through font-mono tabular-nums">
+              <div className="text-[10px] text-slate-500 dark:text-slate-400 line-through font-mono tabular-nums">
                 {currency} {(item.unitPrice * item.quantity).toFixed(2)}
               </div>
             )}
@@ -225,7 +225,7 @@ export const CartLineItem: React.FC<CartLineItemProps> = ({
           <button
             type="button"
             onClick={handleVoidClick}
-            className="text-slate-500 hover:text-[#b91c1c] transition-colors min-w-[44px] min-h-[44px] flex items-center justify-center cursor-pointer touch-manipulation rounded-lg hover:bg-red-50"
+            className="text-slate-500 dark:text-slate-400 hover:text-[#b91c1c] dark:hover:text-red-400 transition-colors min-w-[44px] min-h-[44px] flex items-center justify-center cursor-pointer touch-manipulation rounded-lg hover:bg-red-50 dark:hover:bg-red-950/40"
             title="Void line item with supervisor audit"
             aria-label={`Remove ${item.productName} from cart`}
           >

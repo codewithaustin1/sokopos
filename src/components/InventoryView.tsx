@@ -709,14 +709,14 @@ export const InventoryView: React.FC = () => {
       <div className="flex-1 flex flex-col gap-3 p-3 sm:p-5 pb-24 md:pb-5 min-h-0 md:overflow-hidden">
         {/* Low Stock Callout */}
         {lowStockItems.length > 0 && (
-          <div className="bg-amber-50 border border-amber-200 rounded-xl px-4 py-2.5 flex items-center justify-between gap-3 shrink-0">
+          <div className="bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-900/70 rounded-xl px-4 py-2.5 flex items-center justify-between gap-3 shrink-0">
             <div className="flex items-center gap-2.5 min-w-0">
-              <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
-              <div className="text-xs text-amber-900 truncate">
+              <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
+              <div className="text-xs text-amber-900 dark:text-amber-100 truncate">
                 <span className="font-semibold tabular-nums">
                   {lowStockItems.length} {lowStockItems.length === 1 ? 'item' : 'items'} at or below reorder level in {currentLocation.name}:
                 </span>
-                <span className="text-amber-800 ml-1.5 hidden md:inline">
+                <span className="text-amber-800 dark:text-amber-300 ml-1.5 hidden md:inline">
                   {lowStockItems.map((i) => i.name).slice(0, 3).join(', ')}
                   {lowStockItems.length > 3 ? ` +${lowStockItems.length - 3} more` : ''}
                 </span>
@@ -725,7 +725,7 @@ export const InventoryView: React.FC = () => {
             <button
               type="button"
               onClick={() => setStockFilter('low_stock')}
-              className="text-xs font-semibold text-amber-800 hover:underline shrink-0 cursor-pointer whitespace-nowrap"
+              className="text-xs font-semibold text-amber-800 dark:text-amber-300 hover:underline shrink-0 cursor-pointer whitespace-nowrap"
             >
               Show Low Stock
             </button>
@@ -958,7 +958,7 @@ export const InventoryView: React.FC = () => {
                 <button
                   type="button"
                   onClick={handleOpenAddModal}
-                  className="mt-2 px-4 py-2 rounded-lg bg-blue-600 text-white text-xs font-semibold cursor-pointer"
+                  className="mt-2 min-h-[44px] px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold cursor-pointer"
                 >
                   Add First Product
                 </button>
@@ -967,7 +967,7 @@ export const InventoryView: React.FC = () => {
                   <button
                     type="button"
                     onClick={resetFilters}
-                    className="mt-2 px-4 py-2 rounded-lg border border-slate-200 text-slate-700 text-xs font-semibold cursor-pointer"
+                    className="mt-2 min-h-[44px] px-4 py-2 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 text-xs font-semibold cursor-pointer"
                   >
                     Clear Filters
                   </button>
@@ -1305,14 +1305,14 @@ export const InventoryView: React.FC = () => {
                               <button
                                 type="button"
                                 onClick={handleOpenAddModal}
-                                className="px-3.5 py-2 rounded-lg bg-blue-600 text-white text-xs font-semibold cursor-pointer"
+                                className="min-h-[44px] px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold cursor-pointer"
                               >
                                 Add First Product
                               </button>
                               <button
                                 type="button"
                                 onClick={() => setIsCsvModalOpen(true)}
-                                className="px-3.5 py-2 rounded-lg border border-slate-200 bg-white text-slate-700 text-xs font-semibold cursor-pointer"
+                                className="min-h-[44px] px-4 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 text-xs font-semibold cursor-pointer"
                               >
                                 Import CSV
                               </button>
@@ -1322,7 +1322,7 @@ export const InventoryView: React.FC = () => {
                               <button
                                 type="button"
                                 onClick={resetFilters}
-                                className="px-3.5 py-2 rounded-lg border border-slate-200 bg-white text-slate-700 text-xs font-semibold cursor-pointer"
+                                className="min-h-[44px] px-4 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 text-xs font-semibold cursor-pointer"
                               >
                                 Clear All Filters
                               </button>

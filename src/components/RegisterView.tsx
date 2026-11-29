@@ -42,6 +42,7 @@ import { CustomerSelectModal } from './CustomerSelectModal';
 import { CartLineItem } from './CartLineItem';
 import { ShiftSessionClosedCard } from './shift/ShiftSessionClosedCard';
 import { ShiftInitializationCard } from './shift/ShiftInitializationCard';
+import { SetupChecklistCard } from './common/SetupChecklistCard';
 import { Haptics } from '../utils/haptics';
 import { roundCashHalfUp, hasCents } from '../utils/cashRounding';
 import { calculateMonthlyTargetPacing, getPeriodKey } from '../utils/biEngine';
@@ -50,11 +51,13 @@ import { getItemLineTotal } from '../utils/discountUtils';
 interface RegisterViewProps {
   onProceedToPayment: (method?: PaymentMethod) => void;
   openBarcodeScanner: () => void;
+  onNavigateTab?: (tab: 'register' | 'inventory' | 'shifts' | 'settings') => void;
 }
 
 export const RegisterView: React.FC<RegisterViewProps> = ({
   onProceedToPayment,
   openBarcodeScanner,
+  onNavigateTab,
 }) => {
   const {
     products,
@@ -482,20 +485,26 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
     return (
       <div
         id="register-session-locked-view"
-        className="flex-1 h-full w-full flex items-center justify-center p-3 sm:p-4 md:p-6 bg-slate-100 overflow-y-auto"
+        className="flex-1 h-full w-full flex items-center justify-center p-3 sm:p-4 md:p-6 bg-slate-100 dark:bg-slate-950 overflow-y-auto"
       >
-        <div className="my-auto w-full flex flex-col items-center justify-center">
+        <div className="my-auto w-full flex flex-col items-center justify-center gap-4">
           {!isInitializingShift ? (
-            <ShiftSessionClosedCard
-              onOpenShiftClick={() => setIsInitializingShift(true)}
-            />
+            <>
+              <SetupChecklistCard
+                onNavigateTab={onNavigateTab}
+                className="max-w-3xl w-full"
+              />
+              <ShiftSessionClosedCard
+                onOpenShiftClick={() => setIsInitializingShift(true)}
+              />
+            </>
           ) : (
             <div className="w-full flex flex-col items-center animate-in fade-in zoom-in-95 duration-150">
               <div className="max-w-lg w-full mb-3 flex items-center justify-between px-1">
                 <button
                   type="button"
                   onClick={() => setIsInitializingShift(false)}
-                  className="text-xs font-bold text-slate-600 hover:text-slate-900 flex items-center gap-1.5 bg-white hover:bg-slate-50 px-3 py-1.5 rounded-xl border border-slate-200 shadow-2xs transition cursor-pointer"
+                  className="text-xs font-bold text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white flex items-center gap-1.5 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800 px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 shadow-2xs transition cursor-pointer"
                 >
                   ← Back to Closed Status
                 </button>
@@ -503,7 +512,7 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
                   <button
                     type="button"
                     onClick={openShiftManagement}
-                    className="text-xs font-bold text-[#132c54] hover:underline cursor-pointer"
+                    className="text-xs font-bold text-[#132c54] dark:text-blue-400 hover:underline cursor-pointer"
                   >
                     Open in Shift &amp; Till Tab →
                   </button>
@@ -523,16 +532,16 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
   const summarySubtotalAmount = isTaxExclusive ? cartSubtotal : cartTotal + cartDiscount;
 
   return (
-    <div id="register-pos-workspace" className="flex-1 flex flex-col md:flex-row overflow-hidden bg-[#f8fafc] text-slate-950 relative min-h-0 h-full w-full">
+    <div id="register-pos-workspace" className="flex-1 flex flex-col md:flex-row overflow-hidden bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 relative min-h-0 h-full w-full">
       {/* Mobile Top Segmented View Switcher */}
-      <div className="md:hidden bg-white border-b border-slate-300 px-3 py-2 flex items-center gap-2 shrink-0 z-20">
+      <div className="md:hidden bg-white dark:bg-slate-900 border-b border-slate-300 dark:border-slate-800 px-3 py-2 flex items-center gap-2 shrink-0 z-20">
         <button
           type="button"
           onClick={() => setMobileActiveView('catalog')}
           className={`flex-1 min-h-[44px] py-2 px-3 rounded-lg text-xs font-bold transition-colors duration-150 flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap ${
             mobileActiveView === 'catalog'
               ? 'bg-[#1d4ed8] text-white'
-              : 'bg-[#f8fafc] border border-slate-300 text-slate-900 hover:bg-slate-100'
+              : 'bg-slate-50 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-700'
           }`}
         >
           <ShoppingBag className="w-3.5 h-3.5 shrink-0" />
@@ -545,13 +554,13 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
           className={`flex-1 min-h-[44px] py-2 px-3 rounded-lg text-xs font-bold transition-colors duration-150 flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap ${
             mobileActiveView === 'cart'
               ? 'bg-[#1d4ed8] text-white'
-              : 'bg-[#f8fafc] border border-slate-300 text-slate-900 hover:bg-slate-100'
+              : 'bg-slate-50 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-700'
           }`}
         >
           <ShoppingCart className="w-3.5 h-3.5 shrink-0" />
           <span className="tabular-nums">Order ({totalCartCount})</span>
           {totalCartCount > 0 && (
-            <span className={`text-[11px] font-mono tabular-nums ${mobileActiveView === 'cart' ? 'text-blue-100' : 'text-slate-600'}`}>
+            <span className={`text-[11px] font-mono tabular-nums ${mobileActiveView === 'cart' ? 'text-blue-100' : 'text-slate-600 dark:text-slate-300'}`}>
               · {currentLocation.currency} {cartTotal.toFixed(0)}
             </span>
           )}
@@ -560,10 +569,12 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
 
       {/* Products Workspace (Left / 62% on desktop, full screen on mobile catalog view) */}
       <div
-        className={`flex-1 md:w-[62%] p-3 sm:p-4 flex flex-col gap-2.5 sm:gap-3 border-r border-slate-300 bg-[#f8fafc] overflow-hidden relative min-h-0 ${
+        className={`flex-1 md:w-[62%] p-3 sm:p-4 flex flex-col gap-2.5 sm:gap-3 border-r border-slate-300 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 overflow-hidden relative min-h-0 ${
           mobileActiveView === 'catalog' ? 'flex' : 'hidden md:flex'
         }`}
       >
+        <SetupChecklistCard onNavigateTab={onNavigateTab} className="shrink-0" />
+
         {/* Prominent Walk-in Customer Selector Bar */}
         <div className="shrink-0">
           {!selectedCustomer ? (
@@ -571,55 +582,55 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
               id="register-customer-selector-btn"
               type="button"
               onClick={() => setIsCustomerSelectOpen(true)}
-              className="w-full min-h-[44px] bg-white hover:bg-slate-50 border border-slate-300 rounded-xl px-3 py-2 flex items-center justify-between gap-2 transition-colors duration-150 cursor-pointer text-left focus-visible:outline-2 focus-visible:outline-[#1d4ed8]"
+              className="w-full min-h-[44px] bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-xl px-3 py-2 flex items-center justify-between gap-2 transition-colors duration-150 cursor-pointer text-left focus-visible:outline-2 focus-visible:outline-[#1d4ed8]"
               title="Select customer for loyalty points or store credit"
             >
               <div className="flex items-center gap-2.5 min-w-0">
-                <div className="w-7 h-7 rounded-lg bg-blue-50 border border-blue-200 text-[#1d4ed8] flex items-center justify-center shrink-0">
+                <div className="w-7 h-7 rounded-lg bg-blue-50 dark:bg-blue-950/60 border border-blue-200 dark:border-blue-800 text-[#1d4ed8] dark:text-blue-400 flex items-center justify-center shrink-0">
                   <User className="w-4 h-4" />
                 </div>
                 <div className="min-w-0 flex items-center gap-1.5 flex-wrap">
-                  <span className="text-xs sm:text-sm font-bold text-slate-950 truncate">
+                  <span className="text-xs sm:text-sm font-bold text-slate-900 dark:text-slate-100 truncate">
                     Walk-in Customer
                   </span>
-                  <span className="hidden sm:inline text-xs text-slate-500">
+                  <span className="hidden sm:inline text-xs text-slate-500 dark:text-slate-400">
                     · Tap to assign loyalty or credit tab
                   </span>
                 </div>
               </div>
-              <span className="inline-flex items-center gap-1 text-xs font-bold text-[#1d4ed8] shrink-0 whitespace-nowrap">
+              <span className="inline-flex items-center gap-1 text-xs font-bold text-[#1d4ed8] dark:text-blue-400 shrink-0 whitespace-nowrap">
                 <span>Assign</span>
                 <ChevronDown className="w-3.5 h-3.5" />
               </span>
             </button>
           ) : (
-            <div className="w-full min-h-[44px] bg-white border-2 border-[#1d4ed8] rounded-xl px-3 py-1.5 flex items-center justify-between gap-2">
+            <div className="w-full min-h-[44px] bg-white dark:bg-slate-900 border-2 border-[#1d4ed8] dark:border-blue-500 rounded-xl px-3 py-1.5 flex items-center justify-between gap-2">
               <div className="flex items-center gap-2.5 min-w-0">
                 <div className="w-8 h-8 rounded-lg bg-[#1d4ed8] text-white font-bold text-xs flex items-center justify-center shrink-0">
                   {selectedCustomer.name.slice(0, 2).toUpperCase()}
                 </div>
                 <div className="min-w-0">
                   <div className="flex items-center gap-1.5 flex-wrap">
-                    <span className="text-xs sm:text-sm font-bold text-slate-950 truncate">
+                    <span className="text-xs sm:text-sm font-bold text-slate-900 dark:text-slate-100 truncate">
                       {selectedCustomer.name}
                     </span>
-                    <span className="text-[11px] font-mono tabular-nums text-slate-600 truncate">
+                    <span className="text-[11px] font-mono tabular-nums text-slate-600 dark:text-slate-400 truncate">
                       {selectedCustomer.phone}
                     </span>
                   </div>
                   <div className="flex items-center gap-2 text-[11px] tabular-nums">
-                    <span className="text-slate-700 font-semibold inline-flex items-center gap-1">
-                      <Star className="w-3 h-3 fill-amber-500 text-amber-600" />
+                    <span className="text-slate-700 dark:text-slate-300 font-semibold inline-flex items-center gap-1">
+                      <Star className="w-3 h-3 fill-amber-500 text-amber-600 dark:text-amber-400" />
                       {selectedCustomer.loyaltyPoints || 0} pts
                     </span>
-                    <span className="text-slate-300" aria-hidden="true">·</span>
+                    <span className="text-slate-300 dark:text-slate-600" aria-hidden="true">·</span>
                     <span
                       className={`font-bold font-mono tabular-nums ${
                         (selectedCustomer.storeCreditBalance || 0) < 0
-                          ? 'text-[#b91c1c]'
+                          ? 'text-[#b91c1c] dark:text-red-400'
                           : (selectedCustomer.storeCreditBalance || 0) > 0
-                          ? 'text-[#047857]'
-                          : 'text-slate-600'
+                          ? 'text-[#047857] dark:text-emerald-400'
+                          : 'text-slate-600 dark:text-slate-400'
                       }`}
                     >
                       {(selectedCustomer.storeCreditBalance || 0) < 0
@@ -636,7 +647,7 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
                 <button
                   type="button"
                   onClick={() => setIsCustomerSelectOpen(true)}
-                  className="min-h-[40px] px-2.5 text-xs font-bold text-[#1d4ed8] hover:bg-blue-50 rounded-lg transition cursor-pointer whitespace-nowrap"
+                  className="min-h-[40px] px-2.5 text-xs font-bold text-[#1d4ed8] dark:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-950/50 rounded-lg transition cursor-pointer whitespace-nowrap"
                   title="Change customer"
                 >
                   Change
@@ -644,7 +655,7 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
                 <button
                   type="button"
                   onClick={() => setSelectedCustomer(null)}
-                  className="min-w-[40px] min-h-[40px] flex items-center justify-center text-slate-500 hover:text-[#b91c1c] rounded-lg hover:bg-red-50 transition cursor-pointer"
+                  className="min-w-[40px] min-h-[40px] flex items-center justify-center text-slate-500 dark:text-slate-400 hover:text-[#b91c1c] dark:hover:text-red-400 rounded-lg hover:bg-red-50 dark:hover:bg-red-950/40 transition cursor-pointer"
                   title="Reset to Walk-in Customer"
                   aria-label="Reset to Walk-in Customer"
                 >
@@ -659,7 +670,7 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
         <div className="flex items-center gap-2 shrink-0">
           {/* Quick Search with Barcode Enter support & Ctrl+F shortcut */}
           <div ref={searchContainerRef} className="relative flex-1 min-w-0">
-            <Search className="w-4 h-4 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <Search className="w-4 h-4 text-slate-500 dark:text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
             <input
               id="register-search-input"
               ref={searchInputRef}
@@ -669,7 +680,7 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
               onFocus={() => setIsSearchFocused(true)}
               onChange={(e) => setSearchQuery(e.target.value)}
               onKeyDown={handleSearchKeyDown}
-              className="w-full min-h-[44px] bg-white border border-slate-300 rounded-xl py-2 pl-9 pr-28 sm:pr-32 text-base sm:text-xs font-semibold text-slate-950 placeholder:text-slate-500 focus:outline-none focus:border-[#1d4ed8] focus:ring-2 focus:ring-blue-100 transition"
+              className="w-full min-h-[44px] bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-xl py-2 pl-9 pr-28 sm:pr-32 text-base sm:text-xs font-semibold text-slate-900 dark:text-slate-100 placeholder:text-slate-500 dark:placeholder:text-slate-400 focus:outline-none focus:border-[#1d4ed8] focus:ring-2 focus:ring-blue-100 dark:focus:ring-blue-900/40 transition"
             />
             <div className="absolute right-1.5 top-1/2 -translate-y-1/2 flex items-center gap-1">
               {searchQuery && (
@@ -680,7 +691,7 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
                     searchInputRef.current?.focus();
                   }}
                   title="Clear search"
-                  className="min-w-[34px] min-h-[34px] flex items-center justify-center hover:bg-slate-100 text-slate-500 hover:text-slate-900 rounded-lg transition cursor-pointer"
+                  className="min-w-[34px] min-h-[34px] flex items-center justify-center hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 rounded-lg transition cursor-pointer"
                 >
                   <X className="w-4 h-4" />
                 </button>
@@ -688,27 +699,27 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
               <button
                 type="button"
                 onClick={openBarcodeScanner}
-                className="min-h-[34px] px-2.5 py-1 bg-[#f8fafc] hover:bg-slate-200 border border-slate-300 text-slate-900 rounded-lg text-xs font-bold flex items-center gap-1.5 transition-colors duration-150 cursor-pointer whitespace-nowrap shrink-0"
+                className="min-h-[34px] px-2.5 py-1 bg-slate-50 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-slate-100 rounded-lg text-xs font-bold flex items-center gap-1.5 transition-colors duration-150 cursor-pointer whitespace-nowrap shrink-0"
                 title="Open Camera Scanner (F2)"
               >
-                <Scan className="w-3.5 h-3.5 text-slate-700 shrink-0" />
+                <Scan className="w-3.5 h-3.5 text-slate-700 dark:text-slate-300 shrink-0" />
                 <span>{t('action_scan', 'Scan')}</span>
               </button>
             </div>
 
             {/* Recent Searches Dropdown Popover */}
             {isSearchFocused && (
-              <div className="absolute top-full left-0 right-0 mt-1.5 z-40 bg-white rounded-xl shadow-lg border border-slate-300 py-1.5 overflow-hidden">
-                <div className="flex items-center justify-between px-3 py-1.5 border-b border-slate-200 text-[11px]">
-                  <div className="flex items-center gap-1.5 font-bold text-slate-700">
-                    <Clock className="w-3.5 h-3.5 text-slate-500" />
+              <div className="absolute top-full left-0 right-0 mt-1.5 z-40 bg-white dark:bg-slate-900 rounded-xl shadow-lg border border-slate-300 dark:border-slate-700 py-1.5 overflow-hidden">
+                <div className="flex items-center justify-between px-3 py-1.5 border-b border-slate-200 dark:border-slate-800 text-[11px]">
+                  <div className="flex items-center gap-1.5 font-bold text-slate-700 dark:text-slate-300">
+                    <Clock className="w-3.5 h-3.5 text-slate-500 dark:text-slate-400" />
                     <span>Recent Searches</span>
                   </div>
                   {recentSearches.length > 0 && (
                     <button
                       type="button"
                       onClick={clearAllRecentSearches}
-                      className="min-h-[32px] px-2 text-[11px] font-bold text-slate-600 hover:text-[#b91c1c] rounded transition cursor-pointer"
+                      className="min-h-[32px] px-2 text-[11px] font-bold text-slate-600 dark:text-slate-400 hover:text-[#b91c1c] dark:hover:text-red-400 rounded transition cursor-pointer"
                     >
                       Clear All
                     </button>
@@ -729,14 +740,14 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
                         <div
                           key={term}
                           onClick={() => handleSelectRecentSearch(term)}
-                          className="flex items-center justify-between pl-3 pr-1.5 py-1 hover:bg-slate-50 transition-colors cursor-pointer group text-xs min-h-[44px]"
+                          className="flex items-center justify-between pl-3 pr-1.5 py-1 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors cursor-pointer group text-xs min-h-[44px]"
                         >
                           <div className="flex items-center gap-2 min-w-0 flex-1">
-                            <Clock className="w-3.5 h-3.5 text-slate-500 group-hover:text-[#1d4ed8] shrink-0" />
-                            <span className="font-semibold text-slate-900 group-hover:text-[#1d4ed8] truncate">
+                            <Clock className="w-3.5 h-3.5 text-slate-500 dark:text-slate-400 group-hover:text-[#1d4ed8] dark:group-hover:text-blue-400 shrink-0" />
+                            <span className="font-semibold text-slate-900 dark:text-slate-100 group-hover:text-[#1d4ed8] dark:group-hover:text-blue-400 truncate">
                               {term}
                             </span>
-                            <span className="text-[11px] text-slate-500 tabular-nums shrink-0">
+                            <span className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums shrink-0">
                               · {matchCount} {matchCount === 1 ? 'match' : 'matches'}
                             </span>
                           </div>
@@ -745,7 +756,7 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
                             onClick={(e) => removeRecentSearch(term, e)}
                             title={`Remove "${term}" from history`}
                             aria-label={`Remove "${term}" from recent searches`}
-                            className="min-w-[40px] min-h-[40px] flex items-center justify-center text-slate-500 hover:text-[#b91c1c] hover:bg-red-50 rounded-lg transition shrink-0 ml-1 cursor-pointer"
+                            className="min-w-[40px] min-h-[40px] flex items-center justify-center text-slate-500 dark:text-slate-400 hover:text-[#b91c1c] dark:hover:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40 rounded-lg transition shrink-0 ml-1 cursor-pointer"
                           >
                             <X className="w-3.5 h-3.5" />
                           </button>
@@ -754,9 +765,9 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
                     })}
                   </div>
                 ) : (
-                  <div className="px-3 py-3 text-center text-slate-500 text-xs">
-                    <p className="font-semibold text-slate-700">No recent searches yet</p>
-                    <p className="text-[11px] text-slate-500 mt-0.5">
+                  <div className="px-3 py-3 text-center text-slate-500 dark:text-slate-400 text-xs">
+                    <p className="font-semibold text-slate-700 dark:text-slate-300">No recent searches yet</p>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
                       Products searched by name, SKU or barcode will appear here.
                     </p>
                   </div>
@@ -769,7 +780,7 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
           <div
             role="group"
             aria-label="Catalog display mode"
-            className="inline-flex items-center bg-white border border-slate-300 rounded-xl p-0.5 shrink-0"
+            className="inline-flex items-center bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-xl p-0.5 shrink-0"
           >
             <button
               id="register-cards-view-toggle"
@@ -780,7 +791,7 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
               className={`min-h-[40px] px-2.5 rounded-lg text-xs font-bold flex items-center gap-1.5 transition-colors duration-150 cursor-pointer whitespace-nowrap ${
                 catalogViewMode === 'cards'
                   ? 'bg-[#1d4ed8] text-white'
-                  : 'text-slate-700 hover:bg-slate-100'
+                  : 'text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
               }`}
             >
               <LayoutGrid className="w-3.5 h-3.5 shrink-0" />
@@ -795,7 +806,7 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
               className={`min-h-[40px] px-2.5 rounded-lg text-xs font-bold flex items-center gap-1.5 transition-colors duration-150 cursor-pointer whitespace-nowrap ${
                 catalogViewMode === 'table'
                   ? 'bg-[#1d4ed8] text-white'
-                  : 'text-slate-700 hover:bg-slate-100'
+                  : 'text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
               }`}
             >
               <Table2 className="w-3.5 h-3.5 shrink-0" />
@@ -810,24 +821,24 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
               type="button"
               aria-expanded={isQuickActionsOpen}
               onClick={() => setIsQuickActionsOpen((prev) => !prev)}
-              className="min-h-[44px] px-3 py-2 bg-white hover:bg-slate-100 border border-slate-300 text-slate-900 rounded-xl text-xs font-bold flex items-center gap-1.5 transition-colors duration-150 cursor-pointer whitespace-nowrap"
+              className="min-h-[44px] px-3 py-2 bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-slate-100 rounded-xl text-xs font-bold flex items-center gap-1.5 transition-colors duration-150 cursor-pointer whitespace-nowrap"
               title="More Register Actions"
             >
-              <MoreHorizontal className="w-4 h-4 text-slate-700 shrink-0" />
+              <MoreHorizontal className="w-4 h-4 text-slate-700 dark:text-slate-300 shrink-0" />
               <span className="hidden xl:inline">More</span>
             </button>
 
             {isQuickActionsOpen && (
-              <div className="absolute right-0 top-full mt-1.5 w-64 bg-white rounded-xl shadow-lg border border-slate-300 p-1.5 z-40 text-xs">
+              <div className="absolute right-0 top-full mt-1.5 w-64 bg-white dark:bg-slate-900 rounded-xl shadow-lg border border-slate-300 dark:border-slate-700 p-1.5 z-40 text-xs">
                 <button
                   type="button"
                   onClick={() => {
                     setIsQuickActionsOpen(false);
                     setIsCustomerSelectOpen(true);
                   }}
-                  className="w-full min-h-[44px] flex items-center gap-2.5 px-3 py-2 rounded-lg text-left font-semibold text-slate-900 hover:bg-slate-100 transition cursor-pointer"
+                  className="w-full min-h-[44px] flex items-center gap-2.5 px-3 py-2 rounded-lg text-left font-semibold text-slate-900 dark:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 transition cursor-pointer"
                 >
-                  <User className="w-4 h-4 text-slate-600 shrink-0" />
+                  <User className="w-4 h-4 text-slate-600 dark:text-slate-400 shrink-0" />
                   <span className="truncate">
                     {selectedCustomer ? `Customer: ${selectedCustomer.name}` : 'Assign Customer'}
                   </span>
@@ -840,13 +851,13 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
                       setMobileActiveView('cart');
                       setIsHeldOrdersOpen(true);
                     }}
-                    className="w-full min-h-[44px] flex items-center justify-between gap-2.5 px-3 py-2 rounded-lg text-left font-semibold text-slate-900 hover:bg-slate-100 transition cursor-pointer"
+                    className="w-full min-h-[44px] flex items-center justify-between gap-2.5 px-3 py-2 rounded-lg text-left font-semibold text-slate-900 dark:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 transition cursor-pointer"
                   >
                     <span className="flex items-center gap-2.5">
-                      <PauseCircle className="w-4 h-4 text-slate-600 shrink-0" />
+                      <PauseCircle className="w-4 h-4 text-slate-600 dark:text-slate-400 shrink-0" />
                       <span>{t('reg_resume_cart', 'Held Orders')}</span>
                     </span>
-                    <span className="text-[11px] font-mono font-bold text-[#1d4ed8] tabular-nums">
+                    <span className="text-[11px] font-mono font-bold text-[#1d4ed8] dark:text-blue-400 tabular-nums">
                       {heldOrders.length}
                     </span>
                   </button>
@@ -859,9 +870,9 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
                         setIsQuickActionsOpen(false);
                         openReturnsModal(null);
                       }}
-                      className="w-full min-h-[44px] flex items-center gap-2.5 px-3 py-2 rounded-lg text-left font-semibold text-slate-900 hover:bg-slate-100 transition cursor-pointer"
+                      className="w-full min-h-[44px] flex items-center gap-2.5 px-3 py-2 rounded-lg text-left font-semibold text-slate-900 dark:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 transition cursor-pointer"
                     >
-                      <RotateCcw className="w-4 h-4 text-slate-600 shrink-0" />
+                      <RotateCcw className="w-4 h-4 text-slate-600 dark:text-slate-400 shrink-0" />
                       <span>{t('nav_returns', 'Returns & Refunds')}</span>
                     </button>
                     <button
@@ -870,30 +881,30 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
                         setIsQuickActionsOpen(false);
                         openShiftManagement();
                       }}
-                      className="w-full min-h-[44px] flex items-center gap-2.5 px-3 py-2 rounded-lg text-left font-semibold text-slate-900 hover:bg-slate-100 transition cursor-pointer"
+                      className="w-full min-h-[44px] flex items-center gap-2.5 px-3 py-2 rounded-lg text-left font-semibold text-slate-900 dark:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 transition cursor-pointer"
                     >
-                      <Clock className="w-4 h-4 text-slate-600 shrink-0" />
+                      <Clock className="w-4 h-4 text-slate-600 dark:text-slate-400 shrink-0" />
                       <span>Shift &amp; Till Drawer</span>
                     </button>
                   </>
                 )}
 
-                <div className="mt-1 pt-1.5 px-3 pb-1 border-t border-slate-200 text-[11px] text-slate-600 space-y-1">
-                  <div className="flex items-center gap-1.5 font-bold text-slate-800">
-                    <Keyboard className="w-3.5 h-3.5 text-slate-600" />
+                <div className="mt-1 pt-1.5 px-3 pb-1 border-t border-slate-200 dark:border-slate-800 text-[11px] text-slate-600 dark:text-slate-400 space-y-1">
+                  <div className="flex items-center gap-1.5 font-bold text-slate-800 dark:text-slate-200">
+                    <Keyboard className="w-3.5 h-3.5 text-slate-600 dark:text-slate-400" />
                     <span>Shortcuts</span>
                   </div>
                   <div className="flex justify-between">
                     <span>Search catalog</span>
-                    <kbd className="font-mono font-semibold text-slate-900">Ctrl+F</kbd>
+                    <kbd className="font-mono font-semibold text-slate-900 dark:text-slate-100">Ctrl+F</kbd>
                   </div>
                   <div className="flex justify-between">
                     <span>Exact Cash</span>
-                    <kbd className="font-mono font-semibold text-slate-900">F1</kbd>
+                    <kbd className="font-mono font-semibold text-slate-900 dark:text-slate-100">F1</kbd>
                   </div>
                   <div className="flex justify-between">
                     <span>Pay / Checkout</span>
-                    <kbd className="font-mono font-semibold text-slate-900">Enter / Space</kbd>
+                    <kbd className="font-mono font-semibold text-slate-900 dark:text-slate-100">Enter / Space</kbd>
                   </div>
                 </div>
               </div>
@@ -903,19 +914,19 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
 
         {/* Non-Blocking Daily Target Pacing Strip */}
         {registerTargetPacing.hasRevenueTarget && !isPaceBannerDismissed && (
-          <div className="px-3 py-1.5 rounded-xl border border-slate-300 bg-white flex items-center justify-between gap-2 text-xs shrink-0 text-slate-900">
+          <div className="px-3 py-1.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 flex items-center justify-between gap-2 text-xs shrink-0 text-slate-900 dark:text-slate-100">
             <div className="flex items-center gap-2 min-w-0 flex-wrap">
               <Target
                 className={`w-3.5 h-3.5 shrink-0 ${
                   registerTargetPacing.revenueStatus === 'behind'
-                    ? 'text-[#b91c1c]'
+                    ? 'text-[#b91c1c] dark:text-red-400'
                     : registerTargetPacing.revenueStatus === 'watch'
-                    ? 'text-slate-700'
-                    : 'text-[#047857]'
+                    ? 'text-slate-700 dark:text-slate-300'
+                    : 'text-[#047857] dark:text-emerald-400'
                 }`}
               />
               <span className="font-bold truncate">{currentLocation.name} Pace</span>
-              <span className="text-slate-300" aria-hidden="true">·</span>
+              <span className="text-slate-300 dark:text-slate-600" aria-hidden="true">·</span>
               <span className="font-mono font-semibold tabular-nums">
                 {registerTargetPacing.revenueRemaining <= 0
                   ? `Month goal met (${registerTargetPacing.revenuePct.toFixed(0)}%)`
@@ -927,7 +938,7 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
                       { maximumFractionDigits: 0 }
                     )} daily target`}
               </span>
-              <span className="text-slate-300 hidden sm:inline" aria-hidden="true">·</span>
+              <span className="text-slate-300 dark:text-slate-600 hidden sm:inline" aria-hidden="true">·</span>
               <span className="font-bold hidden sm:inline whitespace-nowrap">
                 {registerTargetPacing.revenueStatus === 'achieved'
                   ? 'Goal Achieved'
@@ -942,7 +953,7 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
               type="button"
               onClick={() => setIsPaceBannerDismissed(true)}
               aria-label="Dismiss daily pace indicator"
-              className="p-1 rounded text-slate-500 hover:text-slate-950 cursor-pointer shrink-0"
+              className="p-1 rounded text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white cursor-pointer shrink-0"
             >
               <X className="w-3.5 h-3.5" />
             </button>
@@ -959,7 +970,7 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
               className={`min-h-[44px] px-3.5 py-2 rounded-xl text-xs font-bold transition-all duration-150 active:scale-[0.98] whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-[#1d4ed8] ${
                 selectedCategory === cat
                   ? 'bg-[#1d4ed8] text-white border border-[#1d4ed8]'
-                  : 'bg-white border border-slate-300 text-slate-900 hover:bg-slate-100'
+                  : 'bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800'
               }`}
             >
               {cat}
@@ -973,9 +984,9 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
           className="flex-1 overflow-y-auto pr-0.5 sm:pr-1 pb-4 md:pb-1 min-h-0"
         >
           {filteredProducts.length === 0 ? (
-            <div className="h-full flex flex-col items-center justify-center p-8 text-slate-500 text-center bg-white border border-slate-300 rounded-xl">
-              <ShoppingBag className="w-12 h-12 mb-3 stroke-1 text-slate-400" />
-              <p className="text-sm font-bold text-slate-900">
+            <div className="h-full flex flex-col items-center justify-center p-8 text-slate-500 dark:text-slate-400 text-center bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-800 rounded-xl">
+              <ShoppingBag className="w-12 h-12 mb-3 stroke-1 text-slate-400 dark:text-slate-500" />
+              <p className="text-sm font-bold text-slate-900 dark:text-slate-100">
                 {searchQuery.trim()
                   ? isSearchingCloudProducts
                     ? `Searching catalog for "${searchQuery.trim()}"...`
@@ -984,7 +995,7 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
                   ? `No in-stock items in "${selectedCategory}"`
                   : 'No in-stock items available in preview'}
               </p>
-              <p className="text-xs text-slate-600 mt-1 max-w-sm">
+              <p className="text-xs text-slate-600 dark:text-slate-400 mt-1 max-w-sm">
                 {searchQuery.trim()
                   ? !isSellingMode && canManageInventory
                     ? 'You can add this barcode or SKU directly to your catalog, or clear the search.'
@@ -1012,7 +1023,7 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
                         setSearchQuery('');
                         searchInputRef.current?.focus();
                       }}
-                      className="min-h-[44px] px-4 py-2 rounded-xl bg-white border border-slate-300 hover:bg-slate-100 text-slate-900 text-xs font-bold transition cursor-pointer whitespace-nowrap"
+                      className="min-h-[44px] px-4 py-2 rounded-xl bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-900 dark:text-slate-100 text-xs font-bold transition cursor-pointer whitespace-nowrap"
                     >
                       Clear Search
                     </button>
@@ -1023,7 +1034,7 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
                       <button
                         type="button"
                         onClick={() => setSelectedCategory('All Items')}
-                        className="min-h-[44px] px-4 py-2 rounded-xl bg-white border border-slate-300 hover:bg-slate-100 text-slate-900 text-xs font-bold transition cursor-pointer whitespace-nowrap"
+                        className="min-h-[44px] px-4 py-2 rounded-xl bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-900 dark:text-slate-100 text-xs font-bold transition cursor-pointer whitespace-nowrap"
                       >
                         Show All Categories
                       </button>
@@ -1065,10 +1076,10 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
                     title={isOutOfStock ? `Cannot sell ${prod.name}: 0 stock available` : `Add ${prod.name} to cart`}
                     className={`rounded-xl p-3.5 min-h-[96px] flex flex-col justify-between text-left transition-all duration-150 select-none relative touch-manipulation ${
                       isOutOfStock
-                        ? 'bg-slate-100 border border-slate-300 opacity-65 cursor-not-allowed'
+                        ? 'bg-slate-100 dark:bg-slate-900/60 border border-slate-300 dark:border-slate-800 opacity-65 cursor-not-allowed'
                         : inCart
-                        ? 'bg-blue-50/70 border-2 border-[#1d4ed8] cursor-pointer hover:bg-blue-50 active:scale-[0.98]'
-                        : 'bg-white border border-slate-300 cursor-pointer hover:border-[#1d4ed8] active:scale-[0.98] group'
+                        ? 'bg-blue-50/70 dark:bg-blue-950/40 border-2 border-[#1d4ed8] dark:border-blue-500 cursor-pointer hover:bg-blue-50 dark:hover:bg-blue-950/60 active:scale-[0.98]'
+                        : 'bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-800 cursor-pointer hover:border-[#1d4ed8] dark:hover:border-blue-500 active:scale-[0.98] group'
                     }`}
                   >
                     {inCart && (
@@ -1078,7 +1089,7 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
                     )}
 
                     <div className="w-full pr-7">
-                      <h4 className={`text-xs sm:text-[13px] font-bold leading-snug line-clamp-2 ${isOutOfStock ? 'text-slate-600' : 'text-slate-950 group-hover:text-[#1d4ed8] transition-colors'}`}>
+                      <h4 className={`text-xs sm:text-[13px] font-bold leading-snug line-clamp-2 ${isOutOfStock ? 'text-slate-600 dark:text-slate-400' : 'text-slate-900 dark:text-slate-100 group-hover:text-[#1d4ed8] dark:group-hover:text-blue-400 transition-colors'}`}>
                         {prod.name}
                       </h4>
                     </div>
@@ -1086,23 +1097,23 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
                     <div className="mt-3 flex items-baseline justify-between gap-2 w-full">
                       <div className="min-w-0">
                         {isOutOfStock ? (
-                          <span className="text-[11px] text-[#b91c1c] font-bold inline-flex items-center gap-1">
+                          <span className="text-[11px] text-[#b91c1c] dark:text-red-400 font-bold inline-flex items-center gap-1">
                             <AlertTriangle className="w-3 h-3 shrink-0" />
                             <span>Out</span>
                           </span>
                         ) : isLowStock ? (
-                          <span className="text-[11px] text-slate-700 font-bold tabular-nums">
+                          <span className="text-[11px] text-amber-700 dark:text-amber-400 font-bold tabular-nums">
                             {stock} left
                           </span>
                         ) : (
-                          <span className="text-[11px] text-slate-600 font-medium tabular-nums">
+                          <span className="text-[11px] text-slate-600 dark:text-slate-400 font-medium tabular-nums">
                             {stock} stock
                           </span>
                         )}
                       </div>
 
                       <div className="text-right shrink-0">
-                        <div className={`text-xs sm:text-sm font-bold font-mono tabular-nums tracking-tight ${isOutOfStock ? 'text-slate-500 line-through' : 'text-[#1d4ed8]'}`}>
+                        <div className={`text-xs sm:text-sm font-bold font-mono tabular-nums tracking-tight ${isOutOfStock ? 'text-slate-500 dark:text-slate-500 line-through' : 'text-[#1d4ed8] dark:text-blue-400'}`}>
                           {currentLocation.currency} {prod.sellingPrice.toFixed(2)}
                         </div>
                       </div>
@@ -1113,10 +1124,10 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
             </div>
           ) : (
             /* Express Table Mode: High-Density Supermarket Tabular Scan & Touch Entry */
-            <div className="bg-white border border-slate-300 rounded-xl overflow-hidden">
+            <div className="bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-800 rounded-xl overflow-hidden">
               <div className="overflow-x-auto">
                 <table className="w-full text-left border-collapse">
-                  <thead className="bg-slate-100 border-b border-slate-300 text-[11px] font-bold uppercase tracking-wide text-slate-800 sticky top-0 z-10">
+                  <thead className="bg-slate-100 dark:bg-slate-950 border-b border-slate-300 dark:border-slate-800 text-[11px] font-bold uppercase tracking-wide text-slate-800 dark:text-slate-300 sticky top-0 z-10">
                     <tr>
                       <th className="py-2.5 px-3">Product</th>
                       <th className="py-2.5 px-2 text-center">Qty</th>
@@ -1128,7 +1139,7 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
                       </th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-slate-200 text-xs sm:text-[13px]">
+                  <tbody className="divide-y divide-slate-200 dark:divide-slate-800 text-xs sm:text-[13px]">
                     {paginatedRegisterProducts.map((prod) => {
                       const stock = prod.stockByLocation[currentLocation.id] ?? 0;
                       const isOutOfStock = stock <= 0;
@@ -1141,10 +1152,10 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
                           key={prod.id}
                           className={`transition-colors ${
                             isOutOfStock
-                              ? 'bg-slate-100/80 opacity-65'
+                              ? 'bg-slate-100/80 dark:bg-slate-900/50 opacity-65'
                               : inCart
-                              ? 'bg-blue-50/70'
-                              : 'bg-white hover:bg-slate-50'
+                              ? 'bg-blue-50/70 dark:bg-blue-950/35'
+                              : 'bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800/70'
                           }`}
                         >
                           <td className="py-2 px-3 align-middle">
@@ -1159,18 +1170,18 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
                               }}
                               className="w-full text-left min-h-[44px] flex flex-col justify-center cursor-pointer disabled:cursor-not-allowed"
                             >
-                              <div className="font-bold text-slate-950 leading-snug line-clamp-1">
+                              <div className="font-bold text-slate-900 dark:text-slate-100 leading-snug line-clamp-1">
                                 {prod.name}
                               </div>
-                              <div className="text-[11px] text-slate-600 font-mono tabular-nums flex items-center gap-1.5 mt-0.5">
+                              <div className="text-[11px] text-slate-600 dark:text-slate-400 font-mono tabular-nums flex items-center gap-1.5 mt-0.5">
                                 <span>{prod.sku || prod.barcode}</span>
-                                <span className="text-slate-300" aria-hidden="true">·</span>
+                                <span className="text-slate-300 dark:text-slate-600" aria-hidden="true">·</span>
                                 {isOutOfStock ? (
-                                  <span className="font-sans font-bold text-[#b91c1c]">Out of stock</span>
+                                  <span className="font-sans font-bold text-[#b91c1c] dark:text-red-400">Out of stock</span>
                                 ) : isLowStock ? (
-                                  <span className="font-sans font-bold text-slate-800">{stock} left</span>
+                                  <span className="font-sans font-bold text-amber-700 dark:text-amber-400">{stock} left</span>
                                 ) : (
-                                  <span className="font-sans text-slate-600">{stock} in stock</span>
+                                  <span className="font-sans text-slate-600 dark:text-slate-400">{stock} in stock</span>
                                 )}
                               </div>
                             </button>
@@ -1178,9 +1189,9 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
 
                           <td className="py-2 px-2 align-middle text-center">
                             {isOutOfStock ? (
-                              <span className="text-[11px] font-bold text-[#b91c1c]">—</span>
+                              <span className="text-[11px] font-bold text-[#b91c1c] dark:text-red-400">—</span>
                             ) : inCart ? (
-                              <div className="inline-flex items-center border border-slate-300 rounded-lg bg-white overflow-hidden">
+                              <div className="inline-flex items-center border border-slate-300 dark:border-slate-700 rounded-lg bg-white dark:bg-slate-800 overflow-hidden">
                                 <button
                                   type="button"
                                   onClick={() => {
@@ -1191,13 +1202,13 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
                                       updateCartQuantity(prod.id, inCart.quantity - 1);
                                     }
                                   }}
-                                  className="w-11 h-11 flex items-center justify-center text-slate-900 hover:bg-slate-100 active:bg-blue-100 transition cursor-pointer touch-manipulation"
+                                  className="w-11 h-11 flex items-center justify-center text-slate-900 dark:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-700 active:bg-blue-100 dark:active:bg-blue-900/50 transition cursor-pointer touch-manipulation"
                                   aria-label={`Decrease quantity of ${prod.name}`}
                                   title="Decrease quantity"
                                 >
                                   <Minus className="w-4 h-4" />
                                 </button>
-                                <span className="min-w-[28px] px-1 text-center font-mono font-bold tabular-nums text-[#1d4ed8]">
+                                <span className="min-w-[28px] px-1 text-center font-mono font-bold tabular-nums text-[#1d4ed8] dark:text-blue-400">
                                   {inCart.quantity}
                                 </span>
                                 <button
@@ -1206,7 +1217,7 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
                                     Haptics.light();
                                     addToCart(prod, 1);
                                   }}
-                                  className="w-11 h-11 flex items-center justify-center text-slate-900 hover:bg-slate-100 active:bg-blue-100 transition cursor-pointer touch-manipulation"
+                                  className="w-11 h-11 flex items-center justify-center text-slate-900 dark:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-700 active:bg-blue-100 dark:active:bg-blue-900/50 transition cursor-pointer touch-manipulation"
                                   aria-label={`Increase quantity of ${prod.name}`}
                                   title="Increase quantity"
                                 >
@@ -1222,7 +1233,7 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
                                   }
                                   addToCart(prod, 1);
                                 }}
-                                className="min-h-[44px] px-3 rounded-lg border border-slate-300 bg-white hover:border-[#1d4ed8] hover:text-[#1d4ed8] text-slate-950 text-xs font-bold inline-flex items-center justify-center gap-1 transition cursor-pointer touch-manipulation whitespace-nowrap"
+                                className="min-h-[44px] px-3 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 hover:border-[#1d4ed8] dark:hover:border-blue-500 hover:text-[#1d4ed8] dark:hover:text-blue-400 text-slate-900 dark:text-slate-100 text-xs font-bold inline-flex items-center justify-center gap-1 transition cursor-pointer touch-manipulation whitespace-nowrap"
                                 aria-label={`Add ${prod.name} to order`}
                               >
                                 <Plus className="w-3.5 h-3.5" />
@@ -1231,15 +1242,15 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
                             )}
                           </td>
 
-                          <td className="py-2 px-3 align-middle text-right font-mono font-semibold tabular-nums text-slate-900 whitespace-nowrap">
+                          <td className="py-2 px-3 align-middle text-right font-mono font-semibold tabular-nums text-slate-900 dark:text-slate-100 whitespace-nowrap">
                             {prod.sellingPrice.toFixed(2)}
                           </td>
 
                           <td className="py-2 px-3 align-middle text-right font-mono font-bold tabular-nums whitespace-nowrap">
                             {inCart ? (
-                              <span className="text-[#1d4ed8]">{rowSubtotal.toFixed(2)}</span>
+                              <span className="text-[#1d4ed8] dark:text-blue-400">{rowSubtotal.toFixed(2)}</span>
                             ) : (
-                              <span className="text-slate-400">—</span>
+                              <span className="text-slate-400 dark:text-slate-500">—</span>
                             )}
                           </td>
                         </tr>
@@ -1255,13 +1266,13 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
         {/* Register Catalog Pagination Bar (44px touch-friendly controls) */}
         {(totalRegisterItems > 0 || hasMoreCloudProducts) && (
           <div
-            className={`shrink-0 pt-2 border-t border-slate-300 flex items-center justify-between gap-2 ${
+            className={`shrink-0 pt-2 border-t border-slate-300 dark:border-slate-800 flex items-center justify-between gap-2 ${
               cart.length > 0 && mobileActiveView === 'catalog' ? 'mb-16 md:mb-0' : ''
             }`}
           >
-            <div className="text-xs text-slate-700 font-medium tabular-nums flex items-center gap-1.5 min-w-0 truncate">
+            <div className="text-xs text-slate-700 dark:text-slate-300 font-medium tabular-nums flex items-center gap-1.5 min-w-0 truncate">
               {isSearchingCloudProducts && (
-                <Loader2 className="w-3.5 h-3.5 animate-spin text-[#1d4ed8] shrink-0" />
+                <Loader2 className="w-3.5 h-3.5 animate-spin text-[#1d4ed8] dark:text-blue-400 shrink-0" />
               )}
               <span className="truncate">
                 {totalRegisterItems === 0
@@ -1269,7 +1280,7 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
                   : `${registerPageStart + 1}–${registerPageEnd} of ${totalRegisterItems}`}
               </span>
               {!isSearchingCatalog && (
-                <span className="hidden sm:inline text-slate-500 whitespace-nowrap">
+                <span className="hidden sm:inline text-slate-500 dark:text-slate-400 whitespace-nowrap">
                   · In-stock preview
                 </span>
               )}
@@ -1280,13 +1291,13 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
                 type="button"
                 onClick={() => void handleGoToRegisterPage(safeRegisterPage - 1)}
                 disabled={safeRegisterPage <= 1 || isLoadingMoreProducts}
-                className="min-h-[44px] px-3 rounded-xl border border-slate-300 bg-white hover:bg-slate-100 disabled:opacity-45 disabled:cursor-not-allowed text-xs font-bold text-slate-900 inline-flex items-center gap-1 transition cursor-pointer whitespace-nowrap touch-manipulation"
+                className="min-h-[44px] px-3 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-45 disabled:cursor-not-allowed text-xs font-bold text-slate-900 dark:text-slate-100 inline-flex items-center gap-1 transition cursor-pointer whitespace-nowrap touch-manipulation"
               >
                 <ChevronLeft className="w-4 h-4" />
                 <span>Prev</span>
               </button>
 
-              <span className="min-w-[68px] text-center text-xs font-mono font-bold tabular-nums text-slate-900 whitespace-nowrap">
+              <span className="min-w-[68px] text-center text-xs font-mono font-bold tabular-nums text-slate-900 dark:text-slate-100 whitespace-nowrap">
                 {safeRegisterPage} / {totalRegisterPages}
                 {hasMoreCloudProducts ? '+' : ''}
               </span>
@@ -1295,11 +1306,11 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
                 type="button"
                 onClick={() => void handleGoToRegisterPage(safeRegisterPage + 1)}
                 disabled={(safeRegisterPage >= totalRegisterPages && !hasMoreCloudProducts) || isLoadingMoreProducts}
-                className="min-h-[44px] px-3 rounded-xl border border-slate-300 bg-white hover:bg-slate-100 disabled:opacity-45 disabled:cursor-not-allowed text-xs font-bold text-slate-900 inline-flex items-center gap-1 transition cursor-pointer whitespace-nowrap touch-manipulation"
+                className="min-h-[44px] px-3 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-45 disabled:cursor-not-allowed text-xs font-bold text-slate-900 dark:text-slate-100 inline-flex items-center gap-1 transition cursor-pointer whitespace-nowrap touch-manipulation"
               >
                 {isLoadingMoreProducts ? (
                   <>
-                    <Loader2 className="w-4 h-4 animate-spin text-[#1d4ed8]" />
+                    <Loader2 className="w-4 h-4 animate-spin text-[#1d4ed8] dark:text-blue-400" />
                     <span>Loading</span>
                   </>
                 ) : (
@@ -1316,18 +1327,18 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
 
       {/* Order Summary & Checkout Rail (Right / 38% on desktop, full screen on mobile cart view) */}
       <div
-        className={`md:w-[38%] bg-white flex flex-col justify-between border-t md:border-t-0 md:border-l border-slate-300 h-full min-h-0 overflow-hidden relative ${
+        className={`md:w-[38%] bg-white dark:bg-slate-900 flex flex-col justify-between border-t md:border-t-0 md:border-l border-slate-300 dark:border-slate-800 h-full min-h-0 overflow-hidden relative ${
           mobileActiveView === 'cart' ? 'flex flex-1' : 'hidden md:flex'
         }`}
       >
         {/* Rail Header */}
-        <div className="px-3.5 py-2.5 sm:px-4 border-b border-slate-300 flex justify-between items-center bg-white shrink-0 gap-2">
+        <div className="px-3.5 py-2.5 sm:px-4 border-b border-slate-300 dark:border-slate-800 flex justify-between items-center bg-white dark:bg-slate-900 shrink-0 gap-2">
           <div className="min-w-0 flex items-center gap-2">
-            <ShoppingCart className="w-4 h-4 text-[#1d4ed8] shrink-0" />
-            <h2 className="font-display font-bold text-slate-950 text-sm sm:text-base truncate">
+            <ShoppingCart className="w-4 h-4 text-[#1d4ed8] dark:text-blue-400 shrink-0" />
+            <h2 className="font-display font-bold text-slate-900 dark:text-slate-100 text-sm sm:text-base truncate">
               Order Summary
-              <span className="text-slate-300 font-normal"> · </span>
-              <span className="text-[#1d4ed8] font-mono font-bold tabular-nums">
+              <span className="text-slate-300 dark:text-slate-600 font-normal"> · </span>
+              <span className="text-[#1d4ed8] dark:text-blue-400 font-mono font-bold tabular-nums">
                 {totalCartCount} {totalCartCount === 1 ? t('reg_item', 'item') : t('reg_items', 'items')}
               </span>
             </h2>
@@ -1336,45 +1347,45 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
           <button
             type="button"
             onClick={() => setMobileActiveView('catalog')}
-            className="md:hidden min-h-[40px] px-3 py-1.5 text-xs font-bold text-[#1d4ed8] border border-slate-300 bg-[#f8fafc] hover:bg-slate-100 rounded-lg transition-colors cursor-pointer whitespace-nowrap"
+            className="md:hidden min-h-[40px] px-3 py-1.5 text-xs font-bold text-[#1d4ed8] dark:text-blue-400 border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 rounded-lg transition-colors cursor-pointer whitespace-nowrap"
           >
             + Add Items
           </button>
         </div>
 
         {/* Mobile Cart Customer Quick Strip (Desktop keeps Walk-in Customer bar visible on left) */}
-        <div className="md:hidden px-3.5 py-2 bg-[#f8fafc] border-b border-slate-300 shrink-0">
+        <div className="md:hidden px-3.5 py-2 bg-slate-50 dark:bg-slate-950 border-b border-slate-300 dark:border-slate-800 shrink-0">
           <button
             type="button"
             onClick={() => setIsCustomerSelectOpen(true)}
             className="w-full min-h-[40px] flex items-center justify-between gap-2 text-left cursor-pointer"
           >
             <div className="flex items-center gap-2 min-w-0">
-              <User className="w-4 h-4 text-[#1d4ed8] shrink-0" />
-              <span className="text-xs font-bold text-slate-950 truncate">
+              <User className="w-4 h-4 text-[#1d4ed8] dark:text-blue-400 shrink-0" />
+              <span className="text-xs font-bold text-slate-900 dark:text-slate-100 truncate">
                 {selectedCustomer ? selectedCustomer.name : 'Walk-in Customer'}
               </span>
               {selectedCustomer && (
-                <span className="text-[11px] font-mono text-slate-600 tabular-nums shrink-0">
+                <span className="text-[11px] font-mono text-slate-600 dark:text-slate-400 tabular-nums shrink-0">
                   · {selectedCustomer.loyaltyPoints || 0} pts
                 </span>
               )}
             </div>
-            <span className="text-xs font-bold text-[#1d4ed8] shrink-0">
+            <span className="text-xs font-bold text-[#1d4ed8] dark:text-blue-400 shrink-0">
               {selectedCustomer ? 'Change' : 'Assign'}
             </span>
           </button>
         </div>
 
         {/* Separated Clean Secondary Utility Bar (Quiet neutral controls, Void isolated far right) */}
-        <div className="px-3 py-1.5 bg-[#f8fafc] border-b border-slate-300 flex items-center justify-between gap-1.5 shrink-0">
+        <div className="px-3 py-1.5 bg-slate-50 dark:bg-slate-950 border-b border-slate-300 dark:border-slate-800 flex items-center justify-between gap-1.5 shrink-0">
           <div className="flex items-center gap-1.5 flex-wrap">
             <button
               id="register-hold-cart-btn"
               type="button"
               disabled={cart.length === 0}
               onClick={() => holdActiveCart()}
-              className="min-h-[40px] px-2.5 py-1.5 bg-[#EE8C03] hover:bg-[#d47c02] disabled:opacity-45 disabled:bg-slate-200 disabled:text-slate-500 border border-[#EE8C03] disabled:border-slate-300 text-xs font-bold text-white rounded-lg transition-colors duration-150 flex items-center gap-1.5 cursor-pointer disabled:cursor-not-allowed whitespace-nowrap"
+              className="min-h-[40px] px-2.5 py-1.5 bg-amber-600 hover:bg-amber-700 disabled:opacity-45 disabled:bg-slate-200 dark:disabled:bg-slate-800 disabled:text-slate-500 border border-amber-600 disabled:border-slate-300 dark:disabled:border-slate-700 text-xs font-bold text-white rounded-lg transition-colors duration-150 flex items-center gap-1.5 cursor-pointer disabled:cursor-not-allowed whitespace-nowrap"
               title="Place current basket on hold to serve next customer"
             >
               <PauseCircle className="w-3.5 h-3.5 shrink-0" />
@@ -1390,8 +1401,8 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
                   onClick={() => setIsHeldOrdersOpen((prev) => !prev)}
                   className={`min-h-[40px] px-2.5 py-1.5 border text-xs font-bold rounded-lg transition-colors duration-150 flex items-center gap-1.5 cursor-pointer whitespace-nowrap ${
                     isHeldOrdersOpen
-                      ? 'bg-[#3d17b5] border-[#3d17b5] text-white'
-                      : 'bg-[#4E21DF] hover:bg-[#411ab8] border-[#4E21DF] text-white'
+                      ? 'bg-[#1e40af] border-[#1e40af] text-white'
+                      : 'bg-[#1d4ed8] hover:bg-[#1e40af] border-[#1d4ed8] text-white'
                   }`}
                   title="Resume or manage held baskets"
                 >
@@ -1400,14 +1411,14 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
                 </button>
 
                 {isHeldOrdersOpen && (
-                  <div className="absolute left-0 top-full mt-1.5 w-72 sm:w-80 bg-white rounded-xl shadow-lg border border-slate-300 p-2 z-40 text-xs">
-                    <div className="px-2 py-1.5 border-b border-slate-200 flex items-center justify-between">
-                      <span className="font-bold text-slate-950">Held Orders</span>
-                      <span className="text-[11px] font-semibold text-slate-600 tabular-nums">
+                  <div className="absolute left-0 top-full mt-1.5 w-72 sm:w-80 bg-white dark:bg-slate-900 rounded-xl shadow-lg border border-slate-300 dark:border-slate-700 p-2 z-40 text-xs">
+                    <div className="px-2 py-1.5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
+                      <span className="font-bold text-slate-900 dark:text-slate-100">Held Orders</span>
+                      <span className="text-[11px] font-semibold text-slate-600 dark:text-slate-400 tabular-nums">
                         {heldOrders.length} parked
                       </span>
                     </div>
-                    <div className="max-h-64 overflow-y-auto divide-y divide-slate-200 mt-1">
+                    <div className="max-h-64 overflow-y-auto divide-y divide-slate-200 dark:divide-slate-800 mt-1">
                       {heldOrders.map((order) => {
                         const itemCount = order.items.reduce((sum, i) => sum + i.quantity, 0);
                         const heldTime = new Date(order.heldAt).toLocaleTimeString([], {
@@ -1417,12 +1428,12 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
                         return (
                           <div key={order.id} className="py-2 px-1.5 flex items-center justify-between gap-2">
                             <div className="min-w-0 flex-1">
-                              <div className="font-bold text-slate-950 truncate">
+                              <div className="font-bold text-slate-900 dark:text-slate-100 truncate">
                                 {order.customerName || 'Walk-in Basket'}
                               </div>
-                              <div className="text-[11px] text-slate-600 tabular-nums mt-0.5">
+                              <div className="text-[11px] text-slate-600 dark:text-slate-400 tabular-nums mt-0.5">
                                 {heldTime} · {itemCount} item{itemCount !== 1 ? 's' : ''} ·{' '}
-                                <span className="font-mono font-bold text-slate-900">
+                                <span className="font-mono font-bold text-slate-900 dark:text-slate-100">
                                   {currentLocation.currency} {order.total.toFixed(2)}
                                 </span>
                               </div>
@@ -1443,7 +1454,7 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
                                 onClick={() => discardHeldOrder(order.id)}
                                 aria-label="Discard held order"
                                 title="Discard held order"
-                                className="min-w-[40px] min-h-[40px] flex items-center justify-center text-slate-500 hover:text-[#b91c1c] hover:bg-red-50 rounded-lg transition cursor-pointer"
+                                className="min-w-[40px] min-h-[40px] flex items-center justify-center text-slate-500 dark:text-slate-400 hover:text-[#b91c1c] dark:hover:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40 rounded-lg transition cursor-pointer"
                               >
                                 <Trash2 className="w-4 h-4" />
                               </button>
@@ -1461,10 +1472,10 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
               <button
                 type="button"
                 onClick={() => openReturnsModal(null)}
-                className="min-h-[40px] px-2.5 py-1.5 bg-white hover:bg-slate-100 border border-slate-300 text-xs font-bold text-slate-900 rounded-lg transition-colors duration-150 flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                className="min-h-[40px] px-2.5 py-1.5 bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 border border-slate-300 dark:border-slate-700 text-xs font-bold text-slate-900 dark:text-slate-100 rounded-lg transition-colors duration-150 flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
                 title="Process returns or refunds"
               >
-                <RotateCcw className="w-3.5 h-3.5 text-slate-700 shrink-0" />
+                <RotateCcw className="w-3.5 h-3.5 text-slate-700 dark:text-slate-300 shrink-0" />
                 <span>Returns</span>
               </button>
             )}
@@ -1474,7 +1485,7 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
             type="button"
             disabled={cart.length === 0}
             onClick={handleOpenCartVoid}
-            className="min-h-[40px] px-2.5 py-1.5 bg-[#E81715] hover:bg-[#c81210] border border-[#E81715] disabled:opacity-45 disabled:bg-slate-200 disabled:border-slate-300 disabled:text-slate-500 text-xs font-bold text-white rounded-lg transition-colors duration-150 flex items-center gap-1 cursor-pointer disabled:cursor-not-allowed whitespace-nowrap shrink-0"
+            className="min-h-[40px] px-2.5 py-1.5 bg-red-600 hover:bg-red-700 border border-red-600 disabled:opacity-45 disabled:bg-slate-200 dark:disabled:bg-slate-800 disabled:border-slate-300 dark:disabled:border-slate-700 disabled:text-slate-500 text-xs font-bold text-white rounded-lg transition-colors duration-150 flex items-center gap-1 cursor-pointer disabled:cursor-not-allowed whitespace-nowrap shrink-0"
             title="Cancel sale and record audited cart void"
           >
             <Trash2 className="w-3.5 h-3.5 shrink-0" />
@@ -1483,12 +1494,12 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
         </div>
 
         {/* Cart Item List - Bounded scrolling container */}
-        <div className="flex-1 min-h-0 overflow-y-auto px-3 sm:px-4 divide-y divide-slate-200 overscroll-contain bg-white">
+        <div className="flex-1 min-h-0 overflow-y-auto px-3 sm:px-4 divide-y divide-slate-200 dark:divide-slate-800 overscroll-contain bg-white dark:bg-slate-900">
           {cart.length === 0 ? (
-            <div className="h-full flex flex-col items-center justify-center p-8 text-center text-slate-500">
-              <ShoppingBag className="w-10 h-10 mb-2 stroke-1 text-slate-400" />
-              <div className="text-xs font-bold text-slate-900">{t('reg_empty_cart', 'Your order is empty')}</div>
-              <p className="text-[11px] text-slate-600 mt-1 max-w-[220px]">
+            <div className="h-full flex flex-col items-center justify-center p-8 text-center text-slate-500 dark:text-slate-400">
+              <ShoppingBag className="w-10 h-10 mb-2 stroke-1 text-slate-400 dark:text-slate-500" />
+              <div className="text-xs font-bold text-slate-900 dark:text-slate-100">{t('reg_empty_cart', 'Your order is empty')}</div>
+              <p className="text-[11px] text-slate-600 dark:text-slate-400 mt-1 max-w-[220px]">
                 {t('reg_empty_cart_sub', 'Scan a barcode, search, or tap any product to start checkout.')}
               </p>
               <button
@@ -1516,43 +1527,43 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
           )}
         </div>
 
-        {/* Totals & 3 Primary Tender Keys - Permanently Sticky at Bottom */}
-        <div className="shrink-0 sticky bottom-0 z-20 bg-white border-t border-slate-300 p-3 sm:p-4 space-y-2.5">
+        {/* Totals & 2-Tier Tender Keys - Permanently Sticky at Bottom */}
+        <div className="shrink-0 sticky bottom-0 z-20 bg-white dark:bg-slate-900 border-t border-slate-300 dark:border-slate-800 p-3 sm:p-4 space-y-2.5">
           {/* Structured Order Summary Metrics */}
           <div className="space-y-1 text-xs">
-            <div className="flex justify-between items-center text-slate-700">
+            <div className="flex justify-between items-center text-slate-700 dark:text-slate-300">
               <span className="font-semibold">Total Quantity</span>
-              <span className="font-mono font-bold tabular-nums text-slate-950">
+              <span className="font-mono font-bold tabular-nums text-slate-900 dark:text-slate-100">
                 {totalCartCount}
               </span>
             </div>
 
-            <div className="flex justify-between items-center text-slate-700">
+            <div className="flex justify-between items-center text-slate-700 dark:text-slate-300">
               <span className="font-semibold">
                 {isTaxExclusive ? t('reg_subtotal', 'Subtotal (Net)') : 'Subtotal'}
               </span>
-              <span className="font-mono font-bold tabular-nums text-slate-950">
+              <span className="font-mono font-bold tabular-nums text-slate-900 dark:text-slate-100">
                 {currentLocation.currency} {summarySubtotalAmount.toFixed(2)}
               </span>
             </div>
 
             {isTaxExclusive && (
-              <div className="flex justify-between items-center text-slate-700">
+              <div className="flex justify-between items-center text-slate-700 dark:text-slate-300">
                 <span className="font-semibold">
                   {currentBusiness?.taxSettings?.taxLabel || 'VAT'} (Exclusive)
                 </span>
-                <span className="font-mono font-bold tabular-nums text-slate-950">
+                <span className="font-mono font-bold tabular-nums text-slate-900 dark:text-slate-100">
                   {currentLocation.currency} {cartTax.toFixed(2)}
                 </span>
               </div>
             )}
 
             <div className="flex justify-between items-center">
-              <span className={`font-semibold inline-flex items-center gap-1 ${cartDiscount > 0 ? 'text-[#047857]' : 'text-slate-700'}`}>
+              <span className={`font-semibold inline-flex items-center gap-1 ${cartDiscount > 0 ? 'text-[#047857] dark:text-emerald-400' : 'text-slate-700 dark:text-slate-300'}`}>
                 {cartDiscount > 0 && <Tag className="w-3.5 h-3.5" />}
                 <span>{t('reg_discount', 'Discount')}</span>
               </span>
-              <span className={`font-mono font-bold tabular-nums ${cartDiscount > 0 ? 'text-[#047857]' : 'text-slate-950'}`}>
+              <span className={`font-mono font-bold tabular-nums ${cartDiscount > 0 ? 'text-[#047857] dark:text-emerald-400' : 'text-slate-900 dark:text-slate-100'}`}>
                 {cartDiscount > 0 ? '- ' : ''}{currentLocation.currency} {cartDiscount.toFixed(2)}
               </span>
             </div>
@@ -1561,7 +1572,7 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
           {cartDiscount > 0 &&
             (isCartOverDiscountCeiling || registerTargetPacing.discountBreached) &&
             branchDiscountCeilingPct > 0 && (
-              <div className="px-2.5 py-1.5 rounded-lg border border-red-300 bg-red-50 text-[#b91c1c] text-[11px] font-bold flex items-center gap-1.5">
+              <div className="px-2.5 py-1.5 rounded-lg border border-red-300 dark:border-red-800 bg-red-50 dark:bg-red-950/40 text-[#b91c1c] dark:text-red-400 text-[11px] font-bold flex items-center gap-1.5">
                 <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
                 <span className="truncate font-mono tabular-nums">
                   {isCartOverDiscountCeiling
@@ -1579,7 +1590,7 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
                 type="button"
                 aria-expanded={isBreakdownOpen}
                 onClick={() => setIsBreakdownOpen((prev) => !prev)}
-                className="text-[11px] font-bold text-slate-600 hover:text-slate-950 inline-flex items-center gap-1 py-0.5 rounded transition cursor-pointer whitespace-nowrap"
+                className="text-[11px] font-bold text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 inline-flex items-center gap-1 py-0.5 rounded transition cursor-pointer whitespace-nowrap"
               >
                 <span>{isBreakdownOpen ? 'Hide tax & rounding' : 'Tax & rounding details'}</span>
                 <ChevronDown
@@ -1590,10 +1601,10 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
               </button>
 
               {isBreakdownOpen && (
-                <div className="mt-1.5 p-2.5 rounded-lg bg-[#f8fafc] border border-slate-300 space-y-1 text-[11px] text-slate-700">
+                <div className="mt-1.5 p-2.5 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-800 space-y-1 text-[11px] text-slate-700 dark:text-slate-300">
                   <div className="flex justify-between">
                     <span>Net (Ex-Tax)</span>
-                    <span className="font-mono font-bold tabular-nums text-slate-950">
+                    <span className="font-mono font-bold tabular-nums text-slate-900 dark:text-slate-100">
                       {currentLocation.currency} {cartSubtotal.toFixed(2)}
                     </span>
                   </div>
@@ -1603,17 +1614,17 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
                       {isTaxExclusive ? 'Exclusive' : 'Inclusive'}
                       {cartTaxBreakdown && cartTaxBreakdown.length > 1 ? ` · ${cartTaxBreakdown.length} Rates` : ''}
                     </span>
-                    <span className="font-mono font-bold tabular-nums text-slate-950">
+                    <span className="font-mono font-bold tabular-nums text-slate-900 dark:text-slate-100">
                       {currentLocation.currency} {cartTax.toFixed(2)}
                     </span>
                   </div>
                   {hasCents(cartTotal) && (
-                    <div className="pt-1 border-t border-slate-200 flex justify-between items-center tabular-nums">
+                    <div className="pt-1 border-t border-slate-200 dark:border-slate-800 flex justify-between items-center tabular-nums">
                       <span>
-                        Cash: <strong className="font-mono text-slate-950">{currentLocation.currency} {roundCashHalfUp(cartTotal).toFixed(2)}</strong>
+                        Cash: <strong className="font-mono text-slate-900 dark:text-slate-100">{currentLocation.currency} {roundCashHalfUp(cartTotal).toFixed(2)}</strong>
                       </span>
                       <span>
-                        Electronic: <strong className="font-mono text-slate-950">{currentLocation.currency} {cartTotal.toFixed(2)}</strong>
+                        Electronic: <strong className="font-mono text-slate-900 dark:text-slate-100">{currentLocation.currency} {cartTotal.toFixed(2)}</strong>
                       </span>
                     </div>
                   )}
@@ -1623,7 +1634,7 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
           )}
 
           {/* Glare-Resistant High-Contrast Amount Due Hero Banner */}
-          <div className="bg-slate-950 text-white rounded-xl px-3.5 py-2.5 flex items-center justify-between gap-2">
+          <div className="bg-slate-950 dark:bg-slate-800 border border-slate-950 dark:border-slate-700 text-white rounded-xl px-3.5 py-2.5 flex items-center justify-between gap-2">
             <span className="font-display text-xs sm:text-sm font-bold uppercase tracking-wide text-slate-200">
               Amount Due
             </span>
@@ -1632,29 +1643,17 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
             </span>
           </div>
 
-          {/* Payment Methods Area (Migrated with Compact Scroller & Intelligent Tender Colors) */}
-          <div className="space-y-1.5">
-            <div className="flex items-center justify-between text-[11px]">
-              <span className="font-bold uppercase tracking-wide text-slate-600">
-                Payment Methods
-              </span>
-              <span className="font-semibold text-slate-500">
-                Scroll for all 7
-              </span>
-            </div>
-
-            <div
-              className="grid grid-cols-2 gap-2 max-h-[106px] overflow-y-auto pr-1 overscroll-contain [scrollbar-width:thin] [scrollbar-color:#94a3b8_transparent]"
-              role="group"
-              aria-label="Payment methods"
-            >
+          {/* 2-Tier Checkout Tender Bar (Zero inner scroll, 60-30-10 restraint) */}
+          <div className="space-y-2" role="group" aria-label="Payment methods">
+            {/* Tier 1: Top 4 Daily Tenders always visible at >= 44px touch targets */}
+            <div className="grid grid-cols-2 gap-2">
               {/* 1. Exact Cash (1-Tap Instant Settlement) */}
               <button
                 id="register-exact-cash-btn"
                 type="button"
                 disabled={cart.length === 0}
                 onClick={() => settleExactCash()}
-                className="bg-white hover:bg-emerald-50 active:scale-[0.98] border-2 border-[#059E39] disabled:opacity-45 disabled:bg-slate-100 disabled:border-slate-300 disabled:text-slate-500 text-[#059E39] font-bold min-h-[44px] px-2.5 py-2 rounded-xl transition-all duration-150 text-xs flex items-center justify-between gap-1.5 cursor-pointer disabled:cursor-not-allowed focus-visible:outline-2 focus-visible:outline-[#059E39]"
+                className="bg-white dark:bg-slate-900 hover:bg-emerald-50 dark:hover:bg-emerald-950/40 active:scale-[0.98] border-2 border-[#059E39] dark:border-emerald-500 disabled:opacity-45 disabled:bg-slate-100 dark:disabled:bg-slate-800 disabled:border-slate-300 dark:disabled:border-slate-700 disabled:text-slate-500 text-[#059E39] dark:text-emerald-400 font-bold min-h-[44px] px-2.5 py-2 rounded-xl transition-all duration-150 text-xs flex items-center justify-between gap-1.5 cursor-pointer disabled:cursor-not-allowed focus-visible:outline-2 focus-visible:outline-[#059E39]"
                 title="Instant single-tap exact cash checkout (Shortcut: F1)"
               >
                 <span className="flex items-center gap-1.5 min-w-0">
@@ -1666,13 +1665,13 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
                 </span>
               </button>
 
-              {/* 2. M-Pesa */}
+              {/* 2. M-Pesa (Primary Mobile Money CTA) */}
               <button
                 id="register-mpesa-btn"
                 type="button"
                 disabled={cart.length === 0}
                 onClick={() => onProceedToPayment('mpesa')}
-                className="bg-[#44B703] hover:bg-[#389902] active:scale-[0.98] disabled:bg-slate-300 disabled:text-slate-500 text-white font-bold min-h-[44px] px-2.5 py-2 rounded-xl transition-all duration-150 text-xs flex items-center justify-between gap-1.5 cursor-pointer disabled:cursor-not-allowed focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#44B703]"
+                className="bg-emerald-600 hover:bg-emerald-700 active:scale-[0.98] disabled:bg-slate-300 dark:disabled:bg-slate-800 disabled:text-slate-500 text-white font-bold min-h-[44px] px-2.5 py-2 rounded-xl transition-all duration-150 text-xs flex items-center justify-between gap-1.5 cursor-pointer disabled:cursor-not-allowed focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-emerald-600"
                 title="Collect payment via M-Pesa Till QR or STK Push (F2)"
               >
                 <span className="flex items-center gap-1.5 min-w-0">
@@ -1690,14 +1689,14 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
                 type="button"
                 disabled={cart.length === 0}
                 onClick={() => onProceedToPayment('cash')}
-                className="bg-[#059E39] hover:bg-[#04842f] active:scale-[0.98] disabled:bg-slate-300 disabled:text-slate-500 text-white font-bold min-h-[44px] px-2.5 py-2 rounded-xl transition-all duration-150 text-xs flex items-center justify-between gap-1.5 cursor-pointer disabled:cursor-not-allowed focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#059E39]"
+                className="bg-slate-900 dark:bg-slate-100 hover:bg-slate-800 dark:hover:bg-white active:scale-[0.98] disabled:bg-slate-300 dark:disabled:bg-slate-800 disabled:text-slate-500 text-white dark:text-slate-900 font-bold min-h-[44px] px-2.5 py-2 rounded-xl transition-all duration-150 text-xs flex items-center justify-between gap-1.5 cursor-pointer disabled:cursor-not-allowed focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-slate-900"
                 title="Cash tender with note buttons & change calculator (F1 / Enter)"
               >
                 <span className="flex items-center gap-1.5 min-w-0">
                   <Banknote className="w-4 h-4 shrink-0" />
                   <span className="truncate">{t('pay_cash', 'Cash')}</span>
                 </span>
-                <span className="text-[10px] font-mono opacity-90 shrink-0 hidden sm:inline">
+                <span className="text-[10px] font-mono opacity-85 shrink-0 hidden sm:inline">
                   Change
                 </span>
               </button>
@@ -1708,34 +1707,32 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
                 type="button"
                 disabled={cart.length === 0}
                 onClick={() => onProceedToPayment('card')}
-                className="bg-[#0655E3] hover:bg-[#0546bd] active:scale-[0.98] disabled:bg-slate-300 disabled:text-slate-500 text-white font-bold min-h-[44px] px-2.5 py-2 rounded-xl transition-all duration-150 text-xs flex items-center justify-between gap-1.5 cursor-pointer disabled:cursor-not-allowed focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0655E3]"
+                className="bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 active:scale-[0.98] border border-slate-300 dark:border-slate-700 disabled:opacity-45 disabled:bg-slate-100 dark:disabled:bg-slate-800 disabled:text-slate-500 text-slate-900 dark:text-slate-100 font-bold min-h-[44px] px-2.5 py-2 rounded-xl transition-all duration-150 text-xs flex items-center justify-between gap-1.5 cursor-pointer disabled:cursor-not-allowed focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#1d4ed8]"
                 title="Card checkout via PDQ terminal or Paystack (F3)"
               >
                 <span className="flex items-center gap-1.5 min-w-0">
-                  <CreditCard className="w-4 h-4 shrink-0" />
+                  <CreditCard className="w-4 h-4 text-[#1d4ed8] dark:text-blue-400 shrink-0" />
                   <span className="truncate">Card</span>
                 </span>
-                <span className="text-[10px] font-mono opacity-90 shrink-0 hidden sm:inline">
+                <span className="text-[10px] font-mono text-slate-500 dark:text-slate-400 shrink-0 hidden sm:inline">
                   PDQ
                 </span>
               </button>
+            </div>
 
+            {/* Tier 2: Secondary Tender Strip (Always accessible, zero scrolling) */}
+            <div className="grid grid-cols-3 gap-1.5">
               {/* 5. Split Payment */}
               <button
                 id="register-split-btn"
                 type="button"
                 disabled={cart.length === 0}
                 onClick={() => onProceedToPayment('split')}
-                className="bg-[#038BF9] hover:bg-[#0273cf] active:scale-[0.98] disabled:bg-slate-300 disabled:text-slate-500 text-white font-bold min-h-[44px] px-2.5 py-2 rounded-xl transition-all duration-150 text-xs flex items-center justify-between gap-1.5 cursor-pointer disabled:cursor-not-allowed focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#038BF9]"
+                className="bg-slate-50 dark:bg-slate-800/80 hover:bg-slate-100 dark:hover:bg-slate-800 active:scale-[0.98] border border-slate-300 dark:border-slate-700 disabled:opacity-45 disabled:text-slate-500 text-slate-800 dark:text-slate-200 font-semibold min-h-[40px] px-2 py-1.5 rounded-lg transition-all duration-150 text-[11px] flex items-center justify-center gap-1 cursor-pointer disabled:cursor-not-allowed whitespace-nowrap"
                 title="Split payment across Cash, M-Pesa, Card or Credit (F5)"
               >
-                <span className="flex items-center gap-1.5 min-w-0">
-                  <GitFork className="w-4 h-4 rotate-90 shrink-0" />
-                  <span className="truncate">Split Pay</span>
-                </span>
-                <span className="text-[10px] font-mono opacity-90 shrink-0 hidden sm:inline">
-                  Multi
-                </span>
+                <GitFork className="w-3.5 h-3.5 rotate-90 text-slate-600 dark:text-slate-400 shrink-0" />
+                <span className="truncate">Split</span>
               </button>
 
               {/* 6. Store Credit / Daftari Tab */}
@@ -1747,20 +1744,12 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
                   if (!requireCapability('loyaltyAndStoreCredit')) return;
                   onProceedToPayment('store_credit');
                 }}
-                className="bg-[#711CF4] hover:bg-[#5e15d1] active:scale-[0.98] disabled:bg-slate-300 disabled:text-slate-500 text-white font-bold min-h-[44px] px-2.5 py-2 rounded-xl transition-all duration-150 text-xs flex items-center justify-between gap-1.5 cursor-pointer disabled:cursor-not-allowed focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#711CF4]"
+                className="bg-slate-50 dark:bg-slate-800/80 hover:bg-slate-100 dark:hover:bg-slate-800 active:scale-[0.98] border border-slate-300 dark:border-slate-700 disabled:opacity-45 disabled:text-slate-500 text-slate-800 dark:text-slate-200 font-semibold min-h-[40px] px-2 py-1.5 rounded-lg transition-all duration-150 text-[11px] flex items-center justify-center gap-1 cursor-pointer disabled:cursor-not-allowed whitespace-nowrap"
                 title="Charge to customer Store Credit / Daftari tab (F4)"
               >
-                <span className="flex items-center gap-1.5 min-w-0">
-                  <Wallet className="w-4 h-4 shrink-0" />
-                  <span className="truncate">Store Credit</span>
-                </span>
-                <span className="text-[10px] font-mono opacity-90 shrink-0 flex items-center gap-0.5">
-                  {!canUseStoreCredit ? (
-                    <Lock className="w-3 h-3" />
-                  ) : (
-                    <span className="hidden sm:inline">Tab</span>
-                  )}
-                </span>
+                <Wallet className="w-3.5 h-3.5 text-slate-600 dark:text-slate-400 shrink-0" />
+                <span className="truncate">Credit</span>
+                {!canUseStoreCredit && <Lock className="w-3 h-3 text-slate-400 shrink-0" />}
               </button>
 
               {/* 7. Loyalty Points Redemption */}
@@ -1776,26 +1765,22 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
                   }
                   onProceedToPayment('loyalty_points');
                 }}
-                className="bg-[#FA148B] hover:bg-[#d90f77] active:scale-[0.98] disabled:bg-slate-300 disabled:text-slate-500 text-white font-bold min-h-[44px] px-2.5 py-2 rounded-xl transition-all duration-150 text-xs flex items-center justify-between gap-1.5 cursor-pointer disabled:cursor-not-allowed focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#FA148B]"
+                className="bg-slate-50 dark:bg-slate-800/80 hover:bg-slate-100 dark:hover:bg-slate-800 active:scale-[0.98] border border-slate-300 dark:border-slate-700 disabled:opacity-45 disabled:text-slate-500 text-slate-800 dark:text-slate-200 font-semibold min-h-[40px] px-2 py-1.5 rounded-lg transition-all duration-150 text-[11px] flex items-center justify-center gap-1 cursor-pointer disabled:cursor-not-allowed whitespace-nowrap"
                 title={
                   !loyaltySettings.enabled
                     ? 'Loyalty points program is disabled in Store Settings'
                     : 'Redeem customer loyalty points toward this sale (F6)'
                 }
               >
-                <span className="flex items-center gap-1.5 min-w-0">
-                  <Award className="w-4 h-4 shrink-0" />
-                  <span className="truncate">Loyalty Pts</span>
+                <Award className="w-3.5 h-3.5 text-slate-600 dark:text-slate-400 shrink-0" />
+                <span className="truncate">
+                  {selectedCustomer && canUseStoreCredit && canRedeemLoyalty
+                    ? `Pts (${selectedCustomer.loyaltyPoints || 0})`
+                    : 'Loyalty'}
                 </span>
-                <span className="text-[10px] font-mono opacity-90 shrink-0 flex items-center gap-0.5">
-                  {!canUseStoreCredit || !canRedeemLoyalty ? (
-                    <Lock className="w-3 h-3" />
-                  ) : selectedCustomer ? (
-                    <span className="tabular-nums">{selectedCustomer.loyaltyPoints || 0}</span>
-                  ) : (
-                    <span className="hidden sm:inline">Pts</span>
-                  )}
-                </span>
+                {(!canUseStoreCredit || !canRedeemLoyalty) && (
+                  <Lock className="w-3 h-3 text-slate-400 shrink-0" />
+                )}
               </button>
             </div>
           </div>
@@ -1842,7 +1827,7 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
         <aside
           id="mobile-sticky-cart-pill"
           aria-label="Active order quick checkout bar"
-          className={`md:hidden fixed inset-x-0 z-30 bg-white border-t border-slate-300 px-3 py-1.5 flex items-center justify-between gap-2 ${
+          className={`md:hidden fixed inset-x-0 z-30 bg-white dark:bg-slate-900 border-t border-slate-300 dark:border-slate-800 px-3 py-1.5 flex items-center justify-between gap-2 ${
             isSellingMode
               ? 'bottom-0 pb-[max(0.375rem,env(safe-area-inset-bottom,0px))]'
               : 'bottom-[calc(54px+env(safe-area-inset-bottom,0px))]'
@@ -1854,39 +1839,54 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
               Haptics.light();
               setMobileActiveView('cart');
             }}
-            className="flex items-center gap-2.5 min-w-0 flex-1 min-h-[44px] text-left cursor-pointer active:opacity-80"
+            className="flex items-center gap-2 min-w-0 flex-1 min-h-[44px] text-left cursor-pointer active:opacity-80"
             title="Inspect Active Order"
           >
-            <div className="w-8 h-8 rounded-lg bg-blue-50 border border-blue-200 text-[#1d4ed8] flex items-center justify-center shrink-0">
+            <div className="w-8 h-8 rounded-lg bg-blue-50 dark:bg-blue-950/60 border border-blue-200 dark:border-blue-800 text-[#1d4ed8] dark:text-blue-400 flex items-center justify-center shrink-0">
               <ShoppingCart className="w-4 h-4" />
             </div>
             <div className="min-w-0">
-              <div className="text-xs font-bold text-slate-950 flex items-center gap-1.5 truncate tabular-nums">
-                <span>{totalCartCount} item{totalCartCount !== 1 ? 's' : ''}</span>
-                <span className="text-slate-300" aria-hidden="true">·</span>
-                <span className="text-[#1d4ed8] font-mono">
-                  {currentLocation.currency} {cartTotal.toFixed(2)}
+              <div className="text-xs font-bold text-slate-900 dark:text-slate-100 flex items-center gap-1 truncate tabular-nums">
+                <span>{totalCartCount}×</span>
+                <span className="text-[#1d4ed8] dark:text-blue-400 font-mono">
+                  {currentLocation.currency} {cartTotal.toFixed(0)}
                 </span>
               </div>
-              <div className="text-[11px] text-slate-600 truncate flex items-center gap-0.5">
-                <span>View order</span>
-                <ChevronRight className="w-3 h-3 text-slate-500 inline" />
+              <div className="text-[11px] text-slate-600 dark:text-slate-400 truncate flex items-center gap-0.5">
+                <span>Order</span>
+                <ChevronRight className="w-3 h-3 text-slate-500 dark:text-slate-400 inline" />
               </div>
             </div>
           </button>
 
-          <button
-            type="button"
-            onClick={() => {
-              Haptics.light();
-              onProceedToPayment('cash');
-            }}
-            className="bg-[#1d4ed8] hover:bg-[#1e40af] active:bg-blue-900 text-white font-bold text-xs min-h-[44px] px-4 rounded-xl flex items-center gap-1.5 transition-colors duration-150 cursor-pointer shrink-0 whitespace-nowrap"
-            title="Pay / Proceed to Checkout"
-          >
-            <span>Pay</span>
-            <ArrowRight className="w-3.5 h-3.5" />
-          </button>
+          <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => {
+                Haptics.light();
+                settleExactCash();
+              }}
+              className="bg-white dark:bg-slate-900 hover:bg-emerald-50 dark:hover:bg-emerald-950/40 border-2 border-[#059E39] dark:border-emerald-500 text-[#059E39] dark:text-emerald-400 font-bold text-xs min-h-[44px] px-3 rounded-xl flex items-center gap-1 transition-colors duration-150 cursor-pointer shrink-0 whitespace-nowrap"
+              title="1-Tap Exact Cash Checkout"
+            >
+              <Banknote className="w-3.5 h-3.5 shrink-0" />
+              <span>Exact</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                Haptics.light();
+                onProceedToPayment('mpesa');
+              }}
+              className="bg-emerald-600 hover:bg-emerald-700 active:bg-emerald-800 text-white font-bold text-xs min-h-[44px] px-3.5 rounded-xl flex items-center gap-1 transition-colors duration-150 cursor-pointer shrink-0 whitespace-nowrap"
+              title="Pay via M-Pesa QR or STK Push"
+            >
+              <Smartphone className="w-3.5 h-3.5 shrink-0" />
+              <span>M-Pesa</span>
+              <ArrowRight className="w-3.5 h-3.5 shrink-0" />
+            </button>
+          </div>
         </aside>
       )}
     </div>
