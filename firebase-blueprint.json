@@ -569,6 +569,7 @@
         "cashTotal": { "type": "number" },
         "cardTotal": { "type": "number" },
         "storeCreditTotal": { "type": "number" },
+        "loyaltyPointsTotal": { "type": "number" },
         "uncostedRevenue": { "type": "number" },
         "updatedAt": { "type": "string", "maxLength": 64 }
       },

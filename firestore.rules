@@ -732,7 +732,7 @@ service cloud.firestore {
                'id', 'businessId', 'locationId', 'locationName', 'dateKey',
                'grossSales', 'refundsTotal', 'discountsTotal', 'netSales', 'taxTotal',
                'cogsTotal', 'grossProfit', 'operatingExpenses', 'transactionCount', 'unitsSold',
-               'mpesaTotal', 'cashTotal', 'cardTotal', 'storeCreditTotal', 'uncostedRevenue', 'updatedAt'
+               'mpesaTotal', 'cashTotal', 'cardTotal', 'storeCreditTotal', 'loyaltyPointsTotal', 'uncostedRevenue', 'updatedAt'
              ]) &&
              isValidId(data.id) &&
              data.id == docId &&
@@ -755,6 +755,7 @@ service cloud.firestore {
              data.cashTotal is number && data.cashTotal >= 0 &&
              data.cardTotal is number && data.cardTotal >= 0 &&
              data.storeCreditTotal is number && data.storeCreditTotal >= 0 &&
+             (!('loyaltyPointsTotal' in data) || (data.loyaltyPointsTotal is number && data.loyaltyPointsTotal >= 0)) &&
              data.uncostedRevenue is number && data.uncostedRevenue >= 0 &&
              data.updatedAt is string && data.updatedAt.size() <= 64;
     }
