@@ -223,12 +223,8 @@ export const WhatsAppFloatingButton: React.FC<WhatsAppFloatingButtonProps> = ({
 
               <div className="min-w-0">
                 <div className="flex items-center gap-1.5">
-                  <h3 className="text-xs font-black text-slate-900 truncate">SokoPoS Shop Support</h3>
+                  <h3 className="text-xs font-black text-slate-900 truncate">Mara</h3>
                 </div>
-                <p className="text-[10px] text-slate-500 flex items-center gap-1">
-                  <ShieldCheck className="w-3 h-3 text-emerald-600 shrink-0" />
-                  <span className="truncate">Nairobi Setup Team</span>
-                </p>
               </div>
             </div>
 
