@@ -164,7 +164,7 @@ export const LifecycleShowcase: React.FC<LifecycleShowcaseProps> = ({ onLaunchDe
               <button
                 type="button"
                 onClick={onLaunchDemo}
-                className="inline-flex items-center gap-2 px-5 py-2.5 min-h-[42px] rounded-full bg-[#28a745] hover:bg-[#218838] text-white text-xs sm:text-sm font-bold shadow-sm transition cursor-pointer whitespace-nowrap"
+                className="inline-flex items-center gap-2 px-5 py-2.5 min-h-[42px] rounded-full bg-[#28a745] hover:bg-[#218838] text-white text-xs sm:text-sm font-bold shadow-sm transition hover:animate-pulse cursor-pointer whitespace-nowrap"
               >
                 <Zap className="w-4 h-4 fill-white shrink-0" />
                 <span>See how Test Mode works</span>

@@ -227,7 +227,7 @@ export const HeroCounterPreview: React.FC<{ onLaunchDemo?: () => void }> = ({ on
           <button
             type="button"
             onClick={onLaunchDemo}
-            className="inline-flex items-center gap-1.5 px-4 py-2.5 min-h-[40px] rounded-xl bg-[#28a745] hover:bg-[#218838] text-white text-xs font-bold transition cursor-pointer whitespace-nowrap shrink-0"
+            className="inline-flex items-center gap-1.5 px-4 py-2.5 min-h-[40px] rounded-xl bg-[#28a745] hover:bg-[#218838] text-white text-xs font-bold transition hover:animate-pulse cursor-pointer whitespace-nowrap shrink-0"
           >
             <ShieldCheck className="w-4 h-4 shrink-0" />
             <span>Open Live Till</span>
@@ -517,7 +517,7 @@ export const MpesaMatcherSimulator: React.FC<{ activeStep: number }> = ({ active
           <button
             type="button"
             onClick={() => triggerStkSimulation(selectedAmount)}
-            className="w-full py-2.5 px-4 min-h-[40px] rounded-xl bg-[#28a745] hover:bg-[#218838] text-white text-xs font-bold flex items-center justify-center gap-2 transition cursor-pointer whitespace-nowrap"
+            className="w-full py-2.5 px-4 min-h-[40px] rounded-xl bg-[#28a745] hover:bg-[#218838] text-white text-xs font-bold flex items-center justify-center gap-2 transition hover:animate-pulse cursor-pointer whitespace-nowrap"
           >
             <CreditCard className="w-4 h-4 shrink-0" />
             <span>

@@ -379,6 +379,19 @@ export const WhatsAppFloatingButton: React.FC<WhatsAppFloatingButtonProps> = ({
                   className="flex-1 px-3.5 py-2 text-xs bg-slate-50 border border-slate-200 rounded-xl text-slate-900 placeholder-slate-400 focus:outline-none focus:bg-white focus:ring-2 focus:ring-emerald-500/40 focus:border-emerald-400 transition"
                 />
 
+                <a
+                  href={`tel:${phoneNumber}`}
+                  className="p-2 rounded-xl bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 text-emerald-700 transition shadow-xs flex items-center justify-center shrink-0 cursor-pointer"
+                  title={`Call ${phoneNumber}`}
+                  aria-label={`Call ${phoneNumber}`}
+                >
+                  <img
+                    src="/assets/aistudio/phone-call_d8482a29.png"
+                    alt="Call"
+                    className="w-4 h-4 object-contain"
+                  />
+                </a>
+
                 <button
                   type="submit"
                   disabled={!inputText.trim()}

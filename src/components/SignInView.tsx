@@ -2259,7 +2259,7 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
                       onClick={handleLaunchDemoSandbox}
                     >
                       <Zap className="w-4 h-4 fill-white shrink-0" />
-                      <span>Switch to Test Mode</span>
+                      <span>Try in Test Mode</span>
                     </button>
 
                     <button
@@ -2480,7 +2480,7 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
                       onClick={handleLaunchDemoSandbox}
                       className="px-4 py-2 min-h-[40px] rounded-full bg-[#28a745] hover:bg-[#218838] text-white text-xs font-bold transition cursor-pointer whitespace-nowrap shrink-0"
                     >
-                      Switch to Test Mode
+                      Try in Test Mode
                     </button>
                     <button
                       type="button"

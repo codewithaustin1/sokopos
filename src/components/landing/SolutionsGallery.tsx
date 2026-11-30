@@ -563,10 +563,10 @@ export const SolutionsGallery: React.FC<SolutionsGalleryProps> = ({
                             setModalIndustryId(null);
                             onLaunchDemo();
                           }}
-                          className="inline-flex items-center gap-2 px-4 py-2.5 min-h-[42px] rounded-xl bg-[#28a745] hover:bg-[#218838] text-white text-xs font-bold transition cursor-pointer whitespace-nowrap shrink-0"
+                          className="inline-flex items-center gap-2 px-4 py-2.5 min-h-[42px] rounded-xl bg-[#28a745] hover:bg-[#218838] text-white text-xs font-bold transition hover:animate-pulse cursor-pointer whitespace-nowrap shrink-0"
                         >
                           <Zap className="w-3.5 h-3.5 fill-white" />
-                          <span>Switch to Test Mode</span>
+                          <span>Try in Test Mode</span>
                         </button>
                       )}
                       {onCreateAccount && (
@@ -576,7 +576,7 @@ export const SolutionsGallery: React.FC<SolutionsGalleryProps> = ({
                             setModalIndustryId(null);
                             onCreateAccount();
                           }}
-                          className="inline-flex items-center gap-2 px-4 py-2.5 min-h-[42px] rounded-xl bg-white hover:bg-[#f8fafc] text-[#090d16] border border-[#e2e8f0] hover:border-slate-300 text-xs font-bold transition cursor-pointer whitespace-nowrap shrink-0"
+                          className="inline-flex items-center gap-2 px-4 py-2.5 min-h-[42px] rounded-xl bg-white hover:bg-[#f8fafc] text-[#090d16] border border-[#e2e8f0] hover:border-slate-300 text-xs font-bold transition hover:animate-pulse cursor-pointer whitespace-nowrap shrink-0"
                         >
                           <span>Set up your shop</span>
                           <ArrowRight className="w-3.5 h-3.5" />

@@ -568,7 +568,7 @@ export const ZeroSetupTcoComparison: React.FC<ZeroSetupTcoComparisonProps> = ({
             <button
               type="button"
               onClick={onLaunchDemo}
-              className="inline-flex items-center gap-2 px-4 py-2.5 min-h-[42px] rounded-full bg-[#28a745] hover:bg-[#218838] text-white text-xs font-bold transition cursor-pointer whitespace-nowrap shrink-0"
+              className="inline-flex items-center gap-2 px-4 py-2.5 min-h-[42px] rounded-full bg-[#28a745] hover:bg-[#218838] text-white text-xs font-bold transition hover:animate-pulse cursor-pointer whitespace-nowrap shrink-0"
             >
               <Zap className="w-3.5 h-3.5 fill-white shrink-0" />
               <span>Test Free in Demo</span>
@@ -578,7 +578,7 @@ export const ZeroSetupTcoComparison: React.FC<ZeroSetupTcoComparisonProps> = ({
             <button
               type="button"
               onClick={onCreateAccount}
-              className="inline-flex items-center gap-2 px-4 py-2.5 min-h-[42px] rounded-full bg-white hover:bg-[#f8fafc] text-[#090d16] border border-[#090d16] text-xs font-bold transition cursor-pointer whitespace-nowrap shrink-0"
+              className="inline-flex items-center gap-2 px-4 py-2.5 min-h-[42px] rounded-full bg-white hover:bg-[#f8fafc] text-[#090d16] border border-[#090d16] text-xs font-bold transition hover:animate-pulse cursor-pointer whitespace-nowrap shrink-0"
             >
               <span>Start Free (Ksh 0 Setup)</span>
             </button>
