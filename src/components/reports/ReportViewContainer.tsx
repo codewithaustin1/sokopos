@@ -1,5 +1,5 @@
 import React, { useState, useMemo, useCallback, useDeferredValue, useEffect } from 'react';
-import { Printer, FileSpreadsheet, Lock } from 'lucide-react';
+import { Printer, FileSpreadsheet, Lock, Loader2, X } from 'lucide-react';
 import {
   Transaction,
   Product,
@@ -24,7 +24,7 @@ import { soundFx as directSoundFx } from '../../utils/audio';
 import { useActiveReportPayload } from './useActiveReportPayload';
 import { ReportNavigationBar } from './ReportNavigationBar';
 import { ReportSummaryGrid } from './ReportSummaryGrid';
-import { ReportDataDisplay, SortState } from './ReportDataDisplay';
+import { ReportDataDisplay, SortState, CloudPaginationControls } from './ReportDataDisplay';
 
 interface ReportViewContainerProps {
   transactions: Transaction[];
@@ -37,6 +37,13 @@ interface ReportViewContainerProps {
   auditLogs: SuperAdminAuditEntry[];
   dateRange: DateRange;
   selectedLocationId: string;
+  cloudPagination?: CloudPaginationControls;
+  cloudPageSize?: number;
+  onCloudPageSizeChange?: (nextSize: number) => void;
+  onExportFullRangeCsv?: () => void;
+  onCancelFullRangeExport?: () => void;
+  isExportingFullRange?: boolean;
+  exportProgressCount?: number | null;
 }
 
 const FREE_CORE_REPORT_IDS = new Set<ReportType>([
@@ -44,6 +51,19 @@ const FREE_CORE_REPORT_IDS = new Set<ReportType>([
   'stock',
   'payment_methods',
   'shift_till',
+]);
+
+const TRANSACTION_BACKED_REPORTS = new Set<ReportType>([
+  'sales',
+  'refund_void',
+  'payment_methods',
+  'tax_vat',
+  'profit_margin',
+  'customer',
+  'staff_performance',
+  'discount_promo',
+  'product_performance',
+  'comparative',
 ]);
 
 export const ReportViewContainer: React.FC<ReportViewContainerProps> = ({
@@ -57,6 +77,13 @@ export const ReportViewContainer: React.FC<ReportViewContainerProps> = ({
   auditLogs,
   dateRange,
   selectedLocationId,
+  cloudPagination,
+  cloudPageSize,
+  onCloudPageSizeChange,
+  onExportFullRangeCsv,
+  onCancelFullRangeExport,
+  isExportingFullRange = false,
+  exportProgressCount = null,
 }) => {
   const {
     shiftHistory,
@@ -66,6 +93,7 @@ export const ReportViewContainer: React.FC<ReportViewContainerProps> = ({
     soundFx,
     showToast,
     setActiveReceipt,
+    lookupCloudTransaction,
     entitlements,
     isSuperAdmin,
     requireCapability,
@@ -98,15 +126,28 @@ export const ReportViewContainer: React.FC<ReportViewContainerProps> = ({
     setCurrentPage(1);
   }, [selectedLocationId, dateRange, deferredSearchQuery, pageSize]);
 
+  const activeCloudPagination = useMemo(() => {
+    if (!cloudPagination?.enabled) return undefined;
+    return TRANSACTION_BACKED_REPORTS.has(activeReportId) ? cloudPagination : undefined;
+  }, [cloudPagination, activeReportId]);
+
   const handleReprintTransaction = useCallback(
-    (receiptNumOrId: string) => {
+    async (receiptNumOrId: string) => {
       const clean = receiptNumOrId.replace(/^#/, '').trim().toLowerCase();
-      const targetTx = transactions.find(
+      let targetTx = transactions.find(
         (t) =>
-          t.receiptNumber.toLowerCase() === clean ||
-          t.id.toLowerCase() === clean ||
-          `#${t.receiptNumber.toLowerCase()}` === clean
+          t.receiptNumber.replace(/^#/, '').toLowerCase() === clean ||
+          t.id.toLowerCase() === clean
       );
+
+      if (!targetTx && clean) {
+        try {
+          const cloudMatches = await lookupCloudTransaction(clean);
+          targetTx = cloudMatches[0];
+        } catch {
+          // Fall through to toast error below
+        }
+      }
 
       if (targetTx) {
         audio.playBarcodeBeep();
@@ -124,7 +165,7 @@ export const ReportViewContainer: React.FC<ReportViewContainerProps> = ({
         showToast(`Could not find transaction record for "${receiptNumOrId}"`, 'error');
       }
     },
-    [transactions, audio, setActiveReceipt, showToast]
+    [transactions, lookupCloudTransaction, audio, setActiveReceipt, showToast]
   );
 
   const activeBusinessObj: Business = useMemo(() => {
@@ -316,6 +357,45 @@ export const ReportViewContainer: React.FC<ReportViewContainerProps> = ({
               <span>Export CSV</span>
             </button>
 
+            {activeCloudPagination?.enabled && onExportFullRangeCsv && (
+              isExportingFullRange ? (
+                <div className="inline-flex items-center gap-1.5">
+                  <span className="min-h-[40px] inline-flex items-center gap-1.5 px-3 py-2 bg-slate-100 text-slate-800 border border-slate-300 rounded-lg text-xs font-semibold font-mono tabular-nums">
+                    <Loader2 className="w-3.5 h-3.5 animate-spin text-blue-600 shrink-0" aria-hidden="true" />
+                    <span>Exporting {(exportProgressCount ?? 0).toLocaleString()}...</span>
+                  </span>
+                  {onCancelFullRangeExport && (
+                    <button
+                      type="button"
+                      onClick={onCancelFullRangeExport}
+                      className="min-h-[40px] inline-flex items-center gap-1 px-2.5 py-2 bg-white hover:bg-rose-50 text-rose-700 border border-rose-200 rounded-lg text-xs font-semibold cursor-pointer"
+                    >
+                      <X className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                      <span>Cancel</span>
+                    </button>
+                  )}
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  id="report-export-full-range-csv-btn"
+                  onClick={() => {
+                    if (!requireCapability('advancedReportsAndExport')) return;
+                    onExportFullRangeCsv();
+                  }}
+                  className="min-h-[40px] inline-flex items-center gap-1.5 px-3.5 py-2 bg-white hover:bg-slate-50 text-slate-800 border border-slate-300 rounded-lg text-xs font-semibold transition-colors duration-150 cursor-pointer whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600"
+                  title="Stream all receipts in this timeframe (up to 25,000) directly to KRA archive CSV"
+                >
+                  {!canUseAdvancedReports ? (
+                    <Lock className="w-3.5 h-3.5 text-slate-500 shrink-0" aria-hidden="true" />
+                  ) : (
+                    <FileSpreadsheet className="w-4 h-4 text-blue-600 shrink-0" aria-hidden="true" />
+                  )}
+                  <span>Export Full Range CSV</span>
+                </button>
+              )
+            )}
+
             <button
               type="button"
               id="report-direct-quick-print-btn"
@@ -362,11 +442,16 @@ export const ReportViewContainer: React.FC<ReportViewContainerProps> = ({
           sortState={sortState}
           onToggleSort={handleToggleSort}
           currentPage={currentPage}
-          pageSize={pageSize}
+          pageSize={activeCloudPagination?.enabled && cloudPageSize ? cloudPageSize : pageSize}
           onPageChange={setCurrentPage}
-          onPageSizeChange={setPageSize}
+          onPageSizeChange={
+            activeCloudPagination?.enabled && onCloudPageSizeChange
+              ? onCloudPageSizeChange
+              : setPageSize
+          }
           onReprintTransaction={handleReprintTransaction}
           branchName={activeLocationObj.name}
+          cloudPagination={activeCloudPagination}
         />
       </section>
 

@@ -602,7 +602,7 @@
         "businessId": { "type": "string", "maxLength": 128 },
         "name": { "type": "string", "maxLength": 80 },
         "locationId": { "type": "string", "maxLength": 128 },
-        "preset": { "type": "string", "enum": ["today", "last_24h", "last_7d", "last_30d", "last_90d", "last_180d", "last_1y", "custom", "all"] },
+        "preset": { "type": "string", "enum": ["today", "last_24h", "last_7d", "last_30d", "last_90d", "last_180d", "last_1y", "last_5y", "custom", "all"] },
         "customStartIso": { "type": "string", "maxLength": 64 },
         "customEndIso": { "type": "string", "maxLength": 64 },
         "focusTab": { "type": "string", "enum": ["sku_margin", "category_pl", "ledger"] },

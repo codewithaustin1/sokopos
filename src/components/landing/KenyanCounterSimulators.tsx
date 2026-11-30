@@ -79,7 +79,7 @@ export const HeroCounterPreview: React.FC<{ onLaunchDemo?: () => void }> = ({ on
                 : 'text-[#475569] hover:text-[#090d16]'
             }`}
           >
-            Basket
+            Cart
           </button>
           <button
             type="button"
@@ -115,7 +115,7 @@ export const HeroCounterPreview: React.FC<{ onLaunchDemo?: () => void }> = ({ on
         {mode === 'checkout' && (
           <>
             <div className="flex items-center justify-between text-xs text-[#475569]">
-              <span className="font-semibold text-[#090d16]">Tap items to ring up a basket</span>
+              <span className="font-semibold text-[#090d16]">Tap items to ring up a cart</span>
               <span className="font-mono tabular-nums">{totalItems} items</span>
             </div>
 

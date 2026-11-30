@@ -1,13 +1,13 @@
-import React, { useState, useEffect, useCallback } from 'react';
-import { FileText, Building2, History, Loader2 } from 'lucide-react';
+import React, { useState, useEffect, useMemo } from 'react';
+import { FileText, Building2, History, Loader2, FileSpreadsheet, X } from 'lucide-react';
 import { usePos } from '../context/PosContext';
 import { DateRange } from '../types/reporting';
 import { calculateDateRange } from '../utils/dateRangeUtils';
 import { GlobalTimeRangeSelector } from './reports/GlobalTimeRangeSelector';
 import { ReportViewContainer } from './reports/ReportViewContainer';
 import { isSuperAdminEmail } from '../data/initialData';
-
-const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
+import { useCloudTransactionArchive } from '../hooks/useCloudTransactionArchive';
+import { CloudPaginationControls } from './reports/ReportDataDisplay';
 
 export const ReportsView: React.FC = () => {
   const {
@@ -19,13 +19,11 @@ export const ReportsView: React.FC = () => {
     systemUsers,
     currentUser,
     superAdminAuditLogs,
-    loadHistoricalTransactions,
-    isLoadingOlderTransactions,
-    olderTransactionsLoadedFrom,
     refreshTenantCustomers,
     refreshTenantSuppliers,
     refreshTenantStaff,
     isDemoSession,
+    requireCapability,
   } = usePos();
 
   const [selectedLocationId, setSelectedLocationId] = useState<string>('all');
@@ -37,26 +35,40 @@ export const ReportsView: React.FC = () => {
     refreshTenantStaff(false).catch(() => {});
   }, [refreshTenantCustomers, refreshTenantSuppliers, refreshTenantStaff]);
 
-  useEffect(() => {
-    if (isDemoSession) return;
-    const sevenDaysAgoMs = Date.now() - SEVEN_DAYS_MS;
-    const needsOlderHistory =
-      dateRange.preset === 'all' || dateRange.start.getTime() < sevenDaysAgoMs;
+  const archive = useCloudTransactionArchive({
+    dateRange,
+    selectedLocationId,
+    initialPageSize: 50,
+  });
 
-    if (!needsOlderHistory) return;
+  const cloudPagination = useMemo<CloudPaginationControls | undefined>(() => {
+    if (!archive.isCloudArchiveMode) return undefined;
+    return {
+      enabled: true,
+      pageNumber: archive.pageNumber,
+      hasPrev: archive.hasPrev,
+      hasNext: archive.hasNext,
+      isLoading: archive.isLoading,
+      error: archive.error,
+      onPrev: archive.goPrev,
+      onNext: archive.goNext,
+      onFirst: archive.goFirst,
+      onRetry: archive.retry,
+    };
+  }, [
+    archive.isCloudArchiveMode,
+    archive.pageNumber,
+    archive.hasPrev,
+    archive.hasNext,
+    archive.isLoading,
+    archive.error,
+    archive.goPrev,
+    archive.goNext,
+    archive.goFirst,
+    archive.retry,
+  ]);
 
-    const startIso = dateRange.start.toISOString();
-    const endIso = dateRange.end.toISOString();
-    if (!olderTransactionsLoadedFrom || startIso < olderTransactionsLoadedFrom) {
-      loadHistoricalTransactions(startIso, endIso).catch(() => {});
-    }
-  }, [dateRange, isDemoSession, olderTransactionsLoadedFrom, loadHistoricalTransactions]);
-
-  const handleManualLoadOlder = useCallback(() => {
-    const startIso = dateRange.start.toISOString();
-    const endIso = dateRange.end.toISOString();
-    loadHistoricalTransactions(startIso, endIso).catch(() => {});
-  }, [dateRange.start, dateRange.end, loadHistoricalTransactions]);
+  const effectiveTransactions = archive.isCloudArchiveMode ? archive.items : transactions;
 
   return (
     <div
@@ -75,7 +87,10 @@ export const ReportsView: React.FC = () => {
                 Operations &amp; Financial Reports
               </h1>
               <span className="text-xs font-medium text-slate-600 font-mono tabular-nums">
-                {currentBusiness.name} · {transactions.length} receipts
+                {currentBusiness.name} ·{' '}
+                {archive.isCloudArchiveMode
+                  ? `Page ${archive.pageNumber} (${archive.items.length} receipts)`
+                  : `${transactions.length} live receipts`}
               </span>
             </div>
             <p className="text-xs text-slate-600 truncate">
@@ -125,37 +140,64 @@ export const ReportsView: React.FC = () => {
             <div className="flex items-center gap-2 text-slate-700 tabular-nums">
               <History className="w-3.5 h-3.5 text-slate-500 shrink-0" aria-hidden="true" />
               <span>
-                {olderTransactionsLoadedFrom
-                  ? `Showing live 7-day receipts plus archived history from ${new Date(
-                      olderTransactionsLoadedFrom
-                    ).toLocaleDateString()}.`
-                  : 'Syncing last 7 days live (up to 200 receipts) to minimize cloud reads.'}
+                {archive.isCloudArchiveMode
+                  ? `Paginated 5-year cloud archive · Page ${archive.pageNumber} (${archive.items.length} receipts loaded)`
+                  : 'Live 7-day register window (up to 4,000 receipts) · 5-year KRA cloud archive active'}
               </span>
             </div>
-            <button
-              type="button"
-              id="reports-load-older-history-btn"
-              onClick={handleManualLoadOlder}
-              disabled={isLoadingOlderTransactions}
-              className="min-h-[38px] inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-800 font-semibold text-xs transition cursor-pointer disabled:opacity-50 whitespace-nowrap focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600"
-            >
-              {isLoadingOlderTransactions ? (
-                <>
-                  <Loader2 className="w-3.5 h-3.5 animate-spin text-blue-600 shrink-0" aria-hidden="true" />
-                  <span>Loading archive...</span>
-                </>
-              ) : (
-                <>
+
+            <div className="flex flex-wrap items-center gap-2">
+              {!archive.isCloudArchiveMode && (
+                <button
+                  type="button"
+                  id="reports-open-5y-archive-btn"
+                  onClick={() => setDateRange(calculateDateRange('last_5y'))}
+                  className="min-h-[38px] inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-800 font-semibold text-xs transition cursor-pointer whitespace-nowrap focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600"
+                >
                   <History className="w-3.5 h-3.5 text-slate-600 shrink-0" aria-hidden="true" />
-                  <span>Load older history</span>
-                </>
+                  <span>Browse 5-Year Archive</span>
+                </button>
               )}
-            </button>
+
+              {archive.isCloudArchiveMode && (
+                archive.isExporting ? (
+                  <div className="inline-flex items-center gap-1.5">
+                    <span className="min-h-[38px] inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-300 bg-slate-50 text-slate-800 font-semibold font-mono tabular-nums text-xs">
+                      <Loader2 className="w-3.5 h-3.5 animate-spin text-blue-600 shrink-0" aria-hidden="true" />
+                      <span>
+                        Exporting {(archive.exportProgressCount ?? 0).toLocaleString()} receipts...
+                      </span>
+                    </span>
+                    <button
+                      type="button"
+                      onClick={archive.cancelFullRangeExport}
+                      className="min-h-[38px] inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-rose-200 bg-white hover:bg-rose-50 text-rose-700 font-semibold text-xs cursor-pointer"
+                    >
+                      <X className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                      <span>Cancel</span>
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    id="reports-export-full-range-csv-btn"
+                    onClick={() => {
+                      if (!requireCapability('advancedReportsAndExport')) return;
+                      archive.exportFullRangeCsv();
+                    }}
+                    className="min-h-[38px] inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-800 font-semibold text-xs transition cursor-pointer whitespace-nowrap focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600"
+                  >
+                    <FileSpreadsheet className="w-3.5 h-3.5 text-emerald-700 shrink-0" aria-hidden="true" />
+                    <span>Export Full Range CSV</span>
+                  </button>
+                )
+              )}
+            </div>
           </div>
         )}
 
         <ReportViewContainer
-          transactions={transactions}
+          transactions={effectiveTransactions}
           products={products}
           locations={locations}
           cashiers={systemUsers}
@@ -169,6 +211,13 @@ export const ReportsView: React.FC = () => {
           auditLogs={superAdminAuditLogs}
           dateRange={dateRange}
           selectedLocationId={selectedLocationId}
+          cloudPagination={cloudPagination}
+          cloudPageSize={archive.pageSize}
+          onCloudPageSizeChange={archive.setPageSize}
+          onExportFullRangeCsv={archive.exportFullRangeCsv}
+          onCancelFullRangeExport={archive.cancelFullRangeExport}
+          isExportingFullRange={archive.isExporting}
+          exportProgressCount={archive.exportProgressCount}
         />
       </main>
     </div>

@@ -439,7 +439,12 @@ service cloud.firestore {
         );
       allow delete: if isEmailVerified() && isValidId(transactionId) && (
         isSuperAdmin() ||
-        (resource != null && resource.data.businessId is string && hasTenantAccess(resource.data.businessId))
+        (
+          resource != null &&
+          resource.data.businessId is string &&
+          isOwnerOrBusinessOwnerRole(resource.data.businessId) &&
+          (!('etimsData' in resource.data) || resource.data.etimsData == null || resource.data.etimsData.status != 'COMPLETED')
+        )
       );
     }
 
@@ -854,7 +859,7 @@ service cloud.firestore {
              data.businessId != 'biz-demo' &&
              data.name is string && data.name.size() > 0 && data.name.size() <= 80 &&
              isValidId(data.locationId) &&
-             data.preset in ['today', 'last_24h', 'last_7d', 'last_30d', 'last_90d', 'last_180d', 'last_1y', 'custom', 'all'] &&
+             data.preset in ['today', 'last_24h', 'last_7d', 'last_30d', 'last_90d', 'last_180d', 'last_1y', 'last_5y', 'custom', 'all'] &&
              (!('customStartIso' in data) || (data.customStartIso is string && data.customStartIso.size() <= 64)) &&
              (!('customEndIso' in data) || (data.customEndIso is string && data.customEndIso.size() <= 64)) &&
              data.focusTab in ['sku_margin', 'category_pl', 'ledger'] &&

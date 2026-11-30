@@ -1421,6 +1421,249 @@ export async function getTenantTransactionsRangeFromFirestore(
   }
 }
 
+export interface TransactionPageQueryOptions {
+  businessId: string;
+  startIso?: string;
+  endIso?: string;
+  locationId?: string;
+  pageSize?: number;
+  cursor?: QueryDocumentSnapshot<DocumentData> | null;
+}
+
+export interface TransactionPageResult {
+  items: Transaction[];
+  firstDoc: QueryDocumentSnapshot<DocumentData> | null;
+  lastDoc: QueryDocumentSnapshot<DocumentData> | null;
+  hasMore: boolean;
+}
+
+/**
+ * Cursor-paginated 5-year cloud history query for Reports & Operations Ledger.
+ * Scales O(log N + pageSize) across ~912,500 receipts per store without inflating browser RAM.
+ */
+export async function getTenantTransactionsPageFromFirestore(
+  options: TransactionPageQueryOptions
+): Promise<TransactionPageResult> {
+  const {
+    businessId,
+    startIso,
+    endIso,
+    locationId,
+    pageSize = 50,
+    cursor = null,
+  } = options;
+  if (!db || !businessId || isDemoBusinessId(businessId) || !auth.currentUser || isFirestoreQuotaCooldownActive()) {
+    return { items: [], firstDoc: null, lastDoc: null, hasMore: false };
+  }
+
+  const path = 'transactions';
+  const safePageSize = Math.min(Math.max(1, pageSize), 200);
+  const fetchLimit = safePageSize + 1;
+
+  try {
+    const constraints: any[] = [where('businessId', '==', businessId)];
+    if (locationId && locationId !== 'all') {
+      constraints.push(where('locationId', '==', locationId));
+    }
+    if (startIso) {
+      constraints.push(where('timestamp', '>=', startIso));
+    }
+    if (endIso) {
+      constraints.push(where('timestamp', '<=', endIso));
+    }
+    constraints.push(orderBy('timestamp', 'desc'));
+    if (cursor) {
+      constraints.push(startAfter(cursor));
+    }
+    constraints.push(limit(fetchLimit));
+
+    const q = query(collection(db, path), ...constraints);
+    const snap = await getDocs(q);
+    const docs = snap.docs;
+    const hasMore = docs.length > safePageSize;
+    const pageDocs = hasMore ? docs.slice(0, safePageSize) : docs;
+
+    return {
+      items: pageDocs.map((d) => d.data() as Transaction),
+      firstDoc: pageDocs[0] ?? null,
+      lastDoc: pageDocs[pageDocs.length - 1] ?? null,
+      hasMore,
+    };
+  } catch (error: any) {
+    if (!auth.currentUser || isFirestoreQuotaError(error)) {
+      if (isFirestoreQuotaError(error)) markFirestoreQuotaExceeded();
+      return { items: [], firstDoc: null, lastDoc: null, hasMore: false };
+    }
+    const errMsg = String(error?.message || '').toLowerCase();
+    if (error?.code === 'failed-precondition' || errMsg.includes('index')) {
+      try {
+        // Fallback while composite indexes build: drop locationId or orderBy filter cleanly
+        const fallbackQ = query(
+          collection(db, path),
+          where('businessId', '==', businessId),
+          ...(startIso ? [where('timestamp', '>=', startIso)] : []),
+          ...(endIso ? [where('timestamp', '<=', endIso)] : []),
+          orderBy('timestamp', 'desc'),
+          ...(cursor ? [startAfter(cursor)] : []),
+          limit(fetchLimit)
+        );
+        const snap = await getDocs(fallbackQ);
+        const docs = snap.docs;
+        const hasMore = docs.length > safePageSize;
+        const pageDocs = hasMore ? docs.slice(0, safePageSize) : docs;
+        const rawItems = pageDocs.map((d) => d.data() as Transaction);
+        const items =
+          locationId && locationId !== 'all'
+            ? rawItems.filter((tx) => tx.locationId === locationId)
+            : rawItems;
+        return {
+          items,
+          firstDoc: pageDocs[0] ?? null,
+          lastDoc: pageDocs[pageDocs.length - 1] ?? null,
+          hasMore,
+        };
+      } catch (fallbackErr) {
+        if (isFirestoreQuotaError(fallbackErr)) {
+          markFirestoreQuotaExceeded();
+          return { items: [], firstDoc: null, lastDoc: null, hasMore: false };
+        }
+        handleFirestoreError(fallbackErr, OperationType.LIST, path);
+      }
+    }
+    handleFirestoreError(error, OperationType.LIST, path);
+  }
+}
+
+/**
+ * Streams matching cloud transactions sequentially in 500-doc cursor pages for KRA VAT / Audit CSV exports
+ * without accumulating multi-year records inside React state.
+ */
+export async function streamTenantTransactionsForExport(params: {
+  businessId: string;
+  startIso?: string;
+  endIso?: string;
+  locationId?: string;
+  maxExportDocs?: number;
+  signal?: AbortSignal;
+  onProgress?: (fetchedCount: number) => void;
+}): Promise<Transaction[]> {
+  const {
+    businessId,
+    startIso,
+    endIso,
+    locationId,
+    maxExportDocs = 25000,
+    signal,
+    onProgress,
+  } = params;
+  const collected: Transaction[] = [];
+  let cursor: QueryDocumentSnapshot<DocumentData> | null = null;
+  let hasMore = true;
+
+  while (hasMore && collected.length < maxExportDocs) {
+    if (signal?.aborted) break;
+    const page = await getTenantTransactionsPageFromFirestore({
+      businessId,
+      startIso,
+      endIso,
+      locationId,
+      pageSize: 200,
+      cursor,
+    });
+    if (page.items.length > 0) {
+      collected.push(...page.items);
+      onProgress?.(collected.length);
+    }
+    cursor = page.lastDoc;
+    hasMore = page.hasMore && Boolean(cursor);
+  }
+
+  return collected;
+}
+
+/**
+ * Exact 5-year receipt number, transaction ID, or M-Pesa code cloud lookup for Returns & Reprints.
+ */
+export async function findTenantTransactionInCloud(
+  businessId: string,
+  searchQuery: string
+): Promise<Transaction[]> {
+  const raw = (searchQuery || '').trim();
+  if (!raw || !db || !businessId || isDemoBusinessId(businessId) || !auth.currentUser || isFirestoreQuotaCooldownActive()) {
+    return [];
+  }
+
+  const path = 'transactions';
+  const stripped = raw.replace(/^#/, '').trim();
+  const upper = stripped.toUpperCase();
+  const candidates = Array.from(new Set([raw, stripped, upper, `#${stripped}`, `#${upper}`])).filter(
+    (s) => s.length > 0 && s.length <= 128
+  );
+
+  const byId = new Map<string, Transaction>();
+
+  // 1. Direct document ID lookup if valid path segment
+  if (/^[a-zA-Z0-9_.\-]+$/.test(stripped) && stripped.length <= 128) {
+    try {
+      const directSnap = await getDoc(doc(db, path, stripped));
+      if (directSnap.exists()) {
+        const tx = directSnap.data() as Transaction;
+        if (tx.businessId === businessId) {
+          byId.set(tx.id, tx);
+        }
+      }
+    } catch {
+      // Ignore direct ID miss or rule rejection on unrelated IDs
+    }
+  }
+
+  // 2. Indexed receiptNumber lookup (up to 10 variants via 'in')
+  if (byId.size === 0 && candidates.length > 0) {
+    try {
+      const receiptQ = query(
+        collection(db, path),
+        where('businessId', '==', businessId),
+        where('receiptNumber', 'in', candidates.slice(0, 10)),
+        limit(10)
+      );
+      const snap = await getDocs(receiptQ);
+      snap.forEach((d) => {
+        const tx = d.data() as Transaction;
+        byId.set(tx.id, tx);
+      });
+    } catch (error: any) {
+      if (isFirestoreQuotaError(error)) {
+        markFirestoreQuotaExceeded();
+        return [];
+      }
+    }
+  }
+
+  // 3. Indexed M-Pesa confirmation code lookup
+  if (byId.size === 0 && upper.length >= 6) {
+    try {
+      const mpesaQ = query(
+        collection(db, path),
+        where('businessId', '==', businessId),
+        where('paymentDetails.mpesaCode', 'in', Array.from(new Set([stripped, upper])).slice(0, 5)),
+        limit(10)
+      );
+      const snap = await getDocs(mpesaQ);
+      snap.forEach((d) => {
+        const tx = d.data() as Transaction;
+        byId.set(tx.id, tx);
+      });
+    } catch (error: any) {
+      if (isFirestoreQuotaError(error)) {
+        markFirestoreQuotaExceeded();
+        return [];
+      }
+    }
+  }
+
+  return sortTransactionsNewestFirst(Array.from(byId.values()));
+}
+
 export function subscribeToTenantTransactions(
   businessId: string,
   onData: (transactions: Transaction[]) => void,
@@ -1429,7 +1672,7 @@ export function subscribeToTenantTransactions(
   if (!db || !businessId || isDemoBusinessId(businessId) || !auth.currentUser || isFirestoreQuotaCooldownActive()) {
     return () => {};
   }
-  const { windowDays = 7, maxDocs = 200 } = options;
+  const { windowDays = 7, maxDocs = 4000 } = options;
   const cutoffIso = new Date(Date.now() - windowDays * 24 * 60 * 60 * 1000).toISOString();
   const path = 'transactions';
 
@@ -1441,7 +1684,7 @@ export function subscribeToTenantTransactions(
     const fallbackQ = query(
       collection(db, path),
       where('businessId', '==', businessId),
-      limit(Math.max(maxDocs, 2000))
+      limit(Math.max(maxDocs, 4500))
     );
     activeUnsub = onSnapshot(
       fallbackQ,
@@ -1490,7 +1733,7 @@ export function subscribeToTenantTransactions(
         if (!hasLoggedTxIndexHint) {
           hasLoggedTxIndexHint = true;
           console.info(
-            '[Firestore Index Hint] Create composite index on transactions(businessId ASC, timestamp DESC) for server-side 30d live sync. Falling back to bounded listener.'
+            '[Firestore Index Hint] Create composite index on transactions(businessId ASC, timestamp DESC) for server-side 7d live sync. Falling back to bounded listener.'
           );
         }
         activeUnsub();
@@ -2239,23 +2482,57 @@ function pickRollupDoc(r: AnalyticsDailyRollup): AnalyticsDailyRollup {
 }
 
 export async function getTenantAnalyticsRollupsFromFirestore(
-  businessId: string
+  businessId: string,
+  options: { startDateKey?: string; endDateKey?: string; maxDocs?: number } = {}
 ): Promise<AnalyticsDailyRollup[]> {
   if (!db || !businessId || isDemoBusinessId(businessId) || !auth.currentUser || isFirestoreQuotaCooldownActive()) {
     return [];
   }
+  const { startDateKey, endDateKey, maxDocs = 2500 } = options;
   const path = 'analytics_daily_rollups';
   try {
-    const q = query(collection(db, path), where('businessId', '==', businessId), limit(400));
+    const constraints: any[] = [where('businessId', '==', businessId)];
+    if (startDateKey) constraints.push(where('dateKey', '>=', startDateKey));
+    if (endDateKey) constraints.push(where('dateKey', '<=', endDateKey));
+    constraints.push(orderBy('dateKey', 'desc'));
+    constraints.push(limit(Math.max(1, maxDocs)));
+
+    const q = query(collection(db, path), ...constraints);
     const snap = await getDocs(q);
     const items: AnalyticsDailyRollup[] = [];
     snap.forEach((d) => items.push(d.data() as AnalyticsDailyRollup));
     items.sort((a, b) => (b.dateKey || '').localeCompare(a.dateKey || ''));
     return items;
-  } catch (error) {
+  } catch (error: any) {
     if (!auth.currentUser || isFirestoreQuotaError(error)) {
       if (isFirestoreQuotaError(error)) markFirestoreQuotaExceeded();
       return [];
+    }
+    const errMsg = String(error?.message || '').toLowerCase();
+    if (error?.code === 'failed-precondition' || errMsg.includes('index')) {
+      try {
+        const fallbackQ = query(
+          collection(db, path),
+          where('businessId', '==', businessId),
+          limit(Math.max(1, maxDocs))
+        );
+        const snap = await getDocs(fallbackQ);
+        const items: AnalyticsDailyRollup[] = [];
+        snap.forEach((d) => {
+          const row = d.data() as AnalyticsDailyRollup;
+          if (startDateKey && row.dateKey < startDateKey) return;
+          if (endDateKey && row.dateKey > endDateKey) return;
+          items.push(row);
+        });
+        items.sort((a, b) => (b.dateKey || '').localeCompare(a.dateKey || ''));
+        return items;
+      } catch (fallbackErr) {
+        if (isFirestoreQuotaError(fallbackErr)) {
+          markFirestoreQuotaExceeded();
+          return [];
+        }
+        handleFirestoreError(fallbackErr, OperationType.LIST, path);
+      }
     }
     handleFirestoreError(error, OperationType.LIST, path);
   }

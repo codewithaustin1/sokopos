@@ -68,6 +68,7 @@ export const CloudSyncView: React.FC = () => {
     pendingOutboxCount,
     deadLetterCount,
     storageTelemetry,
+    localTxCacheStats,
     opfsSnapshots,
     retryOutboxItem,
     retryAllDeadLetterItems,
@@ -275,9 +276,8 @@ export const CloudSyncView: React.FC = () => {
               />
             </div>
             <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1.5 font-mono tabular-nums">
-              {storageTelemetry.migratedFromLocalStorageAt
-                ? `Migrated ${storageTelemetry.migratedKeysCount} legacy keys`
-                : 'IndexedDB primary store active'}
+              {localTxCacheStats.retentionDays}d hot cache · {localTxCacheStats.totalCount.toLocaleString()} receipts
+              {localTxCacheStats.unsyncedCount > 0 ? ` (${localTxCacheStats.unsyncedCount} unsynced)` : ''}
             </p>
           </div>
 

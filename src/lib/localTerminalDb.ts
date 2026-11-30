@@ -13,6 +13,7 @@ import {
 
 const DB_NAME = 'SokoPoS_Terminal_DB';
 const DB_VERSION = 1;
+export const LOCAL_TX_RETENTION_DAYS = 14;
 
 const NORMALIZED_STORES: NormalizedStoreName[] = [
   'products',
@@ -803,10 +804,23 @@ export async function hydrateTerminalDatabase(): Promise<HydratedTerminalDataset
     if (m?.key) metaMap.set(m.key, m.value);
   });
 
+  const pendingOutboxTxIds = new Set(
+    (Array.isArray(outboxRows) ? (outboxRows as OutboxMutationEntry[]) : [])
+      .filter((o) => o?.collectionName === 'transactions' && o.docId)
+      .map((o) => o.docId)
+  );
+  const localRetentionCutoffMs = Date.now() - LOCAL_TX_RETENTION_DAYS * 24 * 60 * 60 * 1000;
+
   const sortedTxs = Array.isArray(transactions) && transactions.length > 0
-    ? [...transactions].sort(
-        (a: any, b: any) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime()
-      )
+    ? [...transactions]
+        .filter((tx: any) => {
+          if (!tx) return false;
+          if (tx.syncedToCloud === false || pendingOutboxTxIds.has(tx.id)) return true;
+          const ts = tx.timestamp ? new Date(tx.timestamp).getTime() : NaN;
+          if (Number.isNaN(ts)) return true;
+          return ts >= localRetentionCutoffMs;
+        })
+        .sort((a: any, b: any) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime())
     : null;
 
   const sortedOutbox = Array.isArray(outboxRows)
@@ -858,5 +872,104 @@ export async function estimateBrowserStorageQuota(): Promise<{
     return { usageBytes, quotaBytes, usagePct };
   } catch {
     return { usageBytes: 0, quotaBytes: 0, usagePct: 0 };
+  }
+}
+
+export async function pruneExpiredLocalTransactions(
+  retentionDays = LOCAL_TX_RETENTION_DAYS,
+  protectedIds?: Set<string>
+): Promise<number> {
+  if (!isIndexedDbAvailable()) return 0;
+  try {
+    const db = await openTerminalDb();
+    const cutoffMs = Date.now() - Math.max(1, retentionDays) * 24 * 60 * 60 * 1000;
+    const tx = db.transaction(['transactions', 'sync_outbox'], 'readwrite');
+    const outboxStore = tx.objectStore('sync_outbox');
+    const txStore = tx.objectStore('transactions');
+
+    const outboxRows = (await reqToPromise(outboxStore.getAll())) as OutboxMutationEntry[];
+    const pendingTxIds = new Set(
+      (outboxRows || [])
+        .filter((o) => o?.collectionName === 'transactions' && o.docId)
+        .map((o) => o.docId)
+    );
+
+    const allTxs = (await reqToPromise(txStore.getAll())) as any[];
+    let pruned = 0;
+    for (const row of allTxs || []) {
+      if (!row?.id) continue;
+      if (row.syncedToCloud === false || pendingTxIds.has(row.id) || protectedIds?.has(row.id)) {
+        continue;
+      }
+      const ts = row.timestamp ? new Date(row.timestamp).getTime() : NaN;
+      if (!Number.isNaN(ts) && ts < cutoffMs) {
+        txStore.delete(row.id);
+        pruned++;
+      }
+    }
+
+    await txDonePromise(tx);
+    return pruned;
+  } catch {
+    return 0;
+  }
+}
+
+export async function getLocalTransactionCacheStats(): Promise<{
+  totalCount: number;
+  unsyncedCount: number;
+  oldestTimestamp: string | null;
+  newestTimestamp: string | null;
+  retentionDays: number;
+}> {
+  if (!isIndexedDbAvailable()) {
+    const memTxs = (memoryFallbackStore.get('norm:transactions') as any[]) || [];
+    let oldest: string | null = null;
+    let newest: string | null = null;
+    let unsynced = 0;
+    for (const row of memTxs) {
+      if (row?.syncedToCloud === false) unsynced++;
+      if (row?.timestamp) {
+        if (!oldest || row.timestamp < oldest) oldest = row.timestamp;
+        if (!newest || row.timestamp > newest) newest = row.timestamp;
+      }
+    }
+    return {
+      totalCount: memTxs.length,
+      unsyncedCount: unsynced,
+      oldestTimestamp: oldest,
+      newestTimestamp: newest,
+      retentionDays: LOCAL_TX_RETENTION_DAYS,
+    };
+  }
+  try {
+    const db = await openTerminalDb();
+    const tx = db.transaction('transactions', 'readonly');
+    const rows = (await reqToPromise(tx.objectStore('transactions').getAll())) as any[];
+    let oldest: string | null = null;
+    let newest: string | null = null;
+    let unsynced = 0;
+    for (const row of rows || []) {
+      if (row?.syncedToCloud === false) unsynced++;
+      if (row?.timestamp) {
+        if (!oldest || row.timestamp < oldest) oldest = row.timestamp;
+        if (!newest || row.timestamp > newest) newest = row.timestamp;
+      }
+    }
+    return {
+      totalCount: (rows || []).length,
+      unsyncedCount: unsynced,
+      oldestTimestamp: oldest,
+      newestTimestamp: newest,
+      retentionDays: LOCAL_TX_RETENTION_DAYS,
+    };
+  } catch {
+    return {
+      totalCount: 0,
+      unsyncedCount: 0,
+      oldestTimestamp: null,
+      newestTimestamp: null,
+      retentionDays: LOCAL_TX_RETENTION_DAYS,
+    };
   }
 }

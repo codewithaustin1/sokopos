@@ -40,6 +40,9 @@ export const ReturnsModal: React.FC = () => {
     systemUsers,
     verifyManagerOverridePin,
     processRefund,
+    lookupCloudTransaction,
+    isOnline,
+    isDemoSession,
     can,
   } = usePos();
 
@@ -49,6 +52,9 @@ export const ReturnsModal: React.FC = () => {
   const [activeTx, setActiveTx] = useState<Transaction | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | 'eligible' | 'partially_refunded' | 'refunded'>('all');
+  const [cloudMatches, setCloudMatches] = useState<Transaction[]>([]);
+  const [isSearchingCloud, setIsSearchingCloud] = useState(false);
+  const [cloudSearchNotice, setCloudSearchNotice] = useState<string | null>(null);
 
   // Refund Form State
   const [selectedQuantities, setSelectedQuantities] = useState<Record<string, number>>({});
@@ -109,13 +115,58 @@ export const ReturnsModal: React.FC = () => {
     setErrorMessage(null);
   };
 
-  // Filter transactions for lookup
+  // Filter local 7-day window + any matched 5-year cloud archive receipts
+  const localIds = useMemo(
+    () => new Set((transactions || []).map((tx) => tx.id)),
+    [transactions]
+  );
+
+  const combinedTransactions = useMemo(() => {
+    const map = new Map<string, Transaction>();
+    (transactions || []).forEach((tx) => map.set(tx.id, tx));
+    cloudMatches.forEach((tx) => map.set(tx.id, tx));
+    return Array.from(map.values());
+  }, [transactions, cloudMatches]);
+
+  const handleSearchCloudArchive = async (explicitQuery?: string) => {
+    const q = (explicitQuery ?? searchQuery).trim();
+    if (!q) return;
+    if (isDemoSession) {
+      setCloudSearchNotice('Cloud archive lookup applies to live merchant stores.');
+      return;
+    }
+    if (!isOnline) {
+      setCloudSearchNotice('Terminal is offline — connect to search receipts older than 7 days.');
+      return;
+    }
+    setIsSearchingCloud(true);
+    setCloudSearchNotice(null);
+    try {
+      const results = await lookupCloudTransaction(q);
+      setCloudMatches(results);
+      if (results.length === 0) {
+        setCloudSearchNotice(
+          `No receipt found in 5-year cloud archive matching "${q}". Check the exact Receipt # or M-Pesa code.`
+        );
+      } else {
+        setCloudSearchNotice(
+          `Found ${results.length} archived receipt${results.length > 1 ? 's' : ''} in 5-year cloud ledger.`
+        );
+      }
+    } catch {
+      setCloudSearchNotice('Could not reach cloud archive. Please retry.');
+    } finally {
+      setIsSearchingCloud(false);
+    }
+  };
+
   const filteredTransactions = useMemo(() => {
-    return (transactions || []).filter((tx) => {
+    return combinedTransactions.filter((tx) => {
       const q = searchQuery.trim().toLowerCase();
       const matchesSearch =
         !q ||
         tx.receiptNumber.toLowerCase().includes(q) ||
+        tx.id.toLowerCase().includes(q) ||
         tx.cashierName.toLowerCase().includes(q) ||
         tx.paymentMethod.toLowerCase().includes(q) ||
         tx.paymentDetails.mpesaCode?.toLowerCase().includes(q) ||
@@ -135,7 +186,7 @@ export const ReturnsModal: React.FC = () => {
       }
       return true;
     });
-  }, [transactions, searchQuery, statusFilter]);
+  }, [combinedTransactions, searchQuery, statusFilter]);
 
   if (!isReturnsModalOpen) return null;
 
@@ -310,6 +361,7 @@ export const ReturnsModal: React.FC = () => {
         authorizingSupervisorRole: overrideSupervisor?.role || (isDirectlyAuthorized ? currentCashier.role : undefined),
         isSupervisorOverride: !isDirectlyAuthorized || !!overrideSupervisor,
         supervisorOverrideReason: generalReason,
+        transactionOverride: activeTx,
       });
 
       if (!result.success) {
@@ -367,24 +419,64 @@ export const ReturnsModal: React.FC = () => {
             <div className="space-y-4">
               {/* Search Bar & Quick Filters */}
               <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-2xs space-y-3">
-                <div className="relative">
-                  <Search className="w-4 h-4 text-slate-400 absolute left-3 top-3" />
-                  <input
-                    type="text"
-                    placeholder="Search receipt # (e.g. RCP-2026-9918), customer phone, cashier, or product name..."
-                    value={searchQuery}
-                    onChange={(e) => setSearchQuery(e.target.value)}
-                    className="w-full bg-slate-50 border border-slate-300 rounded-xl py-2.5 pl-9 pr-4 text-xs font-semibold text-slate-800 focus:outline-none focus:border-blue-600 focus:bg-white"
-                  />
-                  {searchQuery && (
+                <div className="flex flex-col sm:flex-row gap-2">
+                  <div className="relative flex-1">
+                    <Search className="w-4 h-4 text-slate-400 absolute left-3 top-3" />
+                    <input
+                      type="text"
+                      placeholder="Search receipt # (e.g. RCP-2026-9918), M-Pesa code, phone, or product..."
+                      value={searchQuery}
+                      onChange={(e) => {
+                        setSearchQuery(e.target.value);
+                        if (!e.target.value.trim()) setCloudSearchNotice(null);
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' && searchQuery.trim()) {
+                          e.preventDefault();
+                          void handleSearchCloudArchive();
+                        }
+                      }}
+                      className="w-full bg-slate-50 border border-slate-300 rounded-xl py-2.5 pl-9 pr-14 text-xs font-semibold text-slate-800 focus:outline-none focus:border-blue-600 focus:bg-white"
+                    />
+                    {searchQuery && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSearchQuery('');
+                          setCloudSearchNotice(null);
+                        }}
+                        className="absolute right-3 top-2.5 text-xs font-medium text-slate-500 hover:text-slate-800 cursor-pointer"
+                      >
+                        Clear
+                      </button>
+                    )}
+                  </div>
+
+                  {!isDemoSession && (
                     <button
-                      onClick={() => setSearchQuery('')}
-                      className="absolute right-3 top-3 text-xs text-slate-400 hover:text-slate-600"
+                      type="button"
+                      onClick={() => void handleSearchCloudArchive()}
+                      disabled={isSearchingCloud || !searchQuery.trim()}
+                      className="min-h-[38px] px-3.5 py-2 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 disabled:opacity-50 text-xs font-semibold text-slate-800 inline-flex items-center justify-center gap-1.5 transition cursor-pointer whitespace-nowrap shrink-0"
                     >
-                      Clear
+                      {isSearchingCloud ? (
+                        <>
+                          <Loader2 className="w-3.5 h-3.5 animate-spin text-blue-600 shrink-0" />
+                          <span>Searching 5yr Archive...</span>
+                        </>
+                      ) : (
+                        <>
+                          <Search className="w-3.5 h-3.5 text-blue-600 shrink-0" />
+                          <span>Search 5-Year Cloud</span>
+                        </>
+                      )}
                     </button>
                   )}
                 </div>
+
+                {cloudSearchNotice && (
+                  <p className="text-[11px] text-slate-600 font-medium">{cloudSearchNotice}</p>
+                )}
 
                 <div className="flex items-center gap-2 overflow-x-auto pb-1 text-xs">
                   <span className="text-[11px] font-bold text-slate-400 whitespace-nowrap">Filter:</span>
@@ -396,6 +488,7 @@ export const ReturnsModal: React.FC = () => {
                   ].map((filter) => (
                     <button
                       key={filter.id}
+                      type="button"
                       onClick={() => setStatusFilter(filter.id as any)}
                       className={`px-3 py-1.5 rounded-lg font-bold text-xs whitespace-nowrap transition cursor-pointer ${
                         statusFilter === filter.id
@@ -411,18 +504,36 @@ export const ReturnsModal: React.FC = () => {
 
               {/* Transactions List */}
               <div className="space-y-2">
-                <div className="flex items-center justify-between text-xs font-bold text-slate-500 px-1">
-                  <span>Found {filteredTransactions.length} transaction records</span>
+                <div className="flex items-center justify-between text-xs font-bold text-slate-500 px-1 tabular-nums">
+                  <span>
+                    Found {filteredTransactions.length} transaction records · 7-day hot window
+                    {cloudMatches.length > 0 ? ` + ${cloudMatches.length} archived` : ''}
+                  </span>
                   <span>Select any sale to begin return</span>
                 </div>
 
                 {filteredTransactions.length === 0 ? (
-                  <div className="bg-white rounded-xl border border-slate-200 p-8 text-center text-slate-400">
-                    <Receipt className="w-10 h-10 mx-auto mb-2 text-slate-300 stroke-1" />
-                    <p className="text-xs font-bold text-slate-600">No matching transactions found</p>
-                    <p className="text-[11px] text-slate-400 mt-1">
-                      Check your receipt number or try adjusting the search query
+                  <div className="bg-white rounded-xl border border-slate-200 p-8 text-center text-slate-400 space-y-2.5">
+                    <Receipt className="w-10 h-10 mx-auto text-slate-300 stroke-1" />
+                    <p className="text-xs font-bold text-slate-600">No matching transactions in 7-day window</p>
+                    <p className="text-[11px] text-slate-500">
+                      Older receipts across 5 years can be retrieved directly by Receipt # or M-Pesa code.
                     </p>
+                    {!isDemoSession && searchQuery.trim().length >= 3 && (
+                      <button
+                        type="button"
+                        onClick={() => void handleSearchCloudArchive()}
+                        disabled={isSearchingCloud}
+                        className="mt-1 inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold transition cursor-pointer disabled:opacity-50"
+                      >
+                        {isSearchingCloud ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <Search className="w-3.5 h-3.5" />
+                        )}
+                        <span>Search 5-Year Cloud Archive for "{searchQuery.trim()}"</span>
+                      </button>
+                    )}
                   </div>
                 ) : (
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
@@ -430,6 +541,7 @@ export const ReturnsModal: React.FC = () => {
                       const isFullyRefunded = tx.status === 'refunded';
                       const isPartiallyRefunded = tx.status === 'partially_refunded';
                       const refundCount = tx.refunds?.length || 0;
+                      const isFromCloudArchive = !localIds.has(tx.id);
 
                       return (
                         <div
@@ -446,26 +558,31 @@ export const ReturnsModal: React.FC = () => {
                           <div>
                             <div className="flex items-start justify-between gap-2 mb-2">
                               <div>
-                                <div className="flex items-center gap-1.5">
+                                <div className="flex items-center gap-1.5 flex-wrap">
                                   <span className="font-mono font-black text-xs text-slate-900">
                                     #{tx.receiptNumber}
                                   </span>
                                   {isFullyRefunded ? (
-                                    <span className="bg-red-100 text-red-700 text-[10px] font-black px-1.5 py-0.5 rounded">
-                                      FULLY REFUNDED
+                                    <span className="text-red-700 text-[10px] font-bold">
+                                      · Fully Refunded
                                     </span>
                                   ) : isPartiallyRefunded ? (
-                                    <span className="bg-amber-100 text-amber-800 text-[10px] font-black px-1.5 py-0.5 rounded">
-                                      PARTIAL REFUND ({tx.locationName})
+                                    <span className="text-amber-800 text-[10px] font-bold">
+                                      · Partial Refund
                                     </span>
                                   ) : (
-                                    <span className="bg-emerald-100 text-emerald-800 text-[10px] font-black px-1.5 py-0.5 rounded">
-                                      COMPLETED
+                                    <span className="text-emerald-700 text-[10px] font-bold">
+                                      · Completed
+                                    </span>
+                                  )}
+                                  {isFromCloudArchive && (
+                                    <span className="text-blue-700 text-[10px] font-semibold">
+                                      · Cloud Archive
                                     </span>
                                   )}
                                 </div>
-                                <div className="text-[11px] text-slate-400 mt-0.5">
-                                  {new Date(tx.timestamp).toLocaleString()} • {tx.locationName}
+                                <div className="text-[11px] text-slate-400 mt-0.5 tabular-nums">
+                                  {new Date(tx.timestamp).toLocaleString()} · {tx.locationName}
                                 </div>
                               </div>
 

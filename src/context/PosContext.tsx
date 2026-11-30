@@ -148,6 +148,11 @@ import {
   subscribeToTenantLocations,
   subscribeToTenantTransactions,
   getTenantTransactionsRangeFromFirestore,
+  getTenantTransactionsPageFromFirestore,
+  streamTenantTransactionsForExport,
+  findTenantTransactionInCloud,
+  TransactionPageQueryOptions,
+  TransactionPageResult,
   flushPendingDocsBatch,
   isDemoBusinessId,
   isCurrentUserSuperAdmin,
@@ -199,6 +204,9 @@ import {
   buildOutboxEntry,
   createOutboxMutationId,
   estimateBrowserStorageQuota,
+  pruneExpiredLocalTransactions,
+  getLocalTransactionCacheStats,
+  LOCAL_TX_RETENTION_DAYS,
   getTerminalMeta,
   setTerminalMeta,
 } from '../lib/localTerminalDb';
@@ -610,6 +618,25 @@ interface PosContextType {
   // Transactions & Checkout (Scoped to Current Business)
   transactions: Transaction[];
   loadHistoricalTransactions: (startIso: string, endIso: string) => Promise<number>;
+  fetchTransactionsPage: (
+    options: Omit<TransactionPageQueryOptions, 'businessId'>
+  ) => Promise<TransactionPageResult>;
+  lookupCloudTransaction: (queryText: string) => Promise<Transaction[]>;
+  streamTransactionsExport: (params: {
+    startIso?: string;
+    endIso?: string;
+    locationId?: string;
+    maxExportDocs?: number;
+    signal?: AbortSignal;
+    onProgress?: (fetchedCount: number) => void;
+  }) => Promise<Transaction[]>;
+  localTxCacheStats: {
+    totalCount: number;
+    unsyncedCount: number;
+    oldestTimestamp: string | null;
+    newestTimestamp: string | null;
+    retentionDays: number;
+  };
   isLoadingOlderTransactions: boolean;
   olderTransactionsLoadedFrom: string | null;
 
@@ -688,6 +715,7 @@ interface PosContextType {
     authorizingSupervisorRole?: string;
     isSupervisorOverride?: boolean;
     supervisorOverrideReason?: string;
+    transactionOverride?: Transaction;
   }) => Promise<{ success: boolean; refundRecord?: RefundRecord; error?: string }>;
   retryTransactionEtims: (txId: string) => Promise<boolean>;
   retryRefundCreditNote: (txId: string, refundId: string) => Promise<boolean>;
@@ -941,8 +969,26 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
 
   const isOnlineRef = useRef<boolean>(typeof navigator !== 'undefined' ? navigator.onLine : true);
 
+  const [localTxCacheStats, setLocalTxCacheStats] = useState<{
+    totalCount: number;
+    unsyncedCount: number;
+    oldestTimestamp: string | null;
+    newestTimestamp: string | null;
+    retentionDays: number;
+  }>({
+    totalCount: 0,
+    unsyncedCount: 0,
+    oldestTimestamp: null,
+    newestTimestamp: null,
+    retentionDays: LOCAL_TX_RETENTION_DAYS,
+  });
+
   const refreshStorageQuotaTelemetry = useCallback(async (overrideLastSnap?: OpfsSnapshotManifest | null) => {
-    const quota = await estimateBrowserStorageQuota();
+    const [quota, txStats] = await Promise.all([
+      estimateBrowserStorageQuota(),
+      getLocalTransactionCacheStats(),
+    ]);
+    setLocalTxCacheStats(txStats);
     setStorageTelemetry((prev) => ({
       ...prev,
       usageBytes: quota.usageBytes,
@@ -5493,7 +5539,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
 
   useEffect(() => {
     if (!isIdbHydratedRef.current) return;
-    saveCollectionRecords('bi_rollups', allAnalyticsRollups.slice(0, 1000)).catch((err) =>
+    saveCollectionRecords('bi_rollups', allAnalyticsRollups.slice(0, 6000)).catch((err) =>
       console.warn('IndexedDB BI rollups persist notice:', err)
     );
   }, [allAnalyticsRollups]);
@@ -8069,6 +8115,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       authorizingSupervisorRole?: string;
       isSupervisorOverride?: boolean;
       supervisorOverrideReason?: string;
+      transactionOverride?: Transaction;
     }): Promise<{ success: boolean; refundRecord?: RefundRecord; error?: string }> => {
       if (!isSuperAdmin && !requireCapability('returnsAndRefunds')) {
         return { success: false, error: 'Returns & Refunds require a Business or Premium subscription.' };
@@ -8097,10 +8144,11 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         authorizingSupervisorRole,
         isSupervisorOverride,
         supervisorOverrideReason,
+        transactionOverride,
       } = params;
 
-      // Find target transaction
-      const targetTx = allTransactions.find((t) => t.id === transactionId);
+      // Find target transaction in hot 7-day memory or supplied 5-year cloud lookup override
+      const targetTx = transactionOverride || allTransactions.find((t) => t.id === transactionId);
       if (!targetTx) {
         showToast('Original transaction could not be located.', 'error');
         return { success: false, error: 'Transaction not found' };
@@ -8289,11 +8337,16 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         syncTimestamp: isOnline ? timestamp : undefined,
       };
 
-      // Update in local transactions state & refresh BI daily rollup
-      const nextTxsAfterRefund = allTransactions.map((t) => (t.id === targetTx.id ? updatedTx : t));
-      setAllTransactions((prev) =>
-        prev.map((t) => (t.id === targetTx.id ? updatedTx : t))
-      );
+      // Update in local transactions state (only keep in hot memory if already present) & refresh BI daily rollup
+      const wasInHotMemory = allTransactions.some((t) => t.id === targetTx.id);
+      const nextTxsAfterRefund = wasInHotMemory
+        ? allTransactions.map((t) => (t.id === targetTx.id ? updatedTx : t))
+        : [updatedTx, ...allTransactions];
+      if (wasInHotMemory) {
+        setAllTransactions((prev) =>
+          prev.map((t) => (t.id === targetTx.id ? updatedTx : t))
+        );
+      }
       syncRollupForTransactions(nextTxsAfterRefund);
 
       // Restock products to inventory if restockToInventory is enabled
@@ -9090,11 +9143,24 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         setOutboxItems(hydrated.outbox || []);
         setOpfsSnapshots(hydrated.opfsManifests || []);
 
-        const quota = await estimateBrowserStorageQuota();
+        const [quota, txStats] = await Promise.all([
+          estimateBrowserStorageQuota(),
+          getLocalTransactionCacheStats(),
+        ]);
         if (cancelled || authTransitionEpochRef.current !== bootEpoch) return;
 
+        setLocalTxCacheStats(txStats);
         isIdbHydratedRef.current = true;
         setIsStorageHydrated(true);
+
+        // Background rolling 14-day cleanup of already-synced IndexedDB receipts
+        void pruneExpiredLocalTransactions(LOCAL_TX_RETENTION_DAYS).then((prunedCount) => {
+          if (prunedCount > 0 && !cancelled) {
+            void getLocalTransactionCacheStats().then((nextStats) => {
+              if (!cancelled) setLocalTxCacheStats(nextStats);
+            });
+          }
+        });
 
         const opfsSupported = isOpfsSupported();
         setStorageTelemetry({
@@ -9860,6 +9926,87 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     [activeBusinessId, isOnline]
   );
 
+  const fetchTransactionsPage = useCallback(
+    async (
+      options: Omit<TransactionPageQueryOptions, 'businessId'>
+    ): Promise<TransactionPageResult> => {
+      if (!activeBusinessId || isDemoBusinessId(activeBusinessId) || !isOnline || !auth.currentUser) {
+        // Offline or demo mode: paginate filtered hot transactions cleanly
+        const pageSize = options.pageSize || 50;
+        const filtered = allTransactionsRef.current
+          .filter((tx) => {
+            if (tx.businessId !== activeBusinessId) return false;
+            if (options.locationId && options.locationId !== 'all' && tx.locationId !== options.locationId) return false;
+            if (options.startIso && tx.timestamp < options.startIso) return false;
+            if (options.endIso && tx.timestamp > options.endIso) return false;
+            return true;
+          })
+          .sort((a, b) => String(b.timestamp || '').localeCompare(String(a.timestamp || '')));
+        return {
+          items: filtered.slice(0, pageSize),
+          firstDoc: null,
+          lastDoc: null,
+          hasMore: false,
+        };
+      }
+      return getTenantTransactionsPageFromFirestore({
+        ...options,
+        businessId: activeBusinessId,
+      });
+    },
+    [activeBusinessId, isOnline]
+  );
+
+  const lookupCloudTransaction = useCallback(
+    async (queryText: string): Promise<Transaction[]> => {
+      const clean = (queryText || '').trim().replace(/^#/, '').toLowerCase();
+      if (!clean) return [];
+
+      // 1. Check local hot window first
+      const localMatches = allTransactionsRef.current.filter(
+        (tx) =>
+          tx.businessId === activeBusinessId &&
+          (tx.id.toLowerCase() === clean ||
+            tx.receiptNumber.replace(/^#/, '').toLowerCase() === clean ||
+            tx.paymentDetails?.mpesaCode?.toLowerCase() === clean)
+      );
+      if (localMatches.length > 0) return localMatches;
+
+      // 2. Fallback to 5-year indexed Firestore lookup
+      if (!isOnline || !auth.currentUser || !activeBusinessId || isDemoBusinessId(activeBusinessId)) {
+        return [];
+      }
+      return findTenantTransactionInCloud(activeBusinessId, queryText);
+    },
+    [activeBusinessId, isOnline]
+  );
+
+  const streamTransactionsExport = useCallback(
+    async (params: {
+      startIso?: string;
+      endIso?: string;
+      locationId?: string;
+      maxExportDocs?: number;
+      signal?: AbortSignal;
+      onProgress?: (fetchedCount: number) => void;
+    }): Promise<Transaction[]> => {
+      if (!isOnline || !auth.currentUser || !activeBusinessId || isDemoBusinessId(activeBusinessId)) {
+        return allTransactionsRef.current.filter((tx) => {
+          if (tx.businessId !== activeBusinessId) return false;
+          if (params.locationId && params.locationId !== 'all' && tx.locationId !== params.locationId) return false;
+          if (params.startIso && tx.timestamp < params.startIso) return false;
+          if (params.endIso && tx.timestamp > params.endIso) return false;
+          return true;
+        });
+      }
+      return streamTenantTransactionsForExport({
+        ...params,
+        businessId: activeBusinessId,
+      });
+    },
+    [activeBusinessId, isOnline]
+  );
+
   const refreshTenantBiData = useCallback(
     async (force = false) => {
       if (
@@ -9878,7 +10025,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       setIsBiDataLoading(true);
       try {
         const [remoteRollups, remoteTargets, remoteViews] = await Promise.all([
-          getTenantAnalyticsRollupsFromFirestore(activeBusinessId),
+          getTenantAnalyticsRollupsFromFirestore(activeBusinessId, { maxDocs: 6000 }),
           getTenantAnalyticsTargetsFromFirestore(activeBusinessId),
           getTenantAnalyticsSavedViewsFromFirestore(activeBusinessId),
         ]);
@@ -10163,15 +10310,22 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
                 ).catch((err) => console.warn('Auto-sync offline transactions batch:', err));
               }
 
-              const mergedTenantTxs = Array.from(map.values()).sort(
-                (a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime()
-              );
+              const localCutoffMs = Date.now() - LOCAL_TX_RETENTION_DAYS * 24 * 60 * 60 * 1000;
+              const mergedTenantTxs = Array.from(map.values())
+                .filter((tx) => {
+                  if (!tx.syncedToCloud) return true;
+                  const ts = tx.timestamp ? new Date(tx.timestamp).getTime() : NaN;
+                  return Number.isNaN(ts) || ts >= localCutoffMs;
+                })
+                .sort(
+                  (a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime()
+                );
 
               return [...mergedTenantTxs, ...otherTenants];
             });
           }
         },
-        { windowDays: 7, maxDocs: 200 }
+        { windowDays: 7, maxDocs: 4000 }
       );
     } catch (subErr) {
       console.warn('Firestore subscription notice:', subErr);
@@ -13418,6 +13572,10 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
 
         transactions,
         loadHistoricalTransactions,
+        fetchTransactionsPage,
+        lookupCloudTransaction,
+        streamTransactionsExport,
+        localTxCacheStats,
         isLoadingOlderTransactions,
         olderTransactionsLoadedFrom,
         analyticsRollups,

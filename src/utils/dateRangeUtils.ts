@@ -142,6 +142,20 @@ export function calculateDateRange(
       };
     }
 
+    case 'last_5y': {
+      const end = endOfDay(now);
+      const past = new Date(now);
+      past.setFullYear(past.getFullYear() - 5);
+      const start = startOfDay(past);
+      return {
+        start,
+        end,
+        label: 'Last 5 Years (KRA)',
+        preset,
+        isRolling: false,
+      };
+    }
+
     case 'custom': {
       const parsedStart = parseDateInput(customStart);
       const parsedEnd = parseDateInput(customEnd);

@@ -18,6 +18,19 @@ export interface SortState {
   dir: 'asc' | 'desc';
 }
 
+export interface CloudPaginationControls {
+  enabled: boolean;
+  pageNumber: number; // 1-indexed
+  hasPrev: boolean;
+  hasNext: boolean;
+  isLoading: boolean;
+  error: string | null;
+  onPrev: () => void;
+  onNext: () => void;
+  onFirst: () => void;
+  onRetry: () => void;
+}
+
 interface ReportDataDisplayProps {
   reportTitle: string;
   activeReportId: ReportType;
@@ -33,6 +46,7 @@ interface ReportDataDisplayProps {
   onPageSizeChange: (nextSize: number) => void;
   onReprintTransaction: (receiptNumOrId: string) => void;
   branchName: string;
+  cloudPagination?: CloudPaginationControls;
 }
 
 const PAGE_SIZE_OPTIONS = [15, 25, 50, 100];
@@ -83,7 +97,10 @@ export const ReportDataDisplay: React.FC<ReportDataDisplayProps> = React.memo(
     onPageSizeChange,
     onReprintTransaction,
     branchName,
+    cloudPagination,
   }) => {
+    const isCloudPaged = Boolean(cloudPagination?.enabled);
+
     const hasActionCol = useMemo(
       () => tableHeaders.some(isActionHeaderName),
       [tableHeaders]
@@ -112,13 +129,13 @@ export const ReportDataDisplay: React.FC<ReportDataDisplayProps> = React.memo(
 
     const totalRecords = sortedRows.length;
     const totalPages = Math.max(1, Math.ceil(totalRecords / pageSize));
-    const safePage = Math.min(Math.max(1, currentPage), totalPages);
-    const startIdx = (safePage - 1) * pageSize;
-    const endIdx = Math.min(startIdx + pageSize, totalRecords);
+    const safePage = isCloudPaged ? cloudPagination!.pageNumber : Math.min(Math.max(1, currentPage), totalPages);
+    const startIdx = isCloudPaged ? (safePage - 1) * pageSize : (safePage - 1) * pageSize;
+    const endIdx = isCloudPaged ? startIdx + totalRecords : Math.min(startIdx + pageSize, totalRecords);
 
     const paginatedRows = useMemo(
-      () => sortedRows.slice(startIdx, endIdx),
-      [sortedRows, startIdx, endIdx]
+      () => (isCloudPaged ? sortedRows : sortedRows.slice(startIdx, endIdx)),
+      [isCloudPaged, sortedRows, startIdx, endIdx]
     );
 
     const statusColIndex = useMemo(
@@ -173,7 +190,13 @@ export const ReportDataDisplay: React.FC<ReportDataDisplayProps> = React.memo(
             className="text-xs text-slate-600 font-medium flex flex-wrap items-center gap-2 tabular-nums"
           >
             <span>
-              {totalRecords === 0
+              {cloudPagination?.isLoading
+                ? 'Loading cloud page...'
+                : isCloudPaged
+                ? totalRecords === 0
+                  ? `Page ${safePage} · 0 receipts on page`
+                  : `Page ${safePage} · Showing ${startIdx + 1}–${endIdx} (${totalRecords} on page)`
+                : totalRecords === 0
                 ? '0 matching records'
                 : `Showing ${startIdx + 1}–${endIdx} of ${totalRecords} records`}
             </span>
@@ -184,8 +207,33 @@ export const ReportDataDisplay: React.FC<ReportDataDisplayProps> = React.memo(
           </div>
         </div>
 
-        {/* Empty State */}
-        {totalRecords === 0 ? (
+        {/* Loading Skeleton State (Geometry delta <= 2px) */}
+        {cloudPagination?.isLoading ? (
+          <div className="border border-slate-200 rounded-xl bg-white overflow-hidden" aria-busy="true">
+            <div className="divide-y divide-slate-100">
+              {Array.from({ length: 8 }).map((_, idx) => (
+                <div key={idx} className="h-[40px] px-4 flex items-center justify-between gap-4 animate-pulse">
+                  <div className="h-3 w-28 rounded bg-slate-200" />
+                  <div className="h-3 w-36 rounded bg-slate-100 hidden sm:block" />
+                  <div className="h-3 w-24 rounded bg-slate-100 hidden md:block" />
+                  <div className="h-3 w-20 rounded bg-slate-200" />
+                </div>
+              ))}
+            </div>
+          </div>
+        ) : cloudPagination?.error ? (
+          <div className="border border-rose-200 rounded-xl bg-rose-50/40 py-10 px-4 text-center space-y-3">
+            <p className="text-sm font-semibold text-rose-900">Could not load cloud history page</p>
+            <p className="text-xs text-rose-700 max-w-md mx-auto">{cloudPagination.error}</p>
+            <button
+              type="button"
+              onClick={cloudPagination.onRetry}
+              className="min-h-[40px] px-4 py-2 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold transition cursor-pointer"
+            >
+              Retry Cloud Query
+            </button>
+          </div>
+        ) : totalRecords === 0 ? (
           <div className="border border-slate-200 rounded-xl bg-white py-12 px-4 text-center space-y-3">
             <p className="text-sm font-semibold text-slate-800">
               No records matched your current filters
@@ -482,14 +530,16 @@ export const ReportDataDisplay: React.FC<ReportDataDisplayProps> = React.memo(
 
               <div className="flex items-center justify-between sm:justify-end gap-2">
                 <span className="font-mono tabular-nums text-slate-600 mr-1">
-                  Page {safePage} of {totalPages}
+                  {isCloudPaged
+                    ? `Cloud Page ${safePage}${cloudPagination?.hasNext ? ' · more available' : ' · end of range'}`
+                    : `Page ${safePage} of ${totalPages}`}
                 </span>
 
                 <div className="flex items-center gap-1">
                   <button
                     type="button"
-                    onClick={() => onPageChange(1)}
-                    disabled={safePage <= 1}
+                    onClick={() => (isCloudPaged ? cloudPagination!.onFirst() : onPageChange(1))}
+                    disabled={isCloudPaged ? !cloudPagination!.hasPrev || cloudPagination!.isLoading : safePage <= 1}
                     aria-label="First page"
                     className="min-w-[44px] min-h-[44px] sm:min-w-[38px] sm:min-h-[38px] inline-flex items-center justify-center rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 disabled:opacity-40 disabled:cursor-not-allowed transition cursor-pointer focus-visible:outline-2 focus-visible:outline-blue-600"
                   >
@@ -497,8 +547,8 @@ export const ReportDataDisplay: React.FC<ReportDataDisplayProps> = React.memo(
                   </button>
                   <button
                     type="button"
-                    onClick={() => onPageChange(safePage - 1)}
-                    disabled={safePage <= 1}
+                    onClick={() => (isCloudPaged ? cloudPagination!.onPrev() : onPageChange(safePage - 1))}
+                    disabled={isCloudPaged ? !cloudPagination!.hasPrev || cloudPagination!.isLoading : safePage <= 1}
                     aria-label="Previous page"
                     className="min-w-[44px] min-h-[44px] sm:min-w-[38px] sm:min-h-[38px] inline-flex items-center justify-center gap-1 px-2.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 font-semibold disabled:opacity-40 disabled:cursor-not-allowed transition cursor-pointer focus-visible:outline-2 focus-visible:outline-blue-600"
                   >
@@ -507,23 +557,25 @@ export const ReportDataDisplay: React.FC<ReportDataDisplayProps> = React.memo(
                   </button>
                   <button
                     type="button"
-                    onClick={() => onPageChange(safePage + 1)}
-                    disabled={safePage >= totalPages}
+                    onClick={() => (isCloudPaged ? cloudPagination!.onNext() : onPageChange(safePage + 1))}
+                    disabled={isCloudPaged ? !cloudPagination!.hasNext || cloudPagination!.isLoading : safePage >= totalPages}
                     aria-label="Next page"
                     className="min-w-[44px] min-h-[44px] sm:min-w-[38px] sm:min-h-[38px] inline-flex items-center justify-center gap-1 px-2.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 font-semibold disabled:opacity-40 disabled:cursor-not-allowed transition cursor-pointer focus-visible:outline-2 focus-visible:outline-blue-600"
                   >
                     <span className="hidden sm:inline">Next</span>
                     <ChevronRight className="w-4 h-4" aria-hidden="true" />
                   </button>
-                  <button
-                    type="button"
-                    onClick={() => onPageChange(totalPages)}
-                    disabled={safePage >= totalPages}
-                    aria-label="Last page"
-                    className="min-w-[44px] min-h-[44px] sm:min-w-[38px] sm:min-h-[38px] inline-flex items-center justify-center rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 disabled:opacity-40 disabled:cursor-not-allowed transition cursor-pointer focus-visible:outline-2 focus-visible:outline-blue-600"
-                  >
-                    <ChevronsRight className="w-4 h-4" aria-hidden="true" />
-                  </button>
+                  {!isCloudPaged && (
+                    <button
+                      type="button"
+                      onClick={() => onPageChange(totalPages)}
+                      disabled={safePage >= totalPages}
+                      aria-label="Last page"
+                      className="min-w-[44px] min-h-[44px] sm:min-w-[38px] sm:min-h-[38px] inline-flex items-center justify-center rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 disabled:opacity-40 disabled:cursor-not-allowed transition cursor-pointer focus-visible:outline-2 focus-visible:outline-blue-600"
+                    >
+                      <ChevronsRight className="w-4 h-4" aria-hidden="true" />
+                    </button>
+                  )}
                 </div>
               </div>
             </nav>

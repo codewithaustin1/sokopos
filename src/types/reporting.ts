@@ -6,6 +6,7 @@ export type TimeRangePreset =
   | 'last_90d'
   | 'last_180d'
   | 'last_1y'
+  | 'last_5y'
   | 'custom'
   | 'all';
 

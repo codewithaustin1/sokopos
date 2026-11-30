@@ -29,6 +29,7 @@ const PRESET_OPTIONS: PresetOption[] = [
   { preset: 'last_90d', label: 'Last 90 Days' },
   { preset: 'last_180d', label: 'Last 180 Days' },
   { preset: 'last_1y', label: 'Last 1 Year' },
+  { preset: 'last_5y', label: 'Last 5 Years (KRA)' },
   { preset: 'all', label: 'All Time' },
 ];
 

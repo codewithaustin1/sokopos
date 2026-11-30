@@ -23,10 +23,13 @@ import {
   CheckCircle2,
   TrendingDown,
   ShieldAlert,
+  ChevronLeft,
+  ChevronRight,
+  ChevronsLeft,
 } from 'lucide-react';
 import { usePos } from '../context/PosContext';
 import { isSuperAdminEmail } from '../data/initialData';
-import { Product } from '../types';
+import { Product, Transaction } from '../types';
 import {
   BiChartMetric,
   BiFocusTab,
@@ -58,6 +61,8 @@ import { ExecutiveTrendVisualizer } from './analytics/ExecutiveTrendVisualizer';
 import { BiInspectorDrawer } from './analytics/BiInspectorDrawer';
 import { BiTargetModal } from './analytics/BiTargetModal';
 import { BiSavedViewModal } from './analytics/BiSavedViewModal';
+import { useCloudTransactionArchive } from '../hooks/useCloudTransactionArchive';
+import { CloudPaginationControls } from './reports/ReportDataDisplay';
 
 interface AnalyticsViewProps {
   onNavigateToReports?: () => void;
@@ -114,9 +119,6 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
     openBusinessSettings,
     canResetStore,
     showToast,
-    loadHistoricalTransactions,
-    isLoadingOlderTransactions,
-    olderTransactionsLoadedFrom,
     isDemoSession,
     can,
   } = usePos();
@@ -213,20 +215,39 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
     refreshTenantBiData(false).catch(() => {});
   }, [isDemoSession, refreshTenantBiData]);
 
-  // Hydrate older cloud history on demand if user chooses a window > 7d
-  useEffect(() => {
-    if (isDemoSession) return;
-    const sevenDaysAgoMs = Date.now() - 7 * 24 * 60 * 60 * 1000;
-    const needsOlder =
-      dateRange.preset === 'all' || dateRange.start.getTime() < sevenDaysAgoMs;
-    if (!needsOlder) return;
+  // Cursor-paginated 5-year cloud archive for ledger & reports (> 7d) without inflating global state
+  const archive = useCloudTransactionArchive({
+    dateRange,
+    selectedLocationId,
+    initialPageSize: 50,
+  });
 
-    const startIso = dateRange.start.toISOString();
-    const endIso = dateRange.end.toISOString();
-    if (!olderTransactionsLoadedFrom || startIso < olderTransactionsLoadedFrom) {
-      loadHistoricalTransactions(startIso, endIso).catch(() => {});
-    }
-  }, [dateRange, isDemoSession, olderTransactionsLoadedFrom, loadHistoricalTransactions]);
+  const cloudPagination = useMemo<CloudPaginationControls | undefined>(() => {
+    if (!archive.isCloudArchiveMode) return undefined;
+    return {
+      enabled: true,
+      pageNumber: archive.pageNumber,
+      hasPrev: archive.hasPrev,
+      hasNext: archive.hasNext,
+      isLoading: archive.isLoading,
+      error: archive.error,
+      onPrev: archive.goPrev,
+      onNext: archive.goNext,
+      onFirst: archive.goFirst,
+      onRetry: archive.retry,
+    };
+  }, [
+    archive.isCloudArchiveMode,
+    archive.pageNumber,
+    archive.hasPrev,
+    archive.hasNext,
+    archive.isLoading,
+    archive.error,
+    archive.goPrev,
+    archive.goNext,
+    archive.goFirst,
+    archive.retry,
+  ]);
 
   const productMap = useMemo(() => {
     const m = new Map<string, Product>();
@@ -234,13 +255,34 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
     return m;
   }, [products]);
 
-  // Transactions inside active slice
+  // Hot-window transactions inside active slice
   const filteredTxs = useMemo(() => {
     return (transactions || []).filter((tx) => {
       if (selectedLocationId !== 'all' && tx.locationId !== selectedLocationId) return false;
       return isTimestampInRange(tx.timestamp, dateRange);
     });
   }, [transactions, selectedLocationId, dateRange]);
+
+  const ledgerSourceTxs = archive.isCloudArchiveMode ? archive.items : filteredTxs;
+
+  const inspectorTransactions = useMemo(() => {
+    if (!archive.isCloudArchiveMode || archive.items.length === 0) return filteredTxs;
+    const seen = new Set<string>();
+    const merged: Transaction[] = [];
+    for (const tx of archive.items) {
+      if (!seen.has(tx.id)) {
+        seen.add(tx.id);
+        merged.push(tx);
+      }
+    }
+    for (const tx of filteredTxs) {
+      if (!seen.has(tx.id)) {
+        seen.add(tx.id);
+        merged.push(tx);
+      }
+    }
+    return merged;
+  }, [archive.isCloudArchiveMode, archive.items, filteredTxs]);
 
   // Deterministic Executive P&L Engine
   const summary = useMemo(
@@ -385,14 +427,14 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
 
   const sortedTxs = useMemo(() => {
     const filtered = q
-      ? filteredTxs.filter(
+      ? ledgerSourceTxs.filter(
           (tx) =>
             tx.receiptNumber.toLowerCase().includes(q) ||
             tx.cashierName.toLowerCase().includes(q) ||
             tx.locationName.toLowerCase().includes(q) ||
             tx.items.some((it) => it.productName.toLowerCase().includes(q))
         )
-      : filteredTxs;
+      : ledgerSourceTxs;
 
     return [...filtered].sort((a, b) => {
       const dir = txSort.dir === 'asc' ? 1 : -1;
@@ -405,7 +447,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
       }
       return (new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime()) * dir;
     });
-  }, [filteredTxs, q, txSort, productMap]);
+  }, [ledgerSourceTxs, q, txSort, productMap]);
 
   const fmtMoney = (n: number) =>
     `${currency} ${n.toLocaleString(undefined, {
@@ -693,21 +735,18 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
                 {!isDemoSession && (
                   <button
                     type="button"
-                    disabled={isLoadingOlderTransactions}
+                    disabled={isBiDataLoading}
                     onClick={() => {
                       setIsToolsMenuOpen(false);
-                      loadHistoricalTransactions(
-                        dateRange.start.toISOString(),
-                        dateRange.end.toISOString()
-                      ).catch(() => {});
+                      refreshTenantBiData(true).catch(() => {});
                     }}
                     className="w-full px-3.5 py-2 text-left text-xs text-slate-700 hover:bg-slate-50 flex items-center gap-2.5 cursor-pointer disabled:opacity-50"
                   >
                     <History className="w-3.5 h-3.5 text-slate-500" />
                     <span>
-                      {isLoadingOlderTransactions
-                        ? 'Loading older records...'
-                        : 'Load Older Cloud History'}
+                      {isBiDataLoading
+                        ? 'Refreshing 5-year rollups...'
+                        : 'Refresh 5-Year Rollups'}
                     </span>
                   </button>
                 )}
@@ -812,6 +851,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
                   { preset: 'last_7d', label: '7D' },
                   { preset: 'last_30d', label: '30D' },
                   { preset: 'last_90d', label: '90D' },
+                  { preset: 'last_5y', label: '5Y' },
                   { preset: 'all', label: 'All' },
                 ] as const
               ).map((item) => {
@@ -861,13 +901,13 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
             <span className="hidden sm:inline text-slate-300" aria-hidden="true">
               ·
             </span>
-            <span>{filteredTxs.length} receipts in scope</span>
+            <span>{summary.ordersCount.toLocaleString()} orders in scope</span>
           </div>
         </div>
 
         {viewMode === 'reports' ? (
           <ReportViewContainer
-            transactions={transactions}
+            transactions={archive.isCloudArchiveMode ? archive.items : transactions}
             products={products}
             locations={locations}
             cashiers={systemUsers}
@@ -881,6 +921,13 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
             auditLogs={superAdminAuditLogs}
             dateRange={dateRange}
             selectedLocationId={selectedLocationId}
+            cloudPagination={cloudPagination}
+            cloudPageSize={archive.pageSize}
+            onCloudPageSizeChange={archive.setPageSize}
+            onExportFullRangeCsv={archive.exportFullRangeCsv}
+            onCancelFullRangeExport={archive.cancelFullRangeExport}
+            isExportingFullRange={archive.isExporting}
+            exportProgressCount={archive.exportProgressCount}
           />
         ) : (
           <>
@@ -1496,7 +1543,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
                       ? dateRange.label
                       : `${dateRange.label} · ${formatShortDateRange(dateRange)}`
                   }
-                  isLoading={isLoadingOlderTransactions}
+                  isLoading={isBiDataLoading}
                 />
               </div>
 
@@ -1604,7 +1651,12 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
                     [
                       { id: 'sku_margin', label: `SKU Profitability (${sortedSkuRows.length})` },
                       { id: 'category_pl', label: `Category P&L (${sortedCategoryRows.length})` },
-                      { id: 'ledger', label: `Sales Ledger (${sortedTxs.length})` },
+                      {
+                        id: 'ledger',
+                        label: archive.isCloudArchiveMode
+                          ? `Sales Ledger (Page ${archive.pageNumber})`
+                          : `Sales Ledger (${sortedTxs.length})`,
+                      },
                     ] as const
                   ).map((tab) => {
                     const active = focusTab === tab.id;
@@ -1650,6 +1702,32 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
                   </div>
                 </div>
               </div>
+
+              {/* Cloud Archive Scope Notice when browsing > 7 days */}
+              {archive.isCloudArchiveMode && (
+                <div className="px-4 py-2 border-b border-slate-200 bg-slate-50 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600 tabular-nums">
+                  <span>
+                    {focusTab === 'ledger'
+                      ? `Paginated 5-year cloud ledger · Page ${archive.pageNumber} (${archive.items.length} receipts loaded). KPIs & charts above aggregate full 5-year daily rollups.`
+                      : 'SKU & Category breakdown reflects the live 7-day hot window. Executive KPIs, charts & Sales Ledger cover the full 5-year archive.'}
+                  </span>
+                  {focusTab === 'ledger' && (
+                    <button
+                      type="button"
+                      disabled={archive.isExporting}
+                      onClick={() => archive.exportFullRangeCsv()}
+                      className="inline-flex items-center gap-1.5 font-semibold text-blue-700 hover:text-blue-900 cursor-pointer disabled:opacity-50"
+                    >
+                      <Download className="w-3.5 h-3.5 shrink-0" />
+                      <span>
+                        {archive.isExporting
+                          ? `Exporting ${(archive.exportProgressCount ?? 0).toLocaleString()}...`
+                          : 'Export Full Range CSV'}
+                      </span>
+                    </button>
+                  )}
+                </div>
+              )}
 
               {/* Cost Coverage Transparency Notice when uncosted revenue exists */}
               {canViewCost && summary.uncostedRevenue > 0 && summary.netRevenue > 0 && (
@@ -2018,7 +2096,36 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100">
-                      {sortedTxs.length === 0 ? (
+                      {archive.isCloudArchiveMode && archive.isLoading ? (
+                        Array.from({ length: 8 }).map((_, idx) => (
+                          <tr key={`ledger-skeleton-${idx}`} className="h-[40px] animate-pulse">
+                            <td colSpan={8} className="px-4 py-2.5">
+                              <div className="flex items-center justify-between gap-4">
+                                <div className="h-3 w-24 rounded bg-slate-200" />
+                                <div className="h-3 w-32 rounded bg-slate-100" />
+                                <div className="h-3 w-28 rounded bg-slate-100" />
+                                <div className="h-3 w-20 rounded bg-slate-200" />
+                              </div>
+                            </td>
+                          </tr>
+                        ))
+                      ) : archive.isCloudArchiveMode && archive.error ? (
+                        <tr>
+                          <td colSpan={8} className="py-10 px-4 text-center space-y-2">
+                            <p className="text-sm font-semibold text-rose-900">
+                              Could not load cloud archive page
+                            </p>
+                            <p className="text-xs text-rose-700">{archive.error}</p>
+                            <button
+                              type="button"
+                              onClick={archive.retry}
+                              className="px-3.5 py-1.5 rounded-lg bg-slate-900 text-white text-xs font-semibold cursor-pointer"
+                            >
+                              Retry Cloud Query
+                            </button>
+                          </td>
+                        </tr>
+                      ) : sortedTxs.length === 0 ? (
                         <tr>
                           <td colSpan={8} className="py-12 text-center text-slate-500">
                             No receipts found for this filter slice.
@@ -2176,12 +2283,37 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
                   ))}
 
                 {focusTab === 'ledger' &&
-                  (sortedTxs.length === 0 ? (
+                  (archive.isCloudArchiveMode && archive.isLoading ? (
+                    <div className="divide-y divide-slate-100" aria-busy="true">
+                      {Array.from({ length: 6 }).map((_, idx) => (
+                        <div key={`mob-ledger-skel-${idx}`} className="p-3.5 flex items-center justify-between gap-3 animate-pulse">
+                          <div className="space-y-1.5">
+                            <div className="h-3 w-24 rounded bg-slate-200" />
+                            <div className="h-2.5 w-36 rounded bg-slate-100" />
+                          </div>
+                          <div className="h-3 w-20 rounded bg-slate-200" />
+                        </div>
+                      ))}
+                    </div>
+                  ) : archive.isCloudArchiveMode && archive.error ? (
+                    <div className="p-6 text-center space-y-2">
+                      <p className="text-xs font-semibold text-rose-900">
+                        Could not load cloud archive page
+                      </p>
+                      <button
+                        type="button"
+                        onClick={archive.retry}
+                        className="px-3 py-1.5 rounded-lg bg-slate-900 text-white text-xs font-semibold cursor-pointer"
+                      >
+                        Retry
+                      </button>
+                    </div>
+                  ) : sortedTxs.length === 0 ? (
                     <div className="p-6 text-center text-xs text-slate-500">
                       No receipts found in this window.
                     </div>
                   ) : (
-                    sortedTxs.slice(0, 40).map((tx) => {
+                    sortedTxs.slice(0, 50).map((tx) => {
                       const fin = computeTransactionFinancials(tx, productMap);
                       return (
                         <button
@@ -2213,6 +2345,45 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
                     })
                   ))}
               </div>
+
+              {/* Cloud Cursor Pagination Bar for Sales Ledger (> 7d archive) */}
+              {focusTab === 'ledger' && archive.isCloudArchiveMode && (
+                <div className="px-4 py-3 border-t border-slate-200 bg-slate-50 flex flex-wrap items-center justify-between gap-3 text-xs text-slate-700">
+                  <span className="font-mono tabular-nums text-slate-600">
+                    Cloud Page {archive.pageNumber} · {archive.items.length} receipts
+                    {archive.hasNext ? ' · more available' : ' · end of range'}
+                  </span>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={archive.goFirst}
+                      disabled={!archive.hasPrev || archive.isLoading}
+                      aria-label="First ledger page"
+                      className="min-w-[36px] min-h-[36px] inline-flex items-center justify-center rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+                    >
+                      <ChevronsLeft className="w-4 h-4" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={archive.goPrev}
+                      disabled={!archive.hasPrev || archive.isLoading}
+                      className="min-h-[36px] inline-flex items-center gap-1 px-2.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 font-semibold disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+                    >
+                      <ChevronLeft className="w-4 h-4" />
+                      <span>Prev</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={archive.goNext}
+                      disabled={!archive.hasNext || archive.isLoading}
+                      className="min-h-[36px] inline-flex items-center gap-1 px-2.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 font-semibold disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+                    >
+                      <span>Next</span>
+                      <ChevronRight className="w-4 h-4" />
+                    </button>
+                  </div>
+                </div>
+              )}
             </section>
           </>
         )}
@@ -2227,7 +2398,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
         onSelectTarget={(next) => setInspectorTarget(next)}
         skuRows={skuRows}
         categoryRows={categoryRows}
-        transactions={filteredTxs}
+        transactions={inspectorTransactions}
         currency={currency}
         dateRange={dateRange}
         selectedLocationId={selectedLocationId}
