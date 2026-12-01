@@ -568,6 +568,16 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
     premium: { maxBranches: -1, maxStaffUsers: -1, maxProducts: -1 },
   };
 
+  const DEFAULT_SERVER_TIER_PRICING: Record<
+    CanonicalServerTier,
+    { monthlyPrice: number; annualPrice: number; consultationFee: number }
+  > = {
+    free: { monthlyPrice: 0, annualPrice: 0, consultationFee: 1999 },
+    starter: { monthlyPrice: 599, annualPrice: 5990, consultationFee: 0 },
+    business: { monthlyPrice: 1299, annualPrice: 12990, consultationFee: 0 },
+    premium: { monthlyPrice: 2999, annualPrice: 29990, consultationFee: 0 },
+  };
+
   const SERVER_CAPABILITY_MIN_TIER: Record<ServerCapabilityKey, CanonicalServerTier> = {
     unlimitedProducts: 'starter',
     multiBranch: 'business',
@@ -585,23 +595,30 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
   };
 
   const SERVER_PRICING_TIERS_TTL_MS = 30 * 1000;
-  let cachedServerPricingLimits: {
+  let cachedServerPricingCatalog: {
     limits: Record<CanonicalServerTier, { maxBranches: number; maxStaffUsers: number; maxProducts: number }>;
+    pricing: Record<CanonicalServerTier, { monthlyPrice: number; annualPrice: number; consultationFee: number }>;
     fetchedAt: number;
   } | null = null;
 
   function invalidateServerPricingTiersCache(): void {
-    cachedServerPricingLimits = null;
+    cachedServerPricingCatalog = null;
   }
 
-  async function getServerPricingTierLimitsMap(
+  async function getServerPricingCatalogMap(
     preferredBearerToken?: string
-  ): Promise<Record<CanonicalServerTier, { maxBranches: number; maxStaffUsers: number; maxProducts: number }>> {
+  ): Promise<{
+    limits: Record<CanonicalServerTier, { maxBranches: number; maxStaffUsers: number; maxProducts: number }>;
+    pricing: Record<CanonicalServerTier, { monthlyPrice: number; annualPrice: number; consultationFee: number }>;
+  }> {
     if (
-      cachedServerPricingLimits &&
-      Date.now() - cachedServerPricingLimits.fetchedAt < SERVER_PRICING_TIERS_TTL_MS
+      cachedServerPricingCatalog &&
+      Date.now() - cachedServerPricingCatalog.fetchedAt < SERVER_PRICING_TIERS_TTL_MS
     ) {
-      return cachedServerPricingLimits.limits;
+      return {
+        limits: cachedServerPricingCatalog.limits,
+        pricing: cachedServerPricingCatalog.pricing,
+      };
     }
 
     const nextLimits: Record<
@@ -614,6 +631,16 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
       premium: { ...DEFAULT_SERVER_TIER_LIMITS.premium },
     };
 
+    const nextPricing: Record<
+      CanonicalServerTier,
+      { monthlyPrice: number; annualPrice: number; consultationFee: number }
+    > = {
+      free: { ...DEFAULT_SERVER_TIER_PRICING.free },
+      starter: { ...DEFAULT_SERVER_TIER_PRICING.starter },
+      business: { ...DEFAULT_SERVER_TIER_PRICING.business },
+      premium: { ...DEFAULT_SERVER_TIER_PRICING.premium },
+    };
+
     try {
       const doc = await getFirestoreDoc('platform_settings', 'pricing_tiers', preferredBearerToken);
       const rawTiers = Array.isArray(doc?.tiers) ? doc.tiers : [];
@@ -621,27 +648,70 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
         if (!t || typeof t !== 'object') continue;
         const id = normalizeServerPlanTier(t.id, null);
         if (!t.id) continue;
-        const def = DEFAULT_SERVER_TIER_LIMITS[id];
+        const defLim = DEFAULT_SERVER_TIER_LIMITS[id];
+        const defPrice = DEFAULT_SERVER_TIER_PRICING[id];
         nextLimits[id] = {
           maxBranches:
             typeof t.maxBranches === 'number' && Number.isFinite(t.maxBranches)
               ? t.maxBranches
-              : def.maxBranches,
+              : defLim.maxBranches,
           maxStaffUsers:
             typeof t.maxStaffUsers === 'number' && Number.isFinite(t.maxStaffUsers)
               ? t.maxStaffUsers
-              : def.maxStaffUsers,
-          maxProducts: def.maxProducts,
+              : defLim.maxStaffUsers,
+          maxProducts: defLim.maxProducts,
+        };
+        nextPricing[id] = {
+          monthlyPrice:
+            typeof t.monthlyPrice === 'number' && Number.isFinite(t.monthlyPrice) && t.monthlyPrice >= 0
+              ? t.monthlyPrice
+              : defPrice.monthlyPrice,
+          annualPrice:
+            typeof t.annualPrice === 'number' && Number.isFinite(t.annualPrice) && t.annualPrice >= 0
+              ? t.annualPrice
+              : defPrice.annualPrice,
+          consultationFee:
+            typeof t.consultationFee === 'number' && Number.isFinite(t.consultationFee) && t.consultationFee >= 0
+              ? t.consultationFee
+              : defPrice.consultationFee,
         };
       }
       if (rawTiers.length > 0) {
-        cachedServerPricingLimits = { limits: nextLimits, fetchedAt: Date.now() };
+        cachedServerPricingCatalog = {
+          limits: nextLimits,
+          pricing: nextPricing,
+          fetchedAt: Date.now(),
+        };
       }
     } catch {
       // Fall back safely to defaults when Firestore pricing doc is unreachable
     }
 
-    return nextLimits;
+    return { limits: nextLimits, pricing: nextPricing };
+  }
+
+  async function getServerPricingTierLimitsMap(
+    preferredBearerToken?: string
+  ): Promise<Record<CanonicalServerTier, { maxBranches: number; maxStaffUsers: number; maxProducts: number }>> {
+    const catalog = await getServerPricingCatalogMap(preferredBearerToken);
+    return catalog.limits;
+  }
+
+  async function getServerSubscriptionExpectedAmountKes(
+    tierId: CanonicalServerTier,
+    billingCycle: 'monthly' | 'annual',
+    preferredBearerToken?: string
+  ): Promise<number> {
+    const { pricing } = await getServerPricingCatalogMap(preferredBearerToken);
+    const tierPrice = pricing[tierId] || DEFAULT_SERVER_TIER_PRICING[tierId];
+    if (tierId === 'free') {
+      return Math.max(1, Math.round(tierPrice.consultationFee || 1999));
+    }
+    if (billingCycle === 'annual') {
+      const annual = tierPrice.annualPrice > 0 ? tierPrice.annualPrice : tierPrice.monthlyPrice * 10;
+      return Math.max(1, Math.round(annual));
+    }
+    return Math.max(1, Math.round(tierPrice.monthlyPrice));
   }
 
   function resolveEffectiveServerPlanTier(bizDoc?: Record<string, any> | null): {
@@ -1089,6 +1159,47 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
         code: 'CUSTOM_TOKEN_MINT_ERROR',
         error: err?.message || 'Unexpected error issuing Firebase session token.',
       };
+    }
+  }
+
+  async function mintFirebaseCustomTokenForStaff(params: {
+    cashierId: string;
+    businessId: string;
+    role: string;
+  }): Promise<string | undefined> {
+    const sa = parseServiceAccountConfig();
+    if (!sa || (sa.projectId && sa.projectId !== firebaseProjectId)) {
+      return undefined;
+    }
+    try {
+      const safeUid = `staff:${params.cashierId}`.slice(0, 128);
+      const nowSec = Math.floor(Date.now() / 1000);
+      const header = base64UrlEncode(JSON.stringify({ alg: 'RS256', typ: 'JWT' }));
+      const payload = base64UrlEncode(
+        JSON.stringify({
+          iss: sa.clientEmail,
+          sub: sa.clientEmail,
+          aud: 'https://identitytoolkit.googleapis.com/google.identity.identitytoolkit.v1.IdentityToolkit',
+          iat: nowSec,
+          exp: nowSec + 3600,
+          uid: safeUid,
+          claims: {
+            staff_pin: true,
+            businessId: params.businessId,
+            cashierId: params.cashierId,
+            role: params.role || 'cashier',
+          },
+        })
+      );
+      const signingInput = `${header}.${payload}`;
+      const signer = crypto.createSign('RSA-SHA256');
+      signer.update(signingInput);
+      signer.end();
+      const signature = base64UrlEncode(signer.sign(sa.privateKey));
+      return `${signingInput}.${signature}`;
+    } catch (err) {
+      console.warn('mintFirebaseCustomTokenForStaff notice:', err);
+      return undefined;
     }
   }
 
@@ -1974,7 +2085,16 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
             ? issueStaffTerminalToken({
                 cashierId: targetCred.cashierId,
                 businessId: targetCred.businessId,
-                role: targetCred.role,
+                role: targetCred.role || 'cashier',
+              })
+            : undefined;
+
+        const firebaseCustomToken =
+          targetCred.businessId && targetCred.businessId !== 'biz-demo'
+            ? await mintFirebaseCustomTokenForStaff({
+                cashierId: targetCred.cashierId,
+                businessId: targetCred.businessId,
+                role: targetCred.role || 'cashier',
               })
             : undefined;
 
@@ -1992,6 +2112,7 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
           business: sanitizedBusiness,
           locations: tenantLocations,
           staffToken,
+          ...(firebaseCustomToken ? { firebaseCustomToken } : {}),
         });
       }
 
@@ -2093,6 +2214,227 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
     }
   });
 
+  function expandDottedFieldMap(flat: Record<string, any>): Record<string, any> {
+    const nested: Record<string, any> = {};
+    for (const [key, val] of Object.entries(flat)) {
+      if (val === undefined) continue;
+      const parts = key.split('.');
+      let cursor: Record<string, any> = nested;
+      for (let i = 0; i < parts.length - 1; i++) {
+        const seg = parts[i];
+        if (!cursor[seg] || typeof cursor[seg] !== 'object' || Array.isArray(cursor[seg])) {
+          cursor[seg] = {};
+        }
+        cursor = cursor[seg];
+      }
+      cursor[parts[parts.length - 1]] = val;
+    }
+    return nested;
+  }
+
+  const STAFF_SYNC_READWRITE_COLLECTIONS = new Set([
+    'transactions',
+    'products',
+    'customers',
+    'suppliers',
+    'categories',
+    'stock_transfers',
+    'sync_logs',
+    'analytics_daily_rollups',
+  ]);
+  const STAFF_SYNC_MANAGER_COLLECTIONS = new Set(['locations', 'cashiers']);
+
+  // Staff Terminal Live Cloud Sync Outbox Relay (for terminals without Firebase Custom Token IAM keys)
+  app.post('/api/staff/sync-outbox', async (req, res) => {
+    try {
+      const tokenPayload = verifyStaffTerminalToken(req.headers.authorization);
+      if (!tokenPayload) {
+        return res.status(401).json({
+          success: false,
+          code: 'STAFF_TOKEN_INVALID',
+          error: 'Unauthorized: Valid Staff Terminal session token required.',
+        });
+      }
+
+      const targetBizId = tokenPayload.businessId;
+      if (!targetBizId || targetBizId === 'biz-demo') {
+        return res.status(400).json({
+          success: false,
+          error: 'Cloud sync relay is only applicable to live shop accounts.',
+        });
+      }
+
+      const adminToken = await getAdminFirestoreToken();
+      if (!adminToken) {
+        return res.status(503).json({
+          success: false,
+          code: 'ADMIN_FIRESTORE_UNAVAILABLE',
+          error: 'Server Firestore sync relay requires Firebase Admin / ADC permissions.',
+        });
+      }
+
+      const bizDoc = await getFirestoreDoc('businesses', targetBizId).catch(() => null);
+      if (bizDoc && bizDoc.status === 'suspended') {
+        return res.status(403).json({
+          success: false,
+          code: 'SUBSCRIPTION_SUSPENDED',
+          error: 'Store access is suspended. Cloud sync is paused until subscription is active.',
+        });
+      }
+
+      const rawMutations = Array.isArray(req.body?.mutations) ? req.body.mutations.slice(0, 50) : [];
+      const isManagerRole =
+        tokenPayload.role === 'manager' ||
+        tokenPayload.role === 'supervisor' ||
+        tokenPayload.role === 'business_owner';
+
+      const ackedIds: string[] = [];
+      const failed: Array<{ id: string; error: string; retryable: boolean }> = [];
+
+      for (const mut of rawMutations) {
+        const mutId = String(mut?.id || '');
+        const col = String(mut?.collectionName || '');
+        const docId = String(mut?.docId || '').trim();
+        const op = mut?.operation === 'delete' ? 'delete' : 'upsert';
+        const payload = mut?.payload && typeof mut.payload === 'object' ? mut.payload : {};
+        const scopedFields =
+          mut?.scopedFields && typeof mut.scopedFields === 'object' ? mut.scopedFields : undefined;
+
+        const isAllowedCol =
+          STAFF_SYNC_READWRITE_COLLECTIONS.has(col) ||
+          (isManagerRole && STAFF_SYNC_MANAGER_COLLECTIONS.has(col));
+
+        if (!mutId || !docId || !isAllowedCol) {
+          failed.push({
+            id: mutId || docId,
+            error: `Staff role "${tokenPayload.role}" cannot write to collection "${col}".`,
+            retryable: false,
+          });
+          continue;
+        }
+
+        const payloadBiz = String(payload?.businessId || targetBizId).trim();
+        if (payloadBiz !== targetBizId) {
+          failed.push({
+            id: mutId,
+            error: 'Cross-tenant write blocked by staff terminal token scope.',
+            retryable: false,
+          });
+          continue;
+        }
+
+        if (op === 'delete') {
+          if (col === 'transactions') {
+            failed.push({ id: mutId, error: 'Staff terminals cannot delete posted transactions.', retryable: false });
+            continue;
+          }
+          if (col === 'products') {
+            const ok = await patchFirestoreDoc(
+              'products',
+              docId,
+              { isDeleted: true, updatedAt: new Date().toISOString() },
+              ['isDeleted', 'updatedAt']
+            );
+            if (ok) ackedIds.push(mutId);
+            else failed.push({ id: mutId, error: 'Failed to archive product in Firestore.', retryable: true });
+            continue;
+          }
+          try {
+            const delResp = await fetch(
+              `${firestoreCollectionUrl(col)}/${encodeURIComponent(docId)}`,
+              {
+                method: 'DELETE',
+                headers: { Authorization: `Bearer ${adminToken.token}` },
+              }
+            );
+            if (delResp.ok || delResp.status === 404) {
+              ackedIds.push(mutId);
+            } else {
+              failed.push({ id: mutId, error: `Delete returned HTTP ${delResp.status}`, retryable: true });
+            }
+          } catch (err: any) {
+            failed.push({ id: mutId, error: err?.message || 'Delete failed', retryable: true });
+          }
+          continue;
+        }
+
+        if (scopedFields && Object.keys(scopedFields).length > 0 && col === 'products') {
+          const fieldPaths = Object.keys(scopedFields);
+          const nestedData = expandDottedFieldMap(scopedFields);
+          const ok = await patchFirestoreDoc('products', docId, nestedData, fieldPaths);
+          if (ok) {
+            ackedIds.push(mutId);
+            continue;
+          }
+        }
+
+        const cleanDoc: Record<string, any> = {
+          ...payload,
+          id: docId,
+          businessId: targetBizId,
+        };
+        if (col === 'transactions') {
+          cleanDoc.syncedToCloud = true;
+          cleanDoc.syncTimestamp = cleanDoc.syncTimestamp || new Date().toISOString();
+        } else if (col === 'products' || col === 'locations' || col === 'cashiers') {
+          cleanDoc.isPendingCloudSync = false;
+          if (col === 'products') {
+            cleanDoc.updatedAt = cleanDoc.updatedAt || new Date().toISOString();
+            cleanDoc.isDeleted = Boolean(cleanDoc.isDeleted);
+          }
+          if (col === 'cashiers') {
+            cleanDoc.pin = '••••••••';
+          }
+        }
+
+        const ok = await patchFirestoreDoc(col, docId, cleanDoc);
+        if (ok) ackedIds.push(mutId);
+        else failed.push({ id: mutId, error: 'Firestore sync patch failed.', retryable: true });
+      }
+
+      return res.json({ success: true, ackedIds, failed });
+    } catch (err: any) {
+      console.error('Error in /api/staff/sync-outbox:', err);
+      return res.status(500).json({ success: false, error: 'Staff sync relay failed.' });
+    }
+  });
+
+  app.get('/api/staff/sync-pull', async (req, res) => {
+    try {
+      const tokenPayload = verifyStaffTerminalToken(req.headers.authorization);
+      if (!tokenPayload) {
+        return res.status(401).json({
+          success: false,
+          error: 'Unauthorized: Valid Staff Terminal session token required.',
+        });
+      }
+      const targetBizId = tokenPayload.businessId;
+      if (!targetBizId || targetBizId === 'biz-demo') {
+        return res.status(400).json({ success: false, error: 'Not applicable to demo accounts.' });
+      }
+
+      const [bizDoc, locations, products, transactions] = await Promise.all([
+        getFirestoreDoc('businesses', targetBizId).catch(() => null),
+        queryFirestoreDocs('locations', 'businessId', targetBizId, 100).catch(() => []),
+        queryFirestoreDocs('products', 'businessId', targetBizId, 500).catch(() => []),
+        queryFirestoreDocs('transactions', 'businessId', targetBizId, 200).catch(() => []),
+      ]);
+
+      return res.json({
+        success: true,
+        businessId: targetBizId,
+        business: sanitizeBusinessForStaffTerminal(bizDoc),
+        locations: (Array.isArray(locations) ? locations : []).filter((l) => l && l.businessId === targetBizId),
+        products: (Array.isArray(products) ? products : []).filter((p) => p && p.businessId === targetBizId),
+        transactions: (Array.isArray(transactions) ? transactions : []).filter((t) => t && t.businessId === targetBizId),
+        syncedAt: new Date().toISOString(),
+      });
+    } catch (err: any) {
+      console.error('Error in /api/staff/sync-pull:', err);
+      return res.status(500).json({ success: false, error: 'Staff delta pull failed.' });
+    }
+  });
+
   const EMAIL_OTP_FILE = path.join(DATA_DIR, 'email_otps.json');
   const PASSWORD_RESET_TOKENS_FILE = path.join(DATA_DIR, 'password_reset_tokens.json');
   const EMAIL_OTP_TTL_MS = 10 * 60 * 1000; // 10 minutes
@@ -2102,6 +2444,24 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
     (process.env.EMAIL_OTP_SECRET || '').trim() ||
     (process.env.DARAJA_CALLBACK_SECRET || '').trim() ||
     crypto.randomBytes(32).toString('hex');
+
+  if (process.env.NODE_ENV === 'production') {
+    const ephemeralWarnings: string[] = [];
+    if (!(process.env.STAFF_TERMINAL_TOKEN_SECRET || process.env.SESSION_SECRET || '').trim()) {
+      ephemeralWarnings.push('STAFF_TERMINAL_TOKEN_SECRET/SESSION_SECRET');
+    }
+    if (!(process.env.EMAIL_OTP_SECRET || process.env.DARAJA_CALLBACK_SECRET || '').trim()) {
+      ephemeralWarnings.push('EMAIL_OTP_SECRET');
+    }
+    if (!(process.env.DARAJA_CALLBACK_SECRET || process.env.DARAJA_PASSKEY || '').trim()) {
+      ephemeralWarnings.push('DARAJA_CALLBACK_SECRET');
+    }
+    if (ephemeralWarnings.length > 0) {
+      console.warn(
+        `[Security Startup Notice] Production environment is using ephemeral in-memory keys for: ${ephemeralWarnings.join(', ')}. Configure stable secrets in environment variables for multi-instance persistence.`
+      );
+    }
+  }
 
   type ServerEmailOtpPurpose = 'passwordless_login' | 'step_up_2fa' | 'password_reset';
 
@@ -2195,6 +2555,110 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
     } catch (err) {
       console.warn('Could not persist password reset tokens:', err);
     }
+  }
+
+  function hashOtpChallengeDocId(key: string): string {
+    return crypto.createHash('sha256').update(key).digest('hex').slice(0, 40);
+  }
+
+  async function mirrorOtpChallengeToFirestore(key: string, rec: StoredEmailOtpChallenge | null): Promise<void> {
+    const admin = await getAdminFirestoreToken().catch(() => null);
+    if (!admin) return;
+    const docId = hashOtpChallengeDocId(key);
+    if (!rec) {
+      await fetch(`${firestoreCollectionUrl('email_otp_challenges')}/${encodeURIComponent(docId)}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${admin.token}` },
+      }).catch(() => {});
+      return;
+    }
+    await patchFirestoreDoc('email_otp_challenges', docId, {
+      id: docId,
+      email: rec.email,
+      purpose: rec.purpose,
+      salt: rec.salt,
+      otpHmac: rec.otpHmac,
+      expiresAt: rec.expiresAt,
+      resendAfter: rec.resendAfter,
+      attempts: rec.attempts,
+      maxAttempts: rec.maxAttempts,
+      createdAt: rec.createdAt,
+    }).catch(() => {});
+  }
+
+  async function loadOtpChallengeWithRemoteFallback(key: string): Promise<{
+    store: Record<string, StoredEmailOtpChallenge>;
+    record?: StoredEmailOtpChallenge;
+  }> {
+    const store = loadEmailOtpChallenges();
+    if (store[key]) {
+      return { store, record: store[key] };
+    }
+    const admin = await getAdminFirestoreToken().catch(() => null);
+    if (!admin) return { store };
+    const remote = await getFirestoreDoc('email_otp_challenges', hashOtpChallengeDocId(key)).catch(() => null);
+    if (remote && typeof remote.expiresAt === 'number' && remote.expiresAt > Date.now() && remote.otpHmac) {
+      const hydrated: StoredEmailOtpChallenge = {
+        email: String(remote.email || ''),
+        purpose: (remote.purpose as ServerEmailOtpPurpose) || 'passwordless_login',
+        salt: String(remote.salt || ''),
+        otpHmac: String(remote.otpHmac || ''),
+        expiresAt: Number(remote.expiresAt),
+        resendAfter: Number(remote.resendAfter || 0),
+        attempts: Number(remote.attempts || 0),
+        maxAttempts: Number(remote.maxAttempts || EMAIL_OTP_MAX_ATTEMPTS),
+        createdAt: Number(remote.createdAt || Date.now()),
+      };
+      store[key] = hydrated;
+      saveEmailOtpChallenges(store);
+      return { store, record: hydrated };
+    }
+    return { store };
+  }
+
+  async function mirrorResetTokenToFirestore(jti: string, rec: StoredPasswordResetToken | null): Promise<void> {
+    const admin = await getAdminFirestoreToken().catch(() => null);
+    if (!admin) return;
+    if (!rec) {
+      await fetch(`${firestoreCollectionUrl('password_reset_tokens')}/${encodeURIComponent(jti)}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${admin.token}` },
+      }).catch(() => {});
+      return;
+    }
+    await patchFirestoreDoc('password_reset_tokens', jti, {
+      jti: rec.jti,
+      email: rec.email,
+      uid: rec.uid,
+      expiresAt: rec.expiresAt,
+      createdAt: rec.createdAt,
+    }).catch(() => {});
+  }
+
+  async function loadResetTokenWithRemoteFallback(jti: string): Promise<{
+    tokenStore: Record<string, StoredPasswordResetToken>;
+    record?: StoredPasswordResetToken;
+  }> {
+    const tokenStore = loadPasswordResetTokens();
+    if (tokenStore[jti]) {
+      return { tokenStore, record: tokenStore[jti] };
+    }
+    const admin = await getAdminFirestoreToken().catch(() => null);
+    if (!admin) return { tokenStore };
+    const remote = await getFirestoreDoc('password_reset_tokens', jti).catch(() => null);
+    if (remote && typeof remote.expiresAt === 'number' && remote.expiresAt > Date.now() && remote.uid) {
+      const hydrated: StoredPasswordResetToken = {
+        jti: String(remote.jti || jti),
+        email: String(remote.email || ''),
+        uid: String(remote.uid || ''),
+        expiresAt: Number(remote.expiresAt),
+        createdAt: Number(remote.createdAt || Date.now()),
+      };
+      tokenStore[jti] = hydrated;
+      savePasswordResetTokens(tokenStore);
+      return { tokenStore, record: hydrated };
+    }
+    return { tokenStore };
   }
 
   function signPasswordResetToken(payload: {
@@ -2346,10 +2810,9 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
         });
       }
 
-      const store = loadEmailOtpChallenges();
       const key = `${cleanEmail}::${purpose}`;
+      const { store, record: existing } = await loadOtpChallengeWithRemoteFallback(key);
       const now = Date.now();
-      const existing = store[key];
       if (existing && now < existing.resendAfter) {
         const retryAfterSeconds = Math.max(1, Math.ceil((existing.resendAfter - now) / 1000));
         return res.status(429).json({
@@ -2385,7 +2848,7 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
       const salt = crypto.randomBytes(16).toString('hex');
       const otpHmac = computeEmailOtpHmac(cleanEmail, purpose, salt, otp);
 
-      store[key] = {
+      const newChallenge: StoredEmailOtpChallenge = {
         email: cleanEmail,
         purpose,
         salt,
@@ -2396,7 +2859,9 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
         maxAttempts: EMAIL_OTP_MAX_ATTEMPTS,
         createdAt: now,
       };
+      store[key] = newChallenge;
       saveEmailOtpChallenges(store);
+      void mirrorOtpChallengeToFirestore(key, newChallenge);
 
       const fromEmail = (process.env.RESEND_FROM_EMAIL || '').trim() || 'SokoPoS <onboarding@resend.dev>';
       const isPasswordReset = purpose === 'password_reset';
@@ -2451,6 +2916,7 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
         console.warn(`Resend API error (${resendResp.status}):`, resendErr?.message || resendErr?.name || 'Unknown error');
         delete store[key];
         saveEmailOtpChallenges(store);
+        void mirrorOtpChallengeToFirestore(key, null);
         return res.status(502).json({
           success: false,
           code: 'EMAIL_DELIVERY_FAILED',
@@ -2506,15 +2972,15 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
         });
       }
 
-      const store = loadEmailOtpChallenges();
       const key = `${cleanEmail}::${purpose}`;
-      const record = store[key];
+      const { store, record } = await loadOtpChallengeWithRemoteFallback(key);
       const now = Date.now();
 
       if (!record || now > record.expiresAt) {
         if (record) {
           delete store[key];
           saveEmailOtpChallenges(store);
+          void mirrorOtpChallengeToFirestore(key, null);
         }
         return res.status(400).json({
           success: false,
@@ -2526,6 +2992,7 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
       if (record.attempts >= record.maxAttempts) {
         delete store[key];
         saveEmailOtpChallenges(store);
+        void mirrorOtpChallengeToFirestore(key, null);
         return res.status(429).json({
           success: false,
           code: 'OTP_LOCKED',
@@ -2546,6 +3013,7 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
         if (remainingAttempts === 0) {
           delete store[key];
           saveEmailOtpChallenges(store);
+          void mirrorOtpChallengeToFirestore(key, null);
           return res.status(429).json({
             success: false,
             code: 'OTP_LOCKED',
@@ -2555,6 +3023,7 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
         }
         store[key] = record;
         saveEmailOtpChallenges(store);
+        void mirrorOtpChallengeToFirestore(key, record);
         return res.status(401).json({
           success: false,
           code: 'OTP_INVALID',
@@ -2566,6 +3035,7 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
       // Single-use challenge: consume on verification match
       delete store[key];
       saveEmailOtpChallenges(store);
+      void mirrorOtpChallengeToFirestore(key, null);
 
       if (purpose === 'passwordless_login') {
         const minted = await mintFirebaseCustomTokenForEmail(cleanEmail);
@@ -2602,16 +3072,19 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
         for (const [existingJti, rec] of Object.entries(resetTokens)) {
           if (rec.email === cleanEmail) {
             delete resetTokens[existingJti];
+            void mirrorResetTokenToFirestore(existingJti, null);
           }
         }
-        resetTokens[jti] = {
+        const resetRec: StoredPasswordResetToken = {
           jti,
           email: cleanEmail,
           uid: lookup.uid,
           expiresAt,
           createdAt: Date.now(),
         };
+        resetTokens[jti] = resetRec;
         savePasswordResetTokens(resetTokens);
+        void mirrorResetTokenToFirestore(jti, resetRec);
 
         const resetToken = signPasswordResetToken({
           jti,
@@ -2684,8 +3157,7 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
         });
       }
 
-      const tokenStore = loadPasswordResetTokens();
-      const storedRecord = tokenStore[parsedToken.jti];
+      const { tokenStore, record: storedRecord } = await loadResetTokenWithRemoteFallback(parsedToken.jti);
       if (
         !storedRecord ||
         storedRecord.email !== cleanEmail ||
@@ -2695,6 +3167,7 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
         if (storedRecord) {
           delete tokenStore[parsedToken.jti];
           savePasswordResetTokens(tokenStore);
+          void mirrorResetTokenToFirestore(parsedToken.jti, null);
         }
         return res.status(401).json({
           success: false,
@@ -2706,6 +3179,7 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
       // Enforce single-use before mutating Firebase credentials
       delete tokenStore[parsedToken.jti];
       savePasswordResetTokens(tokenStore);
+      void mirrorResetTokenToFirestore(parsedToken.jti, null);
 
       const updated = await updateFirebaseUserPassword(parsedToken.uid, passwordStr);
       if (!updated.ok) {
@@ -5308,9 +5782,10 @@ Extract:
     // Still backfill late-arriving mpesaReceiptNumber if present.
     let isAlreadyActivated = Boolean(alreadyActivatedInMem);
     let existingSubscription: Record<string, any> | undefined = cachedIntent?.activatedSubscription;
+    let existingBiz: Record<string, any> | null = null;
 
     if (!isAlreadyActivated) {
-      const existingBiz = await getFirestoreDoc('businesses', params.businessId, params.preferredBearerToken);
+      existingBiz = await getFirestoreDoc('businesses', params.businessId, params.preferredBearerToken);
       const existingSub = existingBiz?.subscription;
       if (
         existingSub &&
@@ -5351,7 +5826,16 @@ Extract:
     }
 
     const nowIso = params.paidAt || new Date().toISOString();
-    const expiresAt = new Date(Date.now() + durationDays * 24 * 60 * 60 * 1000).toISOString();
+    const existingExpMs = existingBiz?.subscription?.expiresAt
+      ? new Date(String(existingBiz.subscription.expiresAt)).getTime()
+      : 0;
+    const renewalBaseMs =
+      existingBiz?.subscription?.status === 'active' &&
+      Number.isFinite(existingExpMs) &&
+      existingExpMs > Date.now()
+        ? existingExpMs
+        : Date.now();
+    const expiresAt = new Date(renewalBaseMs + durationDays * 24 * 60 * 60 * 1000).toISOString();
     const activatedSubscription: Record<string, any> = {
       status: 'active',
       plan: resolvedPlan,
@@ -5551,15 +6035,8 @@ Extract:
   });
 
   app.get('/api/payments/daraja/poller-status', async (req, res) => {
-    const authHeader = req.headers.authorization;
-    const bearerToken = authHeader?.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
-    if (!bearerToken) {
-      return res.status(401).json({ error: 'Authentication required.' });
-    }
-    const caller = await verifyFirebaseIdToken(bearerToken);
-    if (!caller || caller.email !== SUPER_ADMIN_EMAIL || !caller.emailVerified) {
-      return res.status(403).json({ error: 'Super Admin privileges required.' });
-    }
+    const caller = await requireSuperAdminCaller(req, res);
+    if (!caller) return;
     return res.json(darajaPoller.getStatus());
   });
 
@@ -6431,21 +6908,43 @@ Extract:
         });
       }
 
-      const numericAmount = Number(amountKes);
-      if (!Number.isFinite(numericAmount) || numericAmount < 1) {
-        return res.status(400).json({ success: false, error: 'Valid KES amount (>= 1) is required.' });
-      }
-
       const billingCycle: 'monthly' | 'annual' =
         metadata?.billingCycle === 'annual' ? 'annual' : 'monthly';
       const normalizedPlanId: CanonicalServerTier | undefined =
         resolvedFlow === 'subscription'
           ? normalizeServerPlanTier(planId, metadata?.planId)
           : undefined;
-      const durationDays =
-        resolvedFlow === 'subscription'
-          ? Number(metadata?.durationDays) || (billingCycle === 'annual' ? 365 : 30)
-          : undefined;
+
+      let effectiveAmountKes: number;
+      let durationDays: number | undefined;
+      if (resolvedFlow === 'subscription' && normalizedPlanId) {
+        const expectedAmountKes = await getServerSubscriptionExpectedAmountKes(
+          normalizedPlanId,
+          billingCycle,
+          bearerToken
+        );
+        const submittedAmount = Number(amountKes);
+        if (
+          amountKes !== undefined &&
+          amountKes !== null &&
+          (!Number.isFinite(submittedAmount) || Math.abs(Math.round(submittedAmount) - expectedAmountKes) > 1)
+        ) {
+          return res.status(422).json({
+            success: false,
+            code: 'PRICE_MISMATCH',
+            expectedAmountKes,
+            error: `Subscription price verification failed. Expected KES ${expectedAmountKes.toLocaleString()} for the ${normalizedPlanId.toUpperCase()} (${billingCycle}) plan.`,
+          });
+        }
+        effectiveAmountKes = expectedAmountKes;
+        durationDays = normalizedPlanId === 'free' ? 3650 : billingCycle === 'annual' ? 365 : 30;
+      } else {
+        const numericAmount = Number(amountKes);
+        if (!Number.isFinite(numericAmount) || numericAmount < 1 || numericAmount > 10_000_000) {
+          return res.status(400).json({ success: false, error: 'Valid KES amount (1 – 10,000,000) is required.' });
+        }
+        effectiveAmountKes = Math.round(numericAmount * 100) / 100;
+      }
 
       let subscriptionOwnerEmail = verifiedCaller?.email || '';
       if (resolvedFlow === 'subscription' && businessId && !metadata?.forceNew) {
@@ -6662,7 +7161,7 @@ Extract:
         }
 
         const result = await adapter.initiateMpesaStk({
-          amountKes: numericAmount,
+          amountKes: effectiveAmountKes,
           phone: String(phone),
           email: payerEmail,
           reference,
@@ -6687,7 +7186,7 @@ Extract:
           provider: result.provider,
           flowType: resolvedFlow,
           channel: resolvedChannel,
-          amountKes: numericAmount,
+          amountKes: effectiveAmountKes,
           status: result.status,
           businessId,
           ownerEmail: subscriptionOwnerEmail || verifiedCaller?.email || payerEmail,
@@ -6709,7 +7208,7 @@ Extract:
           provider: result.provider,
           flowType: resolvedFlow,
           channel: resolvedChannel,
-          amountKes: numericAmount,
+          amountKes: effectiveAmountKes,
           status: result.status,
           businessId: businessId || '',
           ownerEmail: subscriptionOwnerEmail || verifiedCaller?.email || payerEmail,
@@ -6737,7 +7236,7 @@ Extract:
             planId: normalizedPlanId || planId,
             billingCycle,
             durationDays,
-            amountKes: numericAmount,
+            amountKes: effectiveAmountKes,
             phone: String(phone || ''),
             createdAtMs: Date.now(),
             status: result.status,
@@ -6760,7 +7259,7 @@ Extract:
           : ['card'];
 
       const cardResult = await adapter.initializeCardCheckout({
-        amountKes: numericAmount,
+        amountKes: effectiveAmountKes,
         email: payerEmail,
         reference,
         callbackUrl,
@@ -6779,7 +7278,7 @@ Extract:
         provider: cardResult.provider,
         flowType: resolvedFlow,
         channel: resolvedChannel,
-        amountKes: numericAmount,
+        amountKes: effectiveAmountKes,
         status: 'pending',
         businessId,
         ownerEmail: subscriptionOwnerEmail || verifiedCaller?.email || payerEmail,
@@ -6795,7 +7294,7 @@ Extract:
         provider: cardResult.provider,
         flowType: resolvedFlow,
         channel: resolvedChannel,
-        amountKes: numericAmount,
+        amountKes: effectiveAmountKes,
         status: 'pending',
         businessId: businessId || '',
         ownerEmail: subscriptionOwnerEmail || verifiedCaller?.email || payerEmail,
@@ -7705,6 +8204,26 @@ Extract:
   }
 
   const processedAffiliateRefs = new Set<string>();
+  const affiliateLocks = new Map<string, Promise<void>>();
+
+  async function withAffiliateLock<T>(affiliateKey: string, fn: () => Promise<T>): Promise<T> {
+    const prior = affiliateLocks.get(affiliateKey) || Promise.resolve();
+    let releaseLock!: () => void;
+    const current = new Promise<void>((resolve) => {
+      releaseLock = resolve;
+    });
+    const tail = prior.then(() => current);
+    affiliateLocks.set(affiliateKey, tail);
+    await prior;
+    try {
+      return await fn();
+    } finally {
+      releaseLock();
+      if (affiliateLocks.get(affiliateKey) === tail) {
+        affiliateLocks.delete(affiliateKey);
+      }
+    }
+  }
 
   async function creditAffiliateCommissionOnPayment(params: {
     paymentReference: string;
@@ -7730,59 +8249,68 @@ Extract:
 
     // 3. Find matching active affiliate via indexed runQuery
     const affiliates = await queryFirestoreDocs('affiliates', 'code', referredByCode, 5);
-    const affiliate = affiliates.find(
+    const matchedAffiliate = affiliates.find(
       (a) => String(a.code || '').trim().toUpperCase() === referredByCode && a.status === 'active'
     );
-    if (!affiliate) return;
+    if (!matchedAffiliate) return;
 
     // 4. Self-referral guard
     const bizOwnerEmail = String(business?.ownerEmail || '').trim().toLowerCase();
-    const affEmail = String(affiliate.email || '').trim().toLowerCase();
+    const affEmail = String(matchedAffiliate.email || '').trim().toLowerCase();
     if (bizOwnerEmail && affEmail && bizOwnerEmail === affEmail) {
       return;
     }
 
-    // 5. Check if this business already has prior commission entries via indexed runQuery
-    const bizCommissions = await queryFirestoreDocs('affiliate_commissions', 'businessId', businessId, 20);
-    const priorForBiz = bizCommissions.some((c) => c.affiliateId === affiliate.id);
+    await withAffiliateLock(String(matchedAffiliate.id), async () => {
+      if (processedAffiliateRefs.has(paymentReference)) return;
+      const doubleCheck = await getFirestoreDoc('affiliate_commissions', paymentReference);
+      if (doubleCheck) {
+        processedAffiliateRefs.add(paymentReference);
+        return;
+      }
 
-    const rate = typeof affiliate.commissionRate === 'number' && affiliate.commissionRate > 0
-      ? affiliate.commissionRate
-      : 0.20;
-    const commissionAmountKes = Math.round(amountKes * rate);
-    if (commissionAmountKes <= 0) return;
+      const freshAffiliate = (await getFirestoreDoc('affiliates', String(matchedAffiliate.id))) || matchedAffiliate;
+      const bizCommissions = await queryFirestoreDocs('affiliate_commissions', 'businessId', businessId, 20);
+      const priorForBiz = bizCommissions.some((c) => c.affiliateId === freshAffiliate.id);
 
-    const nowIso = new Date().toISOString();
-    processedAffiliateRefs.add(paymentReference);
+      const rate = typeof freshAffiliate.commissionRate === 'number' && freshAffiliate.commissionRate > 0
+        ? freshAffiliate.commissionRate
+        : 0.20;
+      const commissionAmountKes = Math.round(amountKes * rate);
+      if (commissionAmountKes <= 0) return;
 
-    await patchFirestoreDoc('affiliate_commissions', paymentReference, {
-      id: paymentReference,
-      affiliateId: affiliate.id,
-      affiliateUid: affiliate.uid,
-      affiliateCode: affiliate.code,
-      businessId,
-      businessName: business?.name || 'SokoPoS Store',
-      planId: planId || 'business',
-      paymentReference,
-      grossAmountKes: amountKes,
-      commissionRate: rate,
-      commissionAmountKes,
-      isRenewal: priorForBiz,
-      status: 'approved',
-      createdAt: nowIso,
+      const nowIso = new Date().toISOString();
+      processedAffiliateRefs.add(paymentReference);
+
+      await patchFirestoreDoc('affiliate_commissions', paymentReference, {
+        id: paymentReference,
+        affiliateId: freshAffiliate.id,
+        affiliateUid: freshAffiliate.uid,
+        affiliateCode: freshAffiliate.code,
+        businessId,
+        businessName: business?.name || 'SokoPoS Store',
+        planId: planId || 'business',
+        paymentReference,
+        grossAmountKes: amountKes,
+        commissionRate: rate,
+        commissionAmountKes,
+        isRenewal: priorForBiz,
+        status: 'approved',
+        createdAt: nowIso,
+      });
+
+      await patchFirestoreDoc(
+        'affiliates',
+        freshAffiliate.id,
+        {
+          totalEarnedKes: Number(freshAffiliate.totalEarnedKes || 0) + commissionAmountKes,
+          availableBalanceKes: Number(freshAffiliate.availableBalanceKes || 0) + commissionAmountKes,
+          activeStoreCount: Number(freshAffiliate.activeStoreCount || 0) + (priorForBiz ? 0 : 1),
+          updatedAt: nowIso,
+        },
+        ['totalEarnedKes', 'availableBalanceKes', 'activeStoreCount', 'updatedAt']
+      );
     });
-
-    await patchFirestoreDoc(
-      'affiliates',
-      affiliate.id,
-      {
-        totalEarnedKes: Number(affiliate.totalEarnedKes || 0) + commissionAmountKes,
-        availableBalanceKes: Number(affiliate.availableBalanceKes || 0) + commissionAmountKes,
-        activeStoreCount: Number(affiliate.activeStoreCount || 0) + (priorForBiz ? 0 : 1),
-        updatedAt: nowIso,
-      },
-      ['totalEarnedKes', 'availableBalanceKes', 'activeStoreCount', 'updatedAt']
-    );
   }
 
   // Public referral code validation (zero PII)
@@ -8002,46 +8530,56 @@ Extract:
         return res.status(400).json({ error: 'Minimum payout request is KES 500.' });
       }
 
-      const affiliate = await getFirestoreDoc('affiliates', caller.uid);
-      if (!affiliate) {
-        return res.status(404).json({ error: 'Affiliate profile not found.' });
-      }
+      const lockResult = await withAffiliateLock(caller.uid, async () => {
+        const affiliate = await getFirestoreDoc('affiliates', caller.uid);
+        if (!affiliate) {
+          return { status: 404, body: { error: 'Affiliate profile not found.' } };
+        }
 
-      const available = Number(affiliate.availableBalanceKes || 0);
-      if (amount > available) {
-        return res.status(400).json({ error: `Requested amount exceeds available balance (KES ${available.toLocaleString()}).` });
-      }
+        const available = Number(affiliate.availableBalanceKes || 0);
+        if (amount > available) {
+          return {
+            status: 400,
+            body: { error: `Requested amount exceeds available balance (KES ${available.toLocaleString()}).` },
+          };
+        }
 
-      const nowIso = new Date().toISOString();
-      const payoutId = `PAY-${Date.now()}-${Math.random().toString(36).slice(2, 6).toUpperCase()}`;
-      const payoutDoc = {
-        id: payoutId,
-        affiliateId: affiliate.id,
-        affiliateUid: affiliate.uid,
-        affiliateCode: affiliate.code,
-        affiliateName: affiliate.name,
-        mpesaPhone: String(mpesaPhone || affiliate.mpesaPhone || '').trim(),
-        amountKes: amount,
-        status: 'pending',
-        requestedAt: nowIso,
-      };
+        const nowIso = new Date().toISOString();
+        const payoutId = `PAY-${Date.now()}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
+        const payoutDoc = {
+          id: payoutId,
+          affiliateId: affiliate.id,
+          affiliateUid: affiliate.uid,
+          affiliateCode: affiliate.code,
+          affiliateName: affiliate.name,
+          mpesaPhone: String(mpesaPhone || affiliate.mpesaPhone || '').trim(),
+          amountKes: amount,
+          status: 'pending',
+          requestedAt: nowIso,
+        };
 
-      const savedPayout = await patchFirestoreDoc('affiliate_payouts', payoutId, payoutDoc);
-      if (!savedPayout) {
-        return res.status(500).json({ error: 'Failed to create payout request.' });
-      }
+        const savedPayout = await patchFirestoreDoc('affiliate_payouts', payoutId, payoutDoc);
+        if (!savedPayout) {
+          return { status: 500, body: { error: 'Failed to create payout request.' } };
+        }
 
-      await patchFirestoreDoc(
-        'affiliates',
-        affiliate.id,
-        {
-          availableBalanceKes: available - amount,
-          updatedAt: nowIso,
-        },
-        ['availableBalanceKes', 'updatedAt']
-      );
+        await patchFirestoreDoc(
+          'affiliates',
+          affiliate.id,
+          {
+            availableBalanceKes: available - amount,
+            updatedAt: nowIso,
+          },
+          ['availableBalanceKes', 'updatedAt']
+        );
 
-      return res.json({ success: true, payout: payoutDoc, remainingBalanceKes: available - amount });
+        return {
+          status: 200,
+          body: { success: true, payout: payoutDoc, remainingBalanceKes: available - amount },
+        };
+      });
+
+      return res.status(lockResult.status).json(lockResult.body);
     } catch (err: any) {
       console.error('Error in /api/affiliates/payout-request:', err);
       return res.status(500).json({ error: err?.message || 'Payout request failed.' });
@@ -8091,70 +8629,79 @@ Extract:
         return res.status(400).json({ error: 'payoutId and valid action (approved | paid | rejected) are required.' });
       }
 
-      const payout = await getFirestoreDoc('affiliate_payouts', String(payoutId));
-      if (!payout) {
+      const initialPayout = await getFirestoreDoc('affiliate_payouts', String(payoutId));
+      if (!initialPayout) {
         return res.status(404).json({ error: 'Payout request not found.' });
       }
-      if (payout.status === 'paid' || payout.status === 'rejected') {
-        return res.status(400).json({ error: `Payout is already ${payout.status}.` });
-      }
-      if (action === 'approved' && payout.status === 'approved') {
-        return res.status(400).json({ error: 'Payout is already approved.' });
-      }
 
-      const nowIso = new Date().toISOString();
-      const affiliate = await getFirestoreDoc('affiliates', String(payout.affiliateId));
-      const resolvedNotes =
-        typeof notes === 'string' && notes.trim().length > 0
-          ? notes.trim()
-          : typeof payout.notes === 'string'
-          ? payout.notes
-          : '';
-
-      await patchFirestoreDoc(
-        'affiliate_payouts',
-        String(payoutId),
-        {
-          status: action,
-          mpesaReceiptNumber:
-            action === 'paid'
-              ? String(mpesaReceiptNumber || '').trim()
-              : action === 'approved'
-              ? String(payout.mpesaReceiptNumber || '')
-              : '',
-          notes: resolvedNotes,
-          reviewedBy: String(reviewedBy || caller.email || 'Super Admin'),
-          reviewedAt: nowIso,
-        },
-        ['status', 'mpesaReceiptNumber', 'notes', 'reviewedBy', 'reviewedAt']
-      );
-
-      if (affiliate) {
-        if (action === 'paid') {
-          await patchFirestoreDoc(
-            'affiliates',
-            affiliate.id,
-            {
-              paidOutKes: Number(affiliate.paidOutKes || 0) + Number(payout.amountKes || 0),
-              updatedAt: nowIso,
-            },
-            ['paidOutKes', 'updatedAt']
-          );
-        } else if (action === 'rejected') {
-          await patchFirestoreDoc(
-            'affiliates',
-            affiliate.id,
-            {
-              availableBalanceKes: Number(affiliate.availableBalanceKes || 0) + Number(payout.amountKes || 0),
-              updatedAt: nowIso,
-            },
-            ['availableBalanceKes', 'updatedAt']
-          );
+      const reviewOutcome = await withAffiliateLock(String(initialPayout.affiliateId || payoutId), async () => {
+        const payout = await getFirestoreDoc('affiliate_payouts', String(payoutId));
+        if (!payout) {
+          return { status: 404, body: { error: 'Payout request not found.' } };
         }
-      }
+        if (payout.status === 'paid' || payout.status === 'rejected') {
+          return { status: 400, body: { error: `Payout is already ${payout.status}.` } };
+        }
+        if (action === 'approved' && payout.status === 'approved') {
+          return { status: 400, body: { error: 'Payout is already approved.' } };
+        }
 
-      cachedAffiliateOverview = null;
-      return res.json({ success: true });
+        const nowIso = new Date().toISOString();
+        const affiliate = await getFirestoreDoc('affiliates', String(payout.affiliateId));
+        const resolvedNotes =
+          typeof notes === 'string' && notes.trim().length > 0
+            ? notes.trim()
+            : typeof payout.notes === 'string'
+            ? payout.notes
+            : '';
+
+        await patchFirestoreDoc(
+          'affiliate_payouts',
+          String(payoutId),
+          {
+            status: action,
+            mpesaReceiptNumber:
+              action === 'paid'
+                ? String(mpesaReceiptNumber || '').trim()
+                : action === 'approved'
+                ? String(payout.mpesaReceiptNumber || '')
+                : '',
+            notes: resolvedNotes,
+            reviewedBy: String(reviewedBy || caller.email || 'Super Admin'),
+            reviewedAt: nowIso,
+          },
+          ['status', 'mpesaReceiptNumber', 'notes', 'reviewedBy', 'reviewedAt']
+        );
+
+        if (affiliate) {
+          if (action === 'paid') {
+            await patchFirestoreDoc(
+              'affiliates',
+              affiliate.id,
+              {
+                paidOutKes: Number(affiliate.paidOutKes || 0) + Number(payout.amountKes || 0),
+                updatedAt: nowIso,
+              },
+              ['paidOutKes', 'updatedAt']
+            );
+          } else if (action === 'rejected') {
+            await patchFirestoreDoc(
+              'affiliates',
+              affiliate.id,
+              {
+                availableBalanceKes: Number(affiliate.availableBalanceKes || 0) + Number(payout.amountKes || 0),
+                updatedAt: nowIso,
+              },
+              ['availableBalanceKes', 'updatedAt']
+            );
+          }
+        }
+
+        cachedAffiliateOverview = null;
+        return { status: 200, body: { success: true } };
+      });
+
+      return res.status(reviewOutcome.status).json(reviewOutcome.body);
     } catch (err: any) {
       console.error('Error in /api/affiliates/admin/payout-review:', err);
       return res.status(500).json({ error: err?.message || 'Failed to review payout.' });
@@ -9364,7 +9911,10 @@ Extract:
     app.use(vite.middlewares);
 
     // Explicit fallback for client-side HTML routes in development with per-route SEO meta injection
-    app.use('*', async (req, res, next) => {
+    app.use(async (req, res, next) => {
+      if (req.method !== 'GET' || req.originalUrl.startsWith('/api/')) {
+        return next();
+      }
       const url = req.originalUrl;
       try {
         const indexHtmlPath = path.resolve(process.cwd(), 'index.html');
@@ -9387,7 +9937,10 @@ Extract:
   } else {
     const distPath = path.join(process.cwd(), 'dist');
     app.use(express.static(distPath, { index: false }));
-    app.get('*', (req, res) => {
+    app.use((req, res, next) => {
+      if (req.method !== 'GET' || req.originalUrl.startsWith('/api/')) {
+        return next();
+      }
       const distIndexPath = path.join(distPath, 'index.html');
       try {
         let html = fs.readFileSync(distIndexPath, 'utf-8');
@@ -9404,6 +9957,42 @@ Extract:
     });
   }
 
+  // Periodic pruning for bounded in-memory payment/affiliate caches
+  const cachePruneInterval = setInterval(() => {
+    const cutoffMs = Date.now() - 24 * 60 * 60 * 1000;
+    for (const [ref, intent] of paymentIntents.entries()) {
+      const ts = new Date(intent.updatedAt || intent.paidAt || intent.createdAt || 0).getTime();
+      const isTerminal = intent.status !== 'pending' && intent.status !== 'pay_offline';
+      if ((isTerminal && Number.isFinite(ts) && ts < cutoffMs) || paymentIntents.size > 5000) {
+        paymentIntents.delete(ref);
+        if (intent.checkoutRequestId) {
+          checkoutRequestToRef.delete(intent.checkoutRequestId);
+        }
+      }
+    }
+    while (checkoutRequestToRef.size > 5000) {
+      const firstKey = checkoutRequestToRef.keys().next().value;
+      if (!firstKey) break;
+      checkoutRequestToRef.delete(firstKey);
+    }
+    while (processedSubscriptionRefs.size > 5000) {
+      const firstVal = processedSubscriptionRefs.values().next().value;
+      if (!firstVal) break;
+      processedSubscriptionRefs.delete(firstVal);
+    }
+    while (processedAffiliateRefs.size > 5000) {
+      const firstVal = processedAffiliateRefs.values().next().value;
+      if (!firstVal) break;
+      processedAffiliateRefs.delete(firstVal);
+    }
+    while (verifiedSubaccountCache.size > 1000) {
+      const firstKey = verifiedSubaccountCache.keys().next().value;
+      if (!firstKey) break;
+      verifiedSubaccountCache.delete(firstKey);
+    }
+  }, 10 * 60 * 1000);
+  cachePruneInterval.unref();
+
   const server = app.listen(PORT, '0.0.0.0', () => {
     console.log(`Server running on http://localhost:${PORT}`);
   });
@@ -9417,6 +10006,7 @@ Extract:
   });
 
   const handleShutdown = () => {
+    clearInterval(cachePruneInterval);
     darajaPoller.stop();
     server.close(() => {
       process.exit(0);

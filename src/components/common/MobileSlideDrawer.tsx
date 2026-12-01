@@ -430,7 +430,7 @@ export const MobileSlideDrawer: React.FC<MobileSlideDrawerProps> = ({
               <button
                 type="button"
                 onClick={() => handleSectionNav('hardware')}
-                className="drawer-item flex items-center gap-3 px-3.5 py-3 min-h-[44px] rounded-xl text-[#090d16] font-bold hover:bg-emerald-50 hover:text-[#28a745] transition-colors cursor-pointer group text-sm w-full text-left"
+                className="hidden md:flex drawer-item items-center gap-3 px-3.5 py-3 min-h-[44px] rounded-xl text-[#090d16] font-bold hover:bg-emerald-50 hover:text-[#28a745] transition-colors cursor-pointer group text-sm w-full text-left"
               >
                 <Cpu className="w-5 h-5 text-slate-400 group-hover:text-[#28a745] transition-colors shrink-0" />
                 <span className="truncate flex-1">Hardware</span>
@@ -439,7 +439,7 @@ export const MobileSlideDrawer: React.FC<MobileSlideDrawerProps> = ({
               <button
                 type="button"
                 onClick={() => handleSectionNav('compare')}
-                className="drawer-item flex items-center gap-3 px-3.5 py-3 min-h-[44px] rounded-xl text-[#090d16] font-bold hover:bg-emerald-50 hover:text-[#28a745] transition-colors cursor-pointer group text-sm w-full text-left"
+                className="hidden md:flex drawer-item items-center gap-3 px-3.5 py-3 min-h-[44px] rounded-xl text-[#090d16] font-bold hover:bg-emerald-50 hover:text-[#28a745] transition-colors cursor-pointer group text-sm w-full text-left"
               >
                 <Award className="w-5 h-5 text-slate-400 group-hover:text-[#28a745] transition-colors shrink-0" />
                 <span className="truncate flex-1">Compare</span>

@@ -232,6 +232,9 @@ import {
   checkStaffIdentityAvailabilityOnServer,
   fetchStaffTerminalBootstrap,
   clearStaffTerminalToken,
+  getStaffTerminalToken,
+  syncStaffOutboxViaServer,
+  pullStaffSyncViaServer,
   VerifyPinResult,
   PROTECTED_PIN_MASK,
   isProtectedPin,
@@ -916,6 +919,84 @@ export function getStableBusinessIdForEmail(email: string): string {
   return `biz-${cleanPrefix || 'retail'}`;
 }
 
+const OFFLINE_OWNER_VERIFIER_KEY = 'sokopos_offline_owner_verifier_v1';
+
+function toHexBytes(bytes: Uint8Array): string {
+  return Array.from(bytes)
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+}
+
+function fromHexBytes(hex: string): Uint8Array {
+  const out = new Uint8Array(Math.floor(hex.length / 2));
+  for (let i = 0; i < out.length; i++) {
+    out[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16) || 0;
+  }
+  return out;
+}
+
+async function deriveOfflineOwnerDigest(password: string, saltBytes: Uint8Array): Promise<string> {
+  const enc = new TextEncoder();
+  const keyMaterial = await window.crypto.subtle.importKey(
+    'raw',
+    enc.encode(password),
+    'PBKDF2',
+    false,
+    ['deriveBits']
+  );
+  const bits = await window.crypto.subtle.deriveBits(
+    { name: 'PBKDF2', salt: saltBytes as BufferSource, iterations: 120_000, hash: 'SHA-256' },
+    keyMaterial,
+    256
+  );
+  return toHexBytes(new Uint8Array(bits));
+}
+
+async function saveOfflineOwnerVerifier(email: string, password: string): Promise<void> {
+  try {
+    if (typeof window === 'undefined' || !window.crypto?.subtle) return;
+    const salt = window.crypto.getRandomValues(new Uint8Array(16));
+    const hashHex = await deriveOfflineOwnerDigest(password, salt);
+    localStorage.setItem(
+      OFFLINE_OWNER_VERIFIER_KEY,
+      JSON.stringify({
+        email: email.trim().toLowerCase(),
+        saltHex: toHexBytes(salt),
+        hashHex,
+        updatedAt: new Date().toISOString(),
+      })
+    );
+  } catch {
+    // Ignore storage/WebCrypto unavailability
+  }
+}
+
+async function verifyOfflineOwnerPassword(email: string, password: string): Promise<boolean> {
+  try {
+    if (typeof window === 'undefined' || !window.crypto?.subtle) return false;
+    const raw = localStorage.getItem(OFFLINE_OWNER_VERIFIER_KEY);
+    if (!raw) return false;
+    const parsed = JSON.parse(raw) as { email?: string; saltHex?: string; hashHex?: string };
+    if (
+      !parsed?.email ||
+      !parsed?.saltHex ||
+      !parsed?.hashHex ||
+      parsed.email !== email.trim().toLowerCase()
+    ) {
+      return false;
+    }
+    const computed = await deriveOfflineOwnerDigest(password, fromHexBytes(parsed.saltHex));
+    if (computed.length !== parsed.hashHex.length) return false;
+    let diff = 0;
+    for (let i = 0; i < computed.length; i++) {
+      diff |= computed.charCodeAt(i) ^ parsed.hashHex.charCodeAt(i);
+    }
+    return diff === 0;
+  } catch {
+    return false;
+  }
+}
+
 export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => {
   // Localization
   const t = useCallback((key: string, fallback?: string) => {
@@ -998,54 +1079,47 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     }));
   }, []);
 
-  const queueMutationToOutbox = useCallback(
-    async (params: {
-      businessId: string;
-      collectionName: OutboxCollectionName;
-      docId: string;
-      operation: OutboxOperation;
-      payload: Record<string, any>;
-      label?: string;
-      immediateDispatch?: boolean;
-    }) => {
-      if (!params.businessId || isDemoBusinessId(params.businessId)) return;
-      const entry = buildOutboxEntry(params);
-      setOutboxItems((prev) => [entry, ...prev.filter((o) => o.id !== entry.id)]);
-      await enqueueOutboxMutations([entry]);
+  const applyAckedOutboxState = useCallback((entry: OutboxMutationEntry) => {
+    if (entry.collectionName === 'transactions' && entry.operation === 'upsert') {
+      setAllTransactions((prev) =>
+        prev.map((t) =>
+          t.id === entry.docId
+            ? { ...t, syncedToCloud: true, syncTimestamp: t.syncTimestamp || new Date().toISOString() }
+            : t
+        )
+      );
+    } else if (entry.collectionName === 'products' && entry.operation === 'upsert') {
+      setAllProducts((prev) =>
+        prev.map((p) => (p.id === entry.docId ? { ...p, isPendingCloudSync: false } : p))
+      );
+    } else if (entry.collectionName === 'locations' && entry.operation === 'upsert') {
+      setAllLocations((prev) =>
+        prev.map((l) => (l.id === entry.docId ? { ...l, isPendingCloudSync: false } : l))
+      );
+    } else if (entry.collectionName === 'cashiers' && entry.operation === 'upsert') {
+      setAllSystemUsers((prev) =>
+        prev.map((u) => (u.id === entry.docId ? { ...u, isPendingCloudSync: false } : u))
+      );
+    }
+  }, []);
 
-      const isEtimsTask = isEtimsOutboxCollection(params.collectionName);
-      if (
-        !isEtimsTask &&
-        params.immediateDispatch !== false &&
-        isOnlineRef.current &&
-        auth.currentUser &&
-        !isFirestoreQuotaCooldownActive()
-      ) {
+  const dispatchOutboxEntryImmediately = useCallback(
+    async (entry: OutboxMutationEntry) => {
+      const isEtimsTask = isEtimsOutboxCollection(entry.collectionName);
+      if (isEtimsTask || !isOnlineRef.current) return;
+
+      const staffToken = getStaffTerminalToken();
+      const canUseFirebase = Boolean(auth.currentUser) && !isFirestoreQuotaCooldownActive();
+      const canUseStaffRelay = !auth.currentUser && Boolean(staffToken);
+
+      if (!canUseFirebase && !canUseStaffRelay) return;
+
+      if (canUseFirebase) {
         const res = await flushOutboxMutationToFirestore(entry);
         if (res.status === 'acked') {
           await removeOutboxEntries([entry.id]);
           setOutboxItems((prev) => prev.filter((o) => o.id !== entry.id));
-          if (params.collectionName === 'transactions' && params.operation === 'upsert') {
-            setAllTransactions((prev) =>
-              prev.map((t) =>
-                t.id === params.docId
-                  ? { ...t, syncedToCloud: true, syncTimestamp: t.syncTimestamp || new Date().toISOString() }
-                  : t
-              )
-            );
-          } else if (params.collectionName === 'products' && params.operation === 'upsert') {
-            setAllProducts((prev) =>
-              prev.map((p) => (p.id === params.docId ? { ...p, isPendingCloudSync: false } : p))
-            );
-          } else if (params.collectionName === 'locations' && params.operation === 'upsert') {
-            setAllLocations((prev) =>
-              prev.map((l) => (l.id === params.docId ? { ...l, isPendingCloudSync: false } : l))
-            );
-          } else if (params.collectionName === 'cashiers' && params.operation === 'upsert') {
-            setAllSystemUsers((prev) =>
-              prev.map((u) => (u.id === params.docId ? { ...u, isPendingCloudSync: false } : u))
-            );
-          }
+          applyAckedOutboxState(entry);
         } else if (res.status === 'failed') {
           const nextAttempts = 1;
           const shouldDeadLetter = !res.retryable || nextAttempts >= entry.maxAttempts;
@@ -1060,9 +1134,9 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
           };
           await enqueueOutboxMutations([failedEntry]);
           setOutboxItems((prev) => [failedEntry, ...prev.filter((o) => o.id !== failedEntry.id)]);
-          if (params.collectionName === 'transactions') {
+          if (entry.collectionName === 'transactions') {
             setAllTransactions((prev) =>
-              prev.map((t) => (t.id === params.docId ? { ...t, syncedToCloud: false } : t))
+              prev.map((t) => (t.id === entry.docId ? { ...t, syncedToCloud: false } : t))
             );
           }
         } else if (res.status === 'skipped_offline_or_quota') {
@@ -1076,15 +1150,92 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
           };
           await enqueueOutboxMutations([deferredEntry]);
           setOutboxItems((prev) => [deferredEntry, ...prev.filter((o) => o.id !== deferredEntry.id)]);
-          if (params.collectionName === 'transactions') {
+          if (entry.collectionName === 'transactions') {
             setAllTransactions((prev) =>
-              prev.map((t) => (t.id === params.docId ? { ...t, syncedToCloud: false } : t))
+              prev.map((t) => (t.id === entry.docId ? { ...t, syncedToCloud: false } : t))
+            );
+          }
+        }
+        return;
+      }
+
+      if (canUseStaffRelay) {
+        const relayRes = await syncStaffOutboxViaServer(
+          [
+            {
+              id: entry.id,
+              collectionName: entry.collectionName,
+              docId: entry.docId,
+              operation: entry.operation,
+              payload: entry.payload,
+              ...(entry.scopedFields ? { scopedFields: entry.scopedFields } : {}),
+            },
+          ],
+          staffToken
+        );
+        if (relayRes.ackedIds.includes(entry.id)) {
+          await removeOutboxEntries([entry.id]);
+          setOutboxItems((prev) => prev.filter((o) => o.id !== entry.id));
+          applyAckedOutboxState(entry);
+        } else if (relayRes.unavailable) {
+          const deferredEntry: OutboxMutationEntry = {
+            ...entry,
+            status: 'retry_scheduled',
+            nextRetryAt: Date.now() + 60_000,
+            updatedAt: new Date().toISOString(),
+            lastError: relayRes.error || 'Staff sync relay unavailable; queued for retry.',
+            errorCode: relayRes.code || 'staff-relay-unavailable',
+          };
+          await enqueueOutboxMutations([deferredEntry]);
+          setOutboxItems((prev) => [deferredEntry, ...prev.filter((o) => o.id !== deferredEntry.id)]);
+        } else {
+          const failInfo = relayRes.failed.find((f) => f.id === entry.id);
+          const retryable = failInfo ? failInfo.retryable : true;
+          const nextAttempts = 1;
+          const shouldDeadLetter = !retryable || nextAttempts >= entry.maxAttempts;
+          const failedEntry: OutboxMutationEntry = {
+            ...entry,
+            attempts: nextAttempts,
+            status: shouldDeadLetter ? 'dead_letter' : 'retry_scheduled',
+            nextRetryAt: Date.now() + 5000,
+            updatedAt: new Date().toISOString(),
+            lastError: failInfo?.error || relayRes.error || 'Staff sync relay error',
+            errorCode: relayRes.code || 'staff-relay-error',
+          };
+          await enqueueOutboxMutations([failedEntry]);
+          setOutboxItems((prev) => [failedEntry, ...prev.filter((o) => o.id !== failedEntry.id)]);
+          if (entry.collectionName === 'transactions') {
+            setAllTransactions((prev) =>
+              prev.map((t) => (t.id === entry.docId ? { ...t, syncedToCloud: false } : t))
             );
           }
         }
       }
     },
-    []
+    [applyAckedOutboxState]
+  );
+
+  const queueMutationToOutbox = useCallback(
+    async (params: {
+      businessId: string;
+      collectionName: OutboxCollectionName;
+      docId: string;
+      operation: OutboxOperation;
+      payload: Record<string, any>;
+      scopedFields?: Record<string, any>;
+      label?: string;
+      immediateDispatch?: boolean;
+    }) => {
+      if (!params.businessId || isDemoBusinessId(params.businessId)) return;
+      const entry = buildOutboxEntry(params);
+      setOutboxItems((prev) => [entry, ...prev.filter((o) => o.id !== entry.id)]);
+      await enqueueOutboxMutations([entry]);
+
+      if (!isEtimsOutboxCollection(params.collectionName) && params.immediateDispatch !== false) {
+        await dispatchOutboxEntryImmediately(entry);
+      }
+    },
+    [dispatchOutboxEntryImmediately]
   );
 
   // 2. Authentication State
@@ -1308,7 +1459,8 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       setFirebaseUser(fbUser);
       setFirebaseEmailVerifiedState(Boolean(fbUser?.emailVerified));
       if (!fbUser || !fbUser.email) {
-        if (currentUserRef.current?.authProvider === 'firebase') {
+        const isStaffCustomToken = Boolean(fbUser && fbUser.uid.startsWith('staff:'));
+        if (!isStaffCustomToken && currentUserRef.current?.authProvider === 'firebase') {
           setCurrentUser(null);
         }
         setIsFirebaseAuthLoading(false);
@@ -1522,8 +1674,26 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
   const currentUserRole = currentUser?.role || null;
   const currentUserBusinessId = currentUser?.businessId || null;
 
+  const isStaffPinFirebaseSession = Boolean(
+    firebaseUid &&
+      firebaseUid.startsWith('staff:') &&
+      currentUserProvider === 'credentials' &&
+      currentUserFirebaseUid === firebaseUid &&
+      currentUserBusinessId &&
+      currentUserBusinessId === activeBusinessId &&
+      !isDemoBusinessId(activeBusinessId)
+  );
+
+  const hasStaffRelaySession = Boolean(
+    currentUserProvider === 'credentials' &&
+      currentUserBusinessId &&
+      currentUserBusinessId === activeBusinessId &&
+      !isDemoBusinessId(activeBusinessId) &&
+      getStaffTerminalToken()
+  );
+
   const hasActiveCloudSession = Boolean(
-    currentUser && firebaseUid && !isDemoBusinessId(activeBusinessId)
+    currentUser && !isDemoBusinessId(activeBusinessId) && (firebaseUid || hasStaffRelaySession)
   );
 
   const activeTargetBusiness = useMemo(
@@ -1534,7 +1704,13 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
   const hasActiveTargetBusiness = Boolean(activeTargetBusiness) && currentBusiness?.id === activeBusinessId;
 
   const isActiveTenantSubscriptionAuthorized = useMemo(() => {
-    if (!firebaseUid || !hasAuthenticatedUser || !activeBusinessId || isDemoBusinessId(activeBusinessId)) {
+    if (!hasAuthenticatedUser || !activeBusinessId || isDemoBusinessId(activeBusinessId)) {
+      return false;
+    }
+    if (isStaffPinFirebaseSession) {
+      return true;
+    }
+    if (!firebaseUid) {
       return false;
     }
     const isSA =
@@ -1560,6 +1736,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     currentUserFirebaseUid,
     currentUserBusinessId,
     activeTargetOwnerEmail,
+    isStaffPinFirebaseSession,
   ]);
 
   const setActiveBusinessId = (bizId: string) => {
@@ -7672,7 +7849,29 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       }
     }
 
-    const receiptNum = `RCP-${new Date().getFullYear()}-${Math.floor(1000 + Math.random() * 9000)}`;
+    const randBytes = new Uint8Array(4);
+    if (typeof window !== 'undefined' && window.crypto?.getRandomValues) {
+      window.crypto.getRandomValues(randBytes);
+    } else {
+      for (let i = 0; i < randBytes.length; i++) {
+        randBytes[i] = Math.floor(Math.random() * 256);
+      }
+    }
+    const randSuffix = Array.from(randBytes, (b) => b.toString(36).padStart(2, '0'))
+      .join('')
+      .toUpperCase()
+      .slice(0, 5);
+    const nowDate = new Date();
+    const nowIso = nowDate.toISOString();
+    const yymmdd = `${String(nowDate.getFullYear()).slice(-2)}${String(nowDate.getMonth() + 1).padStart(2, '0')}${String(
+      nowDate.getDate()
+    ).padStart(2, '0')}`;
+    const locTag = (currentLocation.code || currentLocation.id || 'STR')
+      .replace(/[^a-zA-Z0-9]/g, '')
+      .toUpperCase()
+      .slice(0, 3)
+      .padEnd(3, 'X');
+    const receiptNum = `RCP-${yymmdd}-${locTag}-${randSuffix}`;
 
     const guardrail = calculatePaymentGuardrails(cartTotal, paymentMethod);
 
@@ -7808,11 +8007,11 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       : undefined;
 
     const newTx: Transaction = {
-      id: `tx-${Date.now()}`,
+      id: `tx-${Date.now()}-${randSuffix.toLowerCase()}`,
       businessId: activeBusinessId,
       shiftId: activeShift ? activeShift.id : undefined,
       receiptNumber: receiptNum,
-      timestamp: new Date().toISOString(),
+      timestamp: nowIso,
       locationId: currentLocation.id,
       locationName: currentLocation.name,
       terminalName: currentLocation.terminalName,
@@ -7852,18 +8051,25 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       ...(initialEtimsData ? { etimsData: initialEtimsData } : {}),
     };
 
+    // Consolidate cart quantities per product to guarantee idempotent stock deductions
+    const cartDeductions = new Map<string, number>();
+    for (const ci of cart) {
+      cartDeductions.set(ci.productId, (cartDeductions.get(ci.productId) || 0) + ci.quantity);
+    }
+
     // Deduct stock from current location
     setAllProducts((prev) =>
       prev.map((prod) => {
-        const cartItem = cart.find((ci) => ci.productId === prod.id);
-        if (!cartItem) return prod;
+        const qtyToDeduct = cartDeductions.get(prod.id);
+        if (!qtyToDeduct) return prod;
         const currentStock = prod.stockByLocation[currentLocation.id] || 0;
         return {
           ...prod,
           stockByLocation: {
             ...prod.stockByLocation,
-            [currentLocation.id]: Math.max(0, currentStock - cartItem.quantity),
+            [currentLocation.id]: Math.max(0, currentStock - qtyToDeduct),
           },
+          updatedAt: nowIso,
         };
       })
     );
@@ -7873,7 +8079,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     setAllTransactions((prev) => [newTx, ...prev]);
     syncRollupForTransactions(nextTxsAfterSale);
 
-    // Atomic IndexedDB dual-write: persist receipt + enqueue Sync Outbox entry in one IDB transaction
+    // Atomic IndexedDB dual-write: persist receipt + enqueue Sync Outbox entry in one IDB transaction, then dispatch once
     const txOutboxEntry = !isDemoBusinessId(activeBusinessId)
       ? buildOutboxEntry({
           businessId: activeBusinessId,
@@ -7887,9 +8093,9 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
 
     if (txOutboxEntry) {
       setOutboxItems((prev) => [txOutboxEntry, ...prev.filter((o) => o.id !== txOutboxEntry.id)]);
-      putEntityAndEnqueueOutbox('transactions', newTx, txOutboxEntry).catch((err) =>
-        console.warn('Atomic IndexedDB sale + outbox persist notice:', err)
-      );
+      putEntityAndEnqueueOutbox('transactions', newTx, txOutboxEntry)
+        .then(() => dispatchOutboxEntryImmediately(txOutboxEntry))
+        .catch((err) => console.warn('Atomic IndexedDB sale + outbox persist notice:', err));
     }
 
     // Transmit itemized invoice to Digitax KRA eTIMS (or queue into IndexedDB outbox if offline)
@@ -7915,27 +8121,19 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       }
     }
 
-    // Dispatch sale + inventory deductions through the transactional Sync Outbox
-    void queueMutationToOutbox({
-      businessId: activeBusinessId,
-      collectionName: 'transactions',
-      docId: newTx.id,
-      operation: 'upsert',
-      payload: newTx,
-      label: `Sale ${newTx.receiptNumber}`,
-    });
-
-    cart.forEach((ci) => {
-      const prod = allProducts.find((p) => p.id === ci.productId);
+    // Queue branch-scoped stock deductions (prevents overwriting sibling branch stock levels)
+    cartDeductions.forEach((qtyToDeduct, productId) => {
+      const prod = allProducts.find((p) => p.id === productId);
       if (prod) {
         const currentStock = prod.stockByLocation[currentLocation.id] || 0;
-        const updatedStock = Math.max(0, currentStock - ci.quantity);
+        const updatedStock = Math.max(0, currentStock - qtyToDeduct);
         const updatedProdPayload = {
           ...prod,
           stockByLocation: {
             ...prod.stockByLocation,
             [currentLocation.id]: updatedStock,
           },
+          updatedAt: nowIso,
           isPendingCloudSync: !isOnline,
         };
         void queueMutationToOutbox({
@@ -7944,6 +8142,11 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
           docId: prod.id,
           operation: 'upsert',
           payload: updatedProdPayload,
+          scopedFields: {
+            [`stockByLocation.${currentLocation.id}`]: updatedStock,
+            updatedAt: nowIso,
+            isPendingCloudSync: false,
+          },
           label: `Stock deduct ${prod.name}`,
         });
       }
@@ -9257,7 +9460,13 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         return;
       }
 
-      if (!auth.currentUser || !isActiveTenantSubscriptionAuthorized) {
+      const canUseStaffRelay =
+        !auth.currentUser &&
+        currentUserProvider === 'credentials' &&
+        currentUserBusinessId === activeBusinessId &&
+        Boolean(getStaffTerminalToken());
+
+      if ((!auth.currentUser || !isActiveTenantSubscriptionAuthorized) && !canUseStaffRelay) {
         if (!isSilent) {
           showToast('Cloud sync paused until the active store session is authenticated.', 'info');
         }
@@ -9452,6 +9661,9 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       allLocations,
       allSystemUsers,
       activeBusinessId,
+      currentUserProvider,
+      currentUserBusinessId,
+      isActiveTenantSubscriptionAuthorized,
       refreshStorageQuotaTelemetry,
       dispatchEtimsOutboxEntry,
     ]
@@ -9628,16 +9840,21 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     }
   };
 
+  const canRunBackgroundOutboxLoop = Boolean(
+    isOnline &&
+      isStorageHydrated &&
+      activeBusinessId &&
+      !isDemoBusinessId(activeBusinessId) &&
+      ((auth.currentUser && isActiveTenantSubscriptionAuthorized) ||
+        (!auth.currentUser &&
+          currentUserProvider === 'credentials' &&
+          currentUserBusinessId === activeBusinessId &&
+          Boolean(getStaffTerminalToken())))
+  );
+
   // Automated outbox retry loop: checks every 10 seconds for pending or due exponential-backoff mutations
   useEffect(() => {
-    if (
-      !isOnline ||
-      !hasActiveCloudSession ||
-      !auth.currentUser ||
-      !activeBusinessId ||
-      !isActiveTenantSubscriptionAuthorized ||
-      !isStorageHydrated
-    ) {
+    if (!canRunBackgroundOutboxLoop) {
       return;
     }
 
@@ -9648,7 +9865,89 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     }, 10000);
 
     return () => clearInterval(intervalId);
-  }, [isOnline, hasActiveCloudSession, activeBusinessId, isActiveTenantSubscriptionAuthorized, isStorageHydrated, triggerCloudSync]);
+  }, [canRunBackgroundOutboxLoop, triggerCloudSync]);
+
+  // Delta pull loop for Staff PIN relay sessions when Firebase custom tokens are unavailable
+  useEffect(() => {
+    if (
+      !isOnline ||
+      !isStorageHydrated ||
+      auth.currentUser ||
+      currentUserProvider !== 'credentials' ||
+      !activeBusinessId ||
+      isDemoBusinessId(activeBusinessId) ||
+      currentUserBusinessId !== activeBusinessId ||
+      !getStaffTerminalToken()
+    ) {
+      return;
+    }
+
+    let cancelled = false;
+    const runStaffPull = async () => {
+      const pull = await pullStaffSyncViaServer();
+      if (cancelled || !pull.success || pull.businessId !== activeBusinessId) return;
+
+      if (pull.business && pull.business.id === activeBusinessId) {
+        setBusinesses((prev) =>
+          prev.map((b) => (b.id === activeBusinessId ? { ...b, ...pull.business } : b))
+        );
+      }
+      if (pull.locations && pull.locations.length > 0) {
+        setAllLocations((prev) => {
+          const otherTenants = prev.filter((l) => l.businessId !== activeBusinessId);
+          const localPending = prev.filter((l) => l.businessId === activeBusinessId && l.isPendingCloudSync);
+          const map = new Map<string, Location>();
+          pull.locations!.forEach((l) => map.set(l.id, { ...l, isPendingCloudSync: false }));
+          localPending.forEach((l) => map.set(l.id, l));
+          return [...Array.from(map.values()), ...otherTenants];
+        });
+      }
+      if (pull.products && pull.products.length > 0) {
+        setAllProducts((prev) => {
+          const otherTenants = prev.filter((p) => p.businessId !== activeBusinessId);
+          const localTenant = prev.filter((p) => p.businessId === activeBusinessId);
+          const map = new Map<string, Product>();
+          localTenant.forEach((p) => map.set(p.id, p));
+          pull.products!.forEach((remoteProd) => {
+            const existing = map.get(remoteProd.id);
+            if (existing?.isPendingCloudSync) return;
+            map.set(remoteProd.id, { ...remoteProd, isPendingCloudSync: false });
+          });
+          return [...Array.from(map.values()), ...otherTenants];
+        });
+      }
+      if (pull.transactions && pull.transactions.length > 0) {
+        setAllTransactions((prev) => {
+          const otherTenants = prev.filter((t) => t.businessId !== activeBusinessId);
+          const map = new Map<string, Transaction>();
+          prev
+            .filter((t) => t.businessId === activeBusinessId)
+            .forEach((t) => map.set(t.id, t));
+          pull.transactions!.forEach((rt) => map.set(rt.id, { ...rt, syncedToCloud: true }));
+          const merged = Array.from(map.values()).sort(
+            (a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime()
+          );
+          return [...merged, ...otherTenants];
+        });
+      }
+    };
+
+    const intervalId = setInterval(() => {
+      void runStaffPull();
+    }, 30_000);
+
+    return () => {
+      cancelled = true;
+      clearInterval(intervalId);
+    };
+  }, [
+    isOnline,
+    isStorageHydrated,
+    activeBusinessId,
+    currentUserProvider,
+    currentUserBusinessId,
+    sessionEpoch,
+  ]);
 
   // Automated sync on network reconnect (online/offline) and tab focus/visibility
   useEffect(() => {
@@ -9670,7 +9969,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     };
 
     const handleVisibilityOrFocus = () => {
-      if (document.visibilityState === 'visible' && navigator.onLine && hasActiveCloudSession && auth.currentUser && activeBusinessId) {
+      if (document.visibilityState === 'visible' && navigator.onLine && hasActiveCloudSession && activeBusinessId) {
         triggerCloudSync(true).catch((err) =>
           console.warn('Auto-sync on visibility/focus error:', err)
         );
@@ -10669,6 +10968,9 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       setSessionEpoch((prev) => prev + 1);
       setIsFirebaseAuthLoading(false);
 
+      // Store salted PBKDF2 offline password verifier after verified online authentication
+      void saveOfflineOwnerVerifier(normalizedEmail, password);
+
       soundFx.playSuccess();
       if (customStoreName && isExistingAccount) {
         showToast(
@@ -10718,12 +11020,21 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         errorMessage = err.message;
       }
 
-      // Offline-only fallback when network is unreachable
+      // Offline-only fallback verified against locally stored PBKDF2 owner digest
       if (err?.code === 'auth/network-request-failed') {
-        const localOk = loginWithGoogle(email, email.split('@')[0], customStoreName);
-        if (localOk) {
-          soundFx.playSuccess();
-          return { success: true };
+        const offlineVerified = await verifyOfflineOwnerPassword(email, password);
+        if (offlineVerified) {
+          const localOk = loginWithGoogle(email, email.split('@')[0], customStoreName);
+          if (localOk) {
+            soundFx.playSuccess();
+            return { success: true };
+          }
+        } else {
+          return {
+            success: false,
+            error:
+              'Offline login unavailable: connect to the internet once to verify your owner password on this terminal.',
+          };
         }
       }
 
@@ -11493,9 +11804,25 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
             ? 'SokoPoS Demo Mart (Sandbox)'
             : biz?.name || verifiedBusinessName || 'SokoPoS Terminal Store';
 
+          // Exchange scoped staff custom token for live Firebase Firestore subscriptions when available
+          let staffFirebaseUid: string | undefined;
+          if (!isDemoSessionActive && activeVerifyResult?.firebaseCustomToken) {
+            try {
+              const staffCred = await signInWithCustomToken(auth, activeVerifyResult.firebaseCustomToken);
+              if (staffCred.user) {
+                staffFirebaseUid = staffCred.user.uid;
+                setFirebaseUser(staffCred.user);
+                setFirebaseEmailVerifiedState(false);
+              }
+            } catch (staffTokenErr) {
+              console.warn('Staff Firebase custom token sign-in skipped (using staff relay):', staffTokenErr);
+            }
+          }
+
           // Strict Session Lockdown: Bound strictly to targetBizId and matchedUser.role with masked PIN
           const authUser: AuthUser = {
             id: matchedUser.id,
+            ...(staffFirebaseUid ? { firebaseUid: staffFirebaseUid } : {}),
             email: `${matchedUser.username || matchedUser.code.replace(/^#/, '')}@${isDemoSessionActive ? 'demo' : biz?.code?.toLowerCase() || 'pos'}.internal`,
             name: matchedUser.name,
             initials: matchedUser.initials,

@@ -6,11 +6,23 @@ import { ErrorBoundary } from './components/ErrorBoundary.tsx';
 import './index.css';
 import { registerSW } from 'virtual:pwa-register';
 
+declare global {
+  interface Window {
+    __sokoposApplyUpdate?: () => void;
+  }
+}
+
 // Register Service Worker only in production; in dev mode clean up any stale dev-sw registrations so Vite dynamic imports never get intercepted
 if (typeof window !== 'undefined' && 'serviceWorker' in navigator) {
   if (import.meta.env.PROD) {
-    registerSW({
-      immediate: true,
+    const updateSW = registerSW({
+      immediate: false,
+      onNeedRefresh() {
+        window.__sokoposApplyUpdate = () => {
+          void updateSW(true);
+        };
+        window.dispatchEvent(new CustomEvent('sokopos-pwa-update-ready'));
+      },
       onRegisteredSW(_swUrl, registration) {
         if (registration) {
           setInterval(() => {

@@ -21,6 +21,7 @@ import {
   Building2,
   Store,
   KeyRound,
+  ChevronDown,
 } from 'lucide-react';
 import { DEFAULT_PRICING_TIERS } from '../types/pricing';
 import { usePos } from '../context/PosContext';
@@ -802,6 +803,7 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
 
   // Modal version of the Sign-In card
   const [isAuthModalOpen, setIsAuthModalOpen] = useState<boolean>(false);
+  const [isMobileCheckoutExpanded, setIsMobileCheckoutExpanded] = useState<boolean>(false);
   const emailInputRef = useRef<HTMLInputElement>(null);
   const shopNameInputRef = useRef<HTMLInputElement>(null);
   const modalCardRef = useRef<HTMLDivElement>(null);
@@ -837,11 +839,13 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
     setLoginOtpCode('');
     setLoginOtpError(null);
     setOtpRemainingAttempts(null);
+    setIsMobileCheckoutExpanded(false);
     setIsAuthModalOpen(true);
   };
 
   const closeAuthModal = () => {
     setIsAuthModalOpen(false);
+    setIsMobileCheckoutExpanded(false);
     setPinError(null);
     setEnteredPin('');
     setIsForgotPasswordMode(false);
@@ -1021,23 +1025,29 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
       scrollToTop(true);
       return;
     }
-    const el =
-      document.getElementById(sectionId) ||
-      document.getElementById(
-        sectionId === 'industry-solutions'
-          ? 'solutions'
-          : sectionId === 'kenya-payments'
-          ? 'payments'
-          : sectionId === 'hardware-guide'
-          ? 'hardware'
-          : sectionId === 'pricing-comparison'
-          ? 'compare'
-          : sectionId
-      );
-    if (el) {
+    const resolvedId =
+      sectionId === 'industry-solutions'
+        ? 'solutions'
+        : sectionId === 'kenya-payments'
+        ? 'payments'
+        : sectionId === 'hardware-guide'
+        ? 'hardware'
+        : sectionId === 'pricing-comparison'
+        ? 'compare'
+        : sectionId;
+
+    const el = document.getElementById(sectionId) || document.getElementById(resolvedId);
+    if (el && el.offsetParent !== null) {
       el.scrollIntoView({ behavior: 'smooth' });
+    } else if (resolvedId === 'compare') {
+      navigateToPricing();
     } else {
-      window.location.hash = `#${sectionId}`;
+      const fallback = document.getElementById('get-started');
+      if (fallback) {
+        fallback.scrollIntoView({ behavior: 'smooth' });
+      } else {
+        window.location.hash = `#${sectionId}`;
+      }
     }
   };
 
@@ -2235,26 +2245,26 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
       {/* MAIN BODY: Editorial Kenyan Retail Landing Page */}
       <main id="top" className="flex-1 w-full">
         {/* HERO SECTION: Contained Emerald-Sky-Amber Mesh Canvas with Overlapping Live Counter Preview */}
-        <section className="pt-5 sm:pt-7 pb-6">
+        <section className="pt-4 sm:pt-7 pb-4 sm:pb-6">
           <div className="sp-wrap">
-            <div className="relative rounded-3xl border border-emerald-200/75 bg-gradient-to-br from-emerald-100/90 via-sky-100/80 to-amber-100/85 px-6 py-10 sm:px-10 sm:py-14 lg:px-14 lg:py-16 shadow-sm overflow-visible">
+            <div className="relative rounded-3xl border border-emerald-200/75 bg-gradient-to-br from-emerald-100/90 via-sky-100/80 to-amber-100/85 px-5 py-7 sm:px-10 sm:py-14 lg:px-14 lg:py-16 shadow-sm overflow-visible">
               <div className="grid grid-cols-1 lg:grid-cols-12 gap-10 lg:gap-8 items-center">
                 {/* Left Column: Indispensable Kenyan Retail Value Proposition */}
                 <div className="lg:col-span-6 flex flex-col items-center lg:items-start text-center lg:text-left sp-hero-enter" style={{ '--hero-delay': 0 } as React.CSSProperties}>
-                  <h1 className="text-[clamp(2.25rem,4.4vw,3.65rem)] font-extrabold tracking-[-0.035em] leading-[1.05] text-[#090d16] text-balance mb-5">
+                  <h1 className="text-[clamp(2rem,4.4vw,3.65rem)] font-extrabold tracking-[-0.035em] leading-[1.06] text-[#090d16] text-balance mb-4 sm:mb-5">
                     Software built for how{' '}
                     <span className="text-[#28a745]">Kenyan counters</span>{' '}
                     actually close.
                   </h1>
 
-                  <p className="text-base sm:text-lg text-[#334155] leading-relaxed max-w-[46ch] mb-7">
+                  <p className="text-sm sm:text-lg text-[#334155] leading-relaxed max-w-[46ch] mb-6 sm:mb-7">
                     Shop owners rarely love POS software—they rely on what survives the evening rush. SokoPoS solves M-Pesa matching, KRA eTIMS receipts, and offline stability seamlessly.
                   </p>
 
-                  <div className="flex flex-wrap items-center justify-center lg:justify-start gap-3 mb-4">
+                  <div className="flex flex-wrap items-center justify-center lg:justify-start gap-3 mb-4 w-full sm:w-auto">
                     <button
                       type="button"
-                      className="inline-flex items-center gap-2 px-6 py-3 min-h-[44px] rounded-full bg-[#28a745] hover:bg-[#218838] text-white text-sm font-bold shadow-md shadow-emerald-950/15 transition cursor-pointer whitespace-nowrap shrink-0"
+                      className="inline-flex items-center justify-center gap-2 px-6 py-3 min-h-[44px] rounded-full bg-[#28a745] hover:bg-[#218838] text-white text-sm font-bold shadow-md shadow-emerald-950/15 transition cursor-pointer whitespace-nowrap shrink-0 w-full sm:w-auto"
                       id="demo"
                       onClick={handleLaunchDemoSandbox}
                     >
@@ -2264,7 +2274,7 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
 
                     <button
                       type="button"
-                      className="inline-flex items-center gap-2 px-6 py-3 min-h-[44px] rounded-full bg-white/90 hover:bg-white text-[#090d16] border border-[#090d16] text-sm font-bold transition cursor-pointer whitespace-nowrap shrink-0"
+                      className="inline-flex items-center justify-center gap-2 px-6 py-3 min-h-[44px] rounded-full bg-white/90 hover:bg-white text-[#090d16] border border-[#090d16] text-sm font-bold transition cursor-pointer whitespace-nowrap shrink-0 w-full sm:w-auto"
                       onClick={() => openAuthModal('owner')}
                     >
                       <span>Create free shop account</span>
@@ -2277,9 +2287,9 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
                   </p>
                 </div>
 
-                {/* Right Column: Interactive Counter Terminal Preview */}
+                {/* Right Column: Interactive Counter Terminal Preview (hidden on mobile for faster above-the-fold sign-in) */}
                 <div
-                  className="lg:col-span-6 relative sp-hero-enter"
+                  className="hidden lg:block lg:col-span-6 relative sp-hero-enter"
                   style={{ '--hero-delay': 1 } as React.CSSProperties}
                 >
                   <div className="relative z-10 lg:mr-[-1rem]">
@@ -2291,8 +2301,8 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
           </div>
         </section>
 
-        {/* MONOCHROME KENYAN ECOSYSTEM TRUST STRIP */}
-        <section aria-label="Supported Kenyan counter workflows" className="py-7 sm:py-9">
+        {/* MONOCHROME KENYAN ECOSYSTEM TRUST STRIP (Desktop / Tablet) */}
+        <section aria-label="Supported Kenyan counter workflows" className="hidden md:block py-7 sm:py-9">
           <div className="sp-wrap">
             <div className="flex flex-wrap items-center justify-center lg:justify-between gap-x-8 gap-y-4 text-[#475569]">
               <div className="flex items-center gap-2 text-xs sm:text-sm font-bold tracking-tight whitespace-nowrap opacity-85">
@@ -2322,8 +2332,8 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
         {/* SECTION 1: ROUNDED WHITE LIFECYCLE SHOWCASE (#payments) */}
         <LifecycleShowcase onLaunchDemo={handleLaunchDemoSandbox} />
 
-        {/* EDITORIAL PULL-QUOTE #1 (Netlify Oversized Typographic Quote + Floating Badge) */}
-        <section aria-label="Merchant reconciliation story" className="py-12 sm:py-16">
+        {/* EDITORIAL PULL-QUOTE #1 (Desktop / Tablet) */}
+        <section aria-label="Merchant reconciliation story" className="hidden md:block py-12 sm:py-16">
           <div className="sp-wrap max-w-4xl mx-auto text-center space-y-6">
             <blockquote className="text-2xl sm:text-4xl lg:text-[2.65rem] font-extrabold tracking-[-0.03em] leading-[1.15] text-[#090d16] text-balance">
               &ldquo;Cut our stock reconciliation time from 3 hours to{' '}
@@ -2343,10 +2353,10 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
         </section>
 
         {/* SECTION 2: PEEKING INDUSTRY CAROUSEL (#solutions) */}
-        <section className="py-12 sm:py-16 scroll-mt-20" id="solutions">
-          <div className="sp-wrap space-y-8">
-            <div className="text-center max-w-2xl mx-auto space-y-3">
-              <h2 className="text-3xl sm:text-4xl lg:text-[2.75rem] font-extrabold tracking-tight leading-[1.08] text-[#090d16] text-balance">
+        <section className="py-10 sm:py-16 scroll-mt-20" id="solutions">
+          <div className="sp-wrap space-y-6 sm:space-y-8">
+            <div className="text-center max-w-2xl mx-auto space-y-2.5 sm:space-y-3">
+              <h2 className="text-2xl sm:text-4xl lg:text-[2.75rem] font-extrabold tracking-tight leading-[1.08] text-[#090d16] text-balance">
                 Focus on your counter.{' '}
                 <span className="text-[#0284c7]">Not everything around it.</span>
               </h2>
@@ -2363,11 +2373,11 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
         </section>
 
         {/* THREE-CARD METRIC PROOF TRIO + EDITORIAL PULL-QUOTE #2 */}
-        <section aria-label="Verified platform performance" className="py-10 sm:py-14 sp-reveal" id="success-stories">
+        <section aria-label="Verified platform performance" className="py-8 sm:py-14 sp-reveal" id="success-stories">
           <div className="sp-wrap max-w-4xl mx-auto space-y-12 sm:space-y-14">
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 sm:gap-5">
-              <div className="rounded-2xl bg-white border border-[#e2e8f0] p-6 text-center shadow-xs sp-stagger-item" style={{ '--stagger-index': 0 } as React.CSSProperties}>
-                <b className="block text-3xl sm:text-4xl font-extrabold font-mono text-[#090d16] tabular-nums tracking-tight">
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5 sm:gap-5">
+              <div className="rounded-2xl bg-white border border-[#e2e8f0] p-5 sm:p-6 text-center shadow-xs sp-stagger-item" style={{ '--stagger-index': 0 } as React.CSSProperties}>
+                <b className="block text-2xl sm:text-4xl font-extrabold font-mono text-[#090d16] tabular-nums tracking-tight">
                   KES <AnimatedMetricCounter target={25} />M+
                 </b>
                 <span className="block mt-1.5 text-xs font-semibold text-[#475569]">
@@ -2375,8 +2385,8 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
                 </span>
               </div>
 
-              <div className="rounded-2xl bg-white border border-[#e2e8f0] p-6 text-center shadow-xs sp-stagger-item" style={{ '--stagger-index': 1 } as React.CSSProperties}>
-                <b className="block text-3xl sm:text-4xl font-extrabold font-mono text-[#090d16] tabular-nums tracking-tight">
+              <div className="rounded-2xl bg-white border border-[#e2e8f0] p-5 sm:p-6 text-center shadow-xs sp-stagger-item" style={{ '--stagger-index': 1 } as React.CSSProperties}>
+                <b className="block text-2xl sm:text-4xl font-extrabold font-mono text-[#090d16] tabular-nums tracking-tight">
                   100%
                 </b>
                 <span className="block mt-1.5 text-xs font-semibold text-[#475569]">
@@ -2384,8 +2394,8 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
                 </span>
               </div>
 
-              <div className="rounded-2xl bg-white border border-[#e2e8f0] p-6 text-center shadow-xs sp-stagger-item" style={{ '--stagger-index': 2 } as React.CSSProperties}>
-                <b className="block text-3xl sm:text-4xl font-extrabold font-mono text-[#090d16] tabular-nums tracking-tight">
+              <div className="rounded-2xl bg-white border border-[#e2e8f0] p-5 sm:p-6 text-center shadow-xs sp-stagger-item" style={{ '--stagger-index': 2 } as React.CSSProperties}>
+                <b className="block text-2xl sm:text-4xl font-extrabold font-mono text-[#090d16] tabular-nums tracking-tight">
                   &lt; 18s
                 </b>
                 <span className="block mt-1.5 text-xs font-semibold text-[#475569]">
@@ -2394,7 +2404,7 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
               </div>
             </div>
 
-            <div className="text-center space-y-6">
+            <div className="hidden md:block text-center space-y-6">
               <blockquote className="text-2xl sm:text-4xl lg:text-[2.5rem] font-extrabold tracking-[-0.03em] leading-[1.15] text-[#090d16] text-balance">
                 &ldquo;We processed{' '}
                 <span className="text-[#0284c7]">150+ offline sales</span> during a fiber outage, and every shilling synced the moment connection returned.&rdquo;
@@ -2413,8 +2423,8 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
           </div>
         </section>
 
-        {/* SECTION 3: HARDWARE FREEDOM (#hardware) */}
-        <section className="sp-s sp-reveal scroll-mt-20" id="hardware">
+        {/* SECTION 3: HARDWARE FREEDOM (#hardware - Desktop / Tablet) */}
+        <section className="hidden md:block sp-s sp-reveal scroll-mt-20" id="hardware">
           <div className="sp-wrap">
             <h2 className="sp-t text-balance">
               Skip the <span className="sp-hl-savings">Ksh 80,000 POS hardware</span> bundle.
@@ -2443,8 +2453,8 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
           </div>
         </section>
 
-        {/* SECTION 4: ZERO SETUP FEE YEAR-1 TCO COMPARISON & SALES SHEET (#compare) */}
-        <section className="sp-s sp-reveal scroll-mt-20" id="compare">
+        {/* SECTION 4: ZERO SETUP FEE YEAR-1 TCO COMPARISON & SALES SHEET (#compare - Desktop / Tablet) */}
+        <section className="hidden md:block sp-s sp-reveal scroll-mt-20" id="compare">
           <div className="sp-wrap">
             <ZeroSetupTcoComparison
               pricingTiers={pricingTiers}
@@ -2456,18 +2466,18 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
           </div>
         </section>
 
-        {/* SECTION 5: DUAL-PATH DECISION CARDS (Netlify Bottom Split) */}
-        <section className="py-14 sm:py-18 sp-reveal" id="get-started">
+        {/* SECTION 5: DUAL-PATH DECISION CARDS */}
+        <section className="py-8 sm:py-16 sp-reveal" id="get-started">
           <div className="sp-wrap">
-            <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 sm:gap-5">
               {/* Path 1: Single Shop / Counter */}
-              <div className="rounded-3xl bg-white border border-[#e2e8f0] p-6 sm:p-7 shadow-xs flex flex-col sm:flex-row items-start gap-5 sp-stagger-item" style={{ '--stagger-index': 0 } as React.CSSProperties}>
-                <div className="w-20 h-20 sm:w-24 sm:h-24 rounded-2xl bg-gradient-to-br from-emerald-400 via-teal-400 to-amber-300 flex items-center justify-center text-white shrink-0 shadow-xs">
+              <div className="rounded-3xl bg-white border border-[#e2e8f0] p-5 sm:p-7 shadow-xs flex flex-col sm:flex-row items-start gap-5 sp-stagger-item" style={{ '--stagger-index': 0 } as React.CSSProperties}>
+                <div className="hidden sm:flex w-20 h-20 sm:w-24 sm:h-24 rounded-2xl bg-gradient-to-br from-emerald-400 via-teal-400 to-amber-300 items-center justify-center text-white shrink-0 shadow-xs">
                   <Store className="w-9 h-9" />
                 </div>
 
                 <div className="flex-1 space-y-3">
-                  <h3 className="text-xl font-extrabold tracking-tight text-[#090d16]">
+                  <h3 className="text-lg sm:text-xl font-extrabold tracking-tight text-[#090d16]">
                     Already running a counter?
                   </h3>
                   <p className="text-sm text-[#475569] leading-relaxed">
@@ -2494,13 +2504,13 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
               </div>
 
               {/* Path 2: Multi-Branch / Team Decision */}
-              <div className="rounded-3xl bg-white border border-[#e2e8f0] p-6 sm:p-7 shadow-xs flex flex-col sm:flex-row items-start gap-5 sp-stagger-item" style={{ '--stagger-index': 1 } as React.CSSProperties}>
-                <div className="w-20 h-20 sm:w-24 sm:h-24 rounded-2xl bg-gradient-to-br from-sky-400 via-emerald-400 to-teal-300 flex items-center justify-center text-white shrink-0 shadow-xs">
+              <div className="rounded-3xl bg-white border border-[#e2e8f0] p-5 sm:p-7 shadow-xs flex flex-col sm:flex-row items-start gap-5 sp-stagger-item" style={{ '--stagger-index': 1 } as React.CSSProperties}>
+                <div className="hidden sm:flex w-20 h-20 sm:w-24 sm:h-24 rounded-2xl bg-gradient-to-br from-sky-400 via-emerald-400 to-teal-300 items-center justify-center text-white shrink-0 shadow-xs">
                   <Building2 className="w-9 h-9" />
                 </div>
 
                 <div className="flex-1 space-y-3">
-                  <h3 className="text-xl font-extrabold tracking-tight text-[#090d16]">
+                  <h3 className="text-lg sm:text-xl font-extrabold tracking-tight text-[#090d16]">
                     Deciding for a multi-branch team?
                   </h3>
                   <p className="text-sm text-[#475569] leading-relaxed">
@@ -2592,137 +2602,166 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
               return (
                 <aside
                   aria-label="Selected checkout plan summary"
-                  className="bg-[#f8fafc] border-b md:border-b-0 md:border-r border-[#e2e8f0] p-5 sm:p-6 flex flex-col justify-between gap-5"
+                  className="bg-[#f8fafc] border-b md:border-b-0 md:border-r border-[#e2e8f0] p-3.5 sm:p-4 md:p-6 flex flex-col justify-between gap-3 md:gap-5"
                 >
-                  <div className="space-y-4">
-                    <div className="flex items-center justify-between">
-                      <span className="text-[11px] font-bold tracking-[0.08em] uppercase text-[#28a745]">
-                        Checkout Summary
+                  {/* Mobile 1-Row Collapsible Plan Bar (< md) */}
+                  <div className="flex md:hidden items-center justify-between gap-2">
+                    <div className="min-w-0 flex items-baseline gap-2">
+                      <span className="text-xs font-extrabold text-[#090d16] truncate">
+                        {pendingCheckoutIntent.planName} Plan
                       </span>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          closeAuthModal();
-                          navigateToPricing();
-                        }}
-                        className="text-xs font-bold text-[#475569] hover:text-[#090d16] hover:underline underline-offset-2 transition cursor-pointer"
-                      >
-                        Change plan
-                      </button>
+                      <span className="text-xs font-bold font-mono tabular-nums text-[#28a745] shrink-0">
+                        Ksh {displayedKes.toLocaleString('en-KE')}
+                        {isAnnualBilling ? '/yr' : '/mo'}
+                      </span>
                     </div>
-
-                    <div>
-                      <div className="flex items-baseline gap-1.5 flex-wrap">
-                        <h3 className="text-xl font-extrabold text-[#090d16] tracking-tight">
-                          {pendingCheckoutIntent.planName} Plan
-                        </h3>
-                        <span className="text-xs font-semibold text-[#475569]">
-                          &middot; {activeCheckoutTier.alias}
-                        </span>
-                      </div>
-                      <p className="text-xs text-[#475569] font-medium mt-1">
-                        {branchSummary} &middot; {staffSummary}
-                      </p>
-                    </div>
-
-                    {/* Live Price & Monthly vs Annual Billing Switch */}
-                    <div className="pt-1">
-                      <div className="flex items-baseline gap-1.5">
-                        <span className="text-[28px] leading-none font-extrabold text-[#090d16] tracking-tight tabular-nums">
-                          Ksh {displayedKes.toLocaleString('en-KE')}
-                        </span>
-                        <span className="text-xs font-semibold text-[#475569]">
-                          {isAnnualBilling ? '/ year' : '/ month'}
-                        </span>
-                      </div>
-                      <p className="text-[11px] font-medium text-[#475569] mt-1 tabular-nums">
-                        {isAnnualBilling
-                          ? `Ksh ${effectiveMonthlyKes.toLocaleString('en-KE')}/mo equivalent · Billed annually`
-                          : 'Billed monthly · Switch anytime'}
-                      </p>
-
-                      <div
-                        role="group"
-                        aria-label="Billing cycle"
-                        className="mt-3 bg-[#e2e8f0]/75 p-1 rounded-xl grid grid-cols-2 gap-1"
-                      >
-                        <button
-                          type="button"
-                          aria-pressed={!isAnnualBilling}
-                          onClick={() => handleToggleCheckoutBilling('monthly')}
-                          className={`py-1.5 px-2.5 rounded-lg text-xs font-bold transition cursor-pointer ${
-                            !isAnnualBilling
-                              ? 'bg-white text-[#090d16] shadow-xs'
-                              : 'text-[#475569] hover:text-[#090d16]'
-                          }`}
-                        >
-                          Monthly
-                        </button>
-                        <button
-                          type="button"
-                          aria-pressed={isAnnualBilling}
-                          onClick={() => handleToggleCheckoutBilling('annual')}
-                          className={`py-1.5 px-2.5 rounded-lg text-xs font-bold transition cursor-pointer flex items-center justify-center gap-1 ${
-                            isAnnualBilling
-                              ? 'bg-white text-[#090d16] shadow-xs'
-                              : 'text-[#475569] hover:text-[#090d16]'
-                          }`}
-                        >
-                          <span>Annual</span>
-                          {annualSavePct > 0 && (
-                            <span className="text-[10px] font-extrabold text-[#28a745] tabular-nums">
-                              -{annualSavePct}%
-                            </span>
-                          )}
-                        </button>
-                      </div>
-
-                      {annualSavingsKes > 0 && (
-                        isAnnualBilling ? (
-                          <div className="mt-2.5 px-3 py-2 rounded-xl bg-[#ecfdf5] border border-[#a7f3d0] text-[#28a745] text-xs font-semibold flex items-center gap-2 tabular-nums">
-                            <Check className="w-3.5 h-3.5 shrink-0 text-[#28a745]" />
-                            <span>You save Ksh {annualSavingsKes.toLocaleString('en-KE')}/yr (2 months free)</span>
-                          </div>
-                        ) : (
-                          <button
-                            type="button"
-                            onClick={() => handleToggleCheckoutBilling('annual')}
-                            className="mt-2.5 w-full px-3 py-2 rounded-xl bg-white hover:bg-[#ecfdf5]/70 border border-dashed border-[#28a745]/50 text-[#090d16] text-xs font-semibold flex items-center justify-between gap-2 transition cursor-pointer tabular-nums text-left"
-                          >
-                            <span>Save Ksh {annualSavingsKes.toLocaleString('en-KE')}/yr with Annual</span>
-                            <ArrowRight className="w-3.5 h-3.5 shrink-0 text-[#28a745]" />
-                          </button>
-                        )
-                      )}
-                    </div>
-
-                    {/* Trust Signals */}
-                    <div className="pt-3 border-t border-[#e2e8f0] space-y-2.5">
-                      <div className="flex items-start gap-2.5">
-                        <Zap className="w-4 h-4 text-[#28a745] shrink-0 mt-0.5" />
-                        <div className="text-xs leading-snug">
-                          <span className="font-bold text-[#090d16] block">Ready right after M-Pesa</span>
-                          <span className="text-[#475569]">Your shop features unlock the moment STK Push or card payment completes.</span>
-                        </div>
-                      </div>
-                      <div className="flex items-start gap-2.5">
-                        <ShieldCheck className="w-4 h-4 text-[#090d16] shrink-0 mt-0.5" />
-                        <div className="text-xs leading-snug">
-                          <span className="font-bold text-[#090d16] block">Keeps selling when Wi-Fi drops</span>
-                          <span className="text-[#475569]">No lost sales during blackouts—everything syncs once internet returns.</span>
-                        </div>
-                      </div>
-                    </div>
-                  </div>
-
-                  <div className="pt-2 border-t border-[#e2e8f0]/80 flex items-center justify-between">
                     <button
                       type="button"
-                      onClick={() => clearPendingCheckoutIntent()}
-                      className="text-[11px] font-semibold text-[#64748b] hover:text-[#090d16] transition cursor-pointer"
+                      aria-expanded={isMobileCheckoutExpanded}
+                      onClick={() => setIsMobileCheckoutExpanded((prev) => !prev)}
+                      className="inline-flex items-center gap-1 min-h-[34px] px-2 text-xs font-semibold text-[#475569] hover:text-[#090d16] cursor-pointer shrink-0"
                     >
-                      Just signing in? Dismiss plan
+                      <span>{isMobileCheckoutExpanded ? 'Hide' : 'Details'}</span>
+                      <ChevronDown
+                        className={`w-3.5 h-3.5 transition-transform duration-150 ${
+                          isMobileCheckoutExpanded ? 'rotate-180' : ''
+                        }`}
+                      />
                     </button>
+                  </div>
+
+                  {/* Full Checkout Summary Content (Always shown on md+, collapsible on mobile) */}
+                  <div className={`${isMobileCheckoutExpanded ? 'flex' : 'hidden'} md:flex flex-col justify-between gap-5 flex-1`}>
+                    <div className="space-y-4">
+                      <div className="flex items-center justify-between">
+                        <span className="text-[11px] font-bold tracking-[0.08em] uppercase text-[#28a745]">
+                          Checkout Summary
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            closeAuthModal();
+                            navigateToPricing();
+                          }}
+                          className="text-xs font-bold text-[#475569] hover:text-[#090d16] hover:underline underline-offset-2 transition cursor-pointer"
+                        >
+                          Change plan
+                        </button>
+                      </div>
+
+                      <div>
+                        <div className="flex items-baseline gap-1.5 flex-wrap">
+                          <h3 className="text-xl font-extrabold text-[#090d16] tracking-tight">
+                            {pendingCheckoutIntent.planName} Plan
+                          </h3>
+                          <span className="text-xs font-semibold text-[#475569]">
+                            &middot; {activeCheckoutTier.alias}
+                          </span>
+                        </div>
+                        <p className="text-xs text-[#475569] font-medium mt-1">
+                          {branchSummary} &middot; {staffSummary}
+                        </p>
+                      </div>
+
+                      {/* Live Price & Monthly vs Annual Billing Switch */}
+                      <div className="pt-1">
+                        <div className="flex items-baseline gap-1.5">
+                          <span className="text-[28px] leading-none font-extrabold text-[#090d16] tracking-tight tabular-nums">
+                            Ksh {displayedKes.toLocaleString('en-KE')}
+                          </span>
+                          <span className="text-xs font-semibold text-[#475569]">
+                            {isAnnualBilling ? '/ year' : '/ month'}
+                          </span>
+                        </div>
+                        <p className="text-[11px] font-medium text-[#475569] mt-1 tabular-nums">
+                          {isAnnualBilling
+                            ? `Ksh ${effectiveMonthlyKes.toLocaleString('en-KE')}/mo equivalent · Billed annually`
+                            : 'Billed monthly · Switch anytime'}
+                        </p>
+
+                        <div
+                          role="group"
+                          aria-label="Billing cycle"
+                          className="mt-3 bg-[#e2e8f0]/75 p-1 rounded-xl grid grid-cols-2 gap-1"
+                        >
+                          <button
+                            type="button"
+                            aria-pressed={!isAnnualBilling}
+                            onClick={() => handleToggleCheckoutBilling('monthly')}
+                            className={`py-1.5 px-2.5 rounded-lg text-xs font-bold transition cursor-pointer ${
+                              !isAnnualBilling
+                                ? 'bg-white text-[#090d16] shadow-xs'
+                                : 'text-[#475569] hover:text-[#090d16]'
+                            }`}
+                          >
+                            Monthly
+                          </button>
+                          <button
+                            type="button"
+                            aria-pressed={isAnnualBilling}
+                            onClick={() => handleToggleCheckoutBilling('annual')}
+                            className={`py-1.5 px-2.5 rounded-lg text-xs font-bold transition cursor-pointer flex items-center justify-center gap-1 ${
+                              isAnnualBilling
+                                ? 'bg-white text-[#090d16] shadow-xs'
+                                : 'text-[#475569] hover:text-[#090d16]'
+                            }`}
+                          >
+                            <span>Annual</span>
+                            {annualSavePct > 0 && (
+                              <span className="text-[10px] font-extrabold text-[#28a745] tabular-nums">
+                                -{annualSavePct}%
+                              </span>
+                            )}
+                          </button>
+                        </div>
+
+                        {annualSavingsKes > 0 && (
+                          isAnnualBilling ? (
+                            <div className="mt-2.5 px-3 py-2 rounded-xl bg-[#ecfdf5] border border-[#a7f3d0] text-[#28a745] text-xs font-semibold flex items-center gap-2 tabular-nums">
+                              <Check className="w-3.5 h-3.5 shrink-0 text-[#28a745]" />
+                              <span>You save Ksh {annualSavingsKes.toLocaleString('en-KE')}/yr (2 months free)</span>
+                            </div>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => handleToggleCheckoutBilling('annual')}
+                              className="mt-2.5 w-full px-3 py-2 rounded-xl bg-white hover:bg-[#ecfdf5]/70 border border-dashed border-[#28a745]/50 text-[#090d16] text-xs font-semibold flex items-center justify-between gap-2 transition cursor-pointer tabular-nums text-left"
+                            >
+                              <span>Save Ksh {annualSavingsKes.toLocaleString('en-KE')}/yr with Annual</span>
+                              <ArrowRight className="w-3.5 h-3.5 shrink-0 text-[#28a745]" />
+                            </button>
+                          )
+                        )}
+                      </div>
+
+                      {/* Trust Signals */}
+                      <div className="pt-3 border-t border-[#e2e8f0] space-y-2.5">
+                        <div className="flex items-start gap-2.5">
+                          <Zap className="w-4 h-4 text-[#28a745] shrink-0 mt-0.5" />
+                          <div className="text-xs leading-snug">
+                            <span className="font-bold text-[#090d16] block">Ready right after M-Pesa</span>
+                            <span className="text-[#475569]">Your shop features unlock the moment STK Push or card payment completes.</span>
+                          </div>
+                        </div>
+                        <div className="flex items-start gap-2.5">
+                          <ShieldCheck className="w-4 h-4 text-[#090d16] shrink-0 mt-0.5" />
+                          <div className="text-xs leading-snug">
+                            <span className="font-bold text-[#090d16] block">Keeps selling when Wi-Fi drops</span>
+                            <span className="text-[#475569]">No lost sales during blackouts—everything syncs once internet returns.</span>
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="pt-2 border-t border-[#e2e8f0]/80 flex items-center justify-between">
+                      <button
+                        type="button"
+                        onClick={() => clearPendingCheckoutIntent()}
+                        className="text-[11px] font-semibold text-[#64748b] hover:text-[#090d16] transition cursor-pointer"
+                      >
+                        Just signing in? Dismiss plan
+                      </button>
+                    </div>
                   </div>
                 </aside>
               );
@@ -2943,10 +2982,10 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
               </div>
             ) : (
               <>
-            {/* Underline Role Tabs (Owner vs Partner vs Staff) */}
+            {/* Underline Role Tabs (Owner & Staff on mobile; Owner, Partner & Staff on md+) */}
             {activeTab !== 'register' && (
               <div
-                className="grid grid-cols-3 border-b border-[#E2E8F0] px-6 bg-white"
+                className="grid grid-cols-2 md:grid-cols-3 border-b border-[#E2E8F0] px-6 bg-white"
                 role="tablist"
                 aria-label="Account role"
                 id="seg"
@@ -2984,7 +3023,7 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
                     setEmailAuthError(null);
                     setPartnerAuthError(null);
                   }}
-                  className={`relative min-h-[44px] py-3 px-2 text-sm font-semibold transition-colors cursor-pointer flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[#28a745] ${
+                  className={`hidden md:flex relative min-h-[44px] py-3 px-2 text-sm font-semibold transition-colors cursor-pointer items-center justify-center gap-1.5 whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[#28a745] ${
                     activeTab === 'partner'
                       ? 'text-[#0F172A]'
                       : 'text-[#64748B] hover:text-[#0F172A]'
@@ -3046,22 +3085,31 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
                           Reset your password
                         </h2>
                         <p className="text-[13px] text-[#475569] leading-relaxed mb-4 text-left">
-                          Enter your account email and we&apos;ll send a 6-digit verification code via Resend to securely reset your password.
+                          {otpCapabilities && !otpCapabilities.passwordResetOtpConfigured
+                            ? 'Enter your account email and we\u2019ll send a secure Firebase password reset link straight to your inbox.'
+                            : 'Enter your account email and we\u2019ll send a 6-digit verification code via Resend to securely reset your password.'}
                         </p>
 
-                        {otpCapabilities &&
-                          (!otpCapabilities.emailProviderConfigured || !otpCapabilities.customTokenConfigured) && (
-                            <div className="p-3 rounded-[10px] bg-[#F8FAFC] border border-[#E2E8F0] text-[#475569] text-xs leading-relaxed mb-4">
-                              <span className="font-semibold text-[#0F172A] block mb-0.5">
-                                Email OTP reset requires server secrets
-                              </span>
-                              {!otpCapabilities.emailProviderConfigured
-                                ? 'Configure RESEND_API_KEY in AI Studio Secrets, or use the standard reset link below.'
-                                : 'Configure FIREBASE_SERVICE_ACCOUNT_JSON in AI Studio Secrets, or use the standard reset link below.'}
-                            </div>
-                          )}
+                        {otpCapabilities && !otpCapabilities.passwordResetOtpConfigured && (
+                          <div className="p-3 rounded-[10px] bg-emerald-50/70 border border-emerald-200 text-[#065F46] text-xs leading-relaxed mb-4">
+                            <span className="font-semibold block mb-0.5">
+                              Instant Email Reset Link Active
+                            </span>
+                            6-digit OTP reset is disabled on this server, so we&apos;ll send you a standard password reset link right away.
+                          </div>
+                        )}
 
-                        <form onSubmit={handlePasswordResetSubmit} className="space-y-4">
+                        <form
+                          onSubmit={(e) => {
+                            if (otpCapabilities && !otpCapabilities.passwordResetOtpConfigured) {
+                              e.preventDefault();
+                              void handleFallbackPasswordResetLink();
+                            } else {
+                              void handlePasswordResetSubmit(e);
+                            }
+                          }}
+                          className="space-y-4"
+                        >
                           <div>
                             <label htmlFor="reset-email-input" className="block text-xs font-semibold text-[#0F172A] mb-1.5">
                               Your account email
@@ -3109,7 +3157,16 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
                             {isSendingResetEmail ? (
                               <>
                                 <Loader2 className="w-4 h-4 animate-spin" />
-                                <span>Sending 6-digit code...</span>
+                                <span>
+                                  {otpCapabilities && !otpCapabilities.passwordResetOtpConfigured
+                                    ? 'Sending reset link...'
+                                    : 'Sending 6-digit code...'}
+                                </span>
+                              </>
+                            ) : otpCapabilities && !otpCapabilities.passwordResetOtpConfigured ? (
+                              <>
+                                <span>Send password reset link</span>
+                                <ArrowRight className="w-4 h-4" />
                               </>
                             ) : (
                               <>
@@ -3130,14 +3187,16 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
                             >
                               ← Back to sign in
                             </button>
-                            <button
-                              type="button"
-                              disabled={isSendingResetEmail}
-                              onClick={handleFallbackPasswordResetLink}
-                              className="text-xs font-semibold text-[#556375] hover:text-[#0e1a2b] hover:underline cursor-pointer disabled:opacity-50"
-                            >
-                              Send reset link instead
-                            </button>
+                            {(!otpCapabilities || otpCapabilities.passwordResetOtpConfigured) && (
+                              <button
+                                type="button"
+                                disabled={isSendingResetEmail}
+                                onClick={handleFallbackPasswordResetLink}
+                                className="text-xs font-semibold text-[#556375] hover:text-[#0e1a2b] hover:underline cursor-pointer disabled:opacity-50"
+                              >
+                                Send reset link instead
+                              </button>
+                            )}
                           </div>
                         </form>
                       </div>
@@ -3634,6 +3693,22 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
                 <h2 id="auth-modal-title" className="sr-only">
                   {partnerMode === 'register' ? 'Join as a Partner' : 'Partner Sign In'}
                 </h2>
+
+                <div className="md:hidden flex items-center justify-between gap-2 pb-3 mb-3 border-b border-[#E2E8F0]">
+                  <span className="text-xs font-bold text-[#0F172A] tracking-tight">
+                    Partner Portal <span className="text-[#28a745] font-mono">20%</span>
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setActiveTab('owner');
+                      setPartnerAuthError(null);
+                    }}
+                    className="text-xs font-semibold text-[#28a745] hover:underline cursor-pointer whitespace-nowrap"
+                  >
+                    Back to Owner sign-in
+                  </button>
+                </div>
 
                 {/* Sub-toggle: Sign In vs Become Partner */}
                 <div className="bg-[#F1F5F9] p-1 rounded-[10px] grid grid-cols-2 gap-1 mb-4 border border-[#E2E8F0]">
@@ -4295,6 +4370,24 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
                   ? 'Sign in instead'
                   : 'Set up a new shop'}
               </button>
+              {activeTab !== 'partner' && (
+                <div className="md:hidden mt-3 text-xs text-[#475569]">
+                  <span>Affiliate partner? </span>
+                  <button
+                    type="button"
+                    id="mobile-partner-signin-link"
+                    onClick={() => {
+                      setActiveTab('partner');
+                      setPinError(null);
+                      setEmailAuthError(null);
+                      setPartnerAuthError(null);
+                    }}
+                    className="font-semibold text-[#28a745] hover:underline cursor-pointer"
+                  >
+                    Partner Portal sign-in
+                  </button>
+                </div>
+              )}
               <div className="mt-3.5 pt-1 flex flex-wrap items-center justify-center gap-x-1.5 gap-y-1 text-[11px] text-[#64748B]">
                 <span className="font-medium text-[#64748B] whitespace-nowrap">SokoPoS&trade;</span>
                 <span aria-hidden="true">&middot;</span>

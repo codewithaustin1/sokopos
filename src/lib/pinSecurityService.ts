@@ -40,6 +40,7 @@ export interface VerifyPinResult {
   business?: Business;
   locations?: Location[];
   staffToken?: string;
+  firebaseCustomToken?: string;
   error?: string;
 }
 
@@ -263,6 +264,7 @@ export async function verifyStaffPinViaServer(params: {
         business: data.business,
         locations: Array.isArray(data.locations) ? data.locations : undefined,
         staffToken: data.staffToken,
+        firebaseCustomToken: typeof data.firebaseCustomToken === 'string' ? data.firebaseCustomToken : undefined,
       };
     }
   } catch (err: any) {
@@ -405,5 +407,109 @@ export async function fetchStaffTerminalBootstrap(
     return { success: false, error: 'Server unreachable during staff terminal hydration.' };
   }
 }
+
+export interface StaffOutboxRelayResponse {
+  success: boolean;
+  code?: string;
+  ackedIds: string[];
+  failed: Array<{ id: string; error: string; retryable: boolean }>;
+  unavailable?: boolean;
+  error?: string;
+}
+
+export async function syncStaffOutboxViaServer(
+  mutations: Array<{
+    id: string;
+    collectionName: string;
+    docId: string;
+    operation: 'upsert' | 'delete';
+    payload: Record<string, any>;
+    scopedFields?: Record<string, any>;
+  }>,
+  staffToken?: string | null
+): Promise<StaffOutboxRelayResponse> {
+  const token = staffToken || getStaffTerminalToken();
+  if (!token) {
+    return { success: false, ackedIds: [], failed: [], unavailable: true, error: 'Missing Staff Terminal token.' };
+  }
+  if (mutations.length === 0) {
+    return { success: true, ackedIds: [], failed: [] };
+  }
+  try {
+    const response = await fetch(resolveApiUrl('/api/staff/sync-outbox'), {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({ mutations }),
+    });
+    const data = await response.json().catch(() => ({}));
+    if (response.status === 503 || data?.code === 'ADMIN_FIRESTORE_UNAVAILABLE') {
+      return {
+        success: false,
+        code: data?.code || 'ADMIN_FIRESTORE_UNAVAILABLE',
+        ackedIds: [],
+        failed: [],
+        unavailable: true,
+        error: data?.error || 'Server Firestore relay unavailable.',
+      };
+    }
+    if (!response.ok || !data?.success) {
+      return {
+        success: false,
+        code: data?.code,
+        ackedIds: Array.isArray(data?.ackedIds) ? data.ackedIds : [],
+        failed: Array.isArray(data?.failed) ? data.failed : [],
+        error: data?.error || `Sync relay returned HTTP ${response.status}`,
+      };
+    }
+    return {
+      success: true,
+      ackedIds: Array.isArray(data.ackedIds) ? data.ackedIds : [],
+      failed: Array.isArray(data.failed) ? data.failed : [],
+    };
+  } catch {
+    return {
+      success: false,
+      ackedIds: [],
+      failed: [],
+      unavailable: true,
+      error: 'Network error contacting staff sync relay.',
+    };
+  }
+}
+
+export async function pullStaffSyncViaServer(staffToken?: string | null): Promise<{
+  success: boolean;
+  businessId?: string;
+  business?: Business;
+  locations?: Location[];
+  products?: Product[];
+  transactions?: Transaction[];
+}> {
+  const token = staffToken || getStaffTerminalToken();
+  if (!token) return { success: false };
+  try {
+    const response = await fetch(resolveApiUrl('/api/staff/sync-pull'), {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (!response.ok) return { success: false };
+    const data = await response.json().catch(() => ({}));
+    if (!data?.success) return { success: false };
+    return {
+      success: true,
+      businessId: data.businessId,
+      business: data.business,
+      locations: Array.isArray(data.locations) ? data.locations : [],
+      products: Array.isArray(data.products) ? data.products : [],
+      transactions: Array.isArray(data.transactions) ? data.transactions : [],
+    };
+  } catch {
+    return { success: false };
+  }
+}
+
 
 

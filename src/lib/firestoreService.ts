@@ -2644,6 +2644,7 @@ export async function flushOutboxMutationToFirestore(entry: {
   docId: string;
   operation: 'upsert' | 'delete';
   payload: Record<string, any>;
+  scopedFields?: Record<string, any>;
 }): Promise<OutboxDispatchResult> {
   if (!db || !auth.currentUser) {
     return { status: 'skipped_offline_or_quota', reason: 'Unauthenticated or offline' };
@@ -2674,6 +2675,18 @@ export async function flushOutboxMutationToFirestore(entry: {
       }
       await deleteDoc(doc(db, entry.collectionName, entry.docId));
       return { status: 'acked' };
+    }
+
+    if (entry.scopedFields && Object.keys(entry.scopedFields).length > 0) {
+      const cleanScoped = sanitizeForFirestore(entry.scopedFields);
+      try {
+        await updateDoc(doc(db, entry.collectionName, entry.docId), cleanScoped);
+        return { status: 'acked' };
+      } catch (scopedErr: any) {
+        if (scopedErr?.code !== 'not-found') {
+          throw scopedErr;
+        }
+      }
     }
 
     const rawPayload = { ...entry.payload };

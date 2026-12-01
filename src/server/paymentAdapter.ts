@@ -140,6 +140,16 @@ export class PaystackAdapter implements PaymentProviderAdapter {
     return (process.env.PAYSTACK_SECRET_KEY || '').trim();
   }
 
+  private async fetchWithTimeout(url: string, init: RequestInit, timeoutMs = 15_000): Promise<Response> {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      return await fetch(url, { ...init, signal: controller.signal });
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   isConfigured(): boolean {
     const key = this.getSecretKey();
     return Boolean(key && !key.includes('MY_PAYSTACK_SECRET_KEY'));
@@ -187,14 +197,18 @@ export class PaystackAdapter implements PaymentProviderAdapter {
       payload.bearer = params.bearer || 'subaccount';
     }
 
-    const response = await fetch(`${this.baseUrl}/charge`, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${secretKey}`,
-        'Content-Type': 'application/json',
+    const response = await this.fetchWithTimeout(
+      `${this.baseUrl}/charge`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${secretKey}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(payload),
       },
-      body: JSON.stringify(payload),
-    });
+      20_000
+    );
 
     const data: any = await response.json().catch(() => ({}));
     if (!response.ok || !data?.status) {
@@ -257,14 +271,18 @@ export class PaystackAdapter implements PaymentProviderAdapter {
       payload.bearer = params.bearer || 'subaccount';
     }
 
-    const response = await fetch(`${this.baseUrl}/transaction/initialize`, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${secretKey}`,
-        'Content-Type': 'application/json',
+    const response = await this.fetchWithTimeout(
+      `${this.baseUrl}/transaction/initialize`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${secretKey}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(payload),
       },
-      body: JSON.stringify(payload),
-    });
+      20_000
+    );
 
     const data: any = await response.json().catch(() => ({}));
     if (!response.ok || !data?.status || !data?.data?.authorization_url) {
@@ -292,13 +310,14 @@ export class PaystackAdapter implements PaymentProviderAdapter {
     if (!this.isConfigured()) {
       return [];
     }
-    const response = await fetch(
+    const response = await this.fetchWithTimeout(
       `${this.baseUrl}/bank?country=${encodeURIComponent(country)}&perPage=100`,
       {
         headers: {
           Authorization: `Bearer ${secretKey}`,
         },
-      }
+      },
+      15_000
     );
     const data: any = await response.json().catch(() => ({}));
     if (!response.ok || !data?.status || !Array.isArray(data?.data)) {
@@ -335,13 +354,14 @@ export class PaystackAdapter implements PaymentProviderAdapter {
     }
 
     const secretKey = this.getSecretKey();
-    const response = await fetch(
+    const response = await this.fetchWithTimeout(
       `${this.baseUrl}/subaccount/${encodeURIComponent(cleanCode)}`,
       {
         headers: {
           Authorization: `Bearer ${secretKey}`,
         },
-      }
+      },
+      15_000
     );
     const data: any = await response.json().catch(() => ({}));
     if (!response.ok || !data?.status || !data?.data) {
@@ -374,22 +394,26 @@ export class PaystackAdapter implements PaymentProviderAdapter {
     }
 
     const secretKey = this.getSecretKey();
-    const response = await fetch(`${this.baseUrl}/subaccount`, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${secretKey}`,
-        'Content-Type': 'application/json',
+    const response = await this.fetchWithTimeout(
+      `${this.baseUrl}/subaccount`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${secretKey}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          business_name: params.businessName.trim(),
+          settlement_bank: params.settlementBankCode.trim(),
+          account_number: params.accountNumber.trim(),
+          percentage_charge: 0,
+          description: params.description || `SokoPoS merchant settlement for ${params.businessName}`,
+          ...(params.primaryContactEmail ? { primary_contact_email: params.primaryContactEmail } : {}),
+          ...(params.primaryContactPhone ? { primary_contact_phone: params.primaryContactPhone } : {}),
+        }),
       },
-      body: JSON.stringify({
-        business_name: params.businessName.trim(),
-        settlement_bank: params.settlementBankCode.trim(),
-        account_number: params.accountNumber.trim(),
-        percentage_charge: 0,
-        description: params.description || `SokoPoS merchant settlement for ${params.businessName}`,
-        ...(params.primaryContactEmail ? { primary_contact_email: params.primaryContactEmail } : {}),
-        ...(params.primaryContactPhone ? { primary_contact_phone: params.primaryContactPhone } : {}),
-      }),
-    });
+      20_000
+    );
 
     const data: any = await response.json().catch(() => ({}));
     if (!response.ok || !data?.status || !data?.data?.subaccount_code) {
@@ -422,13 +446,14 @@ export class PaystackAdapter implements PaymentProviderAdapter {
       };
     }
 
-    const response = await fetch(
+    const response = await this.fetchWithTimeout(
       `${this.baseUrl}/transaction/verify/${encodeURIComponent(reference)}`,
       {
         headers: {
           Authorization: `Bearer ${secretKey}`,
         },
-      }
+      },
+      15_000
     );
 
     const data: any = await response.json().catch(() => ({}));

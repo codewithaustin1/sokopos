@@ -6,7 +6,7 @@
 import { Suspense, useState, useEffect, useCallback, useRef } from 'react';
 import { PosProvider, usePos } from './context/PosContext';
 import { SignInView } from './components/SignInView';
-import { Lock, AlertTriangle } from 'lucide-react';
+import { Lock, AlertTriangle, RefreshCw, X } from 'lucide-react';
 import { PaymentMethod, BusinessPlanTier } from './types';
 import { useBackgroundScanner } from './hooks/useBackgroundScanner';
 import { getSystemPaths, generateSitemapJson } from './utils/sitemapManifest';
@@ -125,6 +125,14 @@ function PosAppContent() {
     sessionEpoch,
     upgradePrompt,
   } = usePos();
+
+  const [pwaUpdateReady, setPwaUpdateReady] = useState(false);
+
+  useEffect(() => {
+    const onPwaUpdateReady = () => setPwaUpdateReady(true);
+    window.addEventListener('sokopos-pwa-update-ready', onPwaUpdateReady);
+    return () => window.removeEventListener('sokopos-pwa-update-ready', onPwaUpdateReady);
+  }, []);
 
   // URL Path Routing: Keep clean public paths indexable while protecting private /pos routes
   const [currentPath, setCurrentPath] = useState<string>(() => {
@@ -1171,6 +1179,45 @@ function PosAppContent() {
             />
           </Suspense>
         </SilentLazyBoundary>
+      )}
+
+      {/* Controlled PWA Service Worker Update Banner */}
+      {pwaUpdateReady && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="fixed bottom-4 right-4 z-[90] max-w-sm rounded-xl border border-emerald-200 bg-white dark:bg-slate-900 dark:border-emerald-800 shadow-lg p-3.5 flex items-center gap-3"
+        >
+          <div className="w-8 h-8 rounded-lg bg-emerald-50 dark:bg-emerald-950/60 flex items-center justify-center text-emerald-600 shrink-0">
+            <RefreshCw className="w-4 h-4" />
+          </div>
+          <div className="min-w-0 flex-1">
+            <p className="text-xs font-semibold text-slate-900 dark:text-white">
+              SokoPoS update available
+            </p>
+            <p className="text-[11px] text-slate-500 dark:text-slate-400">
+              Reload when your cart is clear to activate the latest version.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              setPwaUpdateReady(false);
+              window.__sokoposApplyUpdate?.();
+            }}
+            className="px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold whitespace-nowrap cursor-pointer"
+          >
+            Update &amp; Reload
+          </button>
+          <button
+            type="button"
+            aria-label="Dismiss update notification"
+            onClick={() => setPwaUpdateReady(false)}
+            className="p-1 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
       )}
     </div>
   );

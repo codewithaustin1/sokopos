@@ -10,6 +10,7 @@ import {
   removeOutboxEntries,
   updateOutboxEntries,
 } from './localTerminalDb';
+import { getStaffTerminalToken, syncStaffOutboxViaServer } from './pinSecurityService';
 import { OutboxCollectionName, OutboxMutationEntry } from '../types/storage';
 
 // Exponential backoff ladder: 5s -> 15s -> 45s -> 2m -> 5m
@@ -52,10 +53,13 @@ export async function flushSyncOutbox(params: {
   dispatchEtimsOutboxEntry?: (entry: OutboxMutationEntry) => Promise<OutboxDispatchResult>;
 }): Promise<OutboxFlushReport> {
   const allEntries = await getAllOutboxEntries();
+  const staffToken = getStaffTerminalToken();
+  const canUseFirebase = Boolean(auth.currentUser);
+  const canUseStaffRelay = !canUseFirebase && Boolean(staffToken);
 
   if (
     !params.isOnline ||
-    !auth.currentUser ||
+    (!canUseFirebase && !canUseStaffRelay) ||
     !params.businessId ||
     isDemoBusinessId(params.businessId)
   ) {
@@ -104,66 +108,107 @@ export async function flushSyncOutbox(params: {
   let deadLetteredCount = 0;
   let firestoreQuotaHit = isFirestoreQuotaCooldownActive();
 
-  for (const entry of dueEntries) {
-    const isEtims = isEtimsOutboxCollection(entry.collectionName);
-
-    if (!isEtims && (firestoreQuotaHit || isFirestoreQuotaCooldownActive())) {
+  const handleEntryFailure = (entry: OutboxMutationEntry, errMsg: string, errorCode: string | undefined, retryable: boolean) => {
+    const nextAttempts = entry.attempts + 1;
+    const shouldDeadLetter = !retryable || nextAttempts >= entry.maxAttempts;
+    const nowIso = new Date().toISOString();
+    if (shouldDeadLetter) {
+      deadLetteredCount += 1;
       updatedEntries.push({
         ...entry,
-        status: 'retry_scheduled',
-        nextRetryAt: Date.now() + 5 * 60 * 1000,
-        updatedAt: new Date().toISOString(),
-        lastError: 'Paused during Firestore daily quota cooldown (auto-resumes)',
-        errorCode: 'resource-exhausted',
-      });
-      firestoreQuotaHit = true;
-      continue;
-    }
-
-    const res: OutboxDispatchResult = isEtims
-      ? await params.dispatchEtimsOutboxEntry!(entry)
-      : await flushOutboxMutationToFirestore(entry);
-
-    if (res.status === 'acked') {
-      ackedIds.push(entry.id);
-    } else if (res.status === 'skipped_offline_or_quota') {
-      if (!isEtims) {
-        firestoreQuotaHit = true;
-      }
-      updatedEntries.push({
-        ...entry,
-        status: 'retry_scheduled',
-        nextRetryAt: Date.now() + (isEtims ? 60_000 : 5 * 60 * 1000),
-        updatedAt: new Date().toISOString(),
-        lastError: res.reason,
-        errorCode: isEtims ? 'etims-deferred' : 'quota-cooldown',
+        attempts: nextAttempts,
+        status: 'dead_letter',
+        updatedAt: nowIso,
+        lastError: errMsg,
+        errorCode,
       });
     } else {
-      const nextAttempts = entry.attempts + 1;
-      const shouldDeadLetter = !res.retryable || nextAttempts >= entry.maxAttempts;
-      const nowIso = new Date().toISOString();
+      retriedCount += 1;
+      updatedEntries.push({
+        ...entry,
+        attempts: nextAttempts,
+        status: 'retry_scheduled',
+        nextRetryAt: Date.now() + computeNextRetryDelayMs(nextAttempts),
+        updatedAt: nowIso,
+        lastError: errMsg,
+        errorCode,
+      });
+    }
+  };
 
-      if (shouldDeadLetter) {
-        deadLetteredCount += 1;
+  if (canUseStaffRelay) {
+    const dataEntries = dueEntries.filter((e) => !isEtimsOutboxCollection(e.collectionName));
+    if (dataEntries.length > 0) {
+      for (let i = 0; i < dataEntries.length; i += 40) {
+        const batch = dataEntries.slice(i, i + 40);
+        const relayRes = await syncStaffOutboxViaServer(
+          batch.map((e) => ({
+            id: e.id,
+            collectionName: e.collectionName,
+            docId: e.docId,
+            operation: e.operation,
+            payload: e.payload,
+            ...(e.scopedFields ? { scopedFields: e.scopedFields } : {}),
+          })),
+          staffToken
+        );
+        if (relayRes.unavailable) {
+          firestoreQuotaHit = true;
+          break;
+        }
+        const ackSet = new Set(relayRes.ackedIds);
+        for (const entry of batch) {
+          if (ackSet.has(entry.id)) {
+            ackedIds.push(entry.id);
+          } else {
+            const failInfo = relayRes.failed.find((f) => f.id === entry.id);
+            handleEntryFailure(
+              entry,
+              failInfo?.error || relayRes.error || 'Staff sync relay rejected mutation.',
+              relayRes.code || 'staff-relay-error',
+              failInfo ? failInfo.retryable : true
+            );
+          }
+        }
+      }
+    }
+  } else {
+    for (const entry of dueEntries) {
+      const isEtims = isEtimsOutboxCollection(entry.collectionName);
+
+      if (!isEtims && (firestoreQuotaHit || isFirestoreQuotaCooldownActive())) {
         updatedEntries.push({
           ...entry,
-          attempts: nextAttempts,
-          status: 'dead_letter',
-          updatedAt: nowIso,
-          lastError: res.error,
-          errorCode: res.errorCode,
+          status: 'retry_scheduled',
+          nextRetryAt: Date.now() + 5 * 60 * 1000,
+          updatedAt: new Date().toISOString(),
+          lastError: 'Paused during Firestore daily quota cooldown (auto-resumes)',
+          errorCode: 'resource-exhausted',
+        });
+        firestoreQuotaHit = true;
+        continue;
+      }
+
+      const res: OutboxDispatchResult = isEtims
+        ? await params.dispatchEtimsOutboxEntry!(entry)
+        : await flushOutboxMutationToFirestore(entry);
+
+      if (res.status === 'acked') {
+        ackedIds.push(entry.id);
+      } else if (res.status === 'skipped_offline_or_quota') {
+        if (!isEtims) {
+          firestoreQuotaHit = true;
+        }
+        updatedEntries.push({
+          ...entry,
+          status: 'retry_scheduled',
+          nextRetryAt: Date.now() + (isEtims ? 60_000 : 5 * 60 * 1000),
+          updatedAt: new Date().toISOString(),
+          lastError: res.reason,
+          errorCode: isEtims ? 'etims-deferred' : 'quota-cooldown',
         });
       } else {
-        retriedCount += 1;
-        updatedEntries.push({
-          ...entry,
-          attempts: nextAttempts,
-          status: 'retry_scheduled',
-          nextRetryAt: Date.now() + computeNextRetryDelayMs(nextAttempts),
-          updatedAt: nowIso,
-          lastError: res.error,
-          errorCode: res.errorCode,
-        });
+        handleEntryFailure(entry, res.error, res.errorCode, res.retryable);
       }
     }
   }

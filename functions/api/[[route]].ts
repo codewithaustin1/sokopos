@@ -413,6 +413,25 @@ export async function handleApiRequest(request: Request, env: WorkerEnv = {}): P
     );
   }
 
+  if (
+    pathname.startsWith('/api/payments/') ||
+    pathname.startsWith('/api/auth/otp/') ||
+    pathname.startsWith('/api/auth/password-reset/') ||
+    pathname.startsWith('/api/affiliates/') ||
+    pathname.startsWith('/api/staff/') ||
+    pathname.startsWith('/api/admin/')
+  ) {
+    return jsonResponse(
+      {
+        error: `Endpoint ${pathname} requires the Node.js Express runtime (npm start / server.ts).`,
+        code: 'EXPRESS_RUNTIME_REQUIRED',
+      },
+      501,
+      request,
+      env
+    );
+  }
+
   return jsonResponse({ error: `Route ${pathname} not found` }, 404, request, env);
 }
 

@@ -158,6 +158,7 @@ export function buildOutboxEntry(params: {
   docId: string;
   operation: OutboxOperation;
   payload: Record<string, any>;
+  scopedFields?: Record<string, any>;
   label?: string;
   maxAttempts?: number;
 }): OutboxMutationEntry {
@@ -169,6 +170,7 @@ export function buildOutboxEntry(params: {
     docId: params.docId,
     operation: params.operation,
     payload: params.payload,
+    ...(params.scopedFields ? { scopedFields: params.scopedFields } : {}),
     status: 'pending',
     attempts: 0,
     maxAttempts: params.maxAttempts ?? 5,

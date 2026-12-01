@@ -72,6 +72,7 @@ export interface OutboxMutationEntry {
   docId: string;
   operation: OutboxOperation;
   payload: Record<string, any>;
+  scopedFields?: Record<string, any>;
   status: OutboxStatus;
   attempts: number;
   maxAttempts: number;
