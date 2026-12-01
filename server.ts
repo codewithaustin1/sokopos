@@ -416,6 +416,46 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
     return { allowed: false, bizDoc, reason };
   }
 
+  async function verifyTenantOwnerAccess(
+    caller: AuthenticatedCaller,
+    businessId: string
+  ): Promise<{
+    allowed: boolean;
+    bizDoc: Record<string, any> | null;
+    reason?: TenantAccessDeniedReason;
+  }> {
+    const cleanBizId = String(businessId || '').trim();
+    if (!cleanBizId) {
+      return { allowed: false, bizDoc: null, reason: 'missing_business_id' };
+    }
+    if (caller.isSuperAdmin) {
+      const bizDoc = await getFirestoreDoc('businesses', cleanBizId, caller.bearerToken);
+      return { allowed: true, bizDoc };
+    }
+    if (cleanBizId === 'biz-demo') {
+      return { allowed: false, bizDoc: null, reason: 'demo_store' };
+    }
+    const [bizDoc, userDoc] = await Promise.all([
+      getFirestoreDoc('businesses', cleanBizId, caller.bearerToken),
+      getFirestoreDoc('users', caller.uid, caller.bearerToken),
+    ]);
+    const isOwnerByEmail = Boolean(
+      bizDoc?.ownerEmail && String(bizDoc.ownerEmail).trim().toLowerCase() === caller.email
+    );
+    const isOwnerByRole = Boolean(
+      userDoc?.businessId &&
+        String(userDoc.businessId).trim() === cleanBizId &&
+        String(userDoc.role || '').trim() === 'business_owner'
+    );
+    if (isOwnerByEmail || isOwnerByRole) {
+      return { allowed: true, bizDoc };
+    }
+    const reason: TenantAccessDeniedReason = !bizDoc && !userDoc
+      ? 'store_not_synced'
+      : 'owner_mismatch';
+    return { allowed: false, bizDoc, reason };
+  }
+
   // Cryptographic PIN Hashing with Bcrypt (requires authenticated session)
   app.post('/api/auth/hash-pin', async (req, res) => {
     try {
@@ -3506,25 +3546,495 @@ Extract:
   });
 
   // -------------------------------------------------------------
-  // Digitax KRA eTIMS Fiscal Validation & Proxy API (In Partnership with Digitax)
+  // Digitax KRA eTIMS Fiscal Validation, Per-Tenant Credential Store & Proxy API
   // -------------------------------------------------------------
   const DIGITAX_BASE_URL = 'https://api.digitax.tech/ke/v2';
+  const DIGITAX_CREDENTIALS_FILE = path.join(DATA_DIR, 'digitax_credentials.json');
+  const DIGITAX_VAULT_KEY_FILE = path.join(DATA_DIR, '.digitax_vault_key');
   const digitaxPinCache = new Map<string, { taxPin: string; expiresAt: number }>();
+  let cachedDigitaxVaultCipherKey: Buffer | null = null;
+  let lastDigitaxGlobalHydrationAt = 0;
+  const lastDigitaxBizHydrationAt = new Map<string, number>();
 
-  function resolveServerDigitaxKey(req: express.Request): {
-    apiKey: string | null;
+  interface StoredTenantDigitaxCredential {
+    id: string;
+    businessId: string;
+    locationId: string | null;
+    scope: 'business' | 'branch';
+    ownerEmail?: string;
     environment: 'sandbox' | 'production';
+    kraPin?: string;
+    branchId?: string;
+    encryptedApiKey?: string;
+    iv?: string;
+    authTag?: string;
+    hasApiKey: boolean;
+    maskedApiKey?: string;
+    updatedByUid?: string;
+    updatedByEmail?: string;
+    updatedAt: string;
+  }
+
+  function normalizeDigitaxEnv(raw?: unknown): 'sandbox' | 'production' {
+    const clean = String(raw || '').trim().toLowerCase();
+    if (clean === 'production' || clean === 'live') return 'production';
+    return 'sandbox';
+  }
+
+  function resolveDigitaxVaultCipherKey(): Buffer {
+    if (cachedDigitaxVaultCipherKey) return cachedDigitaxVaultCipherKey;
+    const envSecret = (process.env.DIGITAX_CREDENTIALS_MASTER_KEY || '').trim();
+    if (envSecret) {
+      cachedDigitaxVaultCipherKey = crypto.createHash('sha256').update(envSecret).digest();
+      return cachedDigitaxVaultCipherKey;
+    }
+    try {
+      if (!fs.existsSync(DATA_DIR)) {
+        fs.mkdirSync(DATA_DIR, { recursive: true });
+      }
+      if (fs.existsSync(DIGITAX_VAULT_KEY_FILE)) {
+        const storedHex = fs.readFileSync(DIGITAX_VAULT_KEY_FILE, 'utf-8').trim();
+        if (/^[a-f0-9]{64}$/i.test(storedHex)) {
+          cachedDigitaxVaultCipherKey = Buffer.from(storedHex, 'hex');
+          return cachedDigitaxVaultCipherKey;
+        }
+      }
+      const generated = crypto.randomBytes(32);
+      fs.writeFileSync(DIGITAX_VAULT_KEY_FILE, generated.toString('hex'), {
+        encoding: 'utf-8',
+        mode: 0o600,
+      });
+      cachedDigitaxVaultCipherKey = generated;
+      return cachedDigitaxVaultCipherKey;
+    } catch {
+      cachedDigitaxVaultCipherKey = crypto.randomBytes(32);
+      return cachedDigitaxVaultCipherKey;
+    }
+  }
+
+  function encryptDigitaxApiKey(plaintext: string): {
+    encryptedApiKey: string;
+    iv: string;
+    authTag: string;
   } {
-    const requestedEnv = String(req.headers['x-digitax-env'] || process.env.DIGITAX_ENV || 'sandbox')
-      .trim()
-      .toLowerCase();
-    const environment: 'sandbox' | 'production' =
-      requestedEnv === 'production' ? 'production' : 'sandbox';
+    const key = resolveDigitaxVaultCipherKey();
+    const iv = crypto.randomBytes(12);
+    const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+    const encrypted = Buffer.concat([cipher.update(plaintext, 'utf8'), cipher.final()]);
+    const authTag = cipher.getAuthTag();
+    return {
+      encryptedApiKey: encrypted.toString('base64'),
+      iv: iv.toString('base64'),
+      authTag: authTag.toString('base64'),
+    };
+  }
+
+  function decryptDigitaxApiKey(record?: {
+    encryptedApiKey?: string;
+    iv?: string;
+    authTag?: string;
+  } | null): string | null {
+    if (!record?.encryptedApiKey || !record?.iv || !record?.authTag) return null;
+    try {
+      const key = resolveDigitaxVaultCipherKey();
+      const iv = Buffer.from(record.iv, 'base64');
+      const authTag = Buffer.from(record.authTag, 'base64');
+      const ciphertext = Buffer.from(record.encryptedApiKey, 'base64');
+      const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
+      decipher.setAuthTag(authTag);
+      const decrypted = Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString('utf8').trim();
+      return decrypted || null;
+    } catch {
+      return null;
+    }
+  }
+
+  function maskDigitaxApiKey(rawKey?: string | null): string | undefined {
+    const clean = typeof rawKey === 'string' ? rawKey.trim() : '';
+    if (!clean) return undefined;
+    if (clean.length <= 6) return '••••••••';
+    return `••••••••${clean.slice(-4)}`;
+  }
+
+  function loadDigitaxCredentialsVault(): Record<string, StoredTenantDigitaxCredential> {
+    try {
+      if (!fs.existsSync(DATA_DIR)) {
+        fs.mkdirSync(DATA_DIR, { recursive: true });
+      }
+      if (fs.existsSync(DIGITAX_CREDENTIALS_FILE)) {
+        const raw = fs.readFileSync(DIGITAX_CREDENTIALS_FILE, 'utf-8');
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === 'object') {
+          return parsed as Record<string, StoredTenantDigitaxCredential>;
+        }
+      }
+    } catch (err) {
+      console.warn('Failed reading Digitax credentials vault:', redactPiiInText(String(err)));
+    }
+    return {};
+  }
+
+  function saveDigitaxCredentialsVault(vault: Record<string, StoredTenantDigitaxCredential>) {
+    try {
+      if (!fs.existsSync(DATA_DIR)) {
+        fs.mkdirSync(DATA_DIR, { recursive: true });
+      }
+      fs.writeFileSync(DIGITAX_CREDENTIALS_FILE, JSON.stringify(vault, null, 2), {
+        encoding: 'utf-8',
+        mode: 0o600,
+      });
+    } catch (err) {
+      console.error('Failed writing Digitax credentials vault:', redactPiiInText(String(err)));
+    }
+  }
+
+  function normalizeStoredDigitaxDoc(raw: Record<string, any> | null): StoredTenantDigitaxCredential | null {
+    if (!raw || !raw.businessId || !raw.id) return null;
+    const businessId = String(raw.businessId).trim();
+    const scope: 'business' | 'branch' = raw.scope === 'branch' || (raw.locationId && raw.locationId !== 'default')
+      ? 'branch'
+      : 'business';
+    const locationId = scope === 'branch' && raw.locationId ? String(raw.locationId).trim() : null;
+    return {
+      id: String(raw.id),
+      businessId,
+      locationId,
+      scope,
+      ownerEmail: raw.ownerEmail ? String(raw.ownerEmail).trim().toLowerCase() : undefined,
+      environment: normalizeDigitaxEnv(raw.environment),
+      kraPin: raw.kraPin ? String(raw.kraPin).trim().toUpperCase() : undefined,
+      branchId: raw.branchId ? String(raw.branchId).trim() : undefined,
+      encryptedApiKey: raw.encryptedApiKey ? String(raw.encryptedApiKey) : undefined,
+      iv: raw.iv ? String(raw.iv) : undefined,
+      authTag: raw.authTag ? String(raw.authTag) : undefined,
+      hasApiKey: Boolean(raw.hasApiKey && raw.encryptedApiKey),
+      maskedApiKey: raw.maskedApiKey ? String(raw.maskedApiKey) : undefined,
+      updatedByUid: raw.updatedByUid ? String(raw.updatedByUid) : undefined,
+      updatedByEmail: raw.updatedByEmail ? String(raw.updatedByEmail) : undefined,
+      updatedAt: String(raw.updatedAt || new Date().toISOString()),
+    };
+  }
+
+  async function hydrateDigitaxCredentialsForBusiness(
+    businessId: string,
+    preferredBearerToken?: string,
+    force = false
+  ): Promise<Record<string, StoredTenantDigitaxCredential>> {
+    const vault = loadDigitaxCredentialsVault();
+    const cleanBizId = String(businessId || '').trim();
+    if (!cleanBizId || cleanBizId === 'biz-demo') return vault;
+
+    const lastAt = lastDigitaxBizHydrationAt.get(cleanBizId) || 0;
+    if (!force && Date.now() - lastAt < 30_000 && lastAt > 0) {
+      return vault;
+    }
+
+    let mergedAny = false;
+    try {
+      const docs = await queryFirestoreDocsWithToken(
+        'tenant_digitax_credentials',
+        'businessId',
+        cleanBizId,
+        100,
+        preferredBearerToken
+      );
+      for (const d of docs) {
+        const parsed = normalizeStoredDigitaxDoc(d);
+        if (!parsed) continue;
+        const existing = vault[parsed.id];
+        if (!existing || parsed.updatedAt >= existing.updatedAt) {
+          vault[parsed.id] = parsed;
+          mergedAny = true;
+        }
+      }
+      if (docs.length === 0) {
+        const defaultDoc = await getFirestoreDoc(
+          'tenant_digitax_credentials',
+          `${cleanBizId}__default`,
+          preferredBearerToken
+        );
+        const parsed = normalizeStoredDigitaxDoc(defaultDoc);
+        if (parsed && (!vault[parsed.id] || parsed.updatedAt >= vault[parsed.id].updatedAt)) {
+          vault[parsed.id] = parsed;
+          mergedAny = true;
+        }
+      }
+      lastDigitaxBizHydrationAt.set(cleanBizId, Date.now());
+      if (mergedAny) {
+        saveDigitaxCredentialsVault(vault);
+      }
+    } catch {
+      // Fall back safely to local vault cache
+    }
+    return vault;
+  }
+
+  async function hydrateAllDigitaxCredentialsFromFirestore(
+    preferredBearerToken?: string,
+    force = false
+  ): Promise<Record<string, StoredTenantDigitaxCredential>> {
+    const vault = loadDigitaxCredentialsVault();
+    if (!force && Date.now() - lastDigitaxGlobalHydrationAt < 60_000 && lastDigitaxGlobalHydrationAt > 0) {
+      return vault;
+    }
+    try {
+      const docs = await listFirestoreDocsPaginated(
+        'tenant_digitax_credentials',
+        1000,
+        preferredBearerToken
+      );
+      let mergedAny = false;
+      for (const d of docs) {
+        const parsed = normalizeStoredDigitaxDoc(d);
+        if (!parsed) continue;
+        const existing = vault[parsed.id];
+        if (!existing || parsed.updatedAt >= existing.updatedAt) {
+          vault[parsed.id] = parsed;
+          mergedAny = true;
+        }
+      }
+      lastDigitaxGlobalHydrationAt = Date.now();
+      if (mergedAny) {
+        saveDigitaxCredentialsVault(vault);
+      }
+    } catch {
+      // Non-blocking fallback to local vault
+    }
+    return vault;
+  }
+
+  async function persistDigitaxCredentialRecord(
+    record: StoredTenantDigitaxCredential,
+    preferredBearerToken?: string
+  ): Promise<boolean> {
+    const vault = loadDigitaxCredentialsVault();
+    vault[record.id] = record;
+    saveDigitaxCredentialsVault(vault);
+    lastDigitaxBizHydrationAt.delete(record.businessId);
+    lastDigitaxGlobalHydrationAt = 0;
+
+    const payload: Record<string, any> = {
+      id: record.id,
+      businessId: record.businessId,
+      scope: record.scope,
+      environment: record.environment,
+      hasApiKey: record.hasApiKey,
+      updatedAt: record.updatedAt,
+      ...(record.locationId ? { locationId: record.locationId } : {}),
+      ...(record.ownerEmail ? { ownerEmail: record.ownerEmail } : {}),
+      ...(record.kraPin ? { kraPin: record.kraPin } : {}),
+      ...(record.branchId ? { branchId: record.branchId } : {}),
+      ...(record.encryptedApiKey ? { encryptedApiKey: record.encryptedApiKey } : { encryptedApiKey: '' }),
+      ...(record.iv ? { iv: record.iv } : { iv: '' }),
+      ...(record.authTag ? { authTag: record.authTag } : { authTag: '' }),
+      ...(record.maskedApiKey ? { maskedApiKey: record.maskedApiKey } : { maskedApiKey: '' }),
+      ...(record.updatedByUid ? { updatedByUid: record.updatedByUid } : {}),
+      ...(record.updatedByEmail ? { updatedByEmail: record.updatedByEmail } : {}),
+    };
+
+    return patchFirestoreDoc(
+      'tenant_digitax_credentials',
+      record.id,
+      payload,
+      Object.keys(payload),
+      preferredBearerToken
+    );
+  }
+
+  async function deleteFirestoreDoc(
+    collection: string,
+    docId: string,
+    preferredBearerToken?: string
+  ): Promise<boolean> {
+    if (!docId) return false;
+    const candidates = await resolveFirestoreCandidateTokens(preferredBearerToken, true);
+    if (candidates.length === 0) return false;
+    const url = `${firestoreCollectionUrl(collection)}/${encodeURIComponent(docId)}`;
+    for (let i = 0; i < candidates.length; i++) {
+      const { token, source } = candidates[i];
+      try {
+        const resp = await fetch(url, {
+          method: 'DELETE',
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        if (resp.ok || resp.status === 404) return true;
+        if ((resp.status === 401 || resp.status === 403) && source === 'adc') {
+          cachedAdcToken = null;
+          gcpTokenFirestoreCooldownUntil = Date.now() + GCP_FIRESTORE_DENIED_COOLDOWN_MS;
+        }
+      } catch {
+        // try next token
+      }
+    }
+    return false;
+  }
+
+  // Non-blocking startup hydration for Digitax credential vault
+  loadDigitaxCredentialsVault();
+  hydrateAllDigitaxCredentialsFromFirestore(undefined, true).catch(() => {});
+
+  function resolveGlobalDigitaxKeyForEnv(env: 'sandbox' | 'production'): string | null {
     const key =
-      environment === 'production'
+      env === 'production'
         ? (process.env.DIGITAX_PRODUCTION_API_KEY || process.env.DIGITAX_API_KEY || '').trim()
         : (process.env.DIGITAX_SANDBOX_API_KEY || process.env.DIGITAX_API_KEY || '').trim();
-    return { apiKey: key || null, environment };
+    return key || null;
+  }
+
+  function extractDigitaxScopeFromRequest(req: express.Request): {
+    businessId: string;
+    locationId: string;
+    requestedEnv?: 'sandbox' | 'production';
+  } {
+    const businessId = String(
+      req.headers['x-business-id'] || req.query?.businessId || req.body?.businessId || ''
+    ).trim();
+    const locationId = String(
+      req.headers['x-location-id'] || req.query?.locationId || req.body?.locationId || ''
+    ).trim();
+    const rawEnv = req.headers['x-digitax-env'] || req.query?.env || req.body?.environment;
+    const requestedEnv = rawEnv !== undefined && String(rawEnv).trim() !== ''
+      ? normalizeDigitaxEnv(rawEnv)
+      : undefined;
+    return { businessId, locationId, requestedEnv };
+  }
+
+  async function resolveTenantDigitaxCredentials(params: {
+    businessId?: string | null;
+    locationId?: string | null;
+    requestedEnv?: 'sandbox' | 'production';
+    bizDoc?: Record<string, any> | null;
+    locDoc?: Record<string, any> | null;
+    vault?: Record<string, StoredTenantDigitaxCredential>;
+    preferredBearerToken?: string;
+  }): Promise<{
+    apiKey: string | null;
+    environment: 'sandbox' | 'production';
+    kraPin: string;
+    branchId?: string;
+    credentialSource: 'branch_override' | 'tenant_default' | 'global_fallback' | 'unconfigured';
+    hasTenantKey: boolean;
+    maskedApiKey?: string;
+    businessId?: string;
+    locationId?: string;
+  }> {
+    const cleanBizId = String(params.businessId || '').trim();
+    const cleanLocId = String(params.locationId || '').trim();
+    const isRealTenant = Boolean(cleanBizId && cleanBizId !== 'biz-demo');
+
+    const vault = params.vault
+      ? params.vault
+      : isRealTenant
+      ? await hydrateDigitaxCredentialsForBusiness(cleanBizId, params.preferredBearerToken)
+      : loadDigitaxCredentialsVault();
+
+    const bizCred = isRealTenant ? vault[`${cleanBizId}__default`] || null : null;
+    const branchCred =
+      isRealTenant && cleanLocId ? vault[`${cleanBizId}__${cleanLocId}`] || null : null;
+
+    let bizDoc = params.bizDoc ?? null;
+    if (isRealTenant && !bizDoc && !bizCred) {
+      bizDoc = await getFirestoreDoc('businesses', cleanBizId, params.preferredBearerToken).catch(() => null);
+    }
+    let locDoc = params.locDoc ?? null;
+    if (isRealTenant && cleanLocId && !locDoc && !branchCred) {
+      locDoc = await getFirestoreDoc('locations', cleanLocId, params.preferredBearerToken).catch(() => null);
+    }
+
+    const configuredEnv: 'sandbox' | 'production' = branchCred
+      ? branchCred.environment
+      : locDoc?.digitaxOverrideEnabled && locDoc?.digitaxEnvironment
+      ? normalizeDigitaxEnv(locDoc.digitaxEnvironment)
+      : bizCred
+      ? bizCred.environment
+      : bizDoc?.taxSettings?.digitaxEnvironment
+      ? normalizeDigitaxEnv(bizDoc.taxSettings.digitaxEnvironment)
+      : normalizeDigitaxEnv(process.env.DIGITAX_ENV || 'sandbox');
+
+    const environment: 'sandbox' | 'production' = params.requestedEnv || configuredEnv;
+
+    const kraPin = String(
+      branchCred?.kraPin ||
+        locDoc?.digitaxKraPin ||
+        bizCred?.kraPin ||
+        bizDoc?.taxSettings?.taxNumber ||
+        bizDoc?.taxNumber ||
+        ''
+    )
+      .trim()
+      .toUpperCase();
+
+    const branchId =
+      String(
+        branchCred?.branchId ||
+          locDoc?.digitaxBranchId ||
+          bizCred?.branchId ||
+          bizDoc?.taxSettings?.digitaxBranchId ||
+          ''
+      ).trim() || undefined;
+
+    // 1. Check branch-level override key (only if its bound environment matches requested/active env)
+    if (branchCred?.hasApiKey && branchCred.environment === environment) {
+      const decryptedBranchKey = decryptDigitaxApiKey(branchCred);
+      if (decryptedBranchKey) {
+        return {
+          apiKey: decryptedBranchKey,
+          environment,
+          kraPin,
+          branchId,
+          credentialSource: 'branch_override',
+          hasTenantKey: true,
+          maskedApiKey: branchCred.maskedApiKey,
+          businessId: cleanBizId || undefined,
+          locationId: cleanLocId || undefined,
+        };
+      }
+    }
+
+    // 2. Check business-level default tenant key (only if its bound environment matches requested/active env)
+    if (bizCred?.hasApiKey && bizCred.environment === environment) {
+      const decryptedBizKey = decryptDigitaxApiKey(bizCred);
+      if (decryptedBizKey) {
+        return {
+          apiKey: decryptedBizKey,
+          environment,
+          kraPin,
+          branchId,
+          credentialSource: 'tenant_default',
+          hasTenantKey: true,
+          maskedApiKey: bizCred.maskedApiKey,
+          businessId: cleanBizId || undefined,
+          locationId: cleanLocId || undefined,
+        };
+      }
+    }
+
+    // 3. Global platform server env fallback
+    const fallbackKey = resolveGlobalDigitaxKeyForEnv(environment);
+    if (fallbackKey) {
+      return {
+        apiKey: fallbackKey,
+        environment,
+        kraPin,
+        branchId,
+        credentialSource: 'global_fallback',
+        hasTenantKey: false,
+        maskedApiKey: maskDigitaxApiKey(fallbackKey),
+        businessId: cleanBizId || undefined,
+        locationId: cleanLocId || undefined,
+      };
+    }
+
+    return {
+      apiKey: null,
+      environment,
+      kraPin,
+      branchId,
+      credentialSource: 'unconfigured',
+      hasTenantKey: false,
+      businessId: cleanBizId || undefined,
+      locationId: cleanLocId || undefined,
+    };
   }
 
   async function resolveVerifiedDigitaxTaxPin(apiKey: string): Promise<string | null> {
@@ -3552,34 +4062,598 @@ Extract:
     }
   }
 
+  function sanitizeCredentialSummary(params: {
+    cred: StoredTenantDigitaxCredential | null;
+    scope: 'business' | 'branch';
+    businessId: string;
+    locationId?: string | null;
+    defaultCred?: StoredTenantDigitaxCredential | null;
+    bizDoc?: Record<string, any> | null;
+    locDoc?: Record<string, any> | null;
+  }) {
+    const { cred, scope, businessId, locationId, defaultCred, bizDoc, locDoc } = params;
+    const effectiveEnv = cred
+      ? cred.environment
+      : scope === 'branch' && locDoc?.digitaxOverrideEnabled && locDoc?.digitaxEnvironment
+      ? normalizeDigitaxEnv(locDoc.digitaxEnvironment)
+      : defaultCred
+      ? defaultCred.environment
+      : bizDoc?.taxSettings?.digitaxEnvironment
+      ? normalizeDigitaxEnv(bizDoc.taxSettings.digitaxEnvironment)
+      : normalizeDigitaxEnv(process.env.DIGITAX_ENV || 'sandbox');
+
+    const hasOwnKey = Boolean(cred?.hasApiKey && cred?.encryptedApiKey);
+    const hasDefaultKey = Boolean(defaultCred?.hasApiKey && defaultCred?.encryptedApiKey && defaultCred.environment === effectiveEnv);
+    const hasGlobalFallback = Boolean(resolveGlobalDigitaxKeyForEnv(effectiveEnv));
+
+    const effectiveSource: 'branch_override' | 'tenant_default' | 'global_fallback' | 'unconfigured' =
+      scope === 'branch' && hasOwnKey
+        ? 'branch_override'
+        : scope === 'business' && hasOwnKey
+        ? 'tenant_default'
+        : scope === 'branch' && hasDefaultKey
+        ? 'tenant_default'
+        : hasGlobalFallback
+        ? 'global_fallback'
+        : 'unconfigured';
+
+    return {
+      id: cred?.id || `${businessId}__${locationId || 'default'}`,
+      businessId,
+      locationId: locationId || null,
+      scope,
+      overrideEnabled: scope === 'branch' ? Boolean(cred || locDoc?.digitaxOverrideEnabled) : true,
+      environment: effectiveEnv,
+      kraPin: String(
+        cred?.kraPin ||
+          (scope === 'branch' ? locDoc?.digitaxKraPin : '') ||
+          defaultCred?.kraPin ||
+          bizDoc?.taxSettings?.taxNumber ||
+          bizDoc?.taxNumber ||
+          ''
+      )
+        .trim()
+        .toUpperCase(),
+      branchId: String(
+        cred?.branchId ||
+          (scope === 'branch' ? locDoc?.digitaxBranchId : '') ||
+          defaultCred?.branchId ||
+          bizDoc?.taxSettings?.digitaxBranchId ||
+          ''
+      ).trim(),
+      hasApiKey: hasOwnKey,
+      maskedApiKey: hasOwnKey ? cred?.maskedApiKey : undefined,
+      effectiveSource,
+      updatedAt: cred?.updatedAt || undefined,
+      updatedByEmail: cred?.updatedByEmail || undefined,
+    };
+  }
+
+  // Per-Tenant & Per-Branch DigiTax Credential Management (Store Owner & Super Admin Only)
+  app.get('/api/digitax/tenant-credentials', async (req, res) => {
+    try {
+      const caller = await requireVerifiedCaller(req, res);
+      if (!caller) return;
+
+      const businessId = String(req.query?.businessId || req.headers['x-business-id'] || '').trim();
+      if (!/^[a-zA-Z0-9_.\-]{1,128}$/.test(businessId) || businessId === 'biz-demo') {
+        return res.status(400).json({ success: false, error: 'Valid businessId is required.' });
+      }
+
+      const ownerCheck = await verifyTenantOwnerAccess(caller, businessId);
+      if (!ownerCheck.allowed) {
+        return res.status(403).json({
+          success: false,
+          code: 'TENANT_OWNER_REQUIRED',
+          error: 'Only the business owner or Super Admin may manage DigiTax API credentials.',
+        });
+      }
+
+      const [vault, locDocs] = await Promise.all([
+        hydrateDigitaxCredentialsForBusiness(businessId, caller.bearerToken, true),
+        queryFirestoreDocsWithToken('locations', 'businessId', businessId, 200, caller.bearerToken).catch(() => []),
+      ]);
+
+      const bizDoc = ownerCheck.bizDoc;
+      const defaultCred = vault[`${businessId}__default`] || null;
+
+      // Include both Firestore locations and any branch override entries already saved in vault
+      const locMap = new Map<string, Record<string, any>>();
+      for (const l of locDocs) {
+        if (l?.id) locMap.set(String(l.id), l);
+      }
+      for (const cred of Object.values(vault)) {
+        if (cred.businessId === businessId && cred.scope === 'branch' && cred.locationId && !locMap.has(cred.locationId)) {
+          locMap.set(cred.locationId, { id: cred.locationId, name: cred.locationId, code: '' });
+        }
+      }
+
+      const branchCredentials = Array.from(locMap.values()).map((loc) => {
+        const locId = String(loc.id);
+        const branchCred = vault[`${businessId}__${locId}`] || null;
+        return {
+          ...sanitizeCredentialSummary({
+            cred: branchCred,
+            scope: 'branch',
+            businessId,
+            locationId: locId,
+            defaultCred,
+            bizDoc,
+            locDoc: loc,
+          }),
+          locationName: String(loc.name || locId),
+          locationCode: String(loc.code || ''),
+        };
+      });
+
+      return res.json({
+        success: true,
+        businessId,
+        globalFallback: {
+          sandbox: Boolean(resolveGlobalDigitaxKeyForEnv('sandbox')),
+          production: Boolean(resolveGlobalDigitaxKeyForEnv('production')),
+        },
+        defaultCredential: sanitizeCredentialSummary({
+          cred: defaultCred,
+          scope: 'business',
+          businessId,
+          locationId: null,
+          defaultCred,
+          bizDoc,
+        }),
+        branchCredentials,
+      });
+    } catch (err: any) {
+      console.error('Error in GET /api/digitax/tenant-credentials:', redactPiiInText(String(err?.message || err)));
+      return res.status(500).json({ success: false, error: 'Failed to load DigiTax credential settings.' });
+    }
+  });
+
+  app.post('/api/digitax/tenant-credentials', async (req, res) => {
+    try {
+      const caller = await requireVerifiedCaller(req, res);
+      if (!caller) return;
+
+      const body = req.body || {};
+      const businessId = String(body.businessId || req.headers['x-business-id'] || '').trim();
+      const locationId = body.locationId ? String(body.locationId).trim() : null;
+
+      if (!/^[a-zA-Z0-9_.\-]{1,128}$/.test(businessId) || businessId === 'biz-demo') {
+        return res.status(400).json({ success: false, error: 'Valid businessId is required.' });
+      }
+      if (locationId && !/^[a-zA-Z0-9_.\-]{1,128}$/.test(locationId)) {
+        return res.status(400).json({ success: false, error: 'Invalid locationId format.' });
+      }
+
+      const ownerCheck = await verifyTenantOwnerAccess(caller, businessId);
+      if (!ownerCheck.allowed) {
+        return res.status(403).json({
+          success: false,
+          code: 'TENANT_OWNER_REQUIRED',
+          error: 'Only the business owner or Super Admin may modify DigiTax API credentials.',
+        });
+      }
+
+      const bizDoc = ownerCheck.bizDoc;
+      const scope: 'business' | 'branch' = locationId ? 'branch' : 'business';
+      const credId = `${businessId}__${locationId || 'default'}`;
+      const vault = await hydrateDigitaxCredentialsForBusiness(businessId, caller.bearerToken);
+      const existing = vault[credId] || null;
+      const nowIso = new Date().toISOString();
+
+      // Remove branch override entirely so branch inherits business default
+      if (scope === 'branch' && body.removeOverride === true && locationId) {
+        if (existing?.hasApiKey) {
+          const oldPlain = decryptDigitaxApiKey(existing);
+          if (oldPlain) digitaxPinCache.delete(oldPlain);
+        }
+        delete vault[credId];
+        saveDigitaxCredentialsVault(vault);
+        lastDigitaxBizHydrationAt.delete(businessId);
+        lastDigitaxGlobalHydrationAt = 0;
+        await deleteFirestoreDoc('tenant_digitax_credentials', credId, caller.bearerToken);
+        await patchFirestoreDoc(
+          'locations',
+          locationId,
+          {
+            digitaxOverrideEnabled: false,
+            digitaxHasApiKey: false,
+            digitaxKeyMasked: '',
+            digitaxBranchId: '',
+            digitaxKraPin: '',
+            digitaxKeyUpdatedAt: nowIso,
+          },
+          [
+            'digitaxOverrideEnabled',
+            'digitaxHasApiKey',
+            'digitaxKeyMasked',
+            'digitaxBranchId',
+            'digitaxKraPin',
+            'digitaxKeyUpdatedAt',
+          ],
+          caller.bearerToken
+        ).catch(() => false);
+
+        return res.json({
+          success: true,
+          removed: true,
+          businessId,
+          locationId,
+          message: 'Branch DigiTax override removed; branch now inherits business default credentials.',
+        });
+      }
+
+      const environment = normalizeDigitaxEnv(
+        body.environment !== undefined ? body.environment : existing?.environment || bizDoc?.taxSettings?.digitaxEnvironment
+      );
+
+      const rawKraPin =
+        body.kraPin !== undefined
+          ? String(body.kraPin || '').trim()
+          : existing?.kraPin || (scope === 'business' ? bizDoc?.taxSettings?.taxNumber || bizDoc?.taxNumber : '');
+
+      const pinCheck = validateKraPinStrict(rawKraPin, {
+        required: false,
+        allowPlaceholderInSandbox: environment === 'sandbox',
+      });
+      if (!pinCheck.isValid) {
+        return res.status(422).json({
+          success: false,
+          code: 'INVALID_TAX_PIN_FORMAT',
+          error: pinCheck.reason || 'Invalid Kenyan KRA PIN format.',
+        });
+      }
+      const normalizedKraPin = pinCheck.normalized || '';
+
+      const rawBranchId =
+        body.branchId !== undefined ? String(body.branchId || '').trim() : existing?.branchId || '';
+      if (rawBranchId && !/^[a-zA-Z0-9_.\-]{1,32}$/.test(rawBranchId)) {
+        return res.status(422).json({
+          success: false,
+          code: 'INVALID_BRANCH_ID',
+          error: 'DigiTax branch ID must be 1–32 alphanumeric characters (letters, digits, hyphens, or dots).',
+        });
+      }
+
+      const rawNewKey = typeof body.apiKey === 'string' ? body.apiKey.trim() : '';
+      const clearApiKey = body.clearApiKey === true;
+      if (rawNewKey && (rawNewKey.length < 8 || rawNewKey.length > 512)) {
+        return res.status(422).json({
+          success: false,
+          code: 'INVALID_API_KEY',
+          error: 'DigiTax API key must be between 8 and 512 characters.',
+        });
+      }
+
+      let encryptedPayload: { encryptedApiKey?: string; iv?: string; authTag?: string } = {
+        encryptedApiKey: existing?.encryptedApiKey,
+        iv: existing?.iv,
+        authTag: existing?.authTag,
+      };
+      let hasApiKey = Boolean(existing?.hasApiKey && existing?.encryptedApiKey);
+      let maskedApiKey = existing?.maskedApiKey;
+
+      if (clearApiKey) {
+        if (existing?.hasApiKey) {
+          const oldPlain = decryptDigitaxApiKey(existing);
+          if (oldPlain) digitaxPinCache.delete(oldPlain);
+        }
+        encryptedPayload = { encryptedApiKey: undefined, iv: undefined, authTag: undefined };
+        hasApiKey = false;
+        maskedApiKey = undefined;
+      } else if (rawNewKey) {
+        if (existing?.hasApiKey) {
+          const oldPlain = decryptDigitaxApiKey(existing);
+          if (oldPlain) digitaxPinCache.delete(oldPlain);
+        }
+        encryptedPayload = encryptDigitaxApiKey(rawNewKey);
+        hasApiKey = true;
+        maskedApiKey = maskDigitaxApiKey(rawNewKey);
+      }
+
+      const ownerEmail = bizDoc?.ownerEmail
+        ? String(bizDoc.ownerEmail).trim().toLowerCase()
+        : caller.isSuperAdmin
+        ? undefined
+        : caller.email;
+
+      const updatedRecord: StoredTenantDigitaxCredential = {
+        id: credId,
+        businessId,
+        locationId,
+        scope,
+        ownerEmail,
+        environment,
+        kraPin: normalizedKraPin || undefined,
+        branchId: rawBranchId || undefined,
+        encryptedApiKey: encryptedPayload.encryptedApiKey,
+        iv: encryptedPayload.iv,
+        authTag: encryptedPayload.authTag,
+        hasApiKey,
+        maskedApiKey,
+        updatedByUid: caller.uid,
+        updatedByEmail: caller.email,
+        updatedAt: nowIso,
+      };
+
+      const cloudPersisted = await persistDigitaxCredentialRecord(updatedRecord, caller.bearerToken);
+
+      // Mirror safe, non-secret status metadata onto business or location record
+      if (scope === 'business' && bizDoc) {
+        const hasFallback = Boolean(resolveGlobalDigitaxKeyForEnv(environment));
+        const mode: 'tenant_key' | 'platform_fallback' | 'unconfigured' = hasApiKey
+          ? 'tenant_key'
+          : hasFallback
+          ? 'platform_fallback'
+          : 'unconfigured';
+        const mergedTaxSettings = {
+          ...(bizDoc.taxSettings || {}),
+          digitaxEnvironment: environment,
+          digitaxBranchId: rawBranchId || '',
+          digitaxHasApiKey: hasApiKey,
+          digitaxKeyMasked: maskedApiKey || '',
+          digitaxKeyUpdatedAt: nowIso,
+          digitaxCredentialMode: mode,
+          ...(normalizedKraPin ? { taxNumber: normalizedKraPin } : {}),
+          updatedAt: nowIso,
+          updatedBy: caller.email,
+        };
+        const bizPatch: Record<string, any> = {
+          taxSettings: mergedTaxSettings,
+          ...(normalizedKraPin ? { taxNumber: normalizedKraPin } : {}),
+        };
+        await patchFirestoreDoc(
+          'businesses',
+          businessId,
+          bizPatch,
+          Object.keys(bizPatch),
+          caller.bearerToken
+        ).catch(() => false);
+      } else if (scope === 'branch' && locationId) {
+        const locPatch: Record<string, any> = {
+          digitaxOverrideEnabled: true,
+          digitaxEnvironment: environment,
+          digitaxBranchId: rawBranchId || '',
+          digitaxKraPin: normalizedKraPin || '',
+          digitaxHasApiKey: hasApiKey,
+          digitaxKeyMasked: maskedApiKey || '',
+          digitaxKeyUpdatedAt: nowIso,
+        };
+        await patchFirestoreDoc(
+          'locations',
+          locationId,
+          locPatch,
+          Object.keys(locPatch),
+          caller.bearerToken
+        ).catch(() => false);
+      }
+
+      // Optional immediate handshake verification
+      let verification: {
+        checked: boolean;
+        connected: boolean;
+        taxPin?: string;
+        branchOfficeId?: string;
+        error?: string;
+      } | undefined;
+
+      if (body.verifyConnection === true) {
+        const resolved = await resolveTenantDigitaxCredentials({
+          businessId,
+          locationId,
+          requestedEnv: environment,
+          bizDoc,
+          preferredBearerToken: caller.bearerToken,
+        });
+        if (!resolved.apiKey) {
+          verification = {
+            checked: true,
+            connected: false,
+            error: `No DigiTax ${environment} API key configured for this store or global fallback.`,
+          };
+        } else {
+          try {
+            const pingResp = await fetch(`${DIGITAX_BASE_URL}/etims-info`, {
+              headers: {
+                'Content-Type': 'application/json',
+                'X-Api-Key': resolved.apiKey,
+              },
+            });
+            const pingData: any = await pingResp.json().catch(() => ({}));
+            if (pingResp.ok) {
+              verification = {
+                checked: true,
+                connected: true,
+                taxPin: pingData?.tax_pin,
+                branchOfficeId: pingData?.branch_office_id,
+              };
+            } else {
+              verification = {
+                checked: true,
+                connected: false,
+                error: redactPiiInText(pingData?.error || pingData?.message || `Handshake failed (${pingResp.status})`),
+              };
+            }
+          } catch (pingErr: any) {
+            verification = {
+              checked: true,
+              connected: false,
+              error: redactPiiInText(String(pingErr?.message || 'Unable to reach DigiTax gateway')),
+            };
+          }
+        }
+      }
+
+      const defaultCred = loadDigitaxCredentialsVault()[`${businessId}__default`] || null;
+      return res.json({
+        success: true,
+        cloudPersisted,
+        credential: sanitizeCredentialSummary({
+          cred: updatedRecord,
+          scope,
+          businessId,
+          locationId,
+          defaultCred: scope === 'business' ? updatedRecord : defaultCred,
+          bizDoc,
+        }),
+        verification,
+      });
+    } catch (err: any) {
+      console.error('Error in POST /api/digitax/tenant-credentials:', redactPiiInText(String(err?.message || err)));
+      return res.status(500).json({ success: false, error: 'Failed to save DigiTax credentials.' });
+    }
+  });
+
+  app.post('/api/digitax/tenant-credentials/test', async (req, res) => {
+    try {
+      const caller = await requireVerifiedCaller(req, res);
+      if (!caller) return;
+
+      const body = req.body || {};
+      const businessId = String(body.businessId || req.headers['x-business-id'] || '').trim();
+      const locationId = body.locationId ? String(body.locationId).trim() : null;
+      if (!/^[a-zA-Z0-9_.\-]{1,128}$/.test(businessId) || businessId === 'biz-demo') {
+        return res.status(400).json({ success: false, error: 'Valid businessId is required.' });
+      }
+
+      const ownerCheck = await verifyTenantOwnerAccess(caller, businessId);
+      if (!ownerCheck.allowed) {
+        return res.status(403).json({
+          success: false,
+          code: 'TENANT_OWNER_REQUIRED',
+          error: 'Only the business owner or Super Admin may test DigiTax API credentials.',
+        });
+      }
+
+      const candidateKey = typeof body.apiKey === 'string' ? body.apiKey.trim() : '';
+      const requestedEnv = body.environment ? normalizeDigitaxEnv(body.environment) : undefined;
+
+      let effectiveKey = candidateKey || null;
+      let effectiveEnv: 'sandbox' | 'production' = requestedEnv || 'sandbox';
+      let credentialSource: string = candidateKey ? 'candidate_input' : 'unconfigured';
+      let expectedPin = body.kraPin ? String(body.kraPin).trim().toUpperCase() : '';
+      let expectedBranchId = body.branchId ? String(body.branchId).trim() : '';
+
+      if (!effectiveKey) {
+        const resolved = await resolveTenantDigitaxCredentials({
+          businessId,
+          locationId,
+          requestedEnv,
+          bizDoc: ownerCheck.bizDoc,
+          preferredBearerToken: caller.bearerToken,
+        });
+        effectiveKey = resolved.apiKey;
+        effectiveEnv = resolved.environment;
+        credentialSource = resolved.credentialSource;
+        if (!expectedPin) expectedPin = resolved.kraPin;
+        if (!expectedBranchId && resolved.branchId) expectedBranchId = resolved.branchId;
+      }
+
+      if (!effectiveKey) {
+        return res.status(503).json({
+          success: false,
+          code: 'DIGITAX_NOT_CONFIGURED',
+          environment: effectiveEnv,
+          credentialSource: 'unconfigured',
+          error: `No DigiTax ${effectiveEnv} API key is saved for this tenant or platform fallback.`,
+        });
+      }
+
+      const resp = await fetch(`${DIGITAX_BASE_URL}/etims-info`, {
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Api-Key': effectiveKey,
+        },
+      });
+      const data: any = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        return res.status(resp.status).json({
+          success: false,
+          connected: false,
+          environment: effectiveEnv,
+          credentialSource,
+          error: redactPiiInText(data?.error || data?.message || `DigiTax rejected credential (${resp.status})`),
+        });
+      }
+
+      const remotePin = typeof data?.tax_pin === 'string' ? data.tax_pin.trim().toUpperCase() : '';
+      if (remotePin) {
+        digitaxPinCache.set(effectiveKey, { taxPin: remotePin, expiresAt: Date.now() + 5 * 60 * 1000 });
+      }
+
+      return res.json({
+        success: true,
+        connected: true,
+        environment: effectiveEnv,
+        credentialSource,
+        maskedApiKey: maskDigitaxApiKey(effectiveKey),
+        expectedKraPin: expectedPin || undefined,
+        expectedBranchId: expectedBranchId || undefined,
+        pinMatches: expectedPin && remotePin ? expectedPin === remotePin : undefined,
+        etimsInfo: {
+          ...data,
+          environment: effectiveEnv,
+          credentialSource,
+        },
+      });
+    } catch (err: any) {
+      console.error('Error in POST /api/digitax/tenant-credentials/test:', redactPiiInText(String(err?.message || err)));
+      return res.status(500).json({ success: false, error: 'DigiTax credential test failed.' });
+    }
+  });
+
   app.get('/api/digitax/etims-info', async (req, res) => {
     try {
       const caller = await requireVerifiedCaller(req, res);
       if (!caller) return;
 
-      const { apiKey, environment } = resolveServerDigitaxKey(req);
-      if (!apiKey) {
+      const { businessId, locationId, requestedEnv } = extractDigitaxScopeFromRequest(req);
+      if (businessId && businessId !== 'biz-demo') {
+        const access = await verifyTenantCallerAccess(caller, businessId, false);
+        if (!access.allowed && access.reason !== 'store_not_synced') {
+          return res.status(403).json({
+            error: 'Tenant access denied for DigiTax eTIMS gateway.',
+            code: 'TENANT_ACCESS_DENIED',
+          });
+        }
+      }
+
+      const resolved = await resolveTenantDigitaxCredentials({
+        businessId,
+        locationId,
+        requestedEnv,
+        preferredBearerToken: caller.bearerToken,
+      });
+
+      if (!resolved.apiKey) {
         return res.status(503).json({
-          error: 'DIGITAX_API_KEY is not configured in server environment variables.',
+          error: `No DigiTax ${resolved.environment} API key is configured for this tenant or server fallback.`,
           code: 'DIGITAX_NOT_CONFIGURED',
-          environment,
+          environment: resolved.environment,
+          credentialSource: resolved.credentialSource,
         });
       }
 
       const response = await fetch(`${DIGITAX_BASE_URL}/etims-info`, {
         headers: {
           'Content-Type': 'application/json',
-          'X-Api-Key': apiKey,
+          'X-Api-Key': resolved.apiKey,
         },
       });
       const data: any = await response.json().catch(() => ({}));
       if (response.ok && typeof data?.tax_pin === 'string') {
-        digitaxPinCache.set(apiKey, {
+        digitaxPinCache.set(resolved.apiKey, {
           taxPin: data.tax_pin.trim().toUpperCase(),
           expiresAt: Date.now() + 5 * 60 * 1000,
         });
       }
-      return res.status(response.status).json({ ...data, environment });
+      return res.status(response.status).json({
+        ...data,
+        environment: resolved.environment,
+        credentialSource: resolved.credentialSource,
+        configuredBranchId: resolved.branchId,
+        maskedApiKey: resolved.maskedApiKey,
+      });
     } catch (err: any) {
       console.error('Error proxying Digitax etims-info:', redactPiiInText(String(err?.message || err)));
       return res.status(500).json({ error: redactPiiInText(err.message || 'Digitax etims-info proxy failed') });
@@ -3591,7 +4665,8 @@ Extract:
       const caller = await requireVerifiedCaller(req, res);
       if (!caller) return;
 
-      const cleanBizId = String(req.body?.businessId || req.headers['x-business-id'] || '').trim();
+      const { businessId: cleanBizId, locationId, requestedEnv } = extractDigitaxScopeFromRequest(req);
+      let scopedBizDoc: Record<string, any> | null = null;
       if (cleanBizId && cleanBizId !== 'biz-demo') {
         const access = await verifyTenantCallerAccess(caller, cleanBizId, true);
         if (!access.allowed && access.reason !== 'store_not_synced') {
@@ -3601,9 +4676,17 @@ Extract:
             error: 'Only store owners or managers may verify tax registration settings.',
           });
         }
+        scopedBizDoc = access.bizDoc;
       }
 
-      const { apiKey, environment } = resolveServerDigitaxKey(req);
+      const resolved = await resolveTenantDigitaxCredentials({
+        businessId: cleanBizId,
+        locationId,
+        requestedEnv,
+        bizDoc: scopedBizDoc,
+        preferredBearerToken: caller.bearerToken,
+      });
+      const { apiKey, environment } = resolved;
       const rawTaxPin = typeof req.body?.taxPin === 'string' ? req.body.taxPin : '';
       const pinCheck = validateKraPinStrict(rawTaxPin, {
         required: true,
@@ -3619,6 +4702,7 @@ Extract:
           remoteCuPin: null,
           status: 'sandbox_placeholder',
           environment,
+          credentialSource: resolved.credentialSource,
           normalizedPin: pinCheck.normalized,
           message: 'Sandbox test KRA PIN accepted for non-fiscal testing.',
         });
@@ -3647,8 +4731,9 @@ Extract:
           remoteCuPin: null,
           status: 'unverified',
           environment,
+          credentialSource: resolved.credentialSource,
           normalizedPin: pinCheck.normalized,
-          message: 'Format verified. Configure Digitax API key to cross-check live Control Unit PIN.',
+          message: 'Format verified. Configure DigiTax API key to cross-check live Control Unit PIN.',
         });
       }
 
@@ -3662,6 +4747,7 @@ Extract:
           remoteCuPin: remotePin,
           status: 'mismatch',
           environment,
+          credentialSource: resolved.credentialSource,
           normalizedPin: pinCheck.normalized,
           code: 'TAX_PIN_MISMATCH',
           error: `Entered KRA PIN (${pinCheck.normalized}) does not match active Digitax Control Unit PIN (${remotePin}).`,
@@ -3678,6 +4764,7 @@ Extract:
           status: 'verified',
           verifiedAt: new Date().toISOString(),
           environment,
+          credentialSource: resolved.credentialSource,
           normalizedPin: pinCheck.normalized,
           message: `Verified against Digitax Control Unit PIN (${remotePin}).`,
         });
@@ -3691,6 +4778,7 @@ Extract:
         remoteCuPin: null,
         status: 'unverified',
         environment,
+        credentialSource: resolved.credentialSource,
         normalizedPin: pinCheck.normalized,
         message: 'KRA PIN format validated. Digitax Control Unit PIN lookup unavailable right now.',
       });
@@ -3705,25 +4793,39 @@ Extract:
       const caller = await requireVerifiedCaller(req, res);
       if (!caller) return;
 
-      const { apiKey } = resolveServerDigitaxKey(req);
-      if (!apiKey) {
+      const { businessId, locationId, requestedEnv } = extractDigitaxScopeFromRequest(req);
+      if (businessId && businessId !== 'biz-demo') {
+        const access = await verifyTenantCallerAccess(caller, businessId, false);
+        if (!access.allowed && access.reason !== 'store_not_synced') {
+          return res.status(403).json({ error: 'Tenant access denied.', code: 'TENANT_ACCESS_DENIED' });
+        }
+      }
+
+      const resolved = await resolveTenantDigitaxCredentials({
+        businessId,
+        locationId,
+        requestedEnv,
+        preferredBearerToken: caller.bearerToken,
+      });
+      if (!resolved.apiKey) {
         return res.status(503).json({
-          error: 'DIGITAX_API_KEY is not configured in server environment variables.',
+          error: `No DigiTax ${resolved.environment} API key is configured for this tenant or server fallback.`,
           code: 'DIGITAX_NOT_CONFIGURED',
+          environment: resolved.environment,
         });
       }
 
       const response = await fetch(`${DIGITAX_BASE_URL}/items`, {
         headers: {
           'Content-Type': 'application/json',
-          'X-Api-Key': apiKey,
+          'X-Api-Key': resolved.apiKey,
         },
       });
       const data = await response.json().catch(() => ({}));
       return res.status(response.status).json(data);
     } catch (err: any) {
-      console.error('Error proxying Digitax items:', err);
-      return res.status(500).json({ error: err.message || 'Digitax items proxy failed' });
+      console.error('Error proxying Digitax items:', redactPiiInText(String(err?.message || err)));
+      return res.status(500).json({ error: redactPiiInText(err.message || 'Digitax items proxy failed') });
     }
   });
 
@@ -3732,11 +4834,25 @@ Extract:
       const caller = await requireVerifiedCaller(req, res);
       if (!caller) return;
 
-      const { apiKey } = resolveServerDigitaxKey(req);
-      if (!apiKey) {
+      const { businessId, locationId, requestedEnv } = extractDigitaxScopeFromRequest(req);
+      if (businessId && businessId !== 'biz-demo') {
+        const access = await verifyTenantCallerAccess(caller, businessId, false);
+        if (!access.allowed && access.reason !== 'store_not_synced') {
+          return res.status(403).json({ error: 'Tenant access denied.', code: 'TENANT_ACCESS_DENIED' });
+        }
+      }
+
+      const resolved = await resolveTenantDigitaxCredentials({
+        businessId,
+        locationId,
+        requestedEnv,
+        preferredBearerToken: caller.bearerToken,
+      });
+      if (!resolved.apiKey) {
         return res.status(503).json({
-          error: 'DIGITAX_API_KEY is not configured in server environment variables.',
+          error: `No DigiTax ${resolved.environment} API key is configured for this tenant or server fallback.`,
           code: 'DIGITAX_NOT_CONFIGURED',
+          environment: resolved.environment,
         });
       }
 
@@ -3782,15 +4898,15 @@ Extract:
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'X-Api-Key': apiKey,
+          'X-Api-Key': resolved.apiKey,
         },
         body: JSON.stringify(cleanPayload),
       });
       const data = await response.json().catch(() => ({}));
       return res.status(response.status).json(data);
     } catch (err: any) {
-      console.error('Error registering Digitax item:', err);
-      return res.status(500).json({ error: err.message || 'Digitax item registration failed' });
+      console.error('Error registering Digitax item:', redactPiiInText(String(err?.message || err)));
+      return res.status(500).json({ error: redactPiiInText(err.message || 'Digitax item registration failed') });
     }
   });
 
@@ -3799,25 +4915,39 @@ Extract:
       const caller = await requireVerifiedCaller(req, res);
       if (!caller) return;
 
-      const { apiKey } = resolveServerDigitaxKey(req);
-      if (!apiKey) {
+      const { businessId, locationId, requestedEnv } = extractDigitaxScopeFromRequest(req);
+      if (businessId && businessId !== 'biz-demo') {
+        const access = await verifyTenantCallerAccess(caller, businessId, false);
+        if (!access.allowed && access.reason !== 'store_not_synced') {
+          return res.status(403).json({ error: 'Tenant access denied.', code: 'TENANT_ACCESS_DENIED' });
+        }
+      }
+
+      const resolved = await resolveTenantDigitaxCredentials({
+        businessId,
+        locationId,
+        requestedEnv,
+        preferredBearerToken: caller.bearerToken,
+      });
+      if (!resolved.apiKey) {
         return res.status(503).json({
-          error: 'DIGITAX_API_KEY is not configured in server environment variables.',
+          error: `No DigiTax ${resolved.environment} API key is configured for this tenant or server fallback.`,
           code: 'DIGITAX_NOT_CONFIGURED',
+          environment: resolved.environment,
         });
       }
 
       const response = await fetch(`${DIGITAX_BASE_URL}/sales`, {
         headers: {
           'Content-Type': 'application/json',
-          'X-Api-Key': apiKey,
+          'X-Api-Key': resolved.apiKey,
         },
       });
       const data = await response.json().catch(() => ({}));
       return res.status(response.status).json(data);
     } catch (err: any) {
-      console.error('Error proxying Digitax sales:', err);
-      return res.status(500).json({ error: err.message || 'Digitax sales proxy failed' });
+      console.error('Error proxying Digitax sales:', redactPiiInText(String(err?.message || err)));
+      return res.status(500).json({ error: redactPiiInText(err.message || 'Digitax sales proxy failed') });
     }
   });
 
@@ -3834,12 +4964,26 @@ Extract:
       );
       if (!entitled) return;
 
-      const { apiKey, environment } = resolveServerDigitaxKey(req);
+      const { businessId: headerBizId, locationId, requestedEnv } = extractDigitaxScopeFromRequest(req);
+      const bizDocForPin =
+        headerBizId && headerBizId !== 'biz-demo'
+          ? await getFirestoreDoc('businesses', headerBizId, caller.bearerToken).catch(() => null)
+          : null;
+
+      const resolved = await resolveTenantDigitaxCredentials({
+        businessId: headerBizId,
+        locationId,
+        requestedEnv,
+        bizDoc: bizDocForPin,
+        preferredBearerToken: caller.bearerToken,
+      });
+      const { apiKey, environment } = resolved;
       if (!apiKey) {
         return res.status(503).json({
-          error: 'DIGITAX_API_KEY is not configured in server environment variables.',
+          error: `No DigiTax ${environment} API key is configured for this tenant or server fallback.`,
           code: 'DIGITAX_NOT_CONFIGURED',
           environment,
+          credentialSource: resolved.credentialSource,
         });
       }
 
@@ -3852,14 +4996,10 @@ Extract:
         });
       }
 
-      // Verify authoritative tenant KRA PIN alignment (Firestore doc first, header fallback)
-      const headerBizId = String(req.headers['x-business-id'] || '').trim();
-      const bizDocForPin =
-        headerBizId && headerBizId !== 'biz-demo'
-          ? await getFirestoreDoc('businesses', headerBizId, caller.bearerToken).catch(() => null)
-          : null;
+      // Verify authoritative tenant/branch KRA PIN alignment (credential store -> business doc -> header fallback)
       const tenantTaxPin = String(
-        bizDocForPin?.taxSettings?.taxNumber ||
+        resolved.kraPin ||
+          bizDocForPin?.taxSettings?.taxNumber ||
           bizDocForPin?.taxNumber ||
           req.headers['x-tenant-tax-pin'] ||
           ''
@@ -3932,25 +5072,39 @@ Extract:
         return res.status(400).json({ error: 'Invalid Digitax sale ID format' });
       }
 
-      const { apiKey } = resolveServerDigitaxKey(req);
-      if (!apiKey) {
+      const { businessId, locationId, requestedEnv } = extractDigitaxScopeFromRequest(req);
+      if (businessId && businessId !== 'biz-demo') {
+        const access = await verifyTenantCallerAccess(caller, businessId, false);
+        if (!access.allowed && access.reason !== 'store_not_synced') {
+          return res.status(403).json({ error: 'Tenant access denied.', code: 'TENANT_ACCESS_DENIED' });
+        }
+      }
+
+      const resolved = await resolveTenantDigitaxCredentials({
+        businessId,
+        locationId,
+        requestedEnv,
+        preferredBearerToken: caller.bearerToken,
+      });
+      if (!resolved.apiKey) {
         return res.status(503).json({
-          error: 'DIGITAX_API_KEY is not configured in server environment variables.',
+          error: `No DigiTax ${resolved.environment} API key is configured for this tenant or server fallback.`,
           code: 'DIGITAX_NOT_CONFIGURED',
+          environment: resolved.environment,
         });
       }
 
       const response = await fetch(`${DIGITAX_BASE_URL}/sales/${encodeURIComponent(saleId)}`, {
         headers: {
           'Content-Type': 'application/json',
-          'X-Api-Key': apiKey,
+          'X-Api-Key': resolved.apiKey,
         },
       });
       const data = await response.json().catch(() => ({}));
       return res.status(response.status).json(data);
     } catch (err: any) {
-      console.error('Error proxying Digitax sale details:', err);
-      return res.status(500).json({ error: err.message || 'Digitax sale details proxy failed' });
+      console.error('Error proxying Digitax sale details:', redactPiiInText(String(err?.message || err)));
+      return res.status(500).json({ error: redactPiiInText(err.message || 'Digitax sale details proxy failed') });
     }
   });
 
@@ -3967,12 +5121,26 @@ Extract:
       );
       if (!entitled) return;
 
-      const { apiKey, environment } = resolveServerDigitaxKey(req);
+      const { businessId: headerBizId, locationId, requestedEnv } = extractDigitaxScopeFromRequest(req);
+      const bizDocForPin =
+        headerBizId && headerBizId !== 'biz-demo'
+          ? await getFirestoreDoc('businesses', headerBizId, caller.bearerToken).catch(() => null)
+          : null;
+
+      const resolved = await resolveTenantDigitaxCredentials({
+        businessId: headerBizId,
+        locationId,
+        requestedEnv,
+        bizDoc: bizDocForPin,
+        preferredBearerToken: caller.bearerToken,
+      });
+      const { apiKey, environment } = resolved;
       if (!apiKey) {
         return res.status(503).json({
-          error: 'DIGITAX_API_KEY is not configured in server environment variables.',
+          error: `No DigiTax ${environment} API key is configured for this tenant or server fallback.`,
           code: 'DIGITAX_NOT_CONFIGURED',
           environment,
+          credentialSource: resolved.credentialSource,
         });
       }
 
@@ -3985,13 +5153,9 @@ Extract:
         });
       }
 
-      const headerBizId = String(req.headers['x-business-id'] || '').trim();
-      const bizDocForPin =
-        headerBizId && headerBizId !== 'biz-demo'
-          ? await getFirestoreDoc('businesses', headerBizId, caller.bearerToken).catch(() => null)
-          : null;
       const tenantTaxPin = String(
-        bizDocForPin?.taxSettings?.taxNumber ||
+        resolved.kraPin ||
+          bizDocForPin?.taxSettings?.taxNumber ||
           bizDocForPin?.taxNumber ||
           req.headers['x-tenant-tax-pin'] ||
           ''
@@ -4067,18 +5231,32 @@ Extract:
         return res.status(400).json({ error: 'Invalid Digitax credit note ID format' });
       }
 
-      const { apiKey } = resolveServerDigitaxKey(req);
-      if (!apiKey) {
+      const { businessId, locationId, requestedEnv } = extractDigitaxScopeFromRequest(req);
+      if (businessId && businessId !== 'biz-demo') {
+        const access = await verifyTenantCallerAccess(caller, businessId, false);
+        if (!access.allowed && access.reason !== 'store_not_synced') {
+          return res.status(403).json({ error: 'Tenant access denied.', code: 'TENANT_ACCESS_DENIED' });
+        }
+      }
+
+      const resolved = await resolveTenantDigitaxCredentials({
+        businessId,
+        locationId,
+        requestedEnv,
+        preferredBearerToken: caller.bearerToken,
+      });
+      if (!resolved.apiKey) {
         return res.status(503).json({
-          error: 'DIGITAX_API_KEY is not configured in server environment variables.',
+          error: `No DigiTax ${resolved.environment} API key is configured for this tenant or server fallback.`,
           code: 'DIGITAX_NOT_CONFIGURED',
+          environment: resolved.environment,
         });
       }
 
       const response = await fetch(`${DIGITAX_BASE_URL}/credit-notes/${encodeURIComponent(creditNoteId)}`, {
         headers: {
           'Content-Type': 'application/json',
-          'X-Api-Key': apiKey,
+          'X-Api-Key': resolved.apiKey,
         },
       });
       const data = await response.json().catch(() => ({}));
@@ -4156,11 +5334,7 @@ Extract:
     | 'COMPLETED';
 
   function resolveDigitaxKeyForEnvironment(env: 'sandbox' | 'production'): string | null {
-    const key =
-      env === 'production'
-        ? (process.env.DIGITAX_PRODUCTION_API_KEY || process.env.DIGITAX_API_KEY || '').trim()
-        : (process.env.DIGITAX_SANDBOX_API_KEY || process.env.DIGITAX_API_KEY || '').trim();
-    return key || null;
+    return resolveGlobalDigitaxKeyForEnv(env);
   }
 
   function classifyEtimsErrorCategory(params: {
@@ -4205,9 +5379,96 @@ Extract:
     return 'NEVER_SUBMITTED';
   }
 
+  function resolveOutboxCredentialMetadata(params: {
+    bizId: string;
+    locationId?: string;
+    biz?: Record<string, any>;
+    loc?: Record<string, any>;
+    vault?: Record<string, StoredTenantDigitaxCredential>;
+    fallbackPin?: string;
+  }): {
+    environment: 'sandbox' | 'production';
+    configuredTaxPin: string;
+    branchId?: string;
+    credentialSource: 'branch_override' | 'tenant_default' | 'global_fallback' | 'unconfigured';
+    maskedApiKey?: string;
+  } {
+    const { bizId, locationId, biz, loc, vault, fallbackPin } = params;
+    const bizCred = vault ? vault[`${bizId}__default`] || null : null;
+    const branchCred = vault && locationId ? vault[`${bizId}__${locationId}`] || null : null;
+
+    const environment: 'sandbox' | 'production' = branchCred
+      ? branchCred.environment
+      : loc?.digitaxOverrideEnabled && loc?.digitaxEnvironment
+      ? normalizeDigitaxEnv(loc.digitaxEnvironment)
+      : bizCred
+      ? bizCred.environment
+      : biz?.taxSettings?.digitaxEnvironment === 'production'
+      ? 'production'
+      : 'sandbox';
+
+    const configuredTaxPin = String(
+      branchCred?.kraPin ||
+        loc?.digitaxKraPin ||
+        bizCred?.kraPin ||
+        biz?.taxSettings?.taxNumber ||
+        biz?.taxNumber ||
+        fallbackPin ||
+        ''
+    )
+      .trim()
+      .toUpperCase();
+
+    const branchId =
+      String(
+        branchCred?.branchId ||
+          loc?.digitaxBranchId ||
+          bizCred?.branchId ||
+          biz?.taxSettings?.digitaxBranchId ||
+          ''
+      ).trim() || undefined;
+
+    if (branchCred?.hasApiKey && branchCred.environment === environment) {
+      return {
+        environment,
+        configuredTaxPin,
+        branchId,
+        credentialSource: 'branch_override',
+        maskedApiKey: branchCred.maskedApiKey,
+      };
+    }
+    if (bizCred?.hasApiKey && bizCred.environment === environment) {
+      return {
+        environment,
+        configuredTaxPin,
+        branchId,
+        credentialSource: 'tenant_default',
+        maskedApiKey: bizCred.maskedApiKey,
+      };
+    }
+    const globalKey = resolveGlobalDigitaxKeyForEnv(environment);
+    if (globalKey) {
+      return {
+        environment,
+        configuredTaxPin,
+        branchId,
+        credentialSource: 'global_fallback',
+        maskedApiKey: maskDigitaxApiKey(globalKey),
+      };
+    }
+    return {
+      environment,
+      configuredTaxPin,
+      branchId,
+      credentialSource: 'unconfigured',
+    };
+  }
+
   function buildEtimsOutboxRecords(
     txDocs: Record<string, any>[],
-    bizMap: Map<string, Record<string, any>>
+    bizMap: Map<string, Record<string, any>>,
+    vault: Record<string, StoredTenantDigitaxCredential> = {},
+    locMap: Map<string, Record<string, any>> = new Map()
   ) {
     const items: Record<string, any>[] = [];
 
@@ -4218,14 +5479,20 @@ Extract:
       const biz = bizMap.get(bizId);
       if (biz?.isDemo === true) continue;
 
+      const locationId = tx.locationId ? String(tx.locationId) : undefined;
+      const loc = locationId ? locMap.get(locationId) : undefined;
+      const credMeta = resolveOutboxCredentialMetadata({
+        bizId,
+        locationId,
+        biz,
+        loc,
+        vault,
+        fallbackPin: tx.etimsData?.taxPin,
+      });
+
       const tenantRelayEnabled = biz?.taxSettings?.autoTransmitEtims !== false;
-      const env: 'sandbox' | 'production' =
-        biz?.taxSettings?.digitaxEnvironment === 'production' ? 'production' : 'sandbox';
-      const configuredTaxPin = String(
-        biz?.taxSettings?.taxNumber || biz?.taxNumber || tx.etimsData?.taxPin || ''
-      )
-        .trim()
-        .toUpperCase();
+      const env = credMeta.environment;
+      const configuredTaxPin = credMeta.configuredTaxPin;
       const businessName = String(biz?.name || bizId);
       const businessCode = String(biz?.code || '');
       const ownerEmail = String(biz?.ownerEmail || '');
@@ -4254,11 +5521,15 @@ Extract:
           kind: 'sale',
           transactionId: String(tx.id),
           businessId: bizId,
+          locationId,
           businessName,
           businessCode,
           ownerEmail,
           environment: env,
           configuredTaxPin,
+          branchId: credMeta.branchId,
+          credentialSource: credMeta.credentialSource,
+          maskedApiKey: credMeta.maskedApiKey,
           receiptNumber: String(tx.receiptNumber || tx.id),
           traderInvoiceNumber: String(
             saleEtims?.traderInvoiceNumber || formatTraderInvoiceNumber(String(tx.receiptNumber || tx.id))
@@ -4341,11 +5612,15 @@ Extract:
           transactionId: String(tx.id),
           refundId: String(refund.id),
           businessId: bizId,
+          locationId,
           businessName,
           businessCode,
           ownerEmail,
           environment: env,
           configuredTaxPin,
+          branchId: credMeta.branchId,
+          credentialSource: credMeta.credentialSource,
+          maskedApiKey: credMeta.maskedApiKey,
           receiptNumber: String(tx.receiptNumber || tx.id),
           refundNumber: String(refund.refundNumber || refund.id),
           traderInvoiceNumber: String(
@@ -4423,12 +5698,25 @@ Extract:
     for (const item of items) {
       let t = tenantAgg.get(item.businessId);
       if (!t) {
+        const biz = bizMap.get(item.businessId);
+        const bizCredMeta = resolveOutboxCredentialMetadata({
+          bizId: item.businessId,
+          biz,
+          vault,
+        });
+        const branchOverrideCount = Object.values(vault).filter(
+          (c) => c.businessId === item.businessId && c.scope === 'branch' && c.hasApiKey
+        ).length;
         t = {
           businessId: item.businessId,
           businessName: item.businessName,
           businessCode: item.businessCode,
-          taxPin: item.configuredTaxPin,
-          environment: item.environment,
+          taxPin: bizCredMeta.configuredTaxPin || item.configuredTaxPin,
+          environment: bizCredMeta.environment,
+          credentialSource: bizCredMeta.credentialSource,
+          maskedApiKey: bizCredMeta.maskedApiKey,
+          branchId: bizCredMeta.branchId,
+          branchOverrideCount,
           totalCount: 0,
           completedCount: 0,
           failedCount: 0,
@@ -4495,6 +5783,7 @@ Extract:
     locationId: string;
     taxSettings?: any;
     environment: 'sandbox' | 'production';
+    hasBranchOverride?: boolean;
     apiKey: string;
     bearerToken?: string;
   }): Promise<{
@@ -4510,6 +5799,7 @@ Extract:
       params.bearerToken
     ).catch(() => []);
 
+    const targetBranchScope = params.hasBranchOverride && params.locationId ? params.locationId : 'default';
     const resolvedItemIdsByProductId: Record<string, string> = {};
     const needsLookup: Array<{
       productId: string;
@@ -4545,7 +5835,12 @@ Extract:
 
       const existingId = prod?.digitaxItemId || line?.digitaxItemId;
       const storedClass = prod?.taxTypeCode || line?.taxTypeCode;
-      if (existingId && (!storedClass || storedClass === taxTypeCode)) {
+      const syncedEnv = prod?.digitaxSyncedEnv;
+      const syncedBranch = prod?.digitaxSyncedBranchId || 'default';
+      const envMatches = syncedEnv ? syncedEnv === params.environment : params.environment === 'sandbox';
+      const branchMatches = !params.hasBranchOverride || syncedBranch === targetBranchScope;
+
+      if (existingId && (!storedClass || storedClass === taxTypeCode) && envMatches && branchMatches) {
         resolvedItemIdsByProductId[productId] = String(existingId);
         continue;
       }
@@ -4642,6 +5937,8 @@ Extract:
             packageUnitCode: chosenItem.package_unit_code || entry.packageUnitCode || 'CT',
             quantityUnitCode: chosenItem.quantity_unit_code || entry.quantityUnitCode || 'U',
             digitaxSyncedAt: new Date().toISOString(),
+            digitaxSyncedEnv: params.environment,
+            digitaxSyncedBranchId: targetBranchScope,
           },
           [
             'digitaxItemId',
@@ -4651,6 +5948,8 @@ Extract:
             'packageUnitCode',
             'quantityUnitCode',
             'digitaxSyncedAt',
+            'digitaxSyncedEnv',
+            'digitaxSyncedBranchId',
           ],
           params.bearerToken
         ).catch(() => false);
@@ -4667,15 +5966,20 @@ Extract:
     bearerToken?: string;
   }) {
     const { tx, refundId, biz, bearerToken } = params;
-    const env: 'sandbox' | 'production' =
-      biz?.taxSettings?.digitaxEnvironment === 'production' ? 'production' : 'sandbox';
-    const apiKey = resolveDigitaxKeyForEnvironment(env);
+    const resolvedCreds = await resolveTenantDigitaxCredentials({
+      businessId: tx.businessId ? String(tx.businessId) : undefined,
+      locationId: tx.locationId ? String(tx.locationId) : undefined,
+      bizDoc: biz,
+      preferredBearerToken: bearerToken,
+    });
+    const env = resolvedCreds.environment;
+    const apiKey = resolvedCreds.apiKey;
     if (!apiKey) {
       return {
         ok: false,
         httpStatus: 503,
         code: 'DIGITAX_NOT_CONFIGURED',
-        error: `Digitax ${env} API key is not configured on the server.`,
+        error: `No DigiTax ${env} API key configured for tenant "${biz?.name || tx.businessId}" or platform fallback.`,
       };
     }
 
@@ -4836,19 +6140,24 @@ Extract:
     bearerToken?: string;
   }) {
     const { tx, refundId, biz, bearerToken } = params;
-    const env: 'sandbox' | 'production' =
-      biz?.taxSettings?.digitaxEnvironment === 'production' ? 'production' : 'sandbox';
-    const apiKey = resolveDigitaxKeyForEnvironment(env);
+    const resolvedCreds = await resolveTenantDigitaxCredentials({
+      businessId: tx.businessId ? String(tx.businessId) : undefined,
+      locationId: tx.locationId ? String(tx.locationId) : undefined,
+      bizDoc: biz,
+      preferredBearerToken: bearerToken,
+    });
+    const env = resolvedCreds.environment;
+    const apiKey = resolvedCreds.apiKey;
     if (!apiKey) {
       return {
         ok: false,
         httpStatus: 503,
         code: 'DIGITAX_NOT_CONFIGURED',
-        error: `Digitax ${env} API key is not configured on the server.`,
+        error: `No DigiTax ${env} API key configured for tenant "${biz?.name || tx.businessId}" or platform fallback.`,
       };
     }
 
-    const configuredTaxPin = String(biz?.taxSettings?.taxNumber || biz?.taxNumber || '')
+    const configuredTaxPin = String(resolvedCreds.kraPin || '')
       .trim()
       .toUpperCase();
     const attemptIso = new Date().toISOString();
@@ -4996,6 +6305,7 @@ Extract:
             locationId: String(tx.locationId || ''),
             taxSettings: biz?.taxSettings,
             environment: env,
+            hasBranchOverride: resolvedCreds.credentialSource === 'branch_override',
             apiKey,
             bearerToken,
           });
@@ -5180,6 +6490,7 @@ Extract:
           locationId: String(tx.locationId || ''),
           taxSettings: biz?.taxSettings,
           environment: env,
+          hasBranchOverride: resolvedCreds.credentialSource === 'branch_override',
           apiKey,
           bearerToken,
         });
@@ -5342,17 +6653,25 @@ Extract:
       const caller = await requireSuperAdminCaller(req, res);
       if (!caller) return;
 
-      const [bizDocs, txDocs] = await Promise.all([
+      const [bizDocs, txDocs, locDocs, digitaxVault] = await Promise.all([
         listFirestoreDocsPaginated('businesses', 500, caller.bearerToken).catch(() => []),
         listFirestoreDocsPaginated('transactions', 2000, caller.bearerToken).catch(() => []),
+        listFirestoreDocsPaginated('locations', 1000, caller.bearerToken).catch(() => []),
+        hydrateAllDigitaxCredentialsFromFirestore(caller.bearerToken, true).catch(() =>
+          loadDigitaxCredentialsVault()
+        ),
       ]);
 
       const bizMap = new Map<string, Record<string, any>>();
       for (const biz of bizDocs) {
         if (biz?.id) bizMap.set(String(biz.id), biz);
       }
+      const locMap = new Map<string, Record<string, any>>();
+      for (const loc of locDocs) {
+        if (loc?.id) locMap.set(String(loc.id), loc);
+      }
 
-      const payload = buildEtimsOutboxRecords(txDocs, bizMap);
+      const payload = buildEtimsOutboxRecords(txDocs, bizMap, digitaxVault, locMap);
       return res.json({ success: true, ...payload });
     } catch (err: any) {
       console.error('Error in GET /api/digitax/admin/outbox:', err);
@@ -8203,6 +9522,488 @@ Extract:
     }
   }
 
+  async function deleteFirestoreDoc(
+    collection: string,
+    docId: string,
+    preferredBearerToken?: string
+  ): Promise<boolean> {
+    if (!docId) return false;
+    const candidates = await resolveFirestoreCandidateTokens(preferredBearerToken, true);
+    if (candidates.length === 0) return false;
+    const url = `${firestoreCollectionUrl(collection)}/${encodeURIComponent(docId)}`;
+
+    for (let i = 0; i < candidates.length; i++) {
+      const { token, source } = candidates[i];
+      try {
+        const resp = await fetch(url, {
+          method: 'DELETE',
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        if (resp.ok || resp.status === 404) {
+          return true;
+        }
+        if ((resp.status === 401 || resp.status === 403) && source === 'adc') {
+          cachedAdcToken = null;
+          gcpTokenFirestoreCooldownUntil = Date.now() + GCP_FIRESTORE_DENIED_COOLDOWN_MS;
+          continue;
+        }
+      } catch {
+        // try next token
+      }
+    }
+    return false;
+  }
+
+  async function getPublicFirestoreDoc(
+    collection: string,
+    docId: string
+  ): Promise<Record<string, any> | null> {
+    if (!docId) return null;
+    try {
+      const url = `${firestoreCollectionUrl(collection)}/${encodeURIComponent(docId)}`;
+      const resp = await fetch(url);
+      if (resp.ok) {
+        const doc = await resp.json();
+        return fromFirestoreDoc(doc);
+      }
+    } catch {
+      // ignore public read failures
+    }
+    return null;
+  }
+
+  function maskReferralEmail(email: string): string {
+    const clean = String(email || '').trim().toLowerCase();
+    const atIdx = clean.indexOf('@');
+    if (atIdx <= 0) return '';
+    const local = clean.slice(0, atIdx);
+    const domain = clean.slice(atIdx + 1);
+    const prefix = local.length <= 2 ? local.slice(0, 1) : local.slice(0, 2);
+    return `${prefix}***@${domain}`;
+  }
+
+  function sanitizeFirestorePayload(obj: Record<string, any>): Record<string, any> {
+    const out: Record<string, any> = {};
+    for (const [k, v] of Object.entries(obj)) {
+      if (v !== undefined) out[k] = v;
+    }
+    return out;
+  }
+
+  async function syncAffiliateCodeLookups(
+    affiliate: Record<string, any>,
+    preferredBearerToken?: string
+  ): Promise<void> {
+    const affId = String(affiliate?.id || '').trim();
+    const affUid = String(affiliate?.uid || affId).trim();
+    const code = String(affiliate?.code || '').trim().toUpperCase();
+    const partnerName = String(affiliate?.name || 'SokoPoS Partner').trim().slice(0, 160) || 'SokoPoS Partner';
+    const status = affiliate?.status === 'suspended' ? 'suspended' : 'active';
+    const updatedAt = new Date().toISOString();
+    if (!affId || !affUid || !code) return;
+
+    const codeKey = `code_${code}`;
+    const idKey = `id_${affId}`;
+    const tasks: Promise<boolean>[] = [
+      patchFirestoreDoc(
+        'affiliate_codes',
+        codeKey,
+        {
+          id: codeKey,
+          lookupType: 'code',
+          code,
+          affiliateId: affId,
+          affiliateUid: affUid,
+          partnerName,
+          status,
+          updatedAt,
+        },
+        undefined,
+        preferredBearerToken
+      ),
+      patchFirestoreDoc(
+        'affiliate_codes',
+        idKey,
+        {
+          id: idKey,
+          lookupType: 'id',
+          code,
+          affiliateId: affId,
+          affiliateUid: affUid,
+          partnerName,
+          status,
+          updatedAt,
+        },
+        undefined,
+        preferredBearerToken
+      ),
+    ];
+
+    if (affUid && affUid !== affId) {
+      const uidKey = `id_${affUid}`;
+      tasks.push(
+        patchFirestoreDoc(
+          'affiliate_codes',
+          uidKey,
+          {
+            id: uidKey,
+            lookupType: 'id',
+            code,
+            affiliateId: affId,
+            affiliateUid: affUid,
+            partnerName,
+            status,
+            updatedAt,
+          },
+          undefined,
+          preferredBearerToken
+        )
+      );
+    }
+
+    await Promise.all(tasks).catch(() => undefined);
+  }
+
+  interface ResolvedAffiliateMatch {
+    affiliateId: string;
+    affiliateUid: string;
+    code: string;
+    partnerName: string;
+    status: 'active' | 'suspended';
+    email?: string;
+  }
+
+  async function resolveAffiliateByIdentifier(
+    identifier: string,
+    preferredBearerToken?: string
+  ): Promise<ResolvedAffiliateMatch | null> {
+    const clean = String(identifier || '').trim();
+    if (clean.length < 3 || clean.length > 128) return null;
+    const upper = clean.toUpperCase();
+    const safeIdKey = /^[a-zA-Z0-9_.\-]+$/.test(clean);
+
+    // 1. Check zero-PII affiliate_codes lookup index (code_CODE and id_ID)
+    if (safeIdKey) {
+      const lookupKeys = clean.length <= 24 ? [`code_${upper}`, `id_${clean}`] : [`id_${clean}`, `code_${upper}`];
+      for (const key of lookupKeys) {
+        const doc =
+          (await getFirestoreDoc('affiliate_codes', key, preferredBearerToken)) ||
+          (await getPublicFirestoreDoc('affiliate_codes', key));
+        if (doc && doc.affiliateId && doc.code) {
+          return {
+            affiliateId: String(doc.affiliateId),
+            affiliateUid: String(doc.affiliateUid || doc.affiliateId),
+            code: String(doc.code).trim().toUpperCase(),
+            partnerName: String(doc.partnerName || 'SokoPoS Partner'),
+            status: doc.status === 'suspended' ? 'suspended' : 'active',
+          };
+        }
+      }
+    }
+
+    // 2. Direct lookup by document ID in affiliates (works with Admin token or SuperAdmin)
+    if (safeIdKey) {
+      const directAff = await getFirestoreDoc('affiliates', clean, preferredBearerToken);
+      if (directAff && directAff.code) {
+        void syncAffiliateCodeLookups(directAff, preferredBearerToken);
+        return {
+          affiliateId: String(directAff.id || clean),
+          affiliateUid: String(directAff.uid || directAff.id || clean),
+          code: String(directAff.code).trim().toUpperCase(),
+          partnerName: String(directAff.name || 'SokoPoS Partner'),
+          status: directAff.status === 'suspended' ? 'suspended' : 'active',
+          email: directAff.email ? String(directAff.email).trim().toLowerCase() : undefined,
+        };
+      }
+    }
+
+    // 3. Query affiliates by code or uid using Admin token or caller bearerToken (SuperAdmin)
+    const byCode = await queryFirestoreDocsWithToken('affiliates', 'code', upper, 5, preferredBearerToken);
+    const codeMatch = byCode.find((a) => String(a.code || '').trim().toUpperCase() === upper);
+    if (codeMatch) {
+      void syncAffiliateCodeLookups(codeMatch, preferredBearerToken);
+      return {
+        affiliateId: String(codeMatch.id),
+        affiliateUid: String(codeMatch.uid || codeMatch.id),
+        code: String(codeMatch.code).trim().toUpperCase(),
+        partnerName: String(codeMatch.name || 'SokoPoS Partner'),
+        status: codeMatch.status === 'suspended' ? 'suspended' : 'active',
+        email: codeMatch.email ? String(codeMatch.email).trim().toLowerCase() : undefined,
+      };
+    }
+
+    const byUid = await queryFirestoreDocsWithToken('affiliates', 'uid', clean, 5, preferredBearerToken);
+    const uidMatch = byUid.find((a) => String(a.uid || '') === clean || String(a.id || '') === clean);
+    if (uidMatch) {
+      void syncAffiliateCodeLookups(uidMatch, preferredBearerToken);
+      return {
+        affiliateId: String(uidMatch.id),
+        affiliateUid: String(uidMatch.uid || uidMatch.id),
+        code: String(uidMatch.code).trim().toUpperCase(),
+        partnerName: String(uidMatch.name || 'SokoPoS Partner'),
+        status: uidMatch.status === 'suspended' ? 'suspended' : 'active',
+        email: uidMatch.email ? String(uidMatch.email).trim().toLowerCase() : undefined,
+      };
+    }
+
+    return null;
+  }
+
+  function hasAnyReferralField(doc: Record<string, any> | null | undefined): boolean {
+    if (!doc || typeof doc !== 'object') return false;
+    return (
+      'referredByAffiliateId' in doc ||
+      'referredByCode' in doc ||
+      'referredAt' in doc
+    );
+  }
+
+  async function applyReferralAttribution(params: {
+    targetUid: string;
+    targetEmail: string;
+    targetName?: string;
+    referralIdentifier?: string;
+    referredByCode?: string;
+    referredByAffiliateId?: string;
+    businessId?: string;
+    businessName?: string;
+    signupType?: 'store' | 'partner' | 'hybrid';
+    planId?: string;
+    attributedBy?: 'auto' | 'admin';
+    bearerToken?: string;
+    allowOverrideExisting?: boolean;
+    referralDocIdOverride?: string;
+  }): Promise<{
+    status: 'attributed' | 'already_attributed' | 'self_referral' | 'no_referral' | 'invalid_referral';
+    referral?: Record<string, any>;
+    matchedAffiliate?: ResolvedAffiliateMatch;
+  }> {
+    const {
+      targetUid,
+      targetEmail,
+      targetName,
+      referralIdentifier,
+      referredByCode,
+      referredByAffiliateId,
+      businessId,
+      businessName,
+      signupType,
+      planId,
+      attributedBy = 'auto',
+      bearerToken,
+      allowOverrideExisting = false,
+      referralDocIdOverride,
+    } = params;
+
+    const cleanUid = String(targetUid || '').trim();
+    const cleanEmail = String(targetEmail || '').trim().toLowerCase();
+    const cleanBizId = businessId ? String(businessId).trim() : '';
+    const referralDocId = String(referralDocIdOverride || cleanUid).trim();
+
+    if (!referralDocId) {
+      return { status: 'no_referral' };
+    }
+
+    const [existingUserDoc, existingReferralDoc, existingBizDoc, pendingClaim] = await Promise.all([
+      cleanUid ? getFirestoreDoc('users', cleanUid, bearerToken) : Promise.resolve(null),
+      getFirestoreDoc('affiliate_referrals', referralDocId, bearerToken),
+      cleanBizId ? getFirestoreDoc('businesses', cleanBizId, bearerToken) : Promise.resolve(null),
+      cleanUid ? getFirestoreDoc('pending_referral_claims', cleanUid, bearerToken) : Promise.resolve(null),
+    ]);
+
+    const existingAttributedIdentifier = !allowOverrideExisting
+      ? existingReferralDoc?.affiliateId ||
+        existingReferralDoc?.affiliateCode ||
+        existingUserDoc?.referredByAffiliateId ||
+        existingUserDoc?.referredByCode ||
+        existingBizDoc?.referredByAffiliateId ||
+        existingBizDoc?.referredByCode
+      : undefined;
+
+    const candidateIdentifier = String(
+      existingAttributedIdentifier ||
+        referredByAffiliateId ||
+        referredByCode ||
+        referralIdentifier ||
+        pendingClaim?.affiliateId ||
+        pendingClaim?.affiliateCode ||
+        pendingClaim?.identifier ||
+        ''
+    ).trim();
+
+    if (!candidateIdentifier) {
+      return { status: 'no_referral' };
+    }
+
+    const matched = await resolveAffiliateByIdentifier(candidateIdentifier, bearerToken);
+    if (!matched || matched.status !== 'active') {
+      return { status: 'invalid_referral' };
+    }
+
+    // Strict self-referral guard
+    if (
+      (cleanUid && (matched.affiliateUid === cleanUid || matched.affiliateId === cleanUid)) ||
+      (matched.email && cleanEmail && matched.email === cleanEmail)
+    ) {
+      if (cleanUid && pendingClaim) {
+        await deleteFirestoreDoc('pending_referral_claims', cleanUid, bearerToken);
+      }
+      return { status: 'self_referral' };
+    }
+
+    const nowIso = new Date().toISOString();
+    const effectiveBizId = cleanBizId || (existingReferralDoc?.businessId ? String(existingReferralDoc.businessId) : '');
+    const effectiveBizName =
+      (businessName && String(businessName).trim()) ||
+      (existingBizDoc?.name ? String(existingBizDoc.name).trim() : '') ||
+      (existingReferralDoc?.businessName ? String(existingReferralDoc.businessName).trim() : '');
+
+    let effectiveSignupType: 'store' | 'partner' | 'hybrid' =
+      signupType || (effectiveBizId ? 'store' : 'partner');
+    if (
+      existingReferralDoc?.signupType === 'hybrid' ||
+      (existingReferralDoc?.signupType === 'partner' && effectiveBizId) ||
+      (existingReferralDoc?.businessId && signupType === 'partner')
+    ) {
+      effectiveSignupType = 'hybrid';
+    }
+
+    const resolvedPlan =
+      (planId && String(planId).trim()) ||
+      (existingBizDoc?.plan ? String(existingBizDoc.plan).trim() : '') ||
+      (existingReferralDoc?.planId ? String(existingReferralDoc.planId).trim() : '') ||
+      'free';
+    const isPaid = resolvedPlan !== 'free' || existingReferralDoc?.status === 'active_paid';
+    const resolvedName =
+      (targetName && String(targetName).trim()) ||
+      (existingBizDoc?.ownerName ? String(existingBizDoc.ownerName).trim() : '') ||
+      (existingUserDoc?.displayName ? String(existingUserDoc.displayName).trim() : '') ||
+      (cleanEmail ? cleanEmail.split('@')[0] : 'Referred Account');
+
+    let finalReferralRecord: Record<string, any> | undefined = existingReferralDoc || undefined;
+
+    if (!existingReferralDoc || allowOverrideExisting) {
+      const referralPayload = sanitizeFirestorePayload({
+        id: referralDocId,
+        affiliateId: matched.affiliateId,
+        affiliateUid: matched.affiliateUid,
+        affiliateCode: matched.code,
+        referredUid: cleanUid || referralDocId,
+        referredEmailMasked: maskReferralEmail(cleanEmail) || undefined,
+        referredName: resolvedName.slice(0, 160),
+        businessId: effectiveBizId || undefined,
+        businessName: effectiveBizName ? effectiveBizName.slice(0, 160) : undefined,
+        signupType: effectiveSignupType,
+        planId: resolvedPlan,
+        status: isPaid ? 'active_paid' : 'pending_payment',
+        attributedBy,
+        createdAt: existingReferralDoc?.createdAt || existingBizDoc?.createdAt || nowIso,
+        convertedAt: isPaid ? existingReferralDoc?.convertedAt || nowIso : undefined,
+        updatedAt: nowIso,
+      });
+      await patchFirestoreDoc('affiliate_referrals', referralDocId, referralPayload, undefined, bearerToken);
+      finalReferralRecord = referralPayload;
+    } else {
+      // Existing referral record: only enrich permitted metadata fields (businessId/businessName/signupType/planId/referredName/updatedAt)
+      const mutableUpdates = sanitizeFirestorePayload({
+        businessId: effectiveBizId || existingReferralDoc.businessId || undefined,
+        businessName: effectiveBizName ? effectiveBizName.slice(0, 160) : existingReferralDoc.businessName || undefined,
+        signupType: effectiveSignupType,
+        planId: resolvedPlan,
+        referredName: resolvedName.slice(0, 160),
+        updatedAt: nowIso,
+      });
+      const changedKeys = Object.keys(mutableUpdates).filter(
+        (k) => k !== 'updatedAt' && mutableUpdates[k] !== existingReferralDoc[k]
+      );
+      if (changedKeys.length > 0) {
+        await patchFirestoreDoc(
+          'affiliate_referrals',
+          referralDocId,
+          mutableUpdates,
+          Object.keys(mutableUpdates),
+          bearerToken
+        );
+        finalReferralRecord = { ...existingReferralDoc, ...mutableUpdates };
+      }
+    }
+
+    // Backfill users/{uid} (write-once unless allowOverrideExisting)
+    if (cleanUid && (allowOverrideExisting || !hasAnyReferralField(existingUserDoc))) {
+      const userPatch = sanitizeFirestorePayload({
+        uid: cleanUid,
+        ...(cleanEmail ? { email: cleanEmail } : {}),
+        referredByAffiliateId: matched.affiliateId,
+        referredByCode: matched.code,
+        referredAt: nowIso,
+        updatedAt: nowIso,
+      });
+      await patchFirestoreDoc('users', cleanUid, userPatch, Object.keys(userPatch), bearerToken);
+    }
+
+    // Backfill businesses/{businessId} (write-once unless allowOverrideExisting)
+    if (cleanBizId && existingBizDoc && (allowOverrideExisting || !hasAnyReferralField(existingBizDoc))) {
+      await patchFirestoreDoc(
+        'businesses',
+        cleanBizId,
+        {
+          referredByAffiliateId: matched.affiliateId,
+          referredByCode: matched.code,
+          referredAt: nowIso,
+        },
+        ['referredByAffiliateId', 'referredByCode', 'referredAt'],
+        bearerToken
+      );
+    }
+
+    // Backfill affiliates/{targetUid} if this referred user also enrolled as an affiliate
+    if (cleanUid) {
+      const targetAffiliateDoc = await getFirestoreDoc('affiliates', cleanUid, bearerToken);
+      if (targetAffiliateDoc && (allowOverrideExisting || !hasAnyReferralField(targetAffiliateDoc))) {
+        await patchFirestoreDoc(
+          'affiliates',
+          cleanUid,
+          {
+            referredByAffiliateId: matched.affiliateId,
+            referredByCode: matched.code,
+            referredAt: nowIso,
+          },
+          ['referredByAffiliateId', 'referredByCode', 'referredAt'],
+          bearerToken
+        );
+      }
+    }
+
+    // Clear pre-verification claim once finalized
+    if (cleanUid && pendingClaim) {
+      await deleteFirestoreDoc('pending_referral_claims', cleanUid, bearerToken);
+    }
+
+    // Attempt admin-token counter sync (safe no-op if Starter Tier without admin IAM; /me computes live count)
+    if (!existingReferralDoc) {
+      const freshAff = await getFirestoreDoc('affiliates', matched.affiliateId);
+      if (freshAff) {
+        await patchFirestoreDoc(
+          'affiliates',
+          matched.affiliateId,
+          {
+            referralCount: Number(freshAff.referralCount || 0) + 1,
+            updatedAt: nowIso,
+          },
+          ['referralCount', 'updatedAt']
+        );
+      }
+    }
+
+    cachedAffiliateOverview = null;
+
+    return {
+      status: existingReferralDoc && !allowOverrideExisting ? 'already_attributed' : 'attributed',
+      referral: finalReferralRecord,
+      matchedAffiliate: matched,
+    };
+  }
+
   const processedAffiliateRefs = new Set<string>();
   const affiliateLocks = new Map<string, Promise<void>>();
 
@@ -8242,17 +10043,25 @@ Extract:
       return;
     }
 
-    // 2. Fetch referred business
+    // 2. Fetch referred business (and fallback affiliate_referrals by businessId)
     const business = await getFirestoreDoc('businesses', businessId);
-    const referredByCode = business?.referredByCode ? String(business.referredByCode).trim().toUpperCase() : '';
-    if (!referredByCode) return;
+    const bizReferrals = await queryFirestoreDocs('affiliate_referrals', 'businessId', businessId, 5);
+    const matchedReferral = bizReferrals[0] || null;
 
-    // 3. Find matching active affiliate via indexed runQuery
-    const affiliates = await queryFirestoreDocs('affiliates', 'code', referredByCode, 5);
-    const matchedAffiliate = affiliates.find(
-      (a) => String(a.code || '').trim().toUpperCase() === referredByCode && a.status === 'active'
-    );
-    if (!matchedAffiliate) return;
+    const identifier = String(
+      business?.referredByAffiliateId ||
+        business?.referredByCode ||
+        matchedReferral?.affiliateId ||
+        matchedReferral?.affiliateCode ||
+        ''
+    ).trim();
+    if (!identifier) return;
+
+    // 3. Resolve matching active affiliate by code OR affiliateId
+    const resolved = await resolveAffiliateByIdentifier(identifier);
+    if (!resolved || resolved.status !== 'active') return;
+    const matchedAffiliate = await getFirestoreDoc('affiliates', resolved.affiliateId);
+    if (!matchedAffiliate || matchedAffiliate.status !== 'active') return;
 
     // 4. Self-referral guard
     const bizOwnerEmail = String(business?.ownerEmail || '').trim().toLowerCase();
@@ -8310,30 +10119,126 @@ Extract:
         },
         ['totalEarnedKes', 'availableBalanceKes', 'activeStoreCount', 'updatedAt']
       );
+
+      // Update affiliate_referrals record(s) for this business to active_paid
+      if (matchedReferral?.id) {
+        await patchFirestoreDoc(
+          'affiliate_referrals',
+          String(matchedReferral.id),
+          {
+            status: 'active_paid',
+            planId: planId || 'business',
+            convertedAt: matchedReferral.convertedAt || nowIso,
+            updatedAt: nowIso,
+          },
+          ['status', 'planId', 'convertedAt', 'updatedAt']
+        );
+      }
+      cachedAffiliateOverview = null;
     });
   }
 
-  // Public referral code validation (zero PII)
+  // Public referral code / affiliate_id validation (zero PII)
   app.get('/api/affiliates/validate/:code', async (req, res) => {
     try {
-      const code = String(req.params.code || '').trim().toUpperCase();
-      if (!code || code.length < 3) {
+      const identifier = String(req.params.code || '').trim();
+      if (!identifier || identifier.length < 3) {
         return res.json({ valid: false });
       }
-      const affiliates = await queryFirestoreDocs('affiliates', 'code', code, 5);
-      const match = affiliates.find(
-        (a) => String(a.code || '').trim().toUpperCase() === code && a.status === 'active'
-      );
-      if (!match) {
+      const match = await resolveAffiliateByIdentifier(identifier);
+      if (!match || match.status !== 'active') {
         return res.json({ valid: false });
       }
       return res.json({
         valid: true,
         code: match.code,
-        partnerName: match.name || 'SokoPoS Partner',
+        affiliateId: match.affiliateId,
+        affiliateUid: match.affiliateUid,
+        partnerName: match.partnerName || 'SokoPoS Partner',
       });
     } catch {
       return res.json({ valid: false });
+    }
+  });
+
+  // Save pre-verification pending referral claim (supports cross-device email verification)
+  app.post('/api/affiliates/pending-claim', async (req, res) => {
+    try {
+      const authHeader = String(req.headers.authorization || '').trim();
+      const bearerToken = authHeader.toLowerCase().startsWith('bearer ') ? authHeader.slice(7).trim() : '';
+      if (!bearerToken) {
+        return res.status(401).json({ error: 'Authentication token required.' });
+      }
+      const caller = await verifyFirebaseIdToken(bearerToken);
+      if (!caller) {
+        return res.status(401).json({ error: 'Invalid authentication token.' });
+      }
+
+      const { identifier, code, affiliateId, capturedAt } = req.body || {};
+      const cleanIdentifier = String(affiliateId || code || identifier || '').trim();
+      if (cleanIdentifier.length < 3 || cleanIdentifier.length > 128) {
+        return res.status(400).json({ error: 'Valid referral identifier is required.' });
+      }
+
+      const resolved = await resolveAffiliateByIdentifier(cleanIdentifier, bearerToken);
+      const nowIso = new Date().toISOString();
+      const payload = sanitizeFirestorePayload({
+        uid: caller.uid,
+        ...(caller.email ? { email: caller.email.toLowerCase() } : {}),
+        identifier: cleanIdentifier,
+        affiliateId: resolved?.affiliateId || (affiliateId ? String(affiliateId).trim() : undefined),
+        affiliateCode: resolved?.code || (code ? String(code).trim().toUpperCase() : undefined),
+        capturedAt: capturedAt ? new Date(Number(capturedAt) || Date.now()).toISOString() : nowIso,
+        updatedAt: nowIso,
+      });
+
+      const ok = await patchFirestoreDoc('pending_referral_claims', caller.uid, payload, undefined, bearerToken);
+      return res.json({ success: ok });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Failed to save pending referral claim.' });
+    }
+  });
+
+  // Finalize immediate referral attribution for newly verified/signed-up users
+  app.post('/api/affiliates/attribute', async (req, res) => {
+    try {
+      const caller = await requireVerifiedCaller(req, res);
+      if (!caller) return;
+
+      const {
+        referralIdentifier,
+        referredByCode,
+        referredByAffiliateId,
+        businessId,
+        businessName,
+        signupType,
+        planId,
+        name,
+      } = req.body || {};
+
+      const result = await applyReferralAttribution({
+        targetUid: caller.uid,
+        targetEmail: caller.email,
+        targetName: name,
+        referralIdentifier,
+        referredByCode,
+        referredByAffiliateId,
+        businessId,
+        businessName,
+        signupType,
+        planId,
+        attributedBy: 'auto',
+        bearerToken: caller.bearerToken,
+      });
+
+      return res.json({
+        success: result.status === 'attributed' || result.status === 'already_attributed',
+        status: result.status,
+        referral: result.referral,
+      });
+    } catch (err: any) {
+      console.error('Error in /api/affiliates/attribute:', err);
+      return res.status(500).json({ error: err?.message || 'Failed to record referral attribution.' });
     }
   });
 
@@ -8343,14 +10248,28 @@ Extract:
       const caller = await requireVerifiedCaller(req, res);
       if (!caller) return;
 
-      const { name, mpesaPhone, accountType, preferredCode } = req.body || {};
+      const {
+        name,
+        mpesaPhone,
+        accountType,
+        preferredCode,
+        referralIdentifier,
+        referredByCode,
+        referredByAffiliateId,
+      } = req.body || {};
       if (!name || !mpesaPhone) {
         return res.status(400).json({ error: 'name and mpesaPhone are required.' });
       }
 
       const uid = caller.uid;
       const normalizedEmail = caller.email;
-      const matchedBusinesses = await queryFirestoreDocs('businesses', 'ownerEmail', normalizedEmail, 5);
+      const matchedBusinesses = await queryFirestoreDocsWithToken(
+        'businesses',
+        'ownerEmail',
+        normalizedEmail,
+        5,
+        caller.bearerToken
+      );
       const matchedBiz = matchedBusinesses.find(
         (b) => String(b.ownerEmail || '').trim().toLowerCase() === normalizedEmail
       );
@@ -8363,8 +10282,12 @@ Extract:
         ? 'owner'
         : 'partner';
 
-      let existing = await getFirestoreDoc('affiliates', uid);
+      let existing = await getFirestoreDoc('affiliates', uid, caller.bearerToken);
       if (!existing) {
+        const byUid = await queryFirestoreDocsWithToken('affiliates', 'uid', uid, 5, caller.bearerToken);
+        existing = byUid.find((a) => String(a.uid || '') === uid) || null;
+      }
+      if (!existing && normalizedEmail) {
         const byEmail = await queryFirestoreDocs('affiliates', 'email', normalizedEmail, 5);
         existing = byEmail.find(
           (a) => String(a.email || '').trim().toLowerCase() === normalizedEmail
@@ -8372,13 +10295,13 @@ Extract:
       }
 
       if (existing) {
-        // If business ownership status changed, update affiliate record
         const needsUpdate =
           (hasBusiness && existing.accountType !== 'hybrid') ||
           (existing.mpesaPhone !== mpesaPhone && mpesaPhone);
 
+        let finalExisting = existing;
         if (needsUpdate) {
-          const updated = {
+          const updated = sanitizeFirestorePayload({
             ...existing,
             accountType: hasBusiness ? 'hybrid' : existing.accountType,
             hasBusiness,
@@ -8386,17 +10309,34 @@ Extract:
             businessName: matchedBiz?.name || existing.businessName,
             mpesaPhone: String(mpesaPhone).trim(),
             updatedAt: new Date().toISOString(),
-          };
-          await patchFirestoreDoc('affiliates', existing.id, updated);
-          return res.json({ success: true, affiliate: updated });
+          });
+          await patchFirestoreDoc('affiliates', existing.id, updated, Object.keys(updated), caller.bearerToken);
+          finalExisting = updated;
         }
+        await syncAffiliateCodeLookups(finalExisting, caller.bearerToken);
+
+        await applyReferralAttribution({
+          targetUid: uid,
+          targetEmail: normalizedEmail,
+          targetName: String(name).trim(),
+          referralIdentifier,
+          referredByCode,
+          referredByAffiliateId,
+          businessId: matchedBiz?.id,
+          businessName: matchedBiz?.name,
+          signupType: hasBusiness ? 'hybrid' : 'partner',
+          planId: matchedBiz?.plan || 'free',
+          attributedBy: 'auto',
+          bearerToken: caller.bearerToken,
+        }).catch(() => undefined);
+
         return res.json({
           success: true,
           affiliate: {
-            ...existing,
+            ...finalExisting,
             hasBusiness,
-            businessId: matchedBiz?.id || existing.businessId,
-            businessName: matchedBiz?.name || existing.businessName,
+            businessId: matchedBiz?.id || finalExisting.businessId,
+            businessName: matchedBiz?.name || finalExisting.businessName,
           },
         });
       }
@@ -8409,13 +10349,15 @@ Extract:
 
       let candidateCode = `${cleanBase}${Math.floor(100 + Math.random() * 900)}`;
       for (let attempt = 0; attempt < 5; attempt++) {
-        const collision = await queryFirestoreDocs('affiliates', 'code', candidateCode, 1);
-        if (collision.length === 0) break;
+        const existingLookup =
+          (await getFirestoreDoc('affiliate_codes', `code_${candidateCode}`, caller.bearerToken)) ||
+          (await getPublicFirestoreDoc('affiliate_codes', `code_${candidateCode}`));
+        if (!existingLookup) break;
         candidateCode = `${cleanBase}${Math.floor(100 + Math.random() * 900)}`;
       }
 
       const nowIso = new Date().toISOString();
-      const newAffiliate = {
+      const newAffiliate = sanitizeFirestorePayload({
         id: uid,
         uid,
         email: normalizedEmail,
@@ -8435,13 +10377,31 @@ Extract:
         status: 'active',
         createdAt: nowIso,
         updatedAt: nowIso,
-      };
+      });
 
-      const saved = await patchFirestoreDoc('affiliates', uid, newAffiliate);
+      const saved = await patchFirestoreDoc('affiliates', uid, newAffiliate, undefined, caller.bearerToken);
       if (!saved) {
         return res.status(500).json({ error: 'Failed to save affiliate profile to Firestore.' });
       }
 
+      await syncAffiliateCodeLookups(newAffiliate, caller.bearerToken);
+
+      await applyReferralAttribution({
+        targetUid: uid,
+        targetEmail: normalizedEmail,
+        targetName: String(name).trim(),
+        referralIdentifier,
+        referredByCode,
+        referredByAffiliateId,
+        businessId: matchedBiz?.id,
+        businessName: matchedBiz?.name,
+        signupType: hasBusiness ? 'hybrid' : 'partner',
+        planId: matchedBiz?.plan || 'free',
+        attributedBy: 'auto',
+        bearerToken: caller.bearerToken,
+      }).catch(() => undefined);
+
+      cachedAffiliateOverview = null;
       return res.json({ success: true, affiliate: newAffiliate });
     } catch (err: any) {
       console.error('Error in /api/affiliates/enroll:', err);
@@ -8449,7 +10409,7 @@ Extract:
     }
   });
 
-  // Get current affiliate dashboard data (profile, commissions, payouts, referred count)
+  // Get current affiliate dashboard data (profile, referrals, commissions, payouts)
   app.get('/api/affiliates/me', async (req, res) => {
     try {
       const caller = await requireVerifiedCaller(req, res);
@@ -8459,32 +10419,46 @@ Extract:
       const uid = caller.isSuperAdmin && requestedUid ? requestedUid : caller.uid;
       const email = caller.isSuperAdmin && req.query.email ? String(req.query.email).trim().toLowerCase() : caller.email;
 
-      let affiliate = uid ? await getFirestoreDoc('affiliates', uid) : null;
+      let affiliate = uid ? await getFirestoreDoc('affiliates', uid, caller.bearerToken) : null;
+      if (!affiliate && uid) {
+        const byUid = await queryFirestoreDocsWithToken('affiliates', 'uid', uid, 5, caller.bearerToken);
+        affiliate = byUid.find((a) => String(a.uid || '') === uid) || null;
+      }
       if (!affiliate && email) {
         const byEmail = await queryFirestoreDocs('affiliates', 'email', email, 5);
         affiliate = byEmail.find(
           (a) => String(a.email || '').trim().toLowerCase() === email
         ) || null;
       }
-      if (!affiliate && uid) {
-        const byUid = await queryFirestoreDocs('affiliates', 'uid', uid, 5);
-        affiliate = byUid.find(
-          (a) => String(a.uid || '') === uid
-        ) || null;
-      }
 
       if (!affiliate) {
-        return res.json({ enrolled: false, affiliate: null, commissions: [], payouts: [] });
+        return res.json({ enrolled: false, affiliate: null, commissions: [], payouts: [], referrals: [] });
       }
 
+      // Lazily guarantee affiliate_codes lookup docs exist for this partner
+      void syncAffiliateCodeLookups(affiliate, caller.bearerToken);
+
       const affEmail = String(affiliate.email || email || '').trim().toLowerCase();
+      const affUid = String(affiliate.uid || affiliate.id || uid);
+      const affId = String(affiliate.id);
       const affCode = String(affiliate.code || '').trim().toUpperCase();
 
-      const [commissionsRaw, payoutsRaw, ownerBusinesses, referredBusinesses] = await Promise.all([
-        queryFirestoreDocs('affiliate_commissions', 'affiliateId', String(affiliate.id), 200),
-        queryFirestoreDocs('affiliate_payouts', 'affiliateId', String(affiliate.id), 100),
-        affEmail ? queryFirestoreDocs('businesses', 'ownerEmail', affEmail, 5) : Promise.resolve([]),
+      const [
+        referralsRaw,
+        commissionsRaw,
+        payoutsRaw,
+        ownerBusinesses,
+        referredBusinessesByCode,
+        referredBusinessesByAffId,
+      ] = await Promise.all([
+        queryFirestoreDocsWithToken('affiliate_referrals', 'affiliateUid', affUid, 200, caller.bearerToken),
+        queryFirestoreDocsWithToken('affiliate_commissions', 'affiliateUid', affUid, 200, caller.bearerToken),
+        queryFirestoreDocsWithToken('affiliate_payouts', 'affiliateUid', affUid, 100, caller.bearerToken),
+        affEmail
+          ? queryFirestoreDocsWithToken('businesses', 'ownerEmail', affEmail, 5, caller.bearerToken)
+          : Promise.resolve([]),
         affCode ? queryFirestoreDocs('businesses', 'referredByCode', affCode, 200) : Promise.resolve([]),
+        affId ? queryFirestoreDocs('businesses', 'referredByAffiliateId', affId, 200) : Promise.resolve([]),
       ]);
 
       const matchedBiz = ownerBusinesses.find(
@@ -8498,6 +10472,68 @@ Extract:
       const payouts = payoutsRaw
         .sort((a, b) => String(b.requestedAt || '').localeCompare(String(a.requestedAt || '')));
 
+      const paidBusinessIds = new Set(
+        commissions.filter((c) => c.status !== 'reversed' && c.businessId).map((c) => String(c.businessId))
+      );
+
+      // Merge direct affiliate_referrals ledger + legacy referred businesses
+      const mergedReferralsMap = new Map<string, Record<string, any>>();
+      for (const refDoc of referralsRaw) {
+        const key = String(refDoc.id || refDoc.referredUid || '');
+        if (!key) continue;
+        const bizId = refDoc.businessId ? String(refDoc.businessId) : '';
+        const isPaid =
+          refDoc.status === 'active_paid' ||
+          (bizId && paidBusinessIds.has(bizId)) ||
+          (refDoc.planId && refDoc.planId !== 'free');
+        mergedReferralsMap.set(key, {
+          ...refDoc,
+          status: isPaid ? 'active_paid' : 'pending_payment',
+        });
+      }
+
+      const legacyReferredBizs = [...referredBusinessesByCode, ...referredBusinessesByAffId];
+      for (const biz of legacyReferredBizs) {
+        const bizId = String(biz.id || '');
+        if (!bizId) continue;
+        const alreadyInLedger = Array.from(mergedReferralsMap.values()).some(
+          (r) => String(r.businessId || '') === bizId
+        );
+        if (!alreadyInLedger) {
+          const isPaid =
+            (biz.plan && biz.plan !== 'free') ||
+            paidBusinessIds.has(bizId);
+          mergedReferralsMap.set(`biz_${bizId}`, {
+            id: `biz_${bizId}`,
+            affiliateId: affId,
+            affiliateUid: affUid,
+            affiliateCode: affCode,
+            referredUid: `biz_${bizId}`,
+            referredEmailMasked: biz.ownerEmail ? maskReferralEmail(String(biz.ownerEmail)) : undefined,
+            referredName: biz.ownerName || biz.name || 'SokoPoS Store',
+            businessId: bizId,
+            businessName: biz.name || 'SokoPoS Store',
+            signupType: 'store',
+            planId: biz.plan || 'free',
+            status: isPaid ? 'active_paid' : 'pending_payment',
+            attributedBy: 'auto',
+            createdAt: biz.referredAt || biz.createdAt || new Date().toISOString(),
+          });
+        }
+      }
+
+      const referrals = Array.from(mergedReferralsMap.values()).sort((a, b) =>
+        String(b.createdAt || '').localeCompare(String(a.createdAt || ''))
+      );
+      const referredStoresCount = referrals.filter(
+        (r) => r.signupType === 'store' || r.signupType === 'hybrid' || Boolean(r.businessId)
+      ).length;
+      const referredPartnersCount = referrals.filter((r) => r.signupType === 'partner').length;
+      const activePaidCount = Math.max(
+        Number(affiliate.activeStoreCount || 0),
+        referrals.filter((r) => r.status === 'active_paid').length
+      );
+
       return res.json({
         enrolled: true,
         affiliate: {
@@ -8506,11 +10542,14 @@ Extract:
           businessId: matchedBiz?.id || affiliate.businessId,
           businessName: matchedBiz?.name || affiliate.businessName,
           accountType: hasBusiness ? 'hybrid' : (affiliate.accountType || 'partner'),
-          referralCount: Math.max(Number(affiliate.referralCount || 0), referredBusinesses.length),
+          referralCount: Math.max(Number(affiliate.referralCount || 0), referrals.length),
+          activeStoreCount: activePaidCount,
         },
         commissions,
         payouts,
-        referredStoresCount: referredBusinesses.length,
+        referrals,
+        referredStoresCount,
+        referredPartnersCount,
       });
     } catch (err: any) {
       console.error('Error in /api/affiliates/me:', err);
@@ -8531,7 +10570,7 @@ Extract:
       }
 
       const lockResult = await withAffiliateLock(caller.uid, async () => {
-        const affiliate = await getFirestoreDoc('affiliates', caller.uid);
+        const affiliate = await getFirestoreDoc('affiliates', caller.uid, caller.bearerToken);
         if (!affiliate) {
           return { status: 404, body: { error: 'Affiliate profile not found.' } };
         }
@@ -8599,22 +10638,134 @@ Extract:
         return res.json(cachedAffiliateOverview.data);
       }
 
-      const [affiliates, commissions, payouts] = await Promise.all([
-        listFirestoreDocs('affiliates'),
-        listFirestoreDocs('affiliate_commissions'),
-        listFirestoreDocs('affiliate_payouts'),
+      const [affiliates, commissions, payouts, referrals, businessesRaw] = await Promise.all([
+        listFirestoreDocs('affiliates', 300, caller.bearerToken),
+        listFirestoreDocs('affiliate_commissions', 300, caller.bearerToken),
+        listFirestoreDocs('affiliate_payouts', 300, caller.bearerToken),
+        listFirestoreDocs('affiliate_referrals', 500, caller.bearerToken),
+        listFirestoreDocs('businesses', 500, caller.bearerToken),
       ]);
+
+      const businesses = businessesRaw
+        .filter((b) => b && b.id && b.id !== 'biz-demo')
+        .map((b) => ({
+          id: String(b.id),
+          name: String(b.name || 'Unnamed Store'),
+          ownerEmail: String(b.ownerEmail || ''),
+          ownerName: String(b.ownerName || ''),
+          plan: String(b.plan || 'free'),
+          createdAt: String(b.createdAt || ''),
+          referredByAffiliateId: b.referredByAffiliateId ? String(b.referredByAffiliateId) : undefined,
+          referredByCode: b.referredByCode ? String(b.referredByCode) : undefined,
+          referredAt: b.referredAt ? String(b.referredAt) : undefined,
+        }))
+        .sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
 
       const data = {
         affiliates: affiliates.sort((a, b) => Number(b.totalEarnedKes || 0) - Number(a.totalEarnedKes || 0)),
         commissions: commissions.sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || ''))),
         payouts: payouts.sort((a, b) => String(b.requestedAt || '').localeCompare(String(a.requestedAt || ''))),
+        referrals: referrals.sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || ''))),
+        businesses,
       };
       cachedAffiliateOverview = { data, fetchedAt: Date.now() };
       return res.json(data);
     } catch (err: any) {
       console.error('Error in /api/affiliates/admin/overview:', err);
       return res.status(500).json({ error: 'Failed to load admin affiliate overview.' });
+    }
+  });
+
+  // Super Admin: Manually link an unattributed store/user account to an affiliate partner
+  app.post('/api/affiliates/admin/link-referral', async (req, res) => {
+    try {
+      const caller = await requireSuperAdminCaller(req, res);
+      if (!caller) return;
+
+      const { targetBusinessId, targetEmail, affiliateIdentifier } = req.body || {};
+      const cleanAff = String(affiliateIdentifier || '').trim();
+      const cleanBizId = targetBusinessId ? String(targetBusinessId).trim() : '';
+      const cleanEmail = targetEmail ? String(targetEmail).trim().toLowerCase() : '';
+
+      if (!cleanAff || (!cleanBizId && !cleanEmail)) {
+        return res.status(400).json({
+          error: 'affiliateIdentifier and either targetBusinessId or targetEmail are required.',
+        });
+      }
+
+      const matchedAffiliate = await resolveAffiliateByIdentifier(cleanAff, caller.bearerToken);
+      if (!matchedAffiliate) {
+        return res.status(404).json({ error: `Affiliate "${cleanAff}" was not found.` });
+      }
+
+      let targetBusiness: Record<string, any> | null = cleanBizId
+        ? await getFirestoreDoc('businesses', cleanBizId, caller.bearerToken)
+        : null;
+      if (!targetBusiness && cleanEmail) {
+        const bizMatches = await queryFirestoreDocsWithToken(
+          'businesses',
+          'ownerEmail',
+          cleanEmail,
+          5,
+          caller.bearerToken
+        );
+        targetBusiness = bizMatches[0] || null;
+      }
+
+      const resolvedEmail = cleanEmail || String(targetBusiness?.ownerEmail || '').trim().toLowerCase();
+      let targetUser: Record<string, any> | null = null;
+      if (resolvedEmail) {
+        const userMatches = await queryFirestoreDocsWithToken(
+          'users',
+          'email',
+          resolvedEmail,
+          5,
+          caller.bearerToken
+        );
+        targetUser = userMatches[0] || null;
+      }
+
+      if (!targetBusiness && !targetUser) {
+        return res.status(404).json({
+          error: 'No matching store or user account found for that business ID or email.',
+        });
+      }
+
+      const targetUid = String(targetUser?.uid || targetUser?.id || '');
+      const fallbackDocId = targetBusiness?.id ? `biz_${String(targetBusiness.id)}` : '';
+      const attributionResult = await applyReferralAttribution({
+        targetUid,
+        targetEmail: resolvedEmail,
+        targetName: String(targetUser?.displayName || targetBusiness?.ownerName || targetBusiness?.name || ''),
+        referralIdentifier: matchedAffiliate.affiliateId,
+        referredByAffiliateId: matchedAffiliate.affiliateId,
+        referredByCode: matchedAffiliate.code,
+        businessId: targetBusiness?.id ? String(targetBusiness.id) : undefined,
+        businessName: targetBusiness?.name ? String(targetBusiness.name) : undefined,
+        signupType: targetBusiness?.id ? 'store' : 'partner',
+        planId: targetBusiness?.plan ? String(targetBusiness.plan) : 'free',
+        attributedBy: 'admin',
+        bearerToken: caller.bearerToken,
+        allowOverrideExisting: true,
+        referralDocIdOverride: targetUid || fallbackDocId,
+      });
+
+      if (attributionResult.status === 'self_referral') {
+        return res.status(400).json({ error: 'Cannot attribute an account to itself.' });
+      }
+      if (attributionResult.status !== 'attributed' && attributionResult.status !== 'already_attributed') {
+        return res.status(400).json({ error: 'Could not apply manual referral attribution.' });
+      }
+
+      cachedAffiliateOverview = null;
+      return res.json({
+        success: true,
+        referral: attributionResult.referral,
+        message: `Linked ${targetBusiness?.name || resolvedEmail} to ${matchedAffiliate.partnerName} (${matchedAffiliate.code}).`,
+      });
+    } catch (err: any) {
+      console.error('Error in /api/affiliates/admin/link-referral:', err);
+      return res.status(500).json({ error: err?.message || 'Failed to link referral.' });
     }
   });
 
@@ -8629,13 +10780,13 @@ Extract:
         return res.status(400).json({ error: 'payoutId and valid action (approved | paid | rejected) are required.' });
       }
 
-      const initialPayout = await getFirestoreDoc('affiliate_payouts', String(payoutId));
+      const initialPayout = await getFirestoreDoc('affiliate_payouts', String(payoutId), caller.bearerToken);
       if (!initialPayout) {
         return res.status(404).json({ error: 'Payout request not found.' });
       }
 
       const reviewOutcome = await withAffiliateLock(String(initialPayout.affiliateId || payoutId), async () => {
-        const payout = await getFirestoreDoc('affiliate_payouts', String(payoutId));
+        const payout = await getFirestoreDoc('affiliate_payouts', String(payoutId), caller.bearerToken);
         if (!payout) {
           return { status: 404, body: { error: 'Payout request not found.' } };
         }
@@ -8647,7 +10798,7 @@ Extract:
         }
 
         const nowIso = new Date().toISOString();
-        const affiliate = await getFirestoreDoc('affiliates', String(payout.affiliateId));
+        const affiliate = await getFirestoreDoc('affiliates', String(payout.affiliateId), caller.bearerToken);
         const resolvedNotes =
           typeof notes === 'string' && notes.trim().length > 0
             ? notes.trim()
@@ -8670,7 +10821,8 @@ Extract:
             reviewedBy: String(reviewedBy || caller.email || 'Super Admin'),
             reviewedAt: nowIso,
           },
-          ['status', 'mpesaReceiptNumber', 'notes', 'reviewedBy', 'reviewedAt']
+          ['status', 'mpesaReceiptNumber', 'notes', 'reviewedBy', 'reviewedAt'],
+          caller.bearerToken
         );
 
         if (affiliate) {
@@ -8682,7 +10834,8 @@ Extract:
                 paidOutKes: Number(affiliate.paidOutKes || 0) + Number(payout.amountKes || 0),
                 updatedAt: nowIso,
               },
-              ['paidOutKes', 'updatedAt']
+              ['paidOutKes', 'updatedAt'],
+              caller.bearerToken
             );
           } else if (action === 'rejected') {
             await patchFirestoreDoc(
@@ -8692,7 +10845,8 @@ Extract:
                 availableBalanceKes: Number(affiliate.availableBalanceKes || 0) + Number(payout.amountKes || 0),
                 updatedAt: nowIso,
               },
-              ['availableBalanceKes', 'updatedAt']
+              ['availableBalanceKes', 'updatedAt'],
+              caller.bearerToken
             );
           }
         }
@@ -8730,7 +10884,14 @@ Extract:
         paths.push('status');
       }
 
-      const ok = await patchFirestoreDoc('affiliates', String(affiliateId), updates, paths);
+      const ok = await patchFirestoreDoc('affiliates', String(affiliateId), updates, paths, caller.bearerToken);
+      if (ok && (status === 'active' || status === 'suspended')) {
+        const updatedAff = await getFirestoreDoc('affiliates', String(affiliateId), caller.bearerToken);
+        if (updatedAff) {
+          void syncAffiliateCodeLookups(updatedAff, caller.bearerToken);
+        }
+      }
+      cachedAffiliateOverview = null;
       return res.json({ success: ok });
     } catch (err: any) {
       return res.status(500).json({ error: err?.message || 'Failed to update affiliate.' });

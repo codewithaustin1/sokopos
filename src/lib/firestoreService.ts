@@ -226,6 +226,7 @@ const PROTECTED_BUSINESS_FIELD_KEYS = [
   'plan',
   'status',
   'subscription',
+  'referredByAffiliateId',
   'referredByCode',
   'referredAt',
   'paystackSubaccountCode',
@@ -441,8 +442,6 @@ export async function ensureBusinessDocInFirestore(
       plan: _omitPlan,
       status: _omitStatus,
       subscription: _omitSub,
-      referredByCode: _omitRef,
-      referredAt: _omitRefAt,
       paystackSubaccountCode: _omitPsCode,
       paystackSettlementBank: _omitPsBank,
       paystackSettlementAccountMask: _omitPsMask,
@@ -452,8 +451,23 @@ export async function ensureBusinessDocInFirestore(
       ...safeProfile
     } = biz;
 
+    const normalizedReferralFields: Record<string, string> = {};
+    if (biz.referredByAffiliateId && String(biz.referredByAffiliateId).trim()) {
+      normalizedReferralFields.referredByAffiliateId = String(biz.referredByAffiliateId).trim();
+    }
+    if (biz.referredByCode && String(biz.referredByCode).trim()) {
+      normalizedReferralFields.referredByCode = String(biz.referredByCode).trim().toUpperCase();
+    }
+    if (
+      (normalizedReferralFields.referredByAffiliateId || normalizedReferralFields.referredByCode) &&
+      (biz.referredAt || nowIso)
+    ) {
+      normalizedReferralFields.referredAt = String(biz.referredAt || nowIso);
+    }
+
     const createPayload = sanitizeForFirestore({
       ...safeProfile,
+      ...normalizedReferralFields,
       id: biz.id,
       ownerEmail: normalizedOwnerEmail,
       plan: 'free',
@@ -498,6 +512,15 @@ export async function ensureBusinessDocInFirestore(
           error: `Store "${biz.name}" is registered under a different owner (${existingOwner}).`,
         };
       }
+      const existingHasNoReferralFields =
+        !('referredByAffiliateId' in existing) &&
+        !('referredByCode' in existing) &&
+        !('referredAt' in existing);
+      const canBackfillReferral =
+        existingHasNoReferralFields &&
+        Object.keys(normalizedReferralFields).length > 0 &&
+        existingOwner === callerEmail;
+
       await setDoc(
         docRef,
         sanitizeForFirestore({
@@ -505,6 +528,7 @@ export async function ensureBusinessDocInFirestore(
           code: biz.code,
           ownerName: biz.ownerName || existing.ownerName || 'Business Owner',
           lastLoginAt: nowIso,
+          ...(canBackfillReferral ? normalizedReferralFields : {}),
         }),
         { merge: true }
       );
@@ -703,18 +727,54 @@ export async function saveUserProfileToFirestore(user: {
   role: string;
   businessId?: string | null;
   displayName?: string;
+  referredByAffiliateId?: string;
+  referredByCode?: string;
+  referredAt?: string;
 }): Promise<boolean> {
   if (!db || !auth.currentUser || !isCurrentUserEmailVerifiedOrSuperAdmin()) return false;
   const path = `users/${user.uid}`;
+  const docRef = doc(db, 'users', user.uid);
   try {
+    let canWriteReferral = false;
+    if (user.referredByAffiliateId || user.referredByCode) {
+      try {
+        const snap = await getDoc(docRef);
+        if (!snap.exists()) {
+          canWriteReferral = true;
+        } else {
+          const data = snap.data() || {};
+          canWriteReferral =
+            !('referredByAffiliateId' in data) &&
+            !('referredByCode' in data) &&
+            !('referredAt' in data);
+        }
+      } catch {
+        canWriteReferral = false;
+      }
+    }
+
+    const referralPayload: Record<string, string> = {};
+    if (canWriteReferral) {
+      if (user.referredByAffiliateId && String(user.referredByAffiliateId).trim()) {
+        referralPayload.referredByAffiliateId = String(user.referredByAffiliateId).trim();
+      }
+      if (user.referredByCode && String(user.referredByCode).trim()) {
+        referralPayload.referredByCode = String(user.referredByCode).trim().toUpperCase();
+      }
+      if (referralPayload.referredByAffiliateId || referralPayload.referredByCode) {
+        referralPayload.referredAt = String(user.referredAt || new Date().toISOString());
+      }
+    }
+
     await setDoc(
-      doc(db, 'users', user.uid),
+      docRef,
       sanitizeForFirestore({
         uid: user.uid,
         email: user.email,
         role: user.role,
         businessId: user.businessId || null,
         displayName: user.displayName || '',
+        ...referralPayload,
         updatedAt: new Date().toISOString(),
       }),
       { merge: true }

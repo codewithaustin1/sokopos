@@ -144,6 +144,11 @@ export interface BusinessTaxSettings {
   digitaxEnvironment?: 'sandbox' | 'production';
   autoTransmitEtims?: boolean;
   generateKraQr?: boolean;
+  digitaxBranchId?: string; // Default DigiTax OSCU branch_id (e.g. "00")
+  digitaxHasApiKey?: boolean; // Masked indicator only — raw keys never leave server
+  digitaxKeyMasked?: string; // e.g. "••••••••a1b2"
+  digitaxKeyUpdatedAt?: string;
+  digitaxCredentialMode?: 'tenant_key' | 'platform_fallback' | 'unconfigured';
   taxPinVerificationStatus?: 'verified' | 'mismatch' | 'unverified' | 'sandbox_placeholder';
   taxPinVerifiedAt?: string;
   taxPinVerifiedCuPin?: string;
@@ -212,6 +217,7 @@ export interface Business {
   legalConsent?: BusinessLegalConsent;
   rolePermissions?: import('./types/permissions').RolePermissionsMap;
   appointedDemoCashierId?: string; // Appointed cashier profile for public try-demo routing
+  referredByAffiliateId?: string; // Referring affiliate ID (UID/doc ID) captured on signup
   referredByCode?: string; // Affiliate referral code captured on signup
   referredAt?: string; // ISO timestamp of referral attribution
   paystackSubaccountCode?: string; // Verified Paystack subaccount code (ACCT_...)
@@ -293,6 +299,13 @@ export interface Location {
   mpesaTill?: string;
   mpesaPaybill?: string;
   mpesaAccount?: string;
+  digitaxBranchId?: string;
+  digitaxEnvironment?: 'sandbox' | 'production';
+  digitaxKraPin?: string;
+  digitaxHasApiKey?: boolean;
+  digitaxKeyMasked?: string;
+  digitaxKeyUpdatedAt?: string;
+  digitaxOverrideEnabled?: boolean;
 }
 
 export interface Category {
@@ -366,6 +379,8 @@ export interface Product {
   packageUnitCode?: string;
   quantityUnitCode?: string;
   digitaxSyncedAt?: string;
+  digitaxSyncedEnv?: 'sandbox' | 'production';
+  digitaxSyncedBranchId?: string;
   updatedAt?: string;
   isDeleted?: boolean;
   isPendingCloudSync?: boolean;
@@ -852,8 +867,42 @@ export interface AffiliateProfile {
   hasBusiness?: boolean;
   businessId?: string;
   businessName?: string;
+  referredByAffiliateId?: string;
+  referredByCode?: string;
+  referredAt?: string;
   createdAt: string;
   updatedAt?: string;
+}
+
+export interface AffiliateReferral {
+  id: string;
+  affiliateId: string;
+  affiliateUid: string;
+  affiliateCode: string;
+  referredUid: string;
+  referredEmailMasked?: string;
+  referredName?: string;
+  businessId?: string;
+  businessName?: string;
+  signupType: 'store' | 'partner' | 'hybrid';
+  planId?: string;
+  status: 'pending_payment' | 'active_paid';
+  attributedBy?: 'auto' | 'admin';
+  createdAt: string;
+  convertedAt?: string;
+  updatedAt?: string;
+}
+
+export interface AffiliateAdminBusinessSummary {
+  id: string;
+  name: string;
+  ownerEmail: string;
+  ownerName: string;
+  plan: BusinessPlanTier | string;
+  createdAt: string;
+  referredByAffiliateId?: string;
+  referredByCode?: string;
+  referredAt?: string;
 }
 
 export interface AffiliateCommission {

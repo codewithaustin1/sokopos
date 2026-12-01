@@ -15,14 +15,17 @@ import {
   Share2,
   History,
   FileText,
+  Users,
 } from 'lucide-react';
 import { usePos } from '../context/PosContext';
 import {
+  clearCapturedReferralCode,
   enrollAffiliate,
   fetchAffiliateDashboard,
+  getCapturedReferralAttribution,
   requestAffiliatePayout,
 } from '../lib/affiliateService';
-import { AffiliateCommission, AffiliatePayout, AffiliateProfile } from '../types';
+import { AffiliateCommission, AffiliatePayout, AffiliateProfile, AffiliateReferral } from '../types';
 import { auth } from '../lib/firebase';
 
 interface AffiliatePortalModalProps {
@@ -51,6 +54,9 @@ export const AffiliatePortalModal: React.FC<AffiliatePortalModalProps> = ({
   const [affiliate, setAffiliate] = useState<AffiliateProfile | null>(null);
   const [commissions, setCommissions] = useState<AffiliateCommission[]>([]);
   const [payouts, setPayouts] = useState<AffiliatePayout[]>([]);
+  const [referrals, setReferrals] = useState<AffiliateReferral[]>([]);
+  const [referredStoresCount, setReferredStoresCount] = useState(0);
+  const [referredPartnersCount, setReferredPartnersCount] = useState(0);
   const [error, setError] = useState<string | null>(null);
 
   // Enrollment form
@@ -63,6 +69,7 @@ export const AffiliatePortalModal: React.FC<AffiliatePortalModalProps> = ({
   const [copied, setCopied] = useState(false);
   const [payoutStatusFilter, setPayoutStatusFilter] = useState<'all' | 'pending' | 'approved' | 'paid' | 'rejected'>('all');
   const [commissionFilter, setCommissionFilter] = useState<'all' | 'initial' | 'renewal'>('all');
+  const [referralFilter, setReferralFilter] = useState<'all' | 'pending_payment' | 'active_paid' | 'partner'>('all');
 
   // Payout request form
   const [payoutAmount, setPayoutAmount] = useState('');
@@ -80,6 +87,9 @@ export const AffiliatePortalModal: React.FC<AffiliatePortalModalProps> = ({
       setAffiliate(data.affiliate);
       setCommissions(data.commissions || []);
       setPayouts(data.payouts || []);
+      setReferrals(data.referrals || []);
+      setReferredStoresCount(Number(data.referredStoresCount || 0));
+      setReferredPartnersCount(Number(data.referredPartnersCount || 0));
       if (data.affiliate?.mpesaPhone) {
         setPayoutPhone(data.affiliate.mpesaPhone);
       }
@@ -138,6 +148,7 @@ export const AffiliatePortalModal: React.FC<AffiliatePortalModalProps> = ({
     setError(null);
 
     try {
+      const capturedAttr = getCapturedReferralAttribution();
       const res = await enrollAffiliate({
         uid,
         email,
@@ -145,6 +156,9 @@ export const AffiliatePortalModal: React.FC<AffiliatePortalModalProps> = ({
         mpesaPhone: enrollPhone.trim(),
         accountType: isOwner ? 'owner' : 'public_partner',
         preferredCode: preferredCode.trim() || undefined,
+        referralIdentifier: capturedAttr?.identifier,
+        referredByCode: capturedAttr?.code,
+        referredByAffiliateId: capturedAttr?.affiliateId,
       });
       setIsEnrolling(false);
 
@@ -154,9 +168,11 @@ export const AffiliatePortalModal: React.FC<AffiliatePortalModalProps> = ({
         return;
       }
 
+      clearCapturedReferralCode();
       setAffiliate(res.affiliate);
       setPayoutPhone(res.affiliate.mpesaPhone);
       showToast(`Partner code ${res.affiliate.code} activated!`, 'success');
+      void loadDashboard();
     } catch (enrollErr: any) {
       setIsEnrolling(false);
       const errMsg = enrollErr?.message || 'Enrollment network error.';
@@ -196,6 +212,13 @@ export const AffiliatePortalModal: React.FC<AffiliatePortalModalProps> = ({
     setPayoutAmount('');
     loadDashboard();
   };
+
+  const filteredReferrals = referrals.filter((r) => {
+    if (referralFilter === 'pending_payment') return r.status === 'pending_payment';
+    if (referralFilter === 'active_paid') return r.status === 'active_paid';
+    if (referralFilter === 'partner') return r.signupType === 'partner' || r.signupType === 'hybrid';
+    return true;
+  });
 
   const filteredCommissions = commissions.filter((c) => {
     if (commissionFilter === 'initial') return !c.isRenewal;
@@ -448,10 +471,15 @@ export const AffiliatePortalModal: React.FC<AffiliatePortalModalProps> = ({
               {/* 4 KPI Summary Row */}
               <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
                 <div className="bg-white border border-slate-200 rounded-xl p-4">
-                  <div className="text-xs text-slate-500">Referred Stores</div>
+                  <div className="text-xs text-slate-500">Referred Signups</div>
                   <div className="text-xl font-bold text-slate-900 font-mono tabular-nums mt-1">
-                    {affiliate.referralCount || 0}
+                    {Math.max(affiliate.referralCount || 0, referrals.length)}
                   </div>
+                  {(referredStoresCount > 0 || referredPartnersCount > 0) && (
+                    <div className="text-[10px] text-slate-500 mt-0.5">
+                      {referredStoresCount} stores · {referredPartnersCount} partners
+                    </div>
+                  )}
                 </div>
                 <div className="bg-white border border-slate-200 rounded-xl p-4">
                   <div className="text-xs text-slate-500">Active Paid Stores</div>
@@ -654,6 +682,113 @@ export const AffiliatePortalModal: React.FC<AffiliatePortalModalProps> = ({
                             </tr>
                           );
                         })}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+
+              {/* Referred Signups Ledger Section (Immediate Attribution) */}
+              <div id="affiliate-referred-signups" className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+                <div className="px-4 py-3 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex items-center gap-2">
+                    <Users className="w-4 h-4 text-emerald-600" />
+                    <h3 className="text-xs font-bold text-slate-900">
+                      Referred Signups ({referrals.length})
+                    </h3>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-100 rounded-lg">
+                    {(
+                      [
+                        { key: 'all', label: 'All' },
+                        { key: 'pending_payment', label: 'Pending Payment' },
+                        { key: 'active_paid', label: 'Active Paid' },
+                        { key: 'partner', label: 'Partners' },
+                      ] as const
+                    ).map((f) => (
+                      <button
+                        key={f.key}
+                        type="button"
+                        onClick={() => setReferralFilter(f.key)}
+                        className={`px-2.5 py-1 text-[11px] font-medium rounded-md transition cursor-pointer ${
+                          referralFilter === f.key ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600'
+                        }`}
+                      >
+                        {f.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {filteredReferrals.length === 0 ? (
+                  <div className="py-10 px-4 text-center text-xs text-slate-500">
+                    {referrals.length === 0
+                      ? 'No referred signups yet. New stores and partners who register via your link will appear here immediately upon signup.'
+                      : 'No referred signups match this filter.'}
+                  </div>
+                ) : (
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left text-xs">
+                      <thead className="bg-slate-50 border-b border-slate-200 text-slate-500">
+                        <tr>
+                          <th className="py-2.5 px-4 font-semibold">Signup Date</th>
+                          <th className="py-2.5 px-4 font-semibold">Account / Store</th>
+                          <th className="py-2.5 px-4 font-semibold">Type</th>
+                          <th className="py-2.5 px-4 font-semibold">Plan</th>
+                          <th className="py-2.5 px-4 font-semibold">Status</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100">
+                        {filteredReferrals.map((r) => (
+                          <tr key={r.id} className="hover:bg-slate-50/70">
+                            <td className="py-2.5 px-4 text-slate-500 font-mono tabular-nums whitespace-nowrap">
+                              {new Date(r.createdAt).toLocaleDateString()}
+                            </td>
+                            <td className="py-2.5 px-4">
+                              <div className="font-medium text-slate-900">
+                                {r.businessName || r.referredName || 'Referred Account'}
+                              </div>
+                              {(r.referredEmailMasked || (r.businessName && r.referredName)) && (
+                                <div className="text-[10px] text-slate-500 font-mono">
+                                  {r.businessName && r.referredName ? `${r.referredName} · ` : ''}
+                                  {r.referredEmailMasked || ''}
+                                </div>
+                              )}
+                            </td>
+                            <td className="py-2.5 px-4 text-slate-600 capitalize">
+                              {r.signupType === 'hybrid'
+                                ? 'Store & Partner'
+                                : r.signupType === 'partner'
+                                ? 'Partner'
+                                : 'Retail Store'}
+                            </td>
+                            <td className="py-2.5 px-4 font-mono uppercase text-[11px] text-slate-600">
+                              {r.planId || 'free'}
+                            </td>
+                            <td className="py-2.5 px-4 whitespace-nowrap">
+                              <span
+                                className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-semibold border ${
+                                  r.status === 'active_paid'
+                                    ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                    : 'bg-amber-50 text-amber-700 border-amber-200'
+                                }`}
+                              >
+                                {r.status === 'active_paid' ? (
+                                  <>
+                                    <CheckCircle2 className="w-3 h-3" />
+                                    <span>Active Paid</span>
+                                  </>
+                                ) : (
+                                  <>
+                                    <Clock className="w-3 h-3" />
+                                    <span>Pending Payment</span>
+                                  </>
+                                )}
+                              </span>
+                            </td>
+                          </tr>
+                        ))}
                       </tbody>
                     </table>
                   </div>

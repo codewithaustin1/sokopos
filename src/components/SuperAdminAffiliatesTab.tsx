@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useMemo } from 'react';
 import {
   RefreshCw,
   Loader2,
@@ -6,13 +6,21 @@ import {
   XCircle,
   Users,
   Wallet,
+  Link2,
 } from 'lucide-react';
 import {
+  adminLinkReferral,
   fetchAdminAffiliateOverview,
   reviewAffiliatePayout,
   updateAffiliateRateOrStatus,
 } from '../lib/affiliateService';
-import { AffiliateCommission, AffiliatePayout, AffiliateProfile } from '../types';
+import {
+  AffiliateAdminBusinessSummary,
+  AffiliateCommission,
+  AffiliatePayout,
+  AffiliateProfile,
+  AffiliateReferral,
+} from '../types';
 import { usePos } from '../context/PosContext';
 import { SettingsSectionHeader } from './common/SettingsSectionHeader';
 
@@ -22,17 +30,27 @@ export const SuperAdminAffiliatesTab: React.FC = () => {
   const [affiliates, setAffiliates] = useState<AffiliateProfile[]>([]);
   const [commissions, setCommissions] = useState<AffiliateCommission[]>([]);
   const [payouts, setPayouts] = useState<AffiliatePayout[]>([]);
+  const [referrals, setReferrals] = useState<AffiliateReferral[]>([]);
+  const [businesses, setBusinesses] = useState<AffiliateAdminBusinessSummary[]>([]);
   const [receiptInputs, setReceiptInputs] = useState<Record<string, string>>({});
   const [noteInputs, setNoteInputs] = useState<Record<string, string>>({});
   const [busyId, setBusyId] = useState<string | null>(null);
 
-  const loadData = useCallback(async () => {
+  // Manual referral linking state
+  const [selectedBusinessId, setSelectedBusinessId] = useState('');
+  const [manualTargetEmail, setManualTargetEmail] = useState('');
+  const [selectedAffiliateId, setSelectedAffiliateId] = useState('');
+  const [isLinkingReferral, setIsLinkingReferral] = useState(false);
+
+  const loadData = useCallback(async (force = false) => {
     setIsLoading(true);
     try {
-      const data = await fetchAdminAffiliateOverview();
+      const data = await fetchAdminAffiliateOverview(force);
       setAffiliates(data.affiliates || []);
       setCommissions(data.commissions || []);
       setPayouts(data.payouts || []);
+      setReferrals(data.referrals || []);
+      setBusinesses(data.businesses || []);
     } catch (err: any) {
       showToast(err?.message || 'Failed to load affiliate data.', 'error');
     } finally {
@@ -41,8 +59,60 @@ export const SuperAdminAffiliatesTab: React.FC = () => {
   }, [showToast]);
 
   useEffect(() => {
-    loadData();
+    loadData(false);
   }, [loadData]);
+
+  const unattributedBusinesses = useMemo(
+    () =>
+      businesses.filter(
+        (b) => !b.referredByCode && !b.referredByAffiliateId
+      ),
+    [businesses]
+  );
+
+  const referralCountByAffiliateId = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const r of referrals) {
+      if (r.affiliateId) {
+        counts.set(r.affiliateId, (counts.get(r.affiliateId) || 0) + 1);
+      }
+    }
+    return counts;
+  }, [referrals]);
+
+  const handleLinkReferral = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleanAff = selectedAffiliateId.trim();
+    const cleanBiz = selectedBusinessId.trim();
+    const cleanEmail = manualTargetEmail.trim().toLowerCase();
+
+    if (!cleanAff) {
+      showToast('Select the referring affiliate partner.', 'error');
+      return;
+    }
+    if (!cleanBiz && !cleanEmail) {
+      showToast('Select a store or enter the referred account email.', 'error');
+      return;
+    }
+
+    setIsLinkingReferral(true);
+    const res = await adminLinkReferral({
+      targetBusinessId: cleanBiz || undefined,
+      targetEmail: cleanEmail || undefined,
+      affiliateIdentifier: cleanAff,
+    });
+    setIsLinkingReferral(false);
+
+    if (!res.success) {
+      showToast(res.error || 'Could not link referral.', 'error');
+      return;
+    }
+
+    showToast(res.message || 'Referral attributed successfully.', 'success');
+    setSelectedBusinessId('');
+    setManualTargetEmail('');
+    await loadData(true);
+  };
 
   const handleReviewPayout = async (payoutId: string, action: 'approved' | 'paid' | 'rejected') => {
     const receipt = (receiptInputs[payoutId] || '').trim();
@@ -74,7 +144,7 @@ export const SuperAdminAffiliatesTab: React.FC = () => {
         : 'Payout rejected and balance refunded.',
       'success'
     );
-    loadData();
+    loadData(true);
   };
 
   const handleToggleRate = async (aff: AffiliateProfile, newRate: number) => {
@@ -86,7 +156,7 @@ export const SuperAdminAffiliatesTab: React.FC = () => {
     setBusyId(null);
     if (res.success) {
       showToast(`Updated ${aff.code} rate to ${Math.round(newRate * 100)}%.`, 'success');
-      loadData();
+      loadData(true);
     } else {
       showToast(res.error || 'Failed to update rate.', 'error');
     }
@@ -102,7 +172,7 @@ export const SuperAdminAffiliatesTab: React.FC = () => {
     setBusyId(null);
     if (res.success) {
       showToast(`${aff.code} is now ${nextStatus}.`, 'success');
-      loadData();
+      loadData(true);
     } else {
       showToast(res.error || 'Failed to update status.', 'error');
     }
@@ -116,10 +186,12 @@ export const SuperAdminAffiliatesTab: React.FC = () => {
     <div className="space-y-6">
       <SettingsSectionHeader
         title="Affiliates & M-Pesa Payouts"
-        description="Manage recurring partner commission rates and review M-Pesa withdrawal requests."
+        description="Manage recurring partner commission rates, manual referral attribution, and M-Pesa withdrawal requests."
         meta={
           <>
             <span>{affiliates.length} partners</span>
+            <span aria-hidden="true">·</span>
+            <span>{referrals.length} referrals</span>
             <span aria-hidden="true">·</span>
             <span>{commissions.length} commissions</span>
           </>
@@ -127,7 +199,7 @@ export const SuperAdminAffiliatesTab: React.FC = () => {
         actions={
           <button
             type="button"
-            onClick={loadData}
+            onClick={() => loadData(true)}
             disabled={isLoading}
             className="px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 font-medium text-xs inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50 whitespace-nowrap shrink-0 transition"
           >
@@ -163,6 +235,87 @@ export const SuperAdminAffiliatesTab: React.FC = () => {
             KES {totalPaid.toLocaleString()}
           </div>
         </div>
+      </div>
+
+      {/* Manual Referral Attribution Tool */}
+      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
+        <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2">
+          <div className="text-xs font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-2">
+            <Link2 className="w-4 h-4 text-blue-600 dark:text-blue-400" />
+            <span>Manual Referral Linking</span>
+          </div>
+          <span className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400">
+            {unattributedBusinesses.length} unattributed stores
+          </span>
+        </div>
+
+        <form onSubmit={handleLinkReferral} className="p-4 grid grid-cols-1 md:grid-cols-3 gap-3 items-end">
+          <div>
+            <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400 mb-1">
+              Unattributed Store ({unattributedBusinesses.length})
+            </label>
+            <select
+              value={selectedBusinessId}
+              onChange={(e) => {
+                setSelectedBusinessId(e.target.value);
+                if (e.target.value) setManualTargetEmail('');
+              }}
+              className="w-full px-2.5 py-2 text-xs border border-slate-300 dark:border-slate-700 rounded-lg bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-500"
+            >
+              <option value="">-- Select unattributed store --</option>
+              {unattributedBusinesses.map((b) => (
+                <option key={b.id} value={b.id}>
+                  {b.name} ({b.ownerEmail}) · {b.plan}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div>
+            <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400 mb-1">
+              Or Account Email Address
+            </label>
+            <input
+              type="email"
+              value={manualTargetEmail}
+              onChange={(e) => {
+                setManualTargetEmail(e.target.value);
+                if (e.target.value) setSelectedBusinessId('');
+              }}
+              placeholder="owner@example.com"
+              className="w-full px-2.5 py-2 text-xs border border-slate-300 dark:border-slate-700 rounded-lg bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-500"
+            />
+          </div>
+
+          <div className="flex items-end gap-2">
+            <div className="flex-1 min-w-0">
+              <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400 mb-1">
+                Referring Affiliate Partner
+              </label>
+              <select
+                value={selectedAffiliateId}
+                onChange={(e) => setSelectedAffiliateId(e.target.value)}
+                required
+                className="w-full px-2.5 py-2 text-xs border border-slate-300 dark:border-slate-700 rounded-lg bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-500"
+              >
+                <option value="">-- Select affiliate --</option>
+                {affiliates.map((a) => (
+                  <option key={a.id} value={a.id}>
+                    {a.name} ({a.code})
+                  </option>
+                ))}
+              </select>
+            </div>
+            <button
+              type="submit"
+              disabled={isLinkingReferral}
+              className="px-3.5 py-2 rounded-lg bg-blue-600 hover:bg-blue-700 text-white font-semibold text-xs inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50 whitespace-nowrap shrink-0 transition"
+            >
+              {isLinkingReferral ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Link2 className="w-3.5 h-3.5" />}
+              <span>Link Referral</span>
+            </button>
+          </div>
+        </form>
       </div>
 
       {/* Pending Payouts Queue */}
@@ -299,7 +452,7 @@ export const SuperAdminAffiliatesTab: React.FC = () => {
             <span>Registered Affiliates</span>
           </div>
           <span className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400">
-            {affiliates.length} affiliates · {commissions.length} commissions
+            {affiliates.length} affiliates · {referrals.length} referrals · {commissions.length} commissions
           </span>
         </div>
 
@@ -314,6 +467,7 @@ export const SuperAdminAffiliatesTab: React.FC = () => {
                 <tr>
                   <th className="py-2.5 px-4 font-medium">Partner</th>
                   <th className="py-2.5 px-4 font-medium">Code</th>
+                  <th className="py-2.5 px-4 font-medium text-right">Referrals</th>
                   <th className="py-2.5 px-4 font-medium">Rate</th>
                   <th className="py-2.5 px-4 font-medium text-right">Earned</th>
                   <th className="py-2.5 px-4 font-medium text-right">Available</th>
@@ -326,11 +480,14 @@ export const SuperAdminAffiliatesTab: React.FC = () => {
                     <td className="py-2.5 px-4">
                       <div className="font-medium text-slate-900 dark:text-slate-100">{a.name}</div>
                       <div className="text-[11px] text-slate-500 dark:text-slate-400">
-                        {a.email} · {a.accountType === 'owner' ? 'Store Owner' : 'Public Partner'}
+                        {a.email} · {a.accountType === 'owner' ? 'Store Owner' : a.accountType === 'hybrid' ? 'Hybrid' : 'Public Partner'}
                       </div>
                     </td>
                     <td className="py-2.5 px-4 font-mono font-semibold text-slate-800 dark:text-slate-200">
                       {a.code}
+                    </td>
+                    <td className="py-2.5 px-4 text-right font-mono tabular-nums text-slate-700 dark:text-slate-300">
+                      {Math.max(Number(a.referralCount || 0), referralCountByAffiliateId.get(a.id) || 0)}
                     </td>
                     <td className="py-2.5 px-4">
                       <select

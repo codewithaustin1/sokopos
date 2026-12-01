@@ -37,11 +37,15 @@ export interface AdminEtimsOutboxItem {
   transactionId: string;
   refundId?: string;
   businessId: string;
+  locationId?: string;
   businessName: string;
   businessCode: string;
   ownerEmail: string;
   environment: 'sandbox' | 'production';
   configuredTaxPin: string;
+  branchId?: string;
+  credentialSource?: 'branch_override' | 'tenant_default' | 'global_fallback' | 'unconfigured';
+  maskedApiKey?: string;
   receiptNumber: string;
   refundNumber?: string;
   traderInvoiceNumber: string;
@@ -77,6 +81,10 @@ export interface AdminEtimsTenantSummary {
   businessCode: string;
   taxPin: string;
   environment: 'sandbox' | 'production';
+  credentialSource?: 'branch_override' | 'tenant_default' | 'global_fallback' | 'unconfigured';
+  maskedApiKey?: string;
+  branchId?: string;
+  branchOverrideCount?: number;
   totalCount: number;
   completedCount: number;
   failedCount: number;

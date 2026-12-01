@@ -4,6 +4,7 @@ import {
   ArrowRight,
   Zap,
   Check,
+  CheckCircle2,
   X,
   Delete,
   Eye,
@@ -56,6 +57,10 @@ import {
   requestLoginOtp,
   verifyLoginOtp,
   confirmPasswordResetWithToken,
+  captureAndValidateReferralFromUrl,
+  getCapturedReferralAttribution,
+  clearCapturedReferralCode,
+  StoredReferralAttribution,
 } from '../lib/affiliateService';
 import { auth } from '../lib/firebase';
 import { trackPlatformEvent } from '../lib/telemetryService';
@@ -149,6 +154,21 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
     return null;
   });
   const [isDemoModeActive, setIsDemoModeActive] = useState<boolean>(false);
+  const [capturedReferral, setCapturedReferral] = useState<StoredReferralAttribution | null>(() =>
+    getCapturedReferralAttribution()
+  );
+
+  useEffect(() => {
+    let active = true;
+    void captureAndValidateReferralFromUrl().then((validated) => {
+      if (active && validated) {
+        setCapturedReferral(validated);
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   // Staff credentials / ID and PIN login state
   const [staffCredentialInput, setStaffCredentialInput] = useState<string>('');
@@ -458,6 +478,7 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
             sessionStorage.removeItem('sokopos_pending_partner_registration');
             const verifiedEmail = auth.currentUser?.email || pendingPartner.email;
             const uid = auth.currentUser?.uid || `partner-${Date.now()}`;
+            const refAttr = getCapturedReferralAttribution() || capturedReferral;
             const enrollRes = await enrollAffiliate({
               uid,
               email: verifiedEmail.toLowerCase(),
@@ -465,7 +486,12 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
               mpesaPhone: pendingPartner.phone || '0700000000',
               accountType: 'public_partner',
               preferredCode: pendingPartner.preferredCode || undefined,
+              referralIdentifier: pendingPartner.referralIdentifier || refAttr?.identifier,
+              referredByCode: pendingPartner.referredByCode || refAttr?.code,
+              referredByAffiliateId: pendingPartner.referredByAffiliateId || refAttr?.affiliateId,
             });
+            clearCapturedReferralCode();
+            setCapturedReferral(null);
 
             setIsAffiliateModalOpen(true);
             soundFx.playSuccess();
@@ -1325,6 +1351,8 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
       try {
         const authRes = await loginWithFirebaseEmailPassword(email, password, true, undefined);
 
+        const refAttr = getCapturedReferralAttribution() || capturedReferral;
+
         if (authRes.requiresVerification) {
           // Store pending partner details in session so they are enrolled once verified
           sessionStorage.setItem(
@@ -1334,6 +1362,9 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
               name,
               phone,
               preferredCode: partnerCodeInput.trim() || undefined,
+              referralIdentifier: refAttr?.identifier,
+              referredByCode: refAttr?.code,
+              referredByAffiliateId: refAttr?.affiliateId,
             })
           );
           setVerificationContext('partner');
@@ -1352,7 +1383,12 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
             mpesaPhone: phone,
             accountType: 'public_partner',
             preferredCode: partnerCodeInput.trim() || undefined,
+            referralIdentifier: refAttr?.identifier,
+            referredByCode: refAttr?.code,
+            referredByAffiliateId: refAttr?.affiliateId,
           });
+          clearCapturedReferralCode();
+          setCapturedReferral(null);
 
           setIsAuthModalOpen(false);
           setIsAffiliateModalOpen(true);
@@ -3742,6 +3778,21 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
                   </button>
                 </div>
 
+                {partnerMode === 'register' && capturedReferral && (
+                  <div className="mb-3 px-3 py-2 rounded-lg bg-emerald-50 border border-emerald-200 text-[11px] text-emerald-800 flex items-center gap-2">
+                    <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                    <span>
+                      Referred by{' '}
+                      <strong className="font-semibold">
+                        {capturedReferral.partnerName || capturedReferral.code || capturedReferral.identifier}
+                      </strong>
+                      {capturedReferral.code ? (
+                        <span className="font-mono ml-1">({capturedReferral.code})</span>
+                      ) : null}
+                    </span>
+                  </div>
+                )}
+
                 <form id="partnerForm" onSubmit={handlePartnerFormSubmit} className="space-y-4">
                   {partnerMode === 'register' && (
                     <div>
@@ -4184,6 +4235,20 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
                     ? `Name your shop first—then pay for ${pendingCheckoutIntent.planName} (${pendingCheckoutIntent.billingCycle === 'annual' ? 'Annual' : 'Monthly'}) via M-Pesa or card.`
                     : 'Takes under 2 minutes. Track every shilling, M-Pesa sale, and stock item from day one.'}
                 </p>
+                {capturedReferral && (
+                  <div className="mb-3 px-3 py-2 rounded-lg bg-emerald-50 border border-emerald-200 text-[11px] text-emerald-800 flex items-center gap-2">
+                    <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                    <span>
+                      Partner referral active:{' '}
+                      <strong className="font-semibold">
+                        {capturedReferral.partnerName || capturedReferral.code || capturedReferral.identifier}
+                      </strong>
+                      {capturedReferral.code ? (
+                        <span className="font-mono ml-1">({capturedReferral.code})</span>
+                      ) : null}
+                    </span>
+                  </div>
+                )}
                 <form id="regForm" onSubmit={handleRegisterFormSubmit} className="space-y-3.5">
                   <div>
                     <label className="block text-xs font-semibold text-[#0F172A] mb-1.5" htmlFor="shop">

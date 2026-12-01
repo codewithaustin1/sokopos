@@ -1,8 +1,12 @@
 import React, { createContext, useContext, useState, useEffect, useCallback, ReactNode, useMemo, useRef } from 'react';
 import {
   captureReferralCodeFromUrl,
+  captureAndValidateReferralFromUrl,
+  getCapturedReferralAttribution,
   getCapturedReferralCode,
   clearCapturedReferralCode,
+  claimPendingReferral,
+  recordReferralAttribution,
 } from '../lib/affiliateService';
 import { trackPlatformEvent } from '../lib/telemetryService';
 import { resolveApiUrl } from '../lib/apiConfig';
@@ -520,7 +524,11 @@ interface PosContextType {
   bulkAddProducts: (items: Array<Omit<Product, 'id' | 'businessId'> & { id?: string }>) => number;
   bulkUpdateProducts: (
     items: Array<{ id: string; updates: Partial<Product> }>,
-    summaryLabel?: string
+    summaryLabel?: string,
+    options?: {
+      auditCategory?: 'catalog' | 'inventory';
+      stockAdjustmentReason?: string;
+    }
   ) => void;
   bulkDeleteProducts: (ids: string[], onSuccess?: () => void) => void;
   adjustStock: (productId: string, locationId: string, newStock: number, reason: string) => void;
@@ -1368,6 +1376,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       // Self-provision stable business
       const stableBizId = getStableBusinessIdForEmail(normalizedEmail);
       const bizName = customStoreName?.trim() || `${displayName || normalizedEmail.split('@')[0]}'s Store`;
+      const capturedAttr = getCapturedReferralAttribution();
       winner = {
         id: stableBizId,
         name: bizName,
@@ -1380,6 +1389,9 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         status: 'active',
         currency: 'KES',
         taxNumber: '',
+        ...(capturedAttr?.affiliateId ? { referredByAffiliateId: capturedAttr.affiliateId } : {}),
+        ...(capturedAttr?.code ? { referredByCode: capturedAttr.code } : {}),
+        ...(capturedAttr ? { referredAt: now } : {}),
       };
     }
 
@@ -1440,6 +1452,48 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     }
 
     return { winner, purgedCount: uniqueConflicts.length, isExistingAccount };
+  };
+
+  const finalizeReferralAttribution = async (params: {
+    uid: string;
+    email: string;
+    name?: string;
+    businessId?: string;
+    businessName?: string;
+    planId?: string;
+    idToken?: string;
+    isSuperAdminEmail?: boolean;
+  }): Promise<void> => {
+    if (params.isSuperAdminEmail) return;
+    const attr = getCapturedReferralAttribution();
+    const isPartnerPending = Boolean(
+      typeof sessionStorage !== 'undefined' &&
+        sessionStorage.getItem('sokopos_pending_partner_registration')
+    );
+    try {
+      const res = await recordReferralAttribution(
+        {
+          referralIdentifier: attr?.identifier,
+          referredByCode: attr?.code,
+          referredByAffiliateId: attr?.affiliateId,
+          businessId: params.businessId && params.businessId !== 'biz-upfront' ? params.businessId : undefined,
+          businessName: params.businessName,
+          signupType: isPartnerPending ? 'partner' : 'store',
+          planId: params.planId || 'free',
+          name: params.name,
+        },
+        params.idToken
+      );
+      if (
+        res.status === 'attributed' ||
+        res.status === 'already_attributed' ||
+        res.status === 'self_referral'
+      ) {
+        clearCapturedReferralCode();
+      }
+    } catch {
+      // keep captured attribution in browser storage for retry
+    }
   };
 
   // Firebase Real Connection Validation & Auth State Synchronizer
@@ -1545,16 +1599,30 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
           sessionStatus: 'verified',
         };
 
+        const capturedAttr = isSuperAdminEmail ? null : getCapturedReferralAttribution();
         await saveUserProfileToFirestore({
           uid: fbUser.uid,
           email: fbUser.email,
           role,
           businessId: targetBizId,
           displayName: fbUser.displayName || '',
+          ...(capturedAttr?.affiliateId ? { referredByAffiliateId: capturedAttr.affiliateId } : {}),
+          ...(capturedAttr?.code ? { referredByCode: capturedAttr.code } : {}),
+          ...(capturedAttr ? { referredAt: new Date().toISOString() } : {}),
         });
         if (authTransitionEpochRef.current !== eventEpoch || isTearingDownSessionRef.current || activeManualLoginRef.current) {
           return;
         }
+        void finalizeReferralAttribution({
+          uid: fbUser.uid,
+          email: fbUser.email,
+          name: fbUser.displayName || undefined,
+          businessId: targetBizId,
+          businessName: matchedBiz?.name,
+          planId: matchedBiz?.plan,
+          idToken,
+          isSuperAdminEmail,
+        });
 
         const prevUid = currentUserRef.current?.firebaseUid || currentUserRef.current?.id || null;
         isIdbHydratedRef.current = true;
@@ -2629,6 +2697,8 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
 
   // 7. Multi-Tenant Locations Store (persisted in IndexedDB)
   const [allLocations, setAllLocations] = useState<Location[]>(INITIAL_LOCATIONS);
+  const allLocationsRef = useRef<Location[]>(allLocations);
+  allLocationsRef.current = allLocations;
 
   useEffect(() => {
     if (!isIdbHydratedRef.current) return;
@@ -4097,7 +4167,10 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         auth.currentUser &&
         !newProduct.digitaxItemId
       ) {
-        const env = currentBusiness?.taxSettings?.digitaxEnvironment || 'sandbox';
+        const env =
+          currentLocation?.digitaxOverrideEnabled && currentLocation?.digitaxEnvironment
+            ? currentLocation.digitaxEnvironment
+            : currentBusiness?.taxSettings?.digitaxEnvironment || 'sandbox';
         void digitaxService
           .ensureProductsRegisteredForSale({
             items: [
@@ -4113,8 +4186,12 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
             ],
             productsCatalog: [newProduct],
             locationId: currentLocation.id,
+            businessId: activeBusinessId,
             taxSettings: currentBusiness?.taxSettings,
             environment: env,
+            isBranchOverrideActive: Boolean(
+              currentLocation?.digitaxOverrideEnabled && currentLocation?.digitaxHasApiKey
+            ),
           })
           .then(({ registeredProducts }) => {
             const reg = registeredProducts[0];
@@ -4128,6 +4205,8 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
               packageUnitCode: reg.packageUnitCode ?? newProduct.packageUnitCode,
               quantityUnitCode: reg.quantityUnitCode ?? newProduct.quantityUnitCode,
               digitaxSyncedAt: reg.digitaxSyncedAt,
+              digitaxSyncedEnv: reg.digitaxSyncedEnv,
+              digitaxSyncedBranchId: reg.digitaxSyncedBranchId,
             };
             setAllProducts((prev) => prev.map((p) => (p.id === syncedProd.id ? syncedProd : p)));
             void queueMutationToOutbox({
@@ -4252,7 +4331,12 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       ...updates,
       category: finalCategory,
       ...(taxClassificationChanged && updates.digitaxItemId === undefined
-        ? { digitaxItemId: undefined, digitaxSyncedAt: undefined }
+        ? {
+            digitaxItemId: undefined,
+            digitaxSyncedAt: undefined,
+            digitaxSyncedEnv: undefined,
+            digitaxSyncedBranchId: undefined,
+          }
         : {}),
       isPendingCloudSync: !isOnline,
     };
@@ -4272,7 +4356,11 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       auth.currentUser &&
       !updated.digitaxItemId
     ) {
-      const env = currentBusiness?.taxSettings?.digitaxEnvironment || 'sandbox';
+      const targetBizId = oldProduct.businessId || activeBusinessId;
+      const env =
+        currentLocation?.digitaxOverrideEnabled && currentLocation?.digitaxEnvironment
+          ? currentLocation.digitaxEnvironment
+          : currentBusiness?.taxSettings?.digitaxEnvironment || 'sandbox';
       void digitaxService
         .ensureProductsRegisteredForSale({
           items: [
@@ -4288,8 +4376,12 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
           ],
           productsCatalog: [updated],
           locationId: currentLocation.id,
+          businessId: targetBizId,
           taxSettings: currentBusiness?.taxSettings,
           environment: env,
+          isBranchOverrideActive: Boolean(
+            currentLocation?.digitaxOverrideEnabled && currentLocation?.digitaxHasApiKey
+          ),
         })
         .then(({ registeredProducts }) => {
           const reg = registeredProducts[0];
@@ -4303,6 +4395,8 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
             packageUnitCode: reg.packageUnitCode ?? updated.packageUnitCode,
             quantityUnitCode: reg.quantityUnitCode ?? updated.quantityUnitCode,
             digitaxSyncedAt: reg.digitaxSyncedAt,
+            digitaxSyncedEnv: reg.digitaxSyncedEnv,
+            digitaxSyncedBranchId: reg.digitaxSyncedBranchId,
           };
           setAllProducts((prev) => prev.map((p) => (p.id === syncedProd.id ? syncedProd : p)));
           void queueMutationToOutbox({
@@ -4524,83 +4618,241 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
 
   const bulkUpdateProducts = (
     items: Array<{ id: string; updates: Partial<Product> }>,
-    summaryLabel?: string
+    summaryLabel?: string,
+    options?: {
+      auditCategory?: 'catalog' | 'inventory';
+      stockAdjustmentReason?: string;
+    }
   ) => {
     if (!Array.isArray(items) || items.length === 0) return;
+    const nowIso = new Date().toISOString();
     const updateMap = new Map(items.map((i) => [i.id, i.updates]));
+
+    const buildResolvedUpdate = (p: Product, up: Partial<Product>) => {
+      const finalCategory =
+        up.category !== undefined
+          ? !up.category || !up.category.trim()
+            ? 'All'
+            : up.category.trim()
+          : p.category;
+
+      const mergedStockByLocation = up.stockByLocation
+        ? { ...(p.stockByLocation || {}), ...up.stockByLocation }
+        : p.stockByLocation;
+
+      const prevResolvedTax = resolveDynamicTaxRate(
+        { category: p.category, taxRate: p.taxRate, id: p.id },
+        currentLocation.id,
+        currentBusiness?.taxSettings
+      );
+      const prevTaxCode = resolveKraTaxTypeCode({
+        taxRate: prevResolvedTax.rate,
+        ruleCode: prevResolvedTax.code,
+        ruleName: prevResolvedTax.ruleName,
+        explicitTaxTypeCode: p.taxTypeCode,
+      });
+
+      const hasExplicitTaxCodeProp = Object.prototype.hasOwnProperty.call(up, 'taxTypeCode');
+      const nextExplicitTaxCode = hasExplicitTaxCodeProp ? up.taxTypeCode : p.taxTypeCode;
+      const nextResolvedTax = resolveDynamicTaxRate(
+        { category: finalCategory, taxRate: up.taxRate ?? p.taxRate, id: p.id },
+        currentLocation.id,
+        currentBusiness?.taxSettings
+      );
+      const nextTaxCode = resolveKraTaxTypeCode({
+        taxRate: nextResolvedTax.rate,
+        ruleCode: nextResolvedTax.code,
+        ruleName: nextResolvedTax.ruleName,
+        explicitTaxTypeCode: nextExplicitTaxCode,
+      });
+
+      const taxClassificationChanged = prevTaxCode !== nextTaxCode;
+      const clearedTaxCode = hasExplicitTaxCodeProp && up.taxTypeCode === undefined;
+      const clearedDigitax = taxClassificationChanged && up.digitaxItemId === undefined;
+
+      const nextProduct: Product = {
+        ...p,
+        ...up,
+        category: finalCategory,
+        ...(mergedStockByLocation ? { stockByLocation: mergedStockByLocation } : {}),
+        ...(clearedTaxCode ? { taxTypeCode: undefined } : {}),
+        ...(clearedDigitax ? { digitaxItemId: undefined, digitaxSyncedAt: undefined } : {}),
+        updatedAt: nowIso,
+        isPendingCloudSync: !isOnline,
+      };
+
+      const firestoreUpdates: Record<string, any> = {
+        ...up,
+        ...(up.category !== undefined ? { category: finalCategory } : {}),
+        updatedAt: nowIso,
+      };
+      if (clearedTaxCode) {
+        firestoreUpdates.taxTypeCode = null;
+      }
+      if (clearedDigitax) {
+        firestoreUpdates.digitaxItemId = null;
+        firestoreUpdates.digitaxSyncedAt = null;
+      }
+
+      const scopedFields: Record<string, any> = {
+        updatedAt: nowIso,
+        isPendingCloudSync: false,
+      };
+      Object.entries(up).forEach(([key, value]) => {
+        if (key === 'stockByLocation') return;
+        if (value !== undefined) {
+          scopedFields[key] = key === 'category' ? finalCategory : value;
+        }
+      });
+      if (up.stockByLocation) {
+        Object.entries(up.stockByLocation).forEach(([locId, qty]) => {
+          if (typeof qty === 'number' && Number.isFinite(qty)) {
+            scopedFields[`stockByLocation.${locId}`] = Math.max(0, qty);
+          }
+        });
+      }
+      if (clearedTaxCode) {
+        scopedFields.taxTypeCode = null;
+      }
+      if (clearedDigitax) {
+        scopedFields.digitaxItemId = null;
+        scopedFields.digitaxSyncedAt = null;
+      }
+
+      return { nextProduct, firestoreUpdates, scopedFields };
+    };
+
+    const resolvedTargets = allProducts
+      .filter((p) => updateMap.has(p.id))
+      .map((p) => ({
+        id: p.id,
+        before: p,
+        ...buildResolvedUpdate(p, updateMap.get(p.id)!),
+      }));
+
+    if (resolvedTargets.length === 0) return;
+    const resolvedIds = new Set(resolvedTargets.map((t) => t.id));
+
     setAllProducts((prev) =>
       prev.map((p) => {
         const up = updateMap.get(p.id);
         if (!up) return p;
-        const finalCategory =
-          up.category !== undefined
-            ? !up.category || !up.category.trim()
-              ? 'All'
-              : up.category.trim()
-            : p.category;
-        return {
-          ...p,
-          ...up,
-          category: finalCategory,
-          isPendingCloudSync: !isOnline,
-        };
+        return buildResolvedUpdate(p, up).nextProduct;
       })
     );
 
-    const enqueueBulkUpdatedProducts = () => {
-      const updatedSnapshots = allProducts
-        .filter((p) => updateMap.has(p.id))
-        .map((p) => {
-          const up = updateMap.get(p.id)!;
-          const finalCategory =
-            up.category !== undefined
-              ? !up.category || !up.category.trim()
-                ? 'All'
-                : up.category.trim()
-              : p.category;
-          return { ...p, ...up, category: finalCategory, isPendingCloudSync: true };
-        });
-      if (updatedSnapshots.length === 0) return;
-      const entries = updatedSnapshots.map((p) =>
+    const buildOutboxEntriesForTargets = () =>
+      resolvedTargets.map(({ id, nextProduct, scopedFields }) =>
         buildOutboxEntry({
-          businessId: p.businessId || activeBusinessId,
+          businessId: nextProduct.businessId || activeBusinessId,
           collectionName: 'products',
-          docId: p.id,
+          docId: id,
           operation: 'upsert',
-          payload: p,
-          label: `Bulk edit ${p.name}`,
+          payload: { ...nextProduct, isPendingCloudSync: true },
+          scopedFields,
+          label: `Bulk edit ${nextProduct.name}`,
         })
       );
+
+    const enqueueBulkUpdatedProducts = async (relayIfStaff: boolean) => {
+      const entries = buildOutboxEntriesForTargets();
+      if (entries.length === 0) return;
       setOutboxItems((prev) => {
         const entryIds = new Set(entries.map((e) => e.id));
         return [...entries, ...prev.filter((o) => !entryIds.has(o.id))];
       });
-      void enqueueOutboxMutations(entries);
+      await enqueueOutboxMutations(entries);
+
+      const staffToken = getStaffTerminalToken();
+      if (
+        relayIfStaff &&
+        isOnline &&
+        !auth.currentUser &&
+        staffToken &&
+        !isDemoBusinessId(activeBusinessId)
+      ) {
+        const ackedDocIds = new Set<string>();
+        const ackedEntryIds: string[] = [];
+        const entryDocMap = new Map(entries.map((e) => [e.id, e.docId]));
+
+        for (let i = 0; i < entries.length; i += 100) {
+          const chunk = entries.slice(i, i + 100);
+          const relayRes = await syncStaffOutboxViaServer(
+            chunk.map((entry) => ({
+              id: entry.id,
+              collectionName: entry.collectionName,
+              docId: entry.docId,
+              operation: entry.operation,
+              payload: entry.payload,
+              ...(entry.scopedFields ? { scopedFields: entry.scopedFields } : {}),
+            })),
+            staffToken
+          );
+          if (relayRes.ackedIds.length > 0) {
+            relayRes.ackedIds.forEach((eid) => {
+              ackedEntryIds.push(eid);
+              const did = entryDocMap.get(eid);
+              if (did) ackedDocIds.add(did);
+            });
+          }
+          if (relayRes.unavailable) break;
+        }
+
+        if (ackedEntryIds.length > 0) {
+          const ackSet = new Set(ackedEntryIds);
+          await removeOutboxEntries(ackedEntryIds);
+          setOutboxItems((prev) => prev.filter((o) => !ackSet.has(o.id)));
+          setAllProducts((prev) =>
+            prev.map((p) => (ackedDocIds.has(p.id) ? { ...p, isPendingCloudSync: false } : p))
+          );
+        }
+      }
     };
 
     if (isOnline && auth.currentUser && !isFirestoreQuotaCooldownActive() && !isDemoBusinessId(activeBusinessId)) {
-      batchUpdateProductsInFirestore(items)
+      batchUpdateProductsInFirestore(
+        resolvedTargets.map((t) => ({ id: t.id, updates: t.firestoreUpdates }))
+      )
         .then(() => {
           setAllProducts((prev) =>
-            prev.map((p) => (updateMap.has(p.id) ? { ...p, isPendingCloudSync: false } : p))
+            prev.map((p) => (resolvedIds.has(p.id) ? { ...p, isPendingCloudSync: false } : p))
           );
         })
         .catch((err) => {
           console.warn('Firestore bulk product update failed, queuing in outbox:', err);
-          enqueueBulkUpdatedProducts();
+          void enqueueBulkUpdatedProducts(false);
         });
     } else {
-      enqueueBulkUpdatedProducts();
+      void enqueueBulkUpdatedProducts(true);
     }
 
+    const reasonSuffix = options?.stockAdjustmentReason
+      ? ` · Reason: ${options.stockAdjustmentReason}`
+      : '';
+    const auditDescription = `${summaryLabel || `Bulk updated ${resolvedTargets.length} products`}${reasonSuffix}`;
+
+    if (isSuperAdmin) {
+      logSuperAdminAction(
+        activeBusinessId,
+        'product',
+        resolvedTargets[0]?.id || activeBusinessId,
+        'update',
+        auditDescription,
+        null,
+        { count: resolvedTargets.length, reason: options?.stockAdjustmentReason }
+      );
+    }
     logAdminActivity({
-      category: 'catalog',
+      category: options?.auditCategory || 'catalog',
       action: 'bulk_update_products',
-      description: summaryLabel || `Bulk updated ${items.length} products`,
+      description: auditDescription,
       recordType: 'product',
       recordId: activeBusinessId,
     });
-    showToast(summaryLabel || `Updated ${items.length} product${items.length === 1 ? '' : 's'}`, 'success');
+    showToast(
+      summaryLabel || `Updated ${resolvedTargets.length} product${resolvedTargets.length === 1 ? '' : 's'}`,
+      'success'
+    );
   };
 
   const bulkDeleteProducts = (ids: string[], onSuccess?: () => void) => {
@@ -7136,6 +7388,8 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         packageUnitCode?: string;
         quantityUnitCode?: string;
         digitaxSyncedAt: string;
+        digitaxSyncedEnv?: Product['digitaxSyncedEnv'];
+        digitaxSyncedBranchId?: string;
       }>
     ) => {
       if (!registeredProducts || registeredProducts.length === 0) return;
@@ -7155,6 +7409,8 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
             packageUnitCode: reg.packageUnitCode ?? prod.packageUnitCode,
             quantityUnitCode: reg.quantityUnitCode ?? prod.quantityUnitCode,
             digitaxSyncedAt: reg.digitaxSyncedAt,
+            digitaxSyncedEnv: reg.digitaxSyncedEnv ?? prod.digitaxSyncedEnv,
+            digitaxSyncedBranchId: reg.digitaxSyncedBranchId ?? prod.digitaxSyncedBranchId,
           };
           updatedForOutbox.push(nextProd);
           return nextProd;
@@ -7188,8 +7444,24 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       }
 
       const biz = currentBusinessRef.current;
-      const env = biz?.taxSettings?.digitaxEnvironment || 'sandbox';
-      const configuredTaxPin = biz?.taxSettings?.taxNumber || biz?.taxNumber || undefined;
+      const txLoc = allLocationsRef.current.find((l) => l.id === latestTx.locationId);
+      const env =
+        txLoc?.digitaxOverrideEnabled && txLoc?.digitaxEnvironment
+          ? txLoc.digitaxEnvironment
+          : biz?.taxSettings?.digitaxEnvironment || 'sandbox';
+      const configuredTaxPin =
+        (txLoc?.digitaxOverrideEnabled && txLoc?.digitaxKraPin) ||
+        biz?.taxSettings?.taxNumber ||
+        biz?.taxNumber ||
+        undefined;
+      const isBranchOverrideActive = Boolean(
+        txLoc?.digitaxOverrideEnabled && txLoc?.digitaxHasApiKey
+      );
+      const digitaxScope = {
+        environment: env,
+        businessId: latestTx.businessId,
+        locationId: latestTx.locationId,
+      };
       const attemptCount = (latestTx.etimsData?.attemptCount || 0) + 1;
       const attemptIso = new Date().toISOString();
 
@@ -7248,7 +7520,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
             latestTx.etimsData.saleId,
             4,
             1000,
-            env
+            digitaxScope
           );
         } else {
           const catalog = allProductsRef.current;
@@ -7257,8 +7529,10 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
               items: latestTx.items,
               productsCatalog: catalog,
               locationId: latestTx.locationId,
+              businessId: latestTx.businessId,
               taxSettings: biz?.taxSettings,
               environment: env,
+              isBranchOverrideActive,
             });
 
           persistRegisteredDigitaxProducts(registeredProducts);
@@ -7275,10 +7549,11 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
             environment: env,
             expectedTaxPin: configuredTaxPin,
             businessId: latestTx.businessId,
+            locationId: latestTx.locationId,
           });
 
           finalSale = saleResp?.id
-            ? await digitaxService.pollSaleCompletion(saleResp.id, 6, 1200, env)
+            ? await digitaxService.pollSaleCompletion(saleResp.id, 6, 1200, digitaxScope)
             : saleResp;
         }
 
@@ -7401,8 +7676,24 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       }
 
       const biz = currentBusinessRef.current;
-      const env = biz?.taxSettings?.digitaxEnvironment || 'sandbox';
-      const configuredTaxPin = biz?.taxSettings?.taxNumber || biz?.taxNumber || undefined;
+      const txLoc = allLocationsRef.current.find((l) => l.id === latestTx.locationId);
+      const env =
+        txLoc?.digitaxOverrideEnabled && txLoc?.digitaxEnvironment
+          ? txLoc.digitaxEnvironment
+          : biz?.taxSettings?.digitaxEnvironment || 'sandbox';
+      const configuredTaxPin =
+        (txLoc?.digitaxOverrideEnabled && txLoc?.digitaxKraPin) ||
+        biz?.taxSettings?.taxNumber ||
+        biz?.taxNumber ||
+        undefined;
+      const isBranchOverrideActive = Boolean(
+        txLoc?.digitaxOverrideEnabled && txLoc?.digitaxHasApiKey
+      );
+      const digitaxScope = {
+        environment: env,
+        businessId: latestTx.businessId,
+        locationId: latestTx.locationId,
+      };
       const attemptCount = (latestRefund.etimsCreditNote?.attemptCount || 0) + 1;
       const attemptIso = new Date().toISOString();
       const outboxDocId = `${latestTx.id}::${latestRefund.id}`;
@@ -7510,7 +7801,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
             latestRefund.etimsCreditNote.creditNoteId,
             5,
             1000,
-            env
+            digitaxScope
           );
         } else {
           const catalog = allProductsRef.current;
@@ -7528,8 +7819,10 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
               items: refundSkuItems,
               productsCatalog: catalog,
               locationId: latestTx.locationId,
+              businessId: latestTx.businessId,
               taxSettings: biz?.taxSettings,
               environment: env,
+              isBranchOverrideActive,
             });
 
           persistRegisteredDigitaxProducts(registeredProducts);
@@ -7546,10 +7839,11 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
             environment: env,
             expectedTaxPin: configuredTaxPin,
             businessId: latestTx.businessId,
+            locationId: latestTx.locationId,
           });
 
           finalCn = cnResp?.id
-            ? await digitaxService.pollCreditNoteCompletion(cnResp.id, 5, 1200, env)
+            ? await digitaxService.pollCreditNoteCompletion(cnResp.id, 5, 1200, digitaxScope)
             : cnResp;
         }
 
@@ -10746,12 +11040,26 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         sessionStatus: 'verified',
       };
 
+      const capturedAttr = isSuperAdminEmail ? null : getCapturedReferralAttribution();
       await saveUserProfileToFirestore({
         uid: firebaseUser.uid,
         email: firebaseUser.email,
         role,
         businessId: targetBizId,
         displayName: firebaseUser.displayName || '',
+        ...(capturedAttr?.affiliateId ? { referredByAffiliateId: capturedAttr.affiliateId } : {}),
+        ...(capturedAttr?.code ? { referredByCode: capturedAttr.code } : {}),
+        ...(capturedAttr ? { referredAt: new Date().toISOString() } : {}),
+      });
+      void finalizeReferralAttribution({
+        uid: firebaseUser.uid,
+        email: firebaseUser.email,
+        name: firebaseUser.displayName || undefined,
+        businessId: targetBizId,
+        businessName: matchedBiz?.name,
+        planId: matchedBiz?.plan,
+        idToken,
+        isSuperAdminEmail,
       });
 
       // Commit state only after fresh teardown, server resolution, and profile sync succeed
@@ -10889,6 +11197,19 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         if (customStoreName) {
           sessionStorage.setItem('sokopos_pending_store_name', customStoreName);
         }
+        const pendingAttr = isSuperAdminEmail ? null : getCapturedReferralAttribution();
+        if (pendingAttr) {
+          const unverifiedToken = await firebaseUser.getIdToken().catch(() => undefined);
+          void claimPendingReferral(
+            {
+              identifier: pendingAttr.identifier,
+              code: pendingAttr.code,
+              affiliateId: pendingAttr.affiliateId,
+              capturedAt: pendingAttr.capturedAt,
+            },
+            unverifiedToken
+          );
+        }
         if (isNewlyCreated) {
           try {
             await sendEmailVerification(firebaseUser);
@@ -10950,12 +11271,26 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         sessionStatus: 'verified',
       };
 
+      const capturedAttr = isSuperAdminEmail ? null : getCapturedReferralAttribution();
       await saveUserProfileToFirestore({
         uid: firebaseUser.uid,
         email: firebaseUser.email,
         role,
         businessId: targetBizId,
         displayName: firebaseUser.displayName || '',
+        ...(capturedAttr?.affiliateId ? { referredByAffiliateId: capturedAttr.affiliateId } : {}),
+        ...(capturedAttr?.code ? { referredByCode: capturedAttr.code } : {}),
+        ...(capturedAttr ? { referredAt: new Date().toISOString() } : {}),
+      });
+      void finalizeReferralAttribution({
+        uid: firebaseUser.uid,
+        email: firebaseUser.email,
+        name: firebaseUser.displayName || undefined,
+        businessId: targetBizId,
+        businessName: matchedBiz?.name,
+        planId: matchedBiz?.plan,
+        idToken,
+        isSuperAdminEmail,
       });
 
       isIdbHydratedRef.current = true;
@@ -11132,12 +11467,26 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         sessionStatus: 'verified',
       };
 
+      const capturedAttr = isSuperAdminEmail ? null : getCapturedReferralAttribution();
       await saveUserProfileToFirestore({
         uid: firebaseUser.uid,
         email: firebaseUser.email,
         role,
         businessId: targetBizId,
         displayName: firebaseUser.displayName || '',
+        ...(capturedAttr?.affiliateId ? { referredByAffiliateId: capturedAttr.affiliateId } : {}),
+        ...(capturedAttr?.code ? { referredByCode: capturedAttr.code } : {}),
+        ...(capturedAttr ? { referredAt: new Date().toISOString() } : {}),
+      });
+      void finalizeReferralAttribution({
+        uid: firebaseUser.uid,
+        email: firebaseUser.email,
+        name: firebaseUser.displayName || undefined,
+        businessId: targetBizId,
+        businessName: matchedBiz?.name,
+        planId: matchedBiz?.plan,
+        idToken,
+        isSuperAdminEmail,
       });
 
       isIdbHydratedRef.current = true;
@@ -11296,12 +11645,26 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         sessionStatus: 'verified',
       };
 
+      const capturedAttr = isSuperAdminEmail ? null : getCapturedReferralAttribution();
       await saveUserProfileToFirestore({
         uid: refreshedUser.uid,
         email: refreshedUser.email!,
         role,
         businessId: targetBizId,
         displayName: refreshedUser.displayName || '',
+        ...(capturedAttr?.affiliateId ? { referredByAffiliateId: capturedAttr.affiliateId } : {}),
+        ...(capturedAttr?.code ? { referredByCode: capturedAttr.code } : {}),
+        ...(capturedAttr ? { referredAt: new Date().toISOString() } : {}),
+      });
+      void finalizeReferralAttribution({
+        uid: refreshedUser.uid,
+        email: refreshedUser.email!,
+        name: refreshedUser.displayName || undefined,
+        businessId: targetBizId,
+        businessName: matchedBiz?.name,
+        planId: matchedBiz?.plan,
+        idToken,
+        isSuperAdminEmail,
       });
 
       isIdbHydratedRef.current = true;
@@ -11395,7 +11758,8 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     } else {
       const newBizId = getStableBusinessIdForEmail(normalizedEmail);
       const businessName = newBusinessName || `${name || 'Retail'}'s Store`;
-      const capturedRefCode = getCapturedReferralCode();
+      const capturedAttr = getCapturedReferralAttribution();
+      const capturedRefCode = capturedAttr?.code || getCapturedReferralCode();
       matchedBiz = {
         id: newBizId,
         name: businessName,
@@ -11408,9 +11772,10 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         status: 'active',
         currency: 'KES',
         taxNumber: '',
+        ...(capturedAttr?.affiliateId ? { referredByAffiliateId: capturedAttr.affiliateId } : {}),
         ...(capturedRefCode ? { referredByCode: capturedRefCode, referredAt: now } : {}),
       };
-      if (capturedRefCode) {
+      if (capturedRefCode || capturedAttr) {
         clearCapturedReferralCode();
       }
     }
@@ -11965,7 +12330,8 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       throw new Error(errMsg);
     }
 
-    const capturedRefCode = getCapturedReferralCode();
+    const capturedAttr = getCapturedReferralAttribution();
+    const capturedRefCode = capturedAttr?.code || getCapturedReferralCode();
     const newBusiness: Business = {
       id: newBizId,
       name,
@@ -11977,9 +12343,10 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       status: 'active',
       currency: 'KES',
       taxNumber: '',
+      ...(capturedAttr?.affiliateId ? { referredByAffiliateId: capturedAttr.affiliateId } : {}),
       ...(capturedRefCode ? { referredByCode: capturedRefCode, referredAt: new Date().toISOString() } : {}),
     };
-    if (capturedRefCode) {
+    if (capturedRefCode || capturedAttr) {
       clearCapturedReferralCode();
     }
 
@@ -12932,6 +13299,19 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
 
   useEffect(() => {
     captureReferralCodeFromUrl();
+    void captureAndValidateReferralFromUrl();
+    const handleRouteSync = () => {
+      captureReferralCodeFromUrl();
+      void captureAndValidateReferralFromUrl();
+    };
+    window.addEventListener('popstate', handleRouteSync);
+    window.addEventListener('hashchange', handleRouteSync);
+    window.addEventListener('sokopos-route-change', handleRouteSync);
+    return () => {
+      window.removeEventListener('popstate', handleRouteSync);
+      window.removeEventListener('hashchange', handleRouteSync);
+      window.removeEventListener('sokopos-route-change', handleRouteSync);
+    };
   }, []);
   const [selectedCheckoutPlan, setSelectedCheckoutPlan] = useState<'free' | 'starter' | 'business' | 'premium'>(() => {
     if (typeof window !== 'undefined') {

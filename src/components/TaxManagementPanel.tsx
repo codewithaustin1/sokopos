@@ -25,11 +25,15 @@ import {
   DigitaxEtimsInfo,
 } from '../services/digitaxService';
 import { SettingsSectionHeader } from './common/SettingsSectionHeader';
+import { TenantDigitaxCredentialsPanel } from './common/TenantDigitaxCredentialsPanel';
 import { validateKraPinStrict } from '../utils/privacyAndKraSecurity';
 
 export const TaxManagementPanel: React.FC = () => {
   const {
     currentBusiness,
+    currentUser,
+    isSuperAdmin,
+    currentLocation,
     categories,
     locations,
     updateBusinessProfile,
@@ -38,6 +42,15 @@ export const TaxManagementPanel: React.FC = () => {
     soundFx,
     requireCapability,
   } = usePos();
+
+  const isOwnerActing = Boolean(
+    isSuperAdmin ||
+      currentUser?.role === 'business_owner' ||
+      (currentUser?.email &&
+        currentBusiness?.ownerEmail &&
+        currentUser.email.toLowerCase().trim() === currentBusiness.ownerEmail.toLowerCase().trim())
+  );
+  const [credRefreshTick, setCredRefreshTick] = useState(0);
 
   // Current settings with safe defaults
   const initialSettings: BusinessTaxSettings = currentBusiness?.taxSettings || {
@@ -111,15 +124,21 @@ export const TaxManagementPanel: React.FC = () => {
     currentBusiness?.taxSettings?.updatedAt,
   ]);
 
-  // Auto-fetch honest eTIMS connection state for selected environment
+  // Auto-fetch honest eTIMS connection state for selected environment & branch
   React.useEffect(() => {
     let isMounted = true;
     setDigitaxStatus('checking');
     setDigitaxError(null);
 
+    const scope = {
+      environment: digitaxEnv,
+      businessId: currentBusiness?.id,
+      locationId: currentLocation?.id,
+    };
+
     Promise.allSettled([
-      digitaxService.getEtimsInfo(digitaxEnv),
-      digitaxService.getSales(digitaxEnv),
+      digitaxService.getEtimsInfo(scope),
+      digitaxService.getSales(scope),
     ]).then(([infoRes, salesRes]) => {
       if (!isMounted) return;
 
@@ -158,15 +177,20 @@ export const TaxManagementPanel: React.FC = () => {
     return () => {
       isMounted = false;
     };
-  }, [digitaxEnv]);
+  }, [digitaxEnv, currentBusiness?.id, currentLocation?.id, credRefreshTick]);
 
   const handleTestDigitaxPing = async () => {
     setIsTestingDigitax(true);
     soundFx.playBarcodeBeep();
+    const scope = {
+      environment: digitaxEnv,
+      businessId: currentBusiness?.id,
+      locationId: currentLocation?.id,
+    };
     try {
-      const info = await digitaxService.getEtimsInfo(digitaxEnv);
+      const info = await digitaxService.getEtimsInfo(scope);
       setEtimsInfo(info);
-      const sales = await digitaxService.getSales(digitaxEnv);
+      const sales = await digitaxService.getSales(scope);
       setRecentDigitaxSales(sales.slice(0, 5));
 
       const activeSeq = sales[0]?.invoice_number ? String(sales[0].invoice_number) : undefined;
@@ -205,9 +229,15 @@ export const TaxManagementPanel: React.FC = () => {
   const handleTransmitTestSale = async () => {
     setIsTransmittingTestSale(true);
     soundFx.playBarcodeBeep();
+    const scope = {
+      environment: digitaxEnv,
+      businessId: currentBusiness?.id,
+      locationId: currentLocation?.id,
+      expectedTaxPin: taxSettings.taxNumber,
+    };
     try {
       // Dynamically lookup or register a 16% VAT diagnostic item (never hardcode external IDs)
-      const catalogItems = await digitaxService.getItems(digitaxEnv);
+      const catalogItems = await digitaxService.getItems(scope);
       let diagItem = catalogItems.find(
         (it) =>
           it.tax_type_code === 'B' &&
@@ -224,7 +254,7 @@ export const TaxManagementPanel: React.FC = () => {
             quantity_unit_code: 'U',
             sku: 'DIAG-VAT-16',
           },
-          digitaxEnv
+          scope
         );
       }
 
@@ -256,13 +286,10 @@ export const TaxManagementPanel: React.FC = () => {
         ],
       };
 
-      const sale = await digitaxService.createSale(payload, {
-        environment: digitaxEnv,
-        expectedTaxPin: taxSettings.taxNumber,
-      });
+      const sale = await digitaxService.createSale(payload, scope);
       showToast(`Sale transmitted (${sale.trader_invoice_number}). Awaiting KRA signature...`, 'info');
 
-      const finalSale = await digitaxService.pollSaleCompletion(sale.id, 6, 1200, digitaxEnv);
+      const finalSale = await digitaxService.pollSaleCompletion(sale.id, 6, 1200, scope);
       soundFx.playSuccess();
       showToast(
         `KRA eTIMS Verified! CU Serial: ${finalSale.serial_number} • Invoice #${finalSale.invoice_number}`,
@@ -270,7 +297,7 @@ export const TaxManagementPanel: React.FC = () => {
       );
 
       // Refresh recent sales
-      const sales = await digitaxService.getSales(digitaxEnv);
+      const sales = await digitaxService.getSales(scope);
       setRecentDigitaxSales(sales.slice(0, 5));
       if (sales[0]) {
         setDigitaxTestResult({
@@ -523,6 +550,7 @@ export const TaxManagementPanel: React.FC = () => {
           const checkRes = await digitaxService.verifyTaxPin({
             taxPin: cleanPin,
             businessId: currentBusiness?.id,
+            locationId: currentLocation?.id,
             environment: digitaxEnv,
           });
           verifiedStatus = checkRes.status;
@@ -988,13 +1016,42 @@ export const TaxManagementPanel: React.FC = () => {
             </div>
             <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 tabular-nums">
               {etimsInfo?.branch_office_id
-                ? `Branch ${etimsInfo.branch_office_id} · Active`
+                ? `Branch ${etimsInfo.branch_office_id}`
                 : digitaxStatus === 'unconfigured'
-                ? 'Gateway offline'
-                : 'Tenant PIN profile'}
+                  ? 'Gateway offline'
+                  : 'Tenant PIN profile'}
+              {etimsInfo?.credentialSource
+                ? ` · ${
+                    etimsInfo.credentialSource === 'branch_override'
+                      ? `Branch Key${etimsInfo.maskedApiKey ? ` (${etimsInfo.maskedApiKey})` : ''}`
+                      : etimsInfo.credentialSource === 'tenant_default'
+                        ? `Tenant Key${etimsInfo.maskedApiKey ? ` (${etimsInfo.maskedApiKey})` : ''}`
+                        : etimsInfo.credentialSource === 'global_fallback'
+                          ? 'Platform Fallback'
+                          : 'Unconfigured'
+                  }`
+                : currentBusiness?.taxSettings?.digitaxHasApiKey &&
+                    currentBusiness?.taxSettings?.digitaxKeyMasked
+                  ? ` · Tenant Key (${currentBusiness.taxSettings.digitaxKeyMasked})`
+                  : ''}
             </div>
           </div>
         </div>
+
+        {currentBusiness && (
+          <TenantDigitaxCredentialsPanel
+            targetBusiness={currentBusiness}
+            locations={locations}
+            activeLocationId={currentLocation?.id}
+            readOnly={!isOwnerActing}
+            onSaved={(res) => {
+              if (res?.credential?.environment) {
+                setDigitaxEnv(res.credential.environment);
+              }
+              setCredRefreshTick((t) => t + 1);
+            }}
+          />
+        )}
 
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
           <label className="flex items-start gap-2.5 p-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50 cursor-pointer hover:bg-slate-100/70 dark:hover:bg-slate-800/60 transition">

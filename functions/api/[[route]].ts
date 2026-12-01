@@ -15,6 +15,8 @@ export interface WorkerEnv {
   ASSETS?: { fetch: (request: Request) => Promise<Response> };
   ALLOWED_ORIGINS?: string;
   DIGITAX_API_KEY?: string;
+  DIGITAX_SANDBOX_API_KEY?: string;
+  DIGITAX_PRODUCTION_API_KEY?: string;
   FIREBASE_WEB_API_KEY?: string;
   [key: string]: unknown;
 }
@@ -52,7 +54,7 @@ function buildCorsHeaders(request: Request, env: WorkerEnv): Record<string, stri
     'X-Content-Type-Options': 'nosniff',
     'Referrer-Policy': 'strict-origin-when-cross-origin',
     'Vary': 'Origin',
-    'Access-Control-Allow-Headers': 'Content-Type, X-Api-Key, Authorization, X-Requested-With',
+    'Access-Control-Allow-Headers': 'Content-Type, X-Api-Key, Authorization, X-Requested-With, X-Business-Id, X-Location-Id, X-Digitax-Env, X-Tenant-Tax-Pin',
     'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
     'Access-Control-Max-Age': '86400',
   };
@@ -326,7 +328,12 @@ export async function handleApiRequest(request: Request, env: WorkerEnv = {}): P
       return jsonResponse({ error: 'Unsupported Digitax endpoint.' }, 400, request, env);
     }
 
-    const envKey = typeof env.DIGITAX_API_KEY === 'string' ? env.DIGITAX_API_KEY.trim() : '';
+    const reqEnvHeader = String(request.headers.get('X-Digitax-Env') || '').trim().toLowerCase();
+    const isProdEnv = reqEnvHeader === 'production' || reqEnvHeader === 'live';
+    const rawEnvKey = isProdEnv
+      ? (env.DIGITAX_PRODUCTION_API_KEY || env.DIGITAX_API_KEY || '')
+      : (env.DIGITAX_SANDBOX_API_KEY || env.DIGITAX_API_KEY || '');
+    const envKey = typeof rawEnvKey === 'string' ? rawEnvKey.trim() : '';
     if (!envKey) {
       return jsonResponse(
         { error: 'DIGITAX_API_KEY is not configured on the server.', code: 'DIGITAX_NOT_CONFIGURED' },

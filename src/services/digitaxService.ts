@@ -3,7 +3,8 @@
  *
  * Provides authenticated, server-validated electronic tax register (eTIMS)
  * SKU registration, itemized invoicing, automated Credit Notes on refunds,
- * and certified Control Unit (CU) polling in partnership with Digitax Technologies.
+ * per-tenant/per-branch credential management, and certified Control Unit (CU)
+ * polling in partnership with Digitax Technologies.
  */
 import { auth } from '../lib/firebase';
 import { resolveApiUrl } from '../lib/apiConfig';
@@ -26,6 +27,19 @@ import {
 } from '../utils/etimsFiscalMapper';
 import { resolveDynamicTaxRate } from '../utils/taxResolver';
 
+export type TenantDigitaxCredentialSource =
+  | 'branch_override'
+  | 'tenant_default'
+  | 'global_fallback'
+  | 'unconfigured';
+
+export interface DigitaxRequestScope {
+  environment?: 'sandbox' | 'production';
+  expectedTaxPin?: string;
+  businessId?: string;
+  locationId?: string;
+}
+
 export interface DigitaxEtimsInfo {
   tax_pin: string;
   branch_office_id: string;
@@ -41,6 +55,86 @@ export interface DigitaxEtimsInfo {
   is_head_office: boolean;
   business_id: string;
   environment?: 'sandbox' | 'production';
+  credentialSource?: TenantDigitaxCredentialSource;
+  configuredBranchId?: string;
+  maskedApiKey?: string;
+}
+
+export interface TenantDigitaxCredentialSummary {
+  id: string;
+  businessId: string;
+  locationId: string | null;
+  scope: 'business' | 'branch';
+  overrideEnabled: boolean;
+  environment: 'sandbox' | 'production';
+  kraPin: string;
+  branchId: string;
+  hasApiKey: boolean;
+  maskedApiKey?: string;
+  effectiveSource: TenantDigitaxCredentialSource;
+  updatedAt?: string;
+  updatedByEmail?: string;
+  locationName?: string;
+  locationCode?: string;
+}
+
+export interface TenantDigitaxCredentialsResponse {
+  success: boolean;
+  businessId: string;
+  globalFallback: {
+    sandbox: boolean;
+    production: boolean;
+  };
+  defaultCredential: TenantDigitaxCredentialSummary;
+  branchCredentials: TenantDigitaxCredentialSummary[];
+  error?: string;
+}
+
+export interface UpsertTenantDigitaxCredentialPayload {
+  businessId: string;
+  locationId?: string | null;
+  environment?: 'sandbox' | 'production';
+  kraPin?: string;
+  branchId?: string;
+  apiKey?: string;
+  clearApiKey?: boolean;
+  removeOverride?: boolean;
+  verifyConnection?: boolean;
+}
+
+export interface UpsertTenantDigitaxCredentialResponse {
+  success: boolean;
+  removed?: boolean;
+  cloudPersisted?: boolean;
+  businessId?: string;
+  locationId?: string | null;
+  credential?: TenantDigitaxCredentialSummary;
+  verification?: {
+    checked: boolean;
+    connected: boolean;
+    taxPin?: string;
+    branchOfficeId?: string;
+    error?: string;
+  };
+  message?: string;
+  error?: string;
+}
+
+export interface TestTenantDigitaxCredentialResponse {
+  success: boolean;
+  connected: boolean;
+  environment: 'sandbox' | 'production';
+  credentialSource: string;
+  maskedApiKey?: string;
+  taxPin?: string;
+  expectedKraPin?: string;
+  expectedBranchId?: string;
+  pinMatches?: boolean;
+  branchOfficeId?: string;
+  branchOfficeName?: string;
+  isHeadOffice?: boolean;
+  etimsInfo?: DigitaxEtimsInfo;
+  error?: string;
 }
 
 export interface DigitaxItem {
@@ -130,15 +224,33 @@ export class DigitaxApiError extends Error {
   }
 }
 
+function normalizeScopeArg(
+  scopeOrEnv?: 'sandbox' | 'production' | DigitaxRequestScope
+): DigitaxRequestScope {
+  if (!scopeOrEnv) return {};
+  if (typeof scopeOrEnv === 'string') {
+    return { environment: scopeOrEnv };
+  }
+  return scopeOrEnv;
+}
+
 class DigitaxService {
   private cachedItemsByKey = new Map<string, DigitaxItem>();
 
-  private async getProxyHeaders(options: {
-    includeJson?: boolean;
-    environment?: 'sandbox' | 'production';
-    expectedTaxPin?: string;
-    businessId?: string;
-  } = {}): Promise<Record<string, string>> {
+  private buildItemCacheKey(
+    itemName: string,
+    taxTypeCode: string,
+    scope: DigitaxRequestScope
+  ): string {
+    const biz = scope.businessId || 'default';
+    const loc = scope.locationId || 'default';
+    const env = scope.environment || 'sandbox';
+    return `${biz}::${loc}::${env}::${itemName.trim().toLowerCase()}::${taxTypeCode}`;
+  }
+
+  private async getProxyHeaders(
+    options: DigitaxRequestScope & { includeJson?: boolean } = {}
+  ): Promise<Record<string, string>> {
     const headers: Record<string, string> = {};
     if (options.includeJson) {
       headers['Content-Type'] = 'application/json';
@@ -152,6 +264,9 @@ class DigitaxService {
     if (options.businessId) {
       headers['X-Business-Id'] = options.businessId;
     }
+    if (options.locationId) {
+      headers['X-Location-Id'] = options.locationId;
+    }
     const idToken = await auth.currentUser?.getIdToken().catch(() => undefined);
     if (idToken) {
       headers['Authorization'] = `Bearer ${idToken}`;
@@ -162,12 +277,7 @@ class DigitaxService {
   private async requestJson<T>(
     path: string,
     init: RequestInit = {},
-    headerOptions: {
-      includeJson?: boolean;
-      environment?: 'sandbox' | 'production';
-      expectedTaxPin?: string;
-      businessId?: string;
-    } = {}
+    headerOptions: DigitaxRequestScope & { includeJson?: boolean } = {}
   ): Promise<T> {
     let res: Response;
     try {
@@ -201,13 +311,74 @@ class DigitaxService {
   }
 
   /**
+   * Fetch masked per-tenant and per-branch DigiTax credential status (Owner / Super Admin only)
+   */
+  async getTenantCredentials(businessId: string): Promise<TenantDigitaxCredentialsResponse> {
+    return this.requestJson<TenantDigitaxCredentialsResponse>(
+      `/api/digitax/tenant-credentials?businessId=${encodeURIComponent(businessId)}`,
+      { method: 'GET' },
+      { businessId }
+    );
+  }
+
+  /**
+   * Save or rotate per-tenant or per-branch DigiTax API key & settings (Owner / Super Admin only)
+   */
+  async saveTenantCredentials(
+    payload: UpsertTenantDigitaxCredentialPayload
+  ): Promise<UpsertTenantDigitaxCredentialResponse> {
+    return this.requestJson<UpsertTenantDigitaxCredentialResponse>(
+      '/api/digitax/tenant-credentials',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+      {
+        includeJson: true,
+        businessId: payload.businessId,
+        locationId: payload.locationId || undefined,
+        environment: payload.environment,
+      }
+    );
+  }
+
+  /**
+   * Test a candidate or stored DigiTax API key via /etims-info without writing it
+   */
+  async testTenantCredentials(payload: {
+    businessId: string;
+    locationId?: string | null;
+    environment?: 'sandbox' | 'production';
+    kraPin?: string;
+    branchId?: string;
+    apiKey?: string;
+  }): Promise<TestTenantDigitaxCredentialResponse> {
+    return this.requestJson<TestTenantDigitaxCredentialResponse>(
+      '/api/digitax/tenant-credentials/test',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+      {
+        includeJson: true,
+        businessId: payload.businessId,
+        locationId: payload.locationId || undefined,
+        environment: payload.environment,
+      }
+    );
+  }
+
+  /**
    * Fetch merchant eTIMS info from Digitax via authenticated backend proxy
    */
-  async getEtimsInfo(environment?: 'sandbox' | 'production'): Promise<DigitaxEtimsInfo> {
+  async getEtimsInfo(
+    scopeOrEnv?: 'sandbox' | 'production' | DigitaxRequestScope
+  ): Promise<DigitaxEtimsInfo> {
+    const scope = normalizeScopeArg(scopeOrEnv);
     return this.requestJson<DigitaxEtimsInfo>(
       '/api/digitax/etims-info',
       { method: 'GET' },
-      { environment }
+      scope
     );
   }
 
@@ -217,6 +388,7 @@ class DigitaxService {
   async verifyTaxPin(params: {
     taxPin: string;
     businessId?: string;
+    locationId?: string;
     environment?: 'sandbox' | 'production';
   }): Promise<{
     success: boolean;
@@ -236,12 +408,14 @@ class DigitaxService {
         body: JSON.stringify({
           taxPin: params.taxPin,
           businessId: params.businessId,
+          locationId: params.locationId,
         }),
       },
       {
         includeJson: true,
         environment: params.environment,
         businessId: params.businessId,
+        locationId: params.locationId,
       }
     );
   }
@@ -249,17 +423,20 @@ class DigitaxService {
   /**
    * Fetch registered items from Digitax
    */
-  async getItems(environment?: 'sandbox' | 'production'): Promise<DigitaxItem[]> {
+  async getItems(
+    scopeOrEnv?: 'sandbox' | 'production' | DigitaxRequestScope
+  ): Promise<DigitaxItem[]> {
+    const scope = normalizeScopeArg(scopeOrEnv);
     const body = await this.requestJson<{ data?: DigitaxItem[] } | DigitaxItem[]>(
       '/api/digitax/items',
       { method: 'GET' },
-      { environment }
+      scope
     );
     const list = Array.isArray(body) ? body : body?.data || [];
     for (const item of list) {
       if (item?.item_name && item?.tax_type_code) {
         this.cachedItemsByKey.set(
-          `${item.item_name.trim().toLowerCase()}::${item.tax_type_code}`,
+          this.buildItemCacheKey(item.item_name, item.tax_type_code, scope),
           item
         );
       }
@@ -272,12 +449,13 @@ class DigitaxService {
    */
   async registerItem(
     params: CreateDigitaxItemParams,
-    environment?: 'sandbox' | 'production'
+    scopeOrEnv?: 'sandbox' | 'production' | DigitaxRequestScope
   ): Promise<DigitaxItem> {
+    const scope = normalizeScopeArg(scopeOrEnv);
     const payload: CreateDigitaxItemParams = {
       item_name: params.item_name.trim().slice(0, 180),
-      item_class_code: params.item_class_code || '50202300', // General consumer retail goods UNSPSC fallback
-      item_type_code: params.item_type_code || '2', // Finished product
+      item_class_code: params.item_class_code || '50202300',
+      item_type_code: params.item_type_code || '2',
       tax_type_code: params.tax_type_code,
       origin_nation_code: params.origin_nation_code || 'KE',
       package_unit_code: params.package_unit_code || 'CT',
@@ -293,12 +471,12 @@ class DigitaxService {
         method: 'POST',
         body: JSON.stringify(payload),
       },
-      { includeJson: true, environment }
+      { ...scope, includeJson: true }
     );
 
     if (created?.item_name && created?.tax_type_code) {
       this.cachedItemsByKey.set(
-        `${created.item_name.trim().toLowerCase()}::${created.tax_type_code}`,
+        this.buildItemCacheKey(created.item_name, created.tax_type_code, scope),
         created
       );
     }
@@ -307,14 +485,16 @@ class DigitaxService {
 
   /**
    * Ensures every SKU in a checkout or refund has a valid registered Digitax item ID
-   * aligned with its resolved KRA tax_type_code. Returns both mapping and product updates.
+   * aligned with its resolved KRA tax_type_code, environment, and branch credential scope.
    */
   async ensureProductsRegisteredForSale(params: {
     items: Array<Pick<CartItem, 'productId' | 'productName' | 'sku' | 'unitPrice' | 'taxRate' | 'taxTypeCode' | 'digitaxItemId'>>;
     productsCatalog: Product[];
     locationId: string;
+    businessId?: string;
     taxSettings?: BusinessTaxSettings;
     environment?: 'sandbox' | 'production';
+    isBranchOverrideActive?: boolean;
   }): Promise<{
     resolvedItemIdsByProductId: Record<string, string>;
     registeredProducts: Array<{
@@ -326,8 +506,19 @@ class DigitaxService {
       packageUnitCode?: string;
       quantityUnitCode?: string;
       digitaxSyncedAt: string;
+      digitaxSyncedEnv: 'sandbox' | 'production';
+      digitaxSyncedBranchId: string;
     }>;
   }> {
+    const targetEnv: 'sandbox' | 'production' = params.environment || 'sandbox';
+    const targetBranchScope =
+      params.isBranchOverrideActive && params.locationId ? params.locationId : 'default';
+    const scope: DigitaxRequestScope = {
+      businessId: params.businessId,
+      locationId: params.locationId,
+      environment: targetEnv,
+    };
+
     const resolvedItemIdsByProductId: Record<string, string> = {};
     const registeredProducts: Array<{
       productId: string;
@@ -338,6 +529,8 @@ class DigitaxService {
       packageUnitCode?: string;
       quantityUnitCode?: string;
       digitaxSyncedAt: string;
+      digitaxSyncedEnv: 'sandbox' | 'production';
+      digitaxSyncedBranchId: string;
     }> = [];
 
     const needsLookup: Array<{
@@ -365,16 +558,21 @@ class DigitaxService {
         explicitTaxTypeCode: item.taxTypeCode || prod?.taxTypeCode,
       });
 
-      // Reuse cached product Digitax ID if tax class still matches
+      // Reuse cached product Digitax ID only if tax class, environment, and branch scope match
       const existingId = prod?.digitaxItemId || item.digitaxItemId;
       const storedClass = prod?.taxTypeCode || item.taxTypeCode;
-      if (existingId && (!storedClass || storedClass === taxTypeCode)) {
+      const syncedEnv = prod?.digitaxSyncedEnv;
+      const syncedBranch = prod?.digitaxSyncedBranchId || 'default';
+      const envMatches = syncedEnv ? syncedEnv === targetEnv : targetEnv === 'sandbox';
+      const branchMatches = !params.isBranchOverrideActive || syncedBranch === targetBranchScope;
+
+      if (existingId && (!storedClass || storedClass === taxTypeCode) && envMatches && branchMatches) {
         resolvedItemIdsByProductId[item.productId] = existingId;
         continue;
       }
 
       const displayName = prod?.name || item.productName;
-      const cacheKey = `${displayName.trim().toLowerCase()}::${taxTypeCode}`;
+      const cacheKey = this.buildItemCacheKey(displayName, taxTypeCode, scope);
       const memMatch = this.cachedItemsByKey.get(cacheKey);
       if (memMatch?.id) {
         resolvedItemIdsByProductId[item.productId] = memMatch.id;
@@ -387,6 +585,8 @@ class DigitaxService {
           packageUnitCode: memMatch.package_unit_code,
           quantityUnitCode: memMatch.quantity_unit_code,
           digitaxSyncedAt: new Date().toISOString(),
+          digitaxSyncedEnv: targetEnv,
+          digitaxSyncedBranchId: targetBranchScope,
         });
         continue;
       }
@@ -410,7 +610,7 @@ class DigitaxService {
     // Fetch existing Digitax items once to avoid duplicate registrations
     let remoteItems: DigitaxItem[] = [];
     try {
-      remoteItems = await this.getItems(params.environment);
+      remoteItems = await this.getItems(scope);
     } catch {
       remoteItems = [];
     }
@@ -435,6 +635,8 @@ class DigitaxService {
           packageUnitCode: remoteMatch.package_unit_code,
           quantityUnitCode: remoteMatch.quantity_unit_code,
           digitaxSyncedAt: new Date().toISOString(),
+          digitaxSyncedEnv: targetEnv,
+          digitaxSyncedBranchId: targetBranchScope,
         });
         continue;
       }
@@ -450,7 +652,7 @@ class DigitaxService {
           is_stock_item: true,
           sku: entry.sku,
         },
-        params.environment
+        scope
       );
 
       if (!created?.id) {
@@ -471,6 +673,8 @@ class DigitaxService {
         packageUnitCode: created.package_unit_code,
         quantityUnitCode: created.quantity_unit_code,
         digitaxSyncedAt: new Date().toISOString(),
+        digitaxSyncedEnv: targetEnv,
+        digitaxSyncedBranchId: targetBranchScope,
       });
     }
 
@@ -480,11 +684,14 @@ class DigitaxService {
   /**
    * Fetch sales from Digitax
    */
-  async getSales(environment?: 'sandbox' | 'production'): Promise<DigitaxSaleResponse[]> {
+  async getSales(
+    scopeOrEnv?: 'sandbox' | 'production' | DigitaxRequestScope
+  ): Promise<DigitaxSaleResponse[]> {
+    const scope = normalizeScopeArg(scopeOrEnv);
     const body = await this.requestJson<{ data?: DigitaxSaleResponse[] } | DigitaxSaleResponse[]>(
       '/api/digitax/sales',
       { method: 'GET' },
-      { environment }
+      scope
     );
     return Array.isArray(body) ? body : body?.data || [];
   }
@@ -494,7 +701,7 @@ class DigitaxService {
    */
   async createSale(
     params: DigitaxSalePayload,
-    options: { environment?: 'sandbox' | 'production'; expectedTaxPin?: string; businessId?: string } = {}
+    options: DigitaxRequestScope = {}
   ): Promise<DigitaxSaleResponse> {
     return this.requestJson<DigitaxSaleResponse>(
       '/api/digitax/sales',
@@ -510,6 +717,7 @@ class DigitaxService {
         environment: options.environment,
         expectedTaxPin: options.expectedTaxPin,
         businessId: options.businessId,
+        locationId: options.locationId,
       }
     );
   }
@@ -521,8 +729,9 @@ class DigitaxService {
     saleId: string,
     maxAttempts = 6,
     delayMs = 1200,
-    environment?: 'sandbox' | 'production'
+    scopeOrEnv?: 'sandbox' | 'production' | DigitaxRequestScope
   ): Promise<DigitaxSaleResponse> {
+    const scope = normalizeScopeArg(scopeOrEnv);
     let latest: DigitaxSaleResponse | null = null;
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
       await new Promise((resolve) => setTimeout(resolve, delayMs));
@@ -530,7 +739,7 @@ class DigitaxService {
         latest = await this.requestJson<DigitaxSaleResponse>(
           `/api/digitax/sales/${encodeURIComponent(saleId)}`,
           { method: 'GET' },
-          { environment }
+          scope
         );
         if (latest && latest.status === 'COMPLETED' && latest.receipt_signature) {
           return latest;
@@ -547,7 +756,7 @@ class DigitaxService {
     return this.requestJson<DigitaxSaleResponse>(
       `/api/digitax/sales/${encodeURIComponent(saleId)}`,
       { method: 'GET' },
-      { environment }
+      scope
     );
   }
 
@@ -556,7 +765,7 @@ class DigitaxService {
    */
   async createCreditNote(
     params: DigitaxCreditNotePayload,
-    options: { environment?: 'sandbox' | 'production'; expectedTaxPin?: string; businessId?: string } = {}
+    options: DigitaxRequestScope = {}
   ): Promise<DigitaxCreditNoteResponse> {
     return this.requestJson<DigitaxCreditNoteResponse>(
       '/api/digitax/credit-notes',
@@ -569,6 +778,7 @@ class DigitaxService {
         environment: options.environment,
         expectedTaxPin: options.expectedTaxPin,
         businessId: options.businessId,
+        locationId: options.locationId,
       }
     );
   }
@@ -580,8 +790,9 @@ class DigitaxService {
     creditNoteId: string,
     maxAttempts = 5,
     delayMs = 1200,
-    environment?: 'sandbox' | 'production'
+    scopeOrEnv?: 'sandbox' | 'production' | DigitaxRequestScope
   ): Promise<DigitaxCreditNoteResponse> {
+    const scope = normalizeScopeArg(scopeOrEnv);
     let latest: DigitaxCreditNoteResponse | null = null;
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
       await new Promise((resolve) => setTimeout(resolve, delayMs));
@@ -589,7 +800,7 @@ class DigitaxService {
         latest = await this.requestJson<DigitaxCreditNoteResponse>(
           `/api/digitax/credit-notes/${encodeURIComponent(creditNoteId)}`,
           { method: 'GET' },
-          { environment }
+          scope
         );
         if (latest && latest.status === 'COMPLETED' && latest.receipt_signature) {
           return latest;
@@ -605,7 +816,7 @@ class DigitaxService {
     return this.requestJson<DigitaxCreditNoteResponse>(
       `/api/digitax/credit-notes/${encodeURIComponent(creditNoteId)}`,
       { method: 'GET' },
-      { environment }
+      scope
     );
   }
 

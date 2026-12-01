@@ -34,7 +34,16 @@ Non-super-admin users cannot list, read, create, update, or delete records belon
 6. **Payment & Affiliate API Security**:
    - `/api/payments/initiate` (`subscription`) and `/api/payments/verify/:reference` (`SOKO-SUB-*` / subscriptions) require verified Firebase ID tokens and tenant authorization.
    - `/api/payments/daraja/callback` rejects unknown `CheckoutRequestID` intents and verifies `DARAJA_CALLBACK_SECRET`, signed HMAC URL tokens, or independent Safaricom STK Query confirmation before crediting subscriptions.
-   - `/api/affiliates/enroll`, `/api/affiliates/me`, and `/api/affiliates/payout-request` derive `uid`/`email` strictly from verified Firebase ID tokens; admin affiliate routes enforce `requireSuperAdminCaller`.
-7. **HTTP Security Headers & Edge CORS**:
+   - `/api/affiliates/enroll`, `/api/affiliates/me`, `/api/affiliates/attribute`, and `/api/affiliates/payout-request` derive `uid`/`email` strictly from verified Firebase ID tokens; `/api/affiliates/pending-claim` verifies the caller's Firebase ID token and binds pending attribution strictly to `uid`; admin affiliate routes enforce `requireSuperAdminCaller`.
+   - `/users/{userId}` and `/businesses/{businessId}` allow setting `referredByAffiliateId`, `referredByCode`, and `referredAt` once on initial onboarding when previously unset, and forbid overwriting or removing attribution thereafter except by Super Admin.
+   - `/affiliate_codes/{lookupKey}` stores zero PII, permits single-document `get`, and strictly denies `list`.
+   - `/pending_referral_claims/{claimUid}` restricts read/write strictly to `request.auth.uid == claimUid` or Super Admin.
+   - `/affiliate_referrals/{referralId}` scopes `get` and `list` to `affiliateUid == request.auth.uid`, `referredUid == request.auth.uid`, or Super Admin, prevents self-referral (`affiliateUid != request.auth.uid`), and masks email PII.
+7. **Per-Tenant & Multi-Branch DigiTax Credential Isolation**:
+   - `/tenant_digitax_credentials/{credId}` stores AES-256-GCM encrypted `digitax_api_key` values scoped per tenant (`businessId`) and optional branch (`locationId`). Reads (`get`/`list`) and writes (`create`/`update`/`delete`) are strictly restricted to Super Admin and verified Business Owners (`isOwnerOrBusinessOwnerRole`); cashiers, managers, anonymous users, and `staff_pin` sessions have zero access.
+   - `/businesses/{businessId}` and `/locations/{locationId}` explicitly reject raw `digitaxApiKey` / `digitax_api_key` properties and expose only non-secret masked status fields (`digitaxHasApiKey`, `digitaxKeyMasked`, `digitaxEnvironment`, `digitaxBranchId`) while restricting branch DigiTax metadata changes to owners or Super Admin.
+   - `/api/digitax/tenant-credentials*` endpoints verify Firebase Auth + verified email + Owner/Super-Admin authorization server-side, never return plaintext API keys in responses, and redact keys in logs and audit trails.
+8. **HTTP Security Headers & Edge CORS**:
    - Express sets `X-Content-Type-Options: nosniff`, `Referrer-Policy`, `Permissions-Policy`, `X-Permitted-Cross-Domain-Policies`, HSTS (over HTTPS), and `Content-Security-Policy` with scoped `frame-ancestors` (zero `x-powered-by` leakage).
    - Cloudflare Pages Edge adapter replaces wildcard `Access-Control-Allow-Origin: *` with explicit origin allowlist matching and Firebase token verification.
+

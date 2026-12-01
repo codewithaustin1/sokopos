@@ -30,6 +30,7 @@ import {
   Check,
   X,
   Lock,
+  SlidersHorizontal,
 } from 'lucide-react';
 import {
   isQuotaAtOrAboveLimit,
@@ -750,6 +751,19 @@ export const InventoryView: React.FC = () => {
             </div>
 
             <div className="flex flex-wrap items-center gap-1.5">
+              {canManage && (
+                <button
+                  id="btn-bulk-edit-selected"
+                  type="button"
+                  onClick={() => setBulkModalMode('all')}
+                  title="Bulk edit selling/buying prices, KRA tax, branch stock, reorder point, category & supplier"
+                  className="bg-blue-600 hover:bg-blue-500 text-white font-semibold text-xs px-3.5 py-1.5 rounded-lg transition flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                >
+                  <SlidersHorizontal className="w-3.5 h-3.5" />
+                  <span>Bulk Edit</span>
+                </button>
+              )}
+
               <button
                 type="button"
                 onClick={handleOpenLabelModalForSelected}
@@ -760,49 +774,21 @@ export const InventoryView: React.FC = () => {
               </button>
 
               {canManage && (
-                <>
-                  <button
-                    type="button"
-                    onClick={() => setBulkModalMode('category')}
-                    className="bg-slate-800 hover:bg-slate-700 text-white font-semibold text-xs px-3 py-1.5 rounded-lg transition flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
-                  >
-                    <Tag className="w-3.5 h-3.5 text-blue-400" />
-                    <span>Category</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => setBulkModalMode('supplier')}
-                    className="bg-slate-800 hover:bg-slate-700 text-white font-semibold text-xs px-3 py-1.5 rounded-lg transition flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
-                  >
-                    <Truck className="w-3.5 h-3.5 text-blue-400" />
-                    <span>Supplier</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => setBulkModalMode('price')}
-                    className="bg-slate-800 hover:bg-slate-700 text-white font-semibold text-xs px-3 py-1.5 rounded-lg transition cursor-pointer whitespace-nowrap"
-                  >
-                    <span>Adjust Price</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() =>
-                      bulkDeleteProducts(Array.from(selectedProductIds), () => {
-                        clearSelection();
-                        if (inspectedProductId && selectedProductIds.has(inspectedProductId)) {
-                          setInspectedProductId(null);
-                        }
-                      })
-                    }
-                    className="bg-rose-600 hover:bg-rose-700 text-white font-semibold text-xs px-3 py-1.5 rounded-lg transition flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
-                  >
-                    <Trash2 className="w-3.5 h-3.5" />
-                    <span>Delete</span>
-                  </button>
-                </>
+                <button
+                  type="button"
+                  onClick={() =>
+                    bulkDeleteProducts(Array.from(selectedProductIds), () => {
+                      clearSelection();
+                      if (inspectedProductId && selectedProductIds.has(inspectedProductId)) {
+                        setInspectedProductId(null);
+                      }
+                    })
+                  }
+                  className="bg-rose-600 hover:bg-rose-700 text-white font-semibold text-xs px-3 py-1.5 rounded-lg transition flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  <span>Delete</span>
+                </button>
               )}
 
               <button

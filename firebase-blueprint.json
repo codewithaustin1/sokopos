@@ -10,6 +10,9 @@
         "displayName": { "type": "string" },
         "role": { "type": "string", "enum": ["super_admin", "business_owner", "manager", "supervisor", "cashier", "inventory_clerk", "accountant", "partner"] },
         "businessId": { "type": "string" },
+        "referredByAffiliateId": { "type": "string", "maxLength": 128 },
+        "referredByCode": { "type": "string", "maxLength": 32 },
+        "referredAt": { "type": "string", "maxLength": 64 },
         "updatedAt": { "type": "string" }
       },
       "required": ["uid", "email", "role", "updatedAt"]
@@ -44,15 +47,24 @@
           "type": "object",
           "properties": {
             "taxNumber": { "type": "string", "pattern": "^[AP][0-9]{9}[A-Z]$", "maxLength": 11 },
-            "taxPinVerificationStatus": { "type": "string", "enum": ["verified", "unverified", "mismatch"] },
+            "digitaxEnvironment": { "type": "string", "enum": ["sandbox", "production"] },
+            "autoTransmitEtims": { "type": "boolean" },
+            "generateKraQr": { "type": "boolean" },
+            "digitaxBranchId": { "type": "string", "maxLength": 32 },
+            "digitaxHasApiKey": { "type": "boolean" },
+            "digitaxKeyMasked": { "type": "string", "maxLength": 32 },
+            "digitaxKeyUpdatedAt": { "type": "string", "maxLength": 64 },
+            "digitaxCredentialMode": { "type": "string", "enum": ["tenant_key", "platform_fallback", "unconfigured"] },
+            "taxPinVerificationStatus": { "type": "string", "enum": ["verified", "unverified", "mismatch", "sandbox_placeholder"] },
             "taxPinVerifiedAt": { "type": "string", "maxLength": 64 },
             "taxPinVerifiedCuPin": { "type": "string", "pattern": "^[AP][0-9]{9}[A-Z]$", "maxLength": 11 }
           }
         },
         "createdAt": { "type": "string" },
         "lastLoginAt": { "type": "string" },
-        "referredByCode": { "type": "string" },
-        "referredAt": { "type": "string" },
+        "referredByAffiliateId": { "type": "string", "maxLength": 128 },
+        "referredByCode": { "type": "string", "maxLength": 32 },
+        "referredAt": { "type": "string", "maxLength": 64 },
         "paystackSubaccountCode": { "type": "string" },
         "paystackSettlementBank": { "type": "string" },
         "paystackSettlementAccountMask": { "type": "string" },
@@ -126,6 +138,8 @@
         "packageUnitCode": { "type": "string", "maxLength": 16 },
         "quantityUnitCode": { "type": "string", "maxLength": 16 },
         "digitaxSyncedAt": { "type": "string", "maxLength": 64 },
+        "digitaxSyncedEnv": { "type": "string", "enum": ["sandbox", "production"] },
+        "digitaxSyncedBranchId": { "type": "string", "maxLength": 128 },
         "updatedAt": { "type": "string" },
         "isDeleted": { "type": "boolean" }
       },
@@ -238,7 +252,14 @@
         "currency": { "type": "string" },
         "isOnline": { "type": "boolean" },
         "lastSynced": { "type": "string" },
-        "terminalName": { "type": "string" }
+        "terminalName": { "type": "string" },
+        "digitaxBranchId": { "type": "string", "maxLength": 32 },
+        "digitaxEnvironment": { "type": "string", "enum": ["sandbox", "production"] },
+        "digitaxKraPin": { "type": "string", "pattern": "^[AP][0-9]{9}[A-Z]$", "maxLength": 11 },
+        "digitaxHasApiKey": { "type": "boolean" },
+        "digitaxKeyMasked": { "type": "string", "maxLength": 32 },
+        "digitaxKeyUpdatedAt": { "type": "string", "maxLength": 64 },
+        "digitaxOverrideEnabled": { "type": "boolean" }
       },
       "required": ["id", "businessId", "name", "code", "city"]
     },
@@ -416,9 +437,67 @@
         "referralCount": { "type": "number" },
         "activeStoreCount": { "type": "number" },
         "status": { "type": "string", "enum": ["active", "suspended"] },
+        "referredByAffiliateId": { "type": "string", "maxLength": 128 },
+        "referredByCode": { "type": "string", "maxLength": 32 },
+        "referredAt": { "type": "string", "maxLength": 64 },
         "createdAt": { "type": "string" }
       },
       "required": ["id", "uid", "email", "name", "code", "accountType", "mpesaPhone", "commissionRate", "status", "createdAt"]
+    },
+    "AffiliateCodeLookup": {
+      "title": "AffiliateCodeLookup",
+      "description": "Zero-PII public lookup record mapping referral code or affiliate ID to active affiliate metadata",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 160 },
+        "lookupType": { "type": "string", "enum": ["code", "id"] },
+        "code": { "type": "string", "maxLength": 32 },
+        "affiliateId": { "type": "string", "maxLength": 128 },
+        "affiliateUid": { "type": "string", "maxLength": 128 },
+        "partnerName": { "type": "string", "maxLength": 160 },
+        "status": { "type": "string", "enum": ["active", "suspended"] },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "lookupType", "code", "affiliateId", "affiliateUid", "partnerName", "status", "updatedAt"]
+    },
+    "PendingReferralClaim": {
+      "title": "PendingReferralClaim",
+      "description": "Transient pre-verification referral attribution keyed by Firebase Auth UID so email verification across devices preserves attribution",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "email": { "type": "string", "maxLength": 160 },
+        "identifier": { "type": "string", "maxLength": 128 },
+        "affiliateId": { "type": "string", "maxLength": 128 },
+        "affiliateCode": { "type": "string", "maxLength": 32 },
+        "capturedAt": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["uid", "identifier", "capturedAt", "updatedAt"]
+    },
+    "AffiliateReferral": {
+      "title": "AffiliateReferral",
+      "description": "Immediate signup referral ledger entry attributed to a referring affiliate",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "affiliateId": { "type": "string", "maxLength": 128 },
+        "affiliateUid": { "type": "string", "maxLength": 128 },
+        "affiliateCode": { "type": "string", "maxLength": 32 },
+        "referredUid": { "type": "string", "maxLength": 128 },
+        "referredEmailMasked": { "type": "string", "maxLength": 160 },
+        "referredName": { "type": "string", "maxLength": 160 },
+        "businessId": { "type": "string", "maxLength": 128 },
+        "businessName": { "type": "string", "maxLength": 160 },
+        "signupType": { "type": "string", "enum": ["store", "partner", "hybrid"] },
+        "planId": { "type": "string", "maxLength": 64 },
+        "status": { "type": "string", "enum": ["pending_payment", "active_paid"] },
+        "attributedBy": { "type": "string", "enum": ["auto", "admin"] },
+        "createdAt": { "type": "string", "maxLength": 64 },
+        "convertedAt": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "affiliateId", "affiliateUid", "affiliateCode", "referredUid", "signupType", "status", "createdAt"]
     },
     "AffiliateCommission": {
       "title": "AffiliateCommission",
@@ -613,6 +692,30 @@
         "updatedAt": { "type": "string", "maxLength": 64 }
       },
       "required": ["id", "businessId", "name", "locationId", "preset", "focusTab", "chartMetric", "isPinned", "createdAt", "updatedAt"]
+    },
+    "TenantDigitaxCredential": {
+      "title": "TenantDigitaxCredential",
+      "description": "AES-256-GCM encrypted per-tenant and optional per-branch DigiTax KRA eTIMS API credentials (Owner & Super Admin only)",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 260 },
+        "businessId": { "type": "string", "maxLength": 128 },
+        "locationId": { "type": "string", "maxLength": 128 },
+        "scope": { "type": "string", "enum": ["business", "branch"] },
+        "ownerEmail": { "type": "string", "maxLength": 160 },
+        "environment": { "type": "string", "enum": ["sandbox", "production"] },
+        "kraPin": { "type": "string", "pattern": "^[AP][0-9]{9}[A-Z]$", "maxLength": 11 },
+        "branchId": { "type": "string", "maxLength": 32 },
+        "encryptedApiKey": { "type": "string", "maxLength": 2048 },
+        "iv": { "type": "string", "maxLength": 64 },
+        "authTag": { "type": "string", "maxLength": 64 },
+        "hasApiKey": { "type": "boolean" },
+        "maskedApiKey": { "type": "string", "maxLength": 32 },
+        "updatedByUid": { "type": "string", "maxLength": 128 },
+        "updatedByEmail": { "type": "string", "maxLength": 160 },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "businessId", "scope", "environment", "hasApiKey", "updatedAt"]
     }
   },
   "firestore": {
@@ -672,6 +775,18 @@
       "schema": "Affiliate",
       "description": "Affiliate partner profiles and commission balances"
     },
+    "/affiliate_codes/{lookupKey}": {
+      "schema": "AffiliateCodeLookup",
+      "description": "Zero-PII public lookup records for validating referral codes and affiliate IDs"
+    },
+    "/pending_referral_claims/{claimUid}": {
+      "schema": "PendingReferralClaim",
+      "description": "Transient pre-verification referral attribution keyed by Firebase Auth UID"
+    },
+    "/affiliate_referrals/{referralId}": {
+      "schema": "AffiliateReferral",
+      "description": "Immediate signup referral attribution records scoped to affiliateUid and referredUid"
+    },
     "/affiliate_commissions/{commissionId}": {
       "schema": "AffiliateCommission",
       "description": "Recurring affiliate commission ledger entries"
@@ -703,6 +818,10 @@
     "/analytics_saved_views/{viewId}": {
       "schema": "AnalyticsSavedView",
       "description": "Tenant saved BI filter presets scoped by businessId"
+    },
+    "/tenant_digitax_credentials/{credId}": {
+      "schema": "TenantDigitaxCredential",
+      "description": "Isolated encrypted DigiTax API credentials and eTIMS OSCU bindings per tenant and optional branch override"
     }
   }
 }
