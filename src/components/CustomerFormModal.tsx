@@ -15,6 +15,7 @@ import {
 import { Customer } from '../types';
 import { usePos } from '../context/PosContext';
 import { validateKraPinStrict } from '../utils/privacyAndKraSecurity';
+import { ModalOverlay } from './common/MotionPrimitives';
 
 interface CustomerFormModalProps {
   isOpen: boolean;
@@ -76,8 +77,6 @@ export const CustomerFormModal: React.FC<CustomerFormModalProps> = ({
     }
     setErrorMessage('');
   }, [initialCustomer, isOpen]);
-
-  if (!isOpen) return null;
 
   const handleNativeContactImport = async () => {
     setErrorMessage('');
@@ -265,15 +264,13 @@ export const CustomerFormModal: React.FC<CustomerFormModalProps> = ({
   };
 
   return (
-    <div
+    <ModalOverlay
+      isOpen={isOpen}
+      onBackdropClick={onClose}
       id="customer-form-modal"
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-xs p-3 sm:p-4 overflow-y-auto"
-      onClick={onClose}
+      containerClassName="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 overflow-y-auto"
     >
-      <div
-        className="bg-white w-full max-w-lg rounded-2xl shadow-2xl overflow-hidden border border-slate-200 flex flex-col max-h-[92vh] animate-in fade-in zoom-in-95 duration-200"
-        onClick={(e) => e.stopPropagation()}
-      >
+      <div className="bg-white w-full max-w-lg rounded-2xl shadow-2xl overflow-hidden border border-slate-200 flex flex-col max-h-[92vh]">
         {/* Header */}
         <div className="bg-slate-900 text-white px-5 py-4 flex items-center justify-between shrink-0">
           <div className="flex items-center gap-2.5">
@@ -577,6 +574,6 @@ export const CustomerFormModal: React.FC<CustomerFormModalProps> = ({
           </div>
         </form>
       </div>
-    </div>
+    </ModalOverlay>
   );
 };

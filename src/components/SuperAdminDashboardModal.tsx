@@ -26,11 +26,14 @@ import {
   ShieldCheck,
   Receipt,
   Download,
+  KeyRound,
 } from 'lucide-react';
 import { usePos } from '../context/PosContext';
 import { triggerCsvDownload } from '../utils/inventoryCsv';
 import { PaystackSubaccountPanel } from './common/PaystackSubaccountPanel';
+import { TenantDigitaxCredentialsPanel } from './common/TenantDigitaxCredentialsPanel';
 import { SettingsSectionHeader } from './common/SettingsSectionHeader';
+import { FlipList, FlipItem, ModalOverlay } from './common/MotionPrimitives';
 import { isSuperAdminEmail } from '../data/initialData';
 import { PricingSlider } from './pricing/PricingSlider';
 import { SuperAdminAffiliatesTab } from './SuperAdminAffiliatesTab';
@@ -171,6 +174,17 @@ export const SuperAdminDashboardModal: React.FC<SuperAdminDashboardModalProps> =
   const selectedSubaccountBiz = selectedSubaccountBizId
     ? businesses.find((b) => b.id === selectedSubaccountBizId) || null
     : null;
+  const [selectedDigitaxBizId, setSelectedDigitaxBizId] = useState<string | null>(null);
+  const selectedDigitaxBiz = selectedDigitaxBizId
+    ? businesses.find((b) => b.id === selectedDigitaxBizId) || null
+    : null;
+  const lastSubaccountBizRef = React.useRef<typeof selectedSubaccountBiz>(selectedSubaccountBiz);
+  if (selectedSubaccountBiz) lastSubaccountBizRef.current = selectedSubaccountBiz;
+  const activeSubaccountBiz = selectedSubaccountBiz || lastSubaccountBizRef.current;
+
+  const lastDigitaxBizRef = React.useRef<typeof selectedDigitaxBiz>(selectedDigitaxBiz);
+  if (selectedDigitaxBiz) lastDigitaxBizRef.current = selectedDigitaxBiz;
+  const activeDigitaxBiz = selectedDigitaxBiz || lastDigitaxBizRef.current;
 
   useEffect(() => {
     if (isOpen !== false && isSuperAdminUser) {
@@ -742,13 +756,13 @@ export const SuperAdminDashboardModal: React.FC<SuperAdminDashboardModalProps> =
                     </div>
                   </div>
                 ) : (
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                <FlipList className="grid grid-cols-1 md:grid-cols-2 gap-4">
                   {filteredTenants.map((biz) => {
                     const isActive = biz.id === activeBusinessId;
                     const isGoogleAccount = isGoogleEmailAccount(biz.ownerEmail);
                     const isValidOwner = isValidBusinessOwnerEmail(biz.ownerEmail) || isRealGoogleAccount(biz.ownerEmail);
                     return (
-                      <div
+                      <FlipItem
                         key={biz.id}
                         className={`bg-white dark:bg-slate-900 rounded-xl p-5 border transition ${
                           isActive
@@ -863,20 +877,30 @@ export const SuperAdminDashboardModal: React.FC<SuperAdminDashboardModalProps> =
                             </div>
 
                             {biz.id !== 'biz-demo' && (
-                              <button
-                                type="button"
-                                onClick={() => setSelectedSubaccountBizId(biz.id)}
-                                className="text-xs font-medium text-blue-600 dark:text-blue-400 hover:underline shrink-0 cursor-pointer whitespace-nowrap"
-                              >
-                                Manage Subaccount
-                              </button>
+                              <div className="flex items-center gap-2">
+                                <button
+                                  type="button"
+                                  onClick={() => setSelectedDigitaxBizId(biz.id)}
+                                  className="text-xs font-medium text-emerald-600 dark:text-emerald-400 hover:underline shrink-0 cursor-pointer whitespace-nowrap inline-flex items-center gap-1"
+                                >
+                                  <KeyRound className="w-3.5 h-3.5" />
+                                  <span>Manage DigiTax</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setSelectedSubaccountBizId(biz.id)}
+                                  className="text-xs font-medium text-blue-600 dark:text-blue-400 hover:underline shrink-0 cursor-pointer whitespace-nowrap"
+                                >
+                                  Manage Subaccount
+                                </button>
+                              </div>
                             )}
                           </div>
                         </div>
-                      </div>
+                      </FlipItem>
                     );
                   })}
-                </div>
+                </FlipList>
                 )}
               </div>
             )}
@@ -1074,13 +1098,13 @@ export const SuperAdminDashboardModal: React.FC<SuperAdminDashboardModalProps> =
                   </div>
 
                   {/* Subscribed Businesses List */}
-                  <div className="space-y-3">
+                  <FlipList className="space-y-3">
                     {filteredSubscriptionBusinesses.map((biz) => {
                       const isBizActive = biz.status === 'active';
                       const planFee = `KES ${getTierMonthlyFee(biz.plan).toLocaleString()} / month`;
 
                       return (
-                        <div
+                        <FlipItem
                           key={biz.id}
                           className={`bg-white dark:bg-slate-900 rounded-xl border overflow-hidden transition ${
                             isBizActive
@@ -1385,9 +1409,10 @@ export const SuperAdminDashboardModal: React.FC<SuperAdminDashboardModalProps> =
                               View Audit Log
                             </button>
                           </div>
-                        </div>
+                        </FlipItem>
                       );
                     })}
+                  </FlipList>
 
                     {filteredSubscriptionBusinesses.length === 0 && (
                       <div className="text-center py-12 bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800">
@@ -1400,7 +1425,6 @@ export const SuperAdminDashboardModal: React.FC<SuperAdminDashboardModalProps> =
                         </p>
                       </div>
                     )}
-                  </div>
                 </div>
               ) : (
                 <div className="p-8 text-center bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800">
@@ -2018,11 +2042,11 @@ export const SuperAdminDashboardModal: React.FC<SuperAdminDashboardModalProps> =
                     No matching platform audit events found.
                   </div>
                 ) : (
-                  <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 divide-y divide-slate-200 dark:divide-slate-800 overflow-hidden">
+                  <FlipList className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 divide-y divide-slate-200 dark:divide-slate-800 overflow-hidden">
                     {filteredAuditLogs.map((entry) => {
                       const isExpanded = selectedAuditEntry === entry.id;
                       return (
-                        <div key={entry.id} className="text-xs">
+                        <FlipItem key={entry.id} className="text-xs">
                           <div className="p-4 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 hover:bg-slate-50/70 dark:hover:bg-slate-800/30 transition-colors">
                             <div className="flex items-start gap-3 min-w-0">
                               <Database className="w-4 h-4 text-amber-600 dark:text-amber-400 mt-0.5 shrink-0" />
@@ -2087,10 +2111,10 @@ export const SuperAdminDashboardModal: React.FC<SuperAdminDashboardModalProps> =
                               </div>
                             </div>
                           )}
-                        </div>
+                        </FlipItem>
                       );
                     })}
-                  </div>
+                  </FlipList>
                 )}
               </div>
             )}
@@ -2259,15 +2283,18 @@ export const SuperAdminDashboardModal: React.FC<SuperAdminDashboardModalProps> =
       </div>
 
       {/* Paystack Settlement Modal */}
-      {selectedSubaccountBiz && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
+      <ModalOverlay
+        isOpen={Boolean(selectedSubaccountBiz && activeSubaccountBiz)}
+        onBackdropClick={() => setSelectedSubaccountBizId(null)}
+      >
+        {activeSubaccountBiz && (
           <div className="bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-xl shadow-xl w-full max-w-2xl max-h-[90vh] flex flex-col overflow-hidden">
             <div className="px-5 py-3.5 bg-white dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
               <div>
                 <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                  Paystack Settlement · {selectedSubaccountBiz.name}
+                  Paystack Settlement · {activeSubaccountBiz.name}
                 </h3>
-                <p className="text-xs text-slate-500 dark:text-slate-400 font-mono">{selectedSubaccountBiz.id}</p>
+                <p className="text-xs text-slate-500 dark:text-slate-400 font-mono">{activeSubaccountBiz.id}</p>
               </div>
               <button
                 type="button"
@@ -2278,11 +2305,41 @@ export const SuperAdminDashboardModal: React.FC<SuperAdminDashboardModalProps> =
               </button>
             </div>
             <div className="p-5 overflow-y-auto modal-scrollbar">
-              <PaystackSubaccountPanel targetBusiness={selectedSubaccountBiz} />
+              <PaystackSubaccountPanel targetBusiness={activeSubaccountBiz} />
             </div>
           </div>
-        </div>
-      )}
+        )}
+      </ModalOverlay>
+
+      {/* DigiTax Credentials Modal */}
+      <ModalOverlay
+        isOpen={Boolean(selectedDigitaxBiz && activeDigitaxBiz)}
+        onBackdropClick={() => setSelectedDigitaxBizId(null)}
+      >
+        {activeDigitaxBiz && (
+          <div className="bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-xl shadow-xl w-full max-w-3xl max-h-[90vh] flex flex-col overflow-hidden">
+            <div className="px-5 py-3.5 bg-white dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
+              <div>
+                <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100 inline-flex items-center gap-2">
+                  <KeyRound className="w-4 h-4 text-blue-600 dark:text-blue-400" />
+                  <span>DigiTax Credentials &middot; {activeDigitaxBiz.name}</span>
+                </h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400 font-mono">{activeDigitaxBiz.id}</p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setSelectedDigitaxBizId(null)}
+                className="p-1.5 rounded-lg text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-5 overflow-y-auto modal-scrollbar">
+              <TenantDigitaxCredentialsPanel targetBusiness={activeDigitaxBiz} />
+            </div>
+          </div>
+        )}
+      </ModalOverlay>
     </div>
   );
 };

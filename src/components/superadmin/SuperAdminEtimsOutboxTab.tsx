@@ -1,4 +1,5 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { FlipList, FlipItem, ModalOverlay } from '../common/MotionPrimitives';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -172,6 +173,12 @@ export const SuperAdminEtimsOutboxTab: React.FC<SuperAdminEtimsOutboxTabProps> =
   const [overrideEtimsUrl, setOverrideEtimsUrl] = useState('');
   const [overrideError, setOverrideError] = useState<string | null>(null);
   const [isSubmittingOverride, setIsSubmittingOverride] = useState(false);
+
+  const lastOverrideRef = useRef<AdminEtimsOutboxItem | null>(overrideTarget);
+  if (overrideTarget) {
+    lastOverrideRef.current = overrideTarget;
+  }
+  const activeOverrideTarget = overrideTarget || lastOverrideRef.current;
 
   const loadOutbox = useCallback(
     async (silent = false) => {
@@ -866,7 +873,7 @@ export const SuperAdminEtimsOutboxTab: React.FC<SuperAdminEtimsOutboxTabProps> =
           )}
         </div>
       ) : (
-        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl divide-y divide-slate-200 dark:divide-slate-800 overflow-hidden">
+        <FlipList className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl divide-y divide-slate-200 dark:divide-slate-800 overflow-hidden">
           {filteredItems.map((item) => {
             const statusMeta = getStatusDisplay(item.status);
             const isExpanded = expandedOutboxId === item.outboxId;
@@ -875,7 +882,7 @@ export const SuperAdminEtimsOutboxTab: React.FC<SuperAdminEtimsOutboxTabProps> =
             const canRetry = item.status !== 'COMPLETED';
 
             return (
-              <div key={item.outboxId} className="text-xs">
+              <FlipItem key={item.outboxId} className="text-xs">
                 <div className="p-4 flex flex-col xl:flex-row xl:items-center justify-between gap-4 hover:bg-slate-50/70 dark:hover:bg-slate-800/30 transition-colors">
                   {/* Left: Document & Tenant Metadata */}
                   <div className="min-w-0 flex-1 space-y-1.5">
@@ -1121,27 +1128,32 @@ export const SuperAdminEtimsOutboxTab: React.FC<SuperAdminEtimsOutboxTabProps> =
                     )}
                   </div>
                 )}
-              </div>
+              </FlipItem>
             );
           })}
-        </div>
+        </FlipList>
       )}
 
       {/* Manual Resolution / Override Modal */}
-      {overrideTarget && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
+      <ModalOverlay
+        isOpen={Boolean(overrideTarget && activeOverrideTarget)}
+        onBackdropClick={() => {
+          if (!isSubmittingOverride) setOverrideTarget(null);
+        }}
+      >
+        {activeOverrideTarget && (
           <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl shadow-xl w-full max-w-lg overflow-hidden">
-            <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
-              <div>
-                <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                  Manual eTIMS Resolution Override
-                </h3>
-                <p className="text-[11px] font-mono text-slate-500 dark:text-slate-400 mt-0.5">
-                  {overrideTarget.businessName} ·{' '}
-                  {overrideTarget.refundNumber || overrideTarget.receiptNumber} ·{' '}
-                  {overrideTarget.traderInvoiceNumber}
-                </p>
-              </div>
+                <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
+                  <div>
+                    <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                      Manual eTIMS Resolution Override
+                    </h3>
+                    <p className="text-[11px] font-mono text-slate-500 dark:text-slate-400 mt-0.5">
+                      {activeOverrideTarget.businessName} ·{' '}
+                      {activeOverrideTarget.refundNumber || activeOverrideTarget.receiptNumber} ·{' '}
+                      {activeOverrideTarget.traderInvoiceNumber}
+                    </p>
+                  </div>
               <button
                 type="button"
                 onClick={() => setOverrideTarget(null)}
@@ -1265,8 +1277,8 @@ export const SuperAdminEtimsOutboxTab: React.FC<SuperAdminEtimsOutboxTabProps> =
               </div>
             </form>
           </div>
-        </div>
-      )}
+        )}
+      </ModalOverlay>
     </div>
   );
 };

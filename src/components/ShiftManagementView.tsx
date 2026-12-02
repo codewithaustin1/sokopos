@@ -13,12 +13,21 @@ import {
   ArrowUpRight,
   X,
   Search,
+  Cloud,
+  CloudOff,
+  RefreshCw,
 } from 'lucide-react';
 import { usePos } from '../context/PosContext';
 import { ShiftSession, ExpenseCategory } from '../types';
 import { ShiftReconciliationSlipModal } from './ShiftReconciliationSlipModal';
 import { ShiftInitializationCard } from './shift/ShiftInitializationCard';
-import { ShiftSessionClosedCard } from './shift/ShiftSessionClosedCard';
+import {
+  FlipList,
+  FlipItem,
+  FlipTableBody,
+  FlipTableRow,
+  ModalOverlay,
+} from './common/MotionPrimitives';
 
 const DENOMINATIONS = [
   { value: 1000, label: '1,000 Notes', type: 'note' },
@@ -49,13 +58,17 @@ export const ShiftManagementView: React.FC = () => {
     setCurrentCashier,
     setIsPinLocked,
     showToast,
+    isOnline,
+    syncStatus,
+    triggerCloudSync,
+    pendingOfflineCount,
+    t,
   } = usePos();
 
   const currency = currentLocation.currency || 'KES';
 
   // Sub-tabs: 'active' | 'history'
   const [activeTab, setActiveTab] = useState<'current' | 'history'>('current');
-  const [closedViewMode, setClosedViewMode] = useState<'init' | 'status'>('init');
 
   // Mid-Shift Cash Drop Modal State
   const [isDropModalOpen, setIsDropModalOpen] = useState<boolean>(false);
@@ -365,32 +378,95 @@ export const ShiftManagementView: React.FC = () => {
           </div>
         </div>
 
-        {/* Segmented Navigation Tabs */}
-        <div className="inline-flex items-center gap-1 bg-slate-100 p-1 rounded-lg border border-slate-200 shrink-0 self-start sm:self-auto">
-          <button
-            type="button"
-            onClick={() => setActiveTab('current')}
-            className={`flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-semibold transition cursor-pointer whitespace-nowrap shrink-0 min-h-[36px] ${
-              activeTab === 'current'
-                ? 'bg-white text-slate-900 shadow-xs'
-                : 'text-slate-600 hover:text-slate-900'
-            }`}
-          >
-            <Clock className="w-3.5 h-3.5" />
-            <span>Active Session</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => setActiveTab('history')}
-            className={`flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-semibold transition cursor-pointer whitespace-nowrap shrink-0 min-h-[36px] ${
-              activeTab === 'history'
-                ? 'bg-white text-slate-900 shadow-xs'
-                : 'text-slate-600 hover:text-slate-900'
-            }`}
-          >
-            <History className="w-3.5 h-3.5" />
-            <span>Audit History ({shiftHistory.length})</span>
-          </button>
+        {/* Shift & Sync Status Pill + Segmented Navigation Tabs */}
+        <div className="flex flex-wrap items-center gap-2.5 shrink-0 self-start sm:self-auto">
+          <div className="flex items-center bg-slate-50 dark:bg-slate-800/80 border border-slate-200/80 dark:border-slate-700/80 rounded-lg p-0.5">
+            <div
+              className={`inline-flex items-center gap-1.5 px-2.5 min-h-[34px] rounded-md text-xs font-semibold whitespace-nowrap shrink-0 ${
+                activeShift
+                  ? 'text-emerald-800 dark:text-emerald-300'
+                  : 'bg-amber-50 dark:bg-amber-950/50 text-amber-800 dark:text-amber-300'
+              }`}
+              title="Cash Drawer & Shift Session Status"
+            >
+              <Clock
+                className={`w-3.5 h-3.5 shrink-0 ${
+                  activeShift ? 'text-emerald-600 dark:text-emerald-400' : 'text-amber-600 dark:text-amber-400'
+                }`}
+              />
+              <span className="tabular-nums">
+                {activeShift
+                  ? `${t('action_shift_number', 'Shift')} #${activeShift.shiftNumber}`
+                  : t('action_open_shift', 'Open Shift')}
+              </span>
+            </div>
+
+            <span className="h-4 w-px bg-slate-200 dark:bg-slate-700 mx-0.5" aria-hidden="true" />
+
+            <button
+              id="shift-tab-cloud-sync-btn"
+              type="button"
+              onClick={() => {
+                if (!isOnline) {
+                  showToast(
+                    'Offline simulator is active. Switch Network Mode to Online in Terminal Utilities to sync.',
+                    'info'
+                  );
+                  return;
+                }
+                triggerCloudSync();
+              }}
+              disabled={syncStatus === 'syncing'}
+              className={`inline-flex items-center gap-1.5 px-2.5 min-h-[34px] rounded-md text-xs font-medium transition-colors duration-150 cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-60 focus-visible:outline-2 focus-visible:outline-blue-600 ${
+                isOnline
+                  ? 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white hover:bg-white dark:hover:bg-slate-900'
+                  : 'bg-amber-50 dark:bg-amber-950/50 text-amber-800 dark:text-amber-300 hover:bg-amber-100/70 dark:hover:bg-amber-900/50 font-semibold'
+              }`}
+              title={isOnline ? 'Sync Data to Cloud Now' : 'Offline Mode Active'}
+            >
+              {syncStatus === 'syncing' ? (
+                <RefreshCw className="w-3.5 h-3.5 animate-spin text-blue-600 dark:text-blue-400 shrink-0" />
+              ) : isOnline ? (
+                <Cloud className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+              ) : (
+                <CloudOff className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
+              )}
+              <span className="tabular-nums">
+                {syncStatus === 'syncing'
+                  ? 'Syncing'
+                  : isOnline
+                  ? t('action_synced', 'Synced')
+                  : `${t('action_offline', 'Offline')}${pendingOfflineCount > 0 ? ` · ${pendingOfflineCount}` : ''}`}
+              </span>
+            </button>
+          </div>
+
+          <div className="inline-flex items-center gap-1 bg-slate-100 p-1 rounded-lg border border-slate-200 shrink-0">
+            <button
+              type="button"
+              onClick={() => setActiveTab('current')}
+              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-semibold transition cursor-pointer whitespace-nowrap shrink-0 min-h-[36px] ${
+                activeTab === 'current'
+                  ? 'bg-white text-slate-900 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <Clock className="w-3.5 h-3.5" />
+              <span>Active Session</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab('history')}
+              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-semibold transition cursor-pointer whitespace-nowrap shrink-0 min-h-[36px] ${
+                activeTab === 'history'
+                  ? 'bg-white text-slate-900 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <History className="w-3.5 h-3.5" />
+              <span>Audit History ({shiftHistory.length})</span>
+            </button>
+          </div>
         </div>
       </div>
 
@@ -473,42 +549,9 @@ export const ShiftManagementView: React.FC = () => {
             )}
 
             {!activeShift ? (
-              /* ================= NO ACTIVE SHIFT: TERMINAL INITIALIZATION (Image 2 Card) ================= */
+              /* ================= NO ACTIVE SHIFT: TERMINAL INITIALIZATION ================= */
               <div className="max-w-xl mx-auto my-6 px-2 flex flex-col items-center">
-                <div className="w-full flex items-center justify-between mb-3 px-1 max-w-lg">
-                  <div className="inline-flex p-1 bg-slate-200/80 rounded-xl text-xs font-bold">
-                    <button
-                      type="button"
-                      onClick={() => setClosedViewMode('init')}
-                      className={`px-3 py-1 rounded-lg transition cursor-pointer ${
-                        closedViewMode === 'init'
-                          ? 'bg-white text-slate-900 shadow-2xs font-black'
-                          : 'text-slate-600 hover:text-slate-900'
-                      }`}
-                    >
-                      Terminal Open (Float)
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setClosedViewMode('status')}
-                      className={`px-3 py-1 rounded-lg transition cursor-pointer ${
-                        closedViewMode === 'status'
-                          ? 'bg-white text-slate-900 shadow-2xs font-black'
-                          : 'text-slate-600 hover:text-slate-900'
-                      }`}
-                    >
-                      Closed Session Status
-                    </button>
-                  </div>
-                </div>
-
-                {closedViewMode === 'init' ? (
-                  <ShiftInitializationCard />
-                ) : (
-                  <ShiftSessionClosedCard
-                    onOpenShiftClick={() => setClosedViewMode('init')}
-                  />
-                )}
+                <ShiftInitializationCard />
               </div>
             ) : (
               /* ================= ACTIVE SHIFT SUMMARY & LEDGERS ================= */
@@ -704,7 +747,7 @@ export const ShiftManagementView: React.FC = () => {
                       </button>
                     </div>
 
-                    <div className="flex-1 overflow-y-auto max-h-64 divide-y divide-slate-100 mt-2">
+                    <div className="flex-1 overflow-y-auto max-h-64 mt-2">
                       {activeShift.expenses.length === 0 ? (
                         <div className="py-8 text-center space-y-2.5">
                           <p className="text-xs text-slate-500">
@@ -720,23 +763,25 @@ export const ShiftManagementView: React.FC = () => {
                           </button>
                         </div>
                       ) : (
-                        activeShift.expenses.map((exp) => (
-                          <div key={exp.id} className="py-3 flex items-center justify-between gap-3 text-xs">
-                            <div className="min-w-0">
-                              <div className="font-semibold text-slate-800 truncate">{exp.description}</div>
-                              <div className="text-[11px] text-slate-500 flex flex-wrap items-center gap-1.5 mt-0.5">
-                                <span className="capitalize font-medium text-rose-700">{exp.category.replace('_', ' ')}</span>
-                                <span aria-hidden="true">·</span>
-                                <span>Payee: {exp.payee}</span>
-                                <span aria-hidden="true">·</span>
-                                <span className="tabular-nums">{new Date(exp.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</span>
+                        <FlipList className="divide-y divide-slate-100">
+                          {activeShift.expenses.map((exp) => (
+                            <FlipItem key={exp.id} className="py-3 flex items-center justify-between gap-3 text-xs">
+                              <div className="min-w-0">
+                                <div className="font-semibold text-slate-800 truncate">{exp.description}</div>
+                                <div className="text-[11px] text-slate-500 flex flex-wrap items-center gap-1.5 mt-0.5">
+                                  <span className="capitalize font-medium text-rose-700">{exp.category.replace('_', ' ')}</span>
+                                  <span aria-hidden="true">·</span>
+                                  <span>Payee: {exp.payee}</span>
+                                  <span aria-hidden="true">·</span>
+                                  <span className="tabular-nums">{new Date(exp.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</span>
+                                </div>
                               </div>
-                            </div>
-                            <div className="font-mono tabular-nums font-bold text-rose-700 shrink-0">
-                              -{currency} {exp.amount.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
-                            </div>
-                          </div>
-                        ))
+                              <div className="font-mono tabular-nums font-bold text-rose-700 shrink-0">
+                                -{currency} {exp.amount.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                              </div>
+                            </FlipItem>
+                          ))}
+                        </FlipList>
                       )}
                     </div>
                   </div>
@@ -760,7 +805,7 @@ export const ShiftManagementView: React.FC = () => {
                       </button>
                     </div>
 
-                    <div className="flex-1 overflow-y-auto max-h-64 divide-y divide-slate-100 mt-2">
+                    <div className="flex-1 overflow-y-auto max-h-64 mt-2">
                       {activeShift.cashDrops.length === 0 ? (
                         <div className="py-8 text-center space-y-2.5">
                           <p className="text-xs text-slate-500">
@@ -779,27 +824,29 @@ export const ShiftManagementView: React.FC = () => {
                           </button>
                         </div>
                       ) : (
-                        activeShift.cashDrops.map((drop) => (
-                          <div key={drop.id} className="py-3 flex items-center justify-between gap-3 text-xs">
-                            <div className="min-w-0">
-                              <div className="font-semibold text-slate-800 truncate">{drop.reason}</div>
-                              <div className="text-[11px] text-slate-500 flex flex-wrap items-center gap-1.5 mt-0.5">
-                                <span>Auth: {drop.authorizedBy}</span>
-                                {drop.envelopeNumber && (
-                                  <>
-                                    <span aria-hidden="true">·</span>
-                                    <span>Env #{drop.envelopeNumber}</span>
-                                  </>
-                                )}
-                                <span aria-hidden="true">·</span>
-                                <span className="tabular-nums">{new Date(drop.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</span>
+                        <FlipList className="divide-y divide-slate-100">
+                          {activeShift.cashDrops.map((drop) => (
+                            <FlipItem key={drop.id} className="py-3 flex items-center justify-between gap-3 text-xs">
+                              <div className="min-w-0">
+                                <div className="font-semibold text-slate-800 truncate">{drop.reason}</div>
+                                <div className="text-[11px] text-slate-500 flex flex-wrap items-center gap-1.5 mt-0.5">
+                                  <span>Auth: {drop.authorizedBy}</span>
+                                  {drop.envelopeNumber && (
+                                    <>
+                                      <span aria-hidden="true">·</span>
+                                      <span>Env #{drop.envelopeNumber}</span>
+                                    </>
+                                  )}
+                                  <span aria-hidden="true">·</span>
+                                  <span className="tabular-nums">{new Date(drop.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</span>
+                                </div>
                               </div>
-                            </div>
-                            <div className="font-mono tabular-nums font-bold text-amber-700 shrink-0">
-                              -{currency} {drop.amount.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
-                            </div>
-                          </div>
-                        ))
+                              <div className="font-mono tabular-nums font-bold text-amber-700 shrink-0">
+                                -{currency} {drop.amount.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                              </div>
+                            </FlipItem>
+                          ))}
+                        </FlipList>
                       )}
                     </div>
                   </div>
@@ -849,15 +896,15 @@ export const ShiftManagementView: React.FC = () => {
                     <th className="px-4 py-3 text-right">Actions</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-slate-100">
+                <FlipTableBody className="divide-y divide-slate-100">
                   {filteredHistory.length === 0 ? (
-                    <tr>
+                    <FlipTableRow key="empty-shifts">
                       <td colSpan={9} className="py-10 text-center text-slate-500">
                         {historySearchQuery.trim()
                           ? 'No shift records match your search query.'
                           : 'Completed shifts and Z-reports will appear here after your first shift is closed.'}
                       </td>
-                    </tr>
+                    </FlipTableRow>
                   ) : (
                     filteredHistory.map((s) => {
                       const variance = s.cashVariance !== undefined ? s.cashVariance : 0;
@@ -868,7 +915,7 @@ export const ShiftManagementView: React.FC = () => {
                           : Number(s.cashSales || 0) + Number(s.mpesaSales || 0) + Number(s.cardSales || 0);
 
                       return (
-                        <tr key={s.id} className="hover:bg-slate-50/70 transition">
+                        <FlipTableRow key={s.id} className="hover:bg-slate-50/70 transition">
                           <td className="px-4 py-3 font-semibold text-slate-900 whitespace-nowrap">
                             <div className="flex items-center gap-1.5 tabular-nums">
                               <span>{s.shiftNumber}</span>
@@ -930,11 +977,11 @@ export const ShiftManagementView: React.FC = () => {
                               View Slip
                             </button>
                           </td>
-                        </tr>
+                        </FlipTableRow>
                       );
                     })
                   )}
-                </tbody>
+                </FlipTableBody>
               </table>
             </div>
           </div>
@@ -942,8 +989,13 @@ export const ShiftManagementView: React.FC = () => {
       </div>
 
       {/* ================= MODAL: MID-SHIFT CASH DROP (SAFE SKIM) ================= */}
-      {isDropModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-3 bg-slate-950/70 backdrop-blur-xs animate-in fade-in-50">
+      <ModalOverlay
+        isOpen={isDropModalOpen}
+        onBackdropClick={() => {
+          setDropWarningConfirmed(false);
+          setIsDropModalOpen(false);
+        }}
+      >
           <div className="bg-white rounded-3xl shadow-2xl border border-slate-200 max-w-md w-full overflow-hidden">
             <div className="flex items-center justify-between px-5 py-4 bg-amber-600 text-white">
               <div className="flex items-center gap-2">
@@ -1059,12 +1111,13 @@ export const ShiftManagementView: React.FC = () => {
               </div>
             </form>
           </div>
-        </div>
-      )}
+      </ModalOverlay>
 
       {/* ================= MODAL: PETTY CASH / DRAWER EXPENSE ================= */}
-      {isExpenseModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-3 bg-slate-950/70 backdrop-blur-xs animate-in fade-in-50">
+      <ModalOverlay
+        isOpen={isExpenseModalOpen}
+        onBackdropClick={() => setIsExpenseModalOpen(false)}
+      >
           <div className="bg-white rounded-3xl shadow-2xl border border-slate-200 max-w-md w-full overflow-hidden">
             <div className="flex items-center justify-between px-5 py-4 bg-rose-600 text-white">
               <div className="flex items-center gap-2">
@@ -1187,12 +1240,14 @@ export const ShiftManagementView: React.FC = () => {
               </div>
             </form>
           </div>
-        </div>
-      )}
+      </ModalOverlay>
 
       {/* ================= MODAL: END OF SHIFT RECONCILIATION ================= */}
-      {isCloseModalOpen && liveStats && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-3 bg-slate-950/70 backdrop-blur-xs overflow-y-auto animate-in fade-in-50">
+      <ModalOverlay
+        isOpen={Boolean(isCloseModalOpen && liveStats)}
+        onBackdropClick={() => setIsCloseModalOpen(false)}
+      >
+        {liveStats && (
           <div className="bg-white rounded-3xl shadow-2xl border border-slate-200 max-w-xl w-full overflow-hidden my-4">
             <div className="flex items-center justify-between px-6 py-4 bg-slate-900 text-white">
               <div className="flex items-center gap-2.5">
@@ -1412,8 +1467,8 @@ export const ShiftManagementView: React.FC = () => {
               </div>
             </form>
           </div>
-        </div>
-      )}
+        )}
+      </ModalOverlay>
 
       {/* ================= RECONCILIATION SLIP (X/Z-REPORT) MODAL ================= */}
       <ShiftReconciliationSlipModal

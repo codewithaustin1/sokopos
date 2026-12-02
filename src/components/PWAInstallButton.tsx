@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { Download, Smartphone, X, CheckCircle2 } from 'lucide-react';
 import { usePWAInstall } from '../hooks/usePWAInstall';
+import { ModalOverlay } from './common/MotionPrimitives';
 
 interface PWAInstallButtonProps {
   className?: string;
@@ -108,8 +109,10 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({
           )}
         </button>
 
-        {showIOSGuide && (
-          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-xs p-4 animate-in fade-in duration-150">
+        <ModalOverlay
+          isOpen={showIOSGuide}
+          onBackdropClick={() => setShowIOSGuide(false)}
+        >
             <div className="w-full max-w-sm rounded-2xl bg-white p-5 shadow-2xl text-left border border-slate-100">
               <div className="flex items-center justify-between pb-3 border-b border-slate-100">
                 <div className="flex items-center gap-2">
@@ -165,8 +168,7 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({
                 Got it
               </button>
             </div>
-          </div>
-        )}
+        </ModalOverlay>
       </>
     );
   }

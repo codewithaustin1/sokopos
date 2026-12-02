@@ -14,6 +14,7 @@ import { usePos } from '../context/PosContext';
 import { ParsedProductPackage } from '../types/aiVision';
 import { SAMPLE_PACKAGE_PRESETS, SamplePackagePreset } from '../data/sampleAiVisionData';
 import { parseProductPackageWithAi } from '../lib/aiVisionService';
+import { ModalOverlay } from './common/MotionPrimitives';
 
 interface PackageScannerModalProps {
   isOpen: boolean;
@@ -36,8 +37,6 @@ export const PackageScannerModal: React.FC<PackageScannerModalProps> = ({
   const fileInputRef = useRef<HTMLInputElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
-
-  if (!isOpen) return null;
 
   const currency = currentBusiness?.currency || 'KES';
 
@@ -64,6 +63,11 @@ export const PackageScannerModal: React.FC<PackageScannerModalProps> = ({
       stream.getTracks().forEach((track) => track.stop());
       videoRef.current.srcObject = null;
     }
+  };
+
+  const handleCloseWithCameraStop = () => {
+    handleStopCamera();
+    onClose();
   };
 
   const handleCaptureFromCamera = () => {
@@ -135,9 +139,11 @@ export const PackageScannerModal: React.FC<PackageScannerModalProps> = ({
   };
 
   return (
-    <div
+    <ModalOverlay
+      isOpen={isOpen}
+      onBackdropClick={handleCloseWithCameraStop}
       id="package-barcode-vision-modal"
-      className="fixed inset-0 z-50 bg-black/70 backdrop-blur-xs flex items-center justify-center p-3 sm:p-5 animate-fade-in select-text"
+      containerClassName="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-5 overflow-y-auto select-text"
     >
       <div className="bg-white rounded-3xl border border-slate-200 shadow-2xl max-w-2xl w-full max-h-[90vh] flex flex-col overflow-hidden">
         {/* Header */}
@@ -162,10 +168,7 @@ export const PackageScannerModal: React.FC<PackageScannerModalProps> = ({
           </div>
           <button
             type="button"
-            onClick={() => {
-              handleStopCamera();
-              onClose();
-            }}
+            onClick={handleCloseWithCameraStop}
             className="p-2 text-white/70 hover:text-white rounded-full hover:bg-white/10 transition cursor-pointer"
           >
             <X className="w-5 h-5" />
@@ -441,6 +444,6 @@ export const PackageScannerModal: React.FC<PackageScannerModalProps> = ({
           )}
         </div>
       </div>
-    </div>
+    </ModalOverlay>
   );
 };

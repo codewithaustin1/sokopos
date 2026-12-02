@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useEffect } from 'react';
+import React, { useState, useMemo, useEffect, useRef } from 'react';
 import {
   X,
   Phone,
@@ -31,6 +31,7 @@ import {
   maskAddress,
   maskKraPin,
 } from '../utils/privacyAndKraSecurity';
+import { ModalOverlay } from './common/MotionPrimitives';
 
 interface CustomerDetailModalProps {
   isOpen: boolean;
@@ -76,52 +77,60 @@ export const CustomerDetailModal: React.FC<CustomerDetailModalProps> = ({
     setIsConfirmingDelete(false);
   }, [customer?.id, isOpen]);
 
+  const lastCustomerRef = useRef<Customer | null>(customer);
+  if (customer) {
+    lastCustomerRef.current = customer;
+  }
+  const activeCustomer = customer ?? lastCustomerRef.current;
+
   // Filter transactions for this customer
   const customerTransactions = useMemo(() => {
-    if (!customer) return [];
+    if (!activeCustomer) return [];
     return transactions.filter(
-      (tx) => tx.customerId === customer.id || (tx.customerPhone && tx.customerPhone === customer.phone)
+      (tx) =>
+        tx.customerId === activeCustomer.id ||
+        (tx.customerPhone && tx.customerPhone === activeCustomer.phone)
     );
-  }, [transactions, customer]);
+  }, [transactions, activeCustomer]);
 
-  if (!isOpen || !customer) return null;
+  if (!activeCustomer) return null;
 
-  const currentBalance = customer.storeCreditBalance || 0;
+  const currentBalance = activeCustomer.storeCreditBalance || 0;
   const isDebt = currentBalance < 0;
-  const creditLimit = customer.creditLimit || 0;
+  const creditLimit = activeCustomer.creditLimit || 0;
   const availableCredit = Math.max(0, creditLimit + currentBalance);
   const canRevealPii = canViewUnmaskedCustomerPii(currentUser?.role, isSuperAdmin);
-  const anonymized = isCustomerAnonymized(customer);
+  const anonymized = isCustomerAnonymized(activeCustomer);
   const showUnmasked = canRevealPii && isPiiRevealed && !anonymized;
   const hasProtectedHistory =
-    (customer.visitCount || 0) > 0 ||
-    (customer.totalSpent || 0) > 0 ||
-    (customer.ledger?.length || 0) > 0 ||
+    (activeCustomer.visitCount || 0) > 0 ||
+    (activeCustomer.totalSpent || 0) > 0 ||
+    (activeCustomer.ledger?.length || 0) > 0 ||
     customerTransactions.length > 0;
 
   const displayPhone = anonymized
-    ? customer.phone
+    ? activeCustomer.phone
     : showUnmasked
-    ? customer.phone
-    : maskPhoneNumber(customer.phone);
+    ? activeCustomer.phone
+    : maskPhoneNumber(activeCustomer.phone);
   const displayEmail = anonymized
     ? ''
     : showUnmasked
-    ? customer.email || ''
-    : maskEmailAddress(customer.email);
+    ? activeCustomer.email || ''
+    : maskEmailAddress(activeCustomer.email);
   const displayAddress = anonymized
     ? ''
     : showUnmasked
-    ? customer.address || ''
-    : maskAddress(customer.address);
+    ? activeCustomer.address || ''
+    : maskAddress(activeCustomer.address);
   const displayKraPin = anonymized
     ? ''
     : showUnmasked
-    ? customer.kraPin || ''
-    : maskKraPin(customer.kraPin);
+    ? activeCustomer.kraPin || ''
+    : maskKraPin(activeCustomer.kraPin);
 
   // Average basket value
-  const avgBasket = customer.visitCount > 0 ? customer.totalSpent / customer.visitCount : 0;
+  const avgBasket = activeCustomer.visitCount > 0 ? activeCustomer.totalSpent / activeCustomer.visitCount : 0;
 
   const handleToggleRevealPii = () => {
     if (!canRevealPii || anonymized) return;
@@ -131,9 +140,9 @@ export const CustomerDetailModal: React.FC<CustomerDetailModalProps> = ({
       logAdminActivity({
         category: 'customer',
         action: 'reveal_customer_pii',
-        description: `Revealed unmasked PII in profile for ${customer.name}`,
+        description: `Revealed unmasked PII in profile for ${activeCustomer.name}`,
         recordType: 'customer',
-        recordId: customer.id,
+        recordId: activeCustomer.id,
       });
     }
   };
@@ -145,13 +154,13 @@ export const CustomerDetailModal: React.FC<CustomerDetailModalProps> = ({
       showToast('Please enter a valid number of loyalty points to redeem', 'warning');
       return;
     }
-    if (pts > (customer.loyaltyPoints || 0)) {
-      showToast(`Cannot redeem more than current balance (${customer.loyaltyPoints} points)`, 'error');
+    if (pts > (activeCustomer.loyaltyPoints || 0)) {
+      showToast(`Cannot redeem more than current balance (${activeCustomer.loyaltyPoints} points)`, 'error');
       return;
     }
 
     setIsRedeemingPoints(true);
-    const success = await redeemCustomerLoyaltyPoints(customer.id, pts);
+    const success = await redeemCustomerLoyaltyPoints(activeCustomer.id, pts);
     setIsRedeemingPoints(false);
     if (success) {
       setPointsToRedeemInput('');
@@ -166,8 +175,8 @@ export const CustomerDetailModal: React.FC<CustomerDetailModalProps> = ({
     setIsAnonymizing(true);
     try {
       const ok = hasProtectedHistory
-        ? await anonymizeCustomer(customer.id)
-        : await deleteCustomer(customer.id);
+        ? await anonymizeCustomer(activeCustomer.id)
+        : await deleteCustomer(activeCustomer.id);
       if (ok) {
         setIsConfirmingDelete(false);
         onClose();
@@ -178,21 +187,19 @@ export const CustomerDetailModal: React.FC<CustomerDetailModalProps> = ({
   };
 
   return (
-    <div
+    <ModalOverlay
+      isOpen={isOpen && Boolean(customer)}
+      onBackdropClick={onClose}
       id="customer-detail-modal"
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-xs p-2 sm:p-4 overflow-y-auto"
-      onClick={onClose}
+      containerClassName="fixed inset-0 z-50 flex items-center justify-center p-2 sm:p-4 overflow-y-auto"
     >
-      <div
-        className="bg-white w-full max-w-4xl rounded-2xl shadow-2xl overflow-hidden border border-slate-200 flex flex-col max-h-[94vh] animate-in fade-in zoom-in-95 duration-200"
-        onClick={(e) => e.stopPropagation()}
-      >
+      <div className="bg-white w-full max-w-4xl rounded-2xl shadow-2xl overflow-hidden border border-slate-200 flex flex-col max-h-[94vh]">
         {/* Header Hero Banner */}
         <div className="bg-gradient-to-r from-slate-900 via-slate-800 to-blue-950 text-white p-5 sm:p-6 shrink-0 relative overflow-hidden">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 relative z-10">
             <div className="flex items-start sm:items-center gap-3.5">
               <div className="w-13 h-13 rounded-2xl bg-blue-600 text-white font-black text-xl flex items-center justify-center shadow-lg border-2 border-white/20 shrink-0">
-                {customer.name
+                {activeCustomer.name
                   .split(' ')
                   .map((n) => n[0])
                   .join('')
@@ -201,8 +208,8 @@ export const CustomerDetailModal: React.FC<CustomerDetailModalProps> = ({
               </div>
               <div>
                 <div className="flex items-center gap-2 flex-wrap">
-                  <h2 className="text-lg sm:text-xl font-black tracking-tight">{customer.name}</h2>
-                  {customer.tags?.map((tag) => (
+                  <h2 className="text-lg sm:text-xl font-black tracking-tight">{activeCustomer.name}</h2>
+                  {activeCustomer.tags?.map((tag) => (
                     <span
                       key={tag}
                       className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-blue-500/20 text-blue-200 border border-blue-400/30"
@@ -259,7 +266,7 @@ export const CustomerDetailModal: React.FC<CustomerDetailModalProps> = ({
               {!anonymized && (
                 <button
                   type="button"
-                  onClick={() => onAssignToCart(customer)}
+                  onClick={() => onAssignToCart(activeCustomer)}
                   className="px-3.5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs rounded-xl shadow-xs transition flex items-center gap-1.5 cursor-pointer"
                   title="Assign this customer to current cart and open register"
                 >
@@ -270,7 +277,7 @@ export const CustomerDetailModal: React.FC<CustomerDetailModalProps> = ({
 
               <button
                 type="button"
-                onClick={() => onOpenCreditAdjustment(customer)}
+                onClick={() => onOpenCreditAdjustment(activeCustomer)}
                 className="px-3.5 py-2 bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs rounded-xl shadow-xs transition flex items-center gap-1.5 cursor-pointer"
                 title="Record debt payment or credit advance"
               >
@@ -281,7 +288,7 @@ export const CustomerDetailModal: React.FC<CustomerDetailModalProps> = ({
               {!anonymized && (
                 <button
                   type="button"
-                  onClick={() => onEditCustomer(customer)}
+                  onClick={() => onEditCustomer(activeCustomer)}
                   className="p-2 bg-white/10 hover:bg-white/20 text-white rounded-xl transition cursor-pointer"
                   title="Edit Customer Profile"
                 >
@@ -340,7 +347,7 @@ export const CustomerDetailModal: React.FC<CustomerDetailModalProps> = ({
             <CreditCard className="w-3.5 h-3.5" />
             <span>Store Credit ("Daftari") Ledger</span>
             <span className="text-[10px] bg-slate-200 text-slate-700 px-1.5 py-0.2 rounded-full font-mono">
-              {customer.ledger?.length || 0}
+              {activeCustomer.ledger?.length || 0}
             </span>
           </button>
         </div>
@@ -368,7 +375,7 @@ export const CustomerDetailModal: React.FC<CustomerDetailModalProps> = ({
                     <span>Lifetime Spend</span>
                   </div>
                   <div className="text-base sm:text-lg font-black text-slate-900 font-mono mt-1">
-                    {currentLocation.currency} {customer.totalSpent.toFixed(2)}
+                    {currentLocation.currency} {activeCustomer.totalSpent.toFixed(2)}
                   </div>
                   <div className="text-[10px] text-slate-500 mt-0.5">
                     Avg {currentLocation.currency} {avgBasket.toFixed(2)} / visit
@@ -381,11 +388,11 @@ export const CustomerDetailModal: React.FC<CustomerDetailModalProps> = ({
                     <span>Visit Count</span>
                   </div>
                   <div className="text-base sm:text-lg font-black text-slate-900 mt-1">
-                    {customer.visitCount} orders
+                    {activeCustomer.visitCount} orders
                   </div>
                   <div className="text-[10px] text-slate-500 mt-0.5">
-                    {customer.lastVisitAt
-                      ? `Last: ${new Date(customer.lastVisitAt).toLocaleDateString()}`
+                    {activeCustomer.lastVisitAt
+                      ? `Last: ${new Date(activeCustomer.lastVisitAt).toLocaleDateString()}`
                       : 'Never'}
                   </div>
                 </div>
@@ -396,12 +403,12 @@ export const CustomerDetailModal: React.FC<CustomerDetailModalProps> = ({
                     <span>Loyalty Points</span>
                   </div>
                   <div className="text-base sm:text-lg font-black text-amber-900 font-mono mt-1">
-                    {customer.loyaltyPoints || 0} pts
+                    {activeCustomer.loyaltyPoints || 0} pts
                   </div>
                   <div className="text-[10px] text-amber-700 mt-0.5">
                     Value: {currentLocation.currency}{' '}
                     {(
-                      (customer.loyaltyPoints || 0) /
+                      (activeCustomer.loyaltyPoints || 0) /
                       (loyaltySettings.pointsPerCurrencyUnit > 0 ? loyaltySettings.pointsPerCurrencyUnit : 10)
                     ).toFixed(2)}
                   </div>
@@ -449,12 +456,12 @@ export const CustomerDetailModal: React.FC<CustomerDetailModalProps> = ({
                   </div>
                   <span
                     className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${
-                      customer.isCreditAllowed
+                      activeCustomer.isCreditAllowed
                         ? 'bg-emerald-100 text-emerald-800'
                         : 'bg-slate-200 text-slate-700'
                     }`}
                   >
-                    {customer.isCreditAllowed ? 'Credit Authorized' : 'Cash / Digital Only'}
+                    {activeCustomer.isCreditAllowed ? 'Credit Authorized' : 'Cash / Digital Only'}
                   </span>
                 </div>
 
@@ -532,7 +539,7 @@ export const CustomerDetailModal: React.FC<CustomerDetailModalProps> = ({
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                   <div>
                     <div className="text-xs text-slate-600 font-medium">
-                      Available Points: <strong className="text-slate-900 font-black">{customer.loyaltyPoints || 0} pts</strong>
+                      Available Points: <strong className="text-slate-900 font-black">{activeCustomer.loyaltyPoints || 0} pts</strong>
                     </div>
                     <p className="text-[10px] text-slate-500 mt-0.5">
                       Earns 1 point per {currentLocation.currency} {loyaltySettings.spendPerPoint > 0 ? loyaltySettings.spendPerPoint : 100} spent automatically on checkout.
@@ -543,7 +550,7 @@ export const CustomerDetailModal: React.FC<CustomerDetailModalProps> = ({
                     <input
                       type="number"
                       min="1"
-                      max={customer.loyaltyPoints || 0}
+                      max={activeCustomer.loyaltyPoints || 0}
                       value={pointsToRedeemInput}
                       onChange={(e) => setPointsToRedeemInput(e.target.value)}
                       placeholder="Pts to redeem"
@@ -553,8 +560,8 @@ export const CustomerDetailModal: React.FC<CustomerDetailModalProps> = ({
                       type="button"
                       disabled={
                         isRedeemingPoints ||
-                        !customer.loyaltyPoints ||
-                        customer.loyaltyPoints <= 0 ||
+                        !activeCustomer.loyaltyPoints ||
+                        activeCustomer.loyaltyPoints <= 0 ||
                         !pointsToRedeemInput
                       }
                       onClick={handleRedeemPoints}
@@ -574,7 +581,7 @@ export const CustomerDetailModal: React.FC<CustomerDetailModalProps> = ({
                     <span>Special Notes & Terms</span>
                   </div>
                   <p className="text-xs text-slate-600 whitespace-pre-wrap">
-                    {customer.notes || 'No special notes recorded.'}
+                    {activeCustomer.notes || 'No special notes recorded.'}
                   </p>
                 </div>
 
@@ -587,23 +594,23 @@ export const CustomerDetailModal: React.FC<CustomerDetailModalProps> = ({
                     <div className="flex justify-between">
                       <span className="text-slate-400">First Visit:</span>
                       <span className="font-mono">
-                        {customer.firstVisitAt
-                          ? new Date(customer.firstVisitAt).toLocaleDateString()
+                        {activeCustomer.firstVisitAt
+                          ? new Date(activeCustomer.firstVisitAt).toLocaleDateString()
                           : 'N/A'}
                       </span>
                     </div>
                     <div className="flex justify-between">
                       <span className="text-slate-400">Last Active:</span>
                       <span className="font-mono">
-                        {customer.lastVisitAt
-                          ? new Date(customer.lastVisitAt).toLocaleDateString()
+                        {activeCustomer.lastVisitAt
+                          ? new Date(activeCustomer.lastVisitAt).toLocaleDateString()
                           : 'N/A'}
                       </span>
                     </div>
                     <div className="flex justify-between">
                       <span className="text-slate-400">Profile Created:</span>
                       <span className="font-mono">
-                        {new Date(customer.createdAt).toLocaleDateString()}
+                        {new Date(activeCustomer.createdAt).toLocaleDateString()}
                       </span>
                     </div>
                   </div>
@@ -612,7 +619,7 @@ export const CustomerDetailModal: React.FC<CustomerDetailModalProps> = ({
 
               {/* Delete / DPA 2019 Anonymize Safeguard */}
               <div className="pt-4 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2 text-xs">
-                <span className="text-slate-400">Client ID: {customer.id}</span>
+                <span className="text-slate-400">Client ID: {activeCustomer.id}</span>
                 {anonymized ? (
                   <span className="inline-flex items-center gap-1.5 text-slate-600 font-semibold">
                     <ShieldCheck className="w-3.5 h-3.5 text-slate-500" />
@@ -676,11 +683,11 @@ export const CustomerDetailModal: React.FC<CustomerDetailModalProps> = ({
                   <Receipt className="w-10 h-10 mx-auto text-slate-300" />
                   <div className="text-xs font-bold text-slate-600">No Sales Assigned Yet</div>
                   <p className="text-[11px] max-w-xs mx-auto">
-                    Sales assigned to {customer.name} during checkout will appear here with item breakdowns and thermal receipts.
+                    Sales assigned to {activeCustomer.name} during checkout will appear here with item breakdowns and thermal receipts.
                   </p>
                   <button
                     type="button"
-                    onClick={() => onAssignToCart(customer)}
+                    onClick={() => onAssignToCart(activeCustomer)}
                     className="mt-2 px-4 py-2 bg-blue-600 text-white text-xs font-bold rounded-xl"
                   >
                     Start First Sale
@@ -759,7 +766,7 @@ export const CustomerDetailModal: React.FC<CustomerDetailModalProps> = ({
                 </div>
                 <button
                   type="button"
-                  onClick={() => onOpenCreditAdjustment(customer)}
+                  onClick={() => onOpenCreditAdjustment(activeCustomer)}
                   className="px-3 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs rounded-xl shadow-xs transition flex items-center gap-1 cursor-pointer"
                 >
                   <Plus className="w-3.5 h-3.5" />
@@ -767,7 +774,7 @@ export const CustomerDetailModal: React.FC<CustomerDetailModalProps> = ({
                 </button>
               </div>
 
-              {!customer.ledger || customer.ledger.length === 0 ? (
+              {!activeCustomer.ledger || activeCustomer.ledger.length === 0 ? (
                 <div className="text-center py-12 text-slate-400 space-y-2">
                   <CreditCard className="w-10 h-10 mx-auto text-slate-300" />
                   <div className="text-xs font-bold text-slate-600">Ledger is Empty</div>
@@ -790,7 +797,7 @@ export const CustomerDetailModal: React.FC<CustomerDetailModalProps> = ({
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100">
-                      {customer.ledger.map((entry) => {
+                      {activeCustomer.ledger.map((entry) => {
                         const isCreditInflow = entry.amount >= 0;
                         return (
                           <tr key={entry.id} className="hover:bg-slate-50/80 transition">
@@ -843,6 +850,6 @@ export const CustomerDetailModal: React.FC<CustomerDetailModalProps> = ({
           )}
         </div>
       </div>
-    </div>
+    </ModalOverlay>
   );
 };

@@ -9,6 +9,7 @@ import {
 } from 'lucide-react';
 import { Supplier } from '../../types';
 import { formatPaymentTermsLabel } from './supplierConstants';
+import { FlipList, FlipItem } from '../common/MotionPrimitives';
 
 interface SupplierMobileCardProps {
   supplier: Supplier;
@@ -137,19 +138,20 @@ interface SupplierMobileCardListProps {
 export const SupplierMobileCardList: React.FC<SupplierMobileCardListProps> = React.memo(
   ({ suppliers, linkedCountMap, currency, onView, onEdit, onLink }) => {
     return (
-      <div className="md:hidden flex-1 overflow-y-auto min-h-[280px] max-h-[68vh] p-3 space-y-3 bg-slate-50/70">
+      <FlipList className="md:hidden flex-1 overflow-y-auto min-h-[280px] max-h-[68vh] p-3 space-y-3 bg-slate-50/70">
         {suppliers.map((supp) => (
-          <SupplierMobileCard
-            key={supp.id}
-            supplier={supp}
-            linkedCount={linkedCountMap.get(supp.id) || 0}
-            currency={currency}
-            onView={onView}
-            onEdit={onEdit}
-            onLink={onLink}
-          />
+          <FlipItem key={supp.id}>
+            <SupplierMobileCard
+              supplier={supp}
+              linkedCount={linkedCountMap.get(supp.id) || 0}
+              currency={currency}
+              onView={onView}
+              onEdit={onEdit}
+              onLink={onLink}
+            />
+          </FlipItem>
         ))}
-      </div>
+      </FlipList>
     );
   }
 );

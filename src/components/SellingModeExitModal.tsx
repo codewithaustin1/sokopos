@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import { Lock, X, Loader2, ShieldCheck } from 'lucide-react';
 import { usePos } from '../context/PosContext';
+import { ModalOverlay } from './common/MotionPrimitives';
 
 interface SellingModeExitModalProps {
   isOpen: boolean;
@@ -99,34 +100,32 @@ export const SellingModeExitModal: React.FC<SellingModeExitModalProps> = ({
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [handleDigit, isOpen, isVerifying, onClose, performExitVerification, pinInput]);
 
-  if (!isOpen) return null;
-
   return (
-    <div
+    <ModalOverlay
+      isOpen={isOpen}
+      onBackdropClick={onClose}
       id="selling-mode-exit-modal"
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby="selling-mode-exit-title"
-      className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-[2px] p-3 sm:p-4 flex items-center justify-center overflow-y-auto"
-      onClick={onClose}
+      ariaLabelledBy="selling-mode-exit-title"
+      containerClassName="fixed inset-0 z-50 p-3 sm:p-4 flex items-center justify-center overflow-y-auto"
+      panelClassName="relative z-10 w-full max-w-sm my-auto"
     >
       <div
-        className="bg-white w-full max-w-sm rounded-2xl border border-slate-200 shadow-lg p-5 sm:p-6 my-auto"
+        className="bg-white dark:bg-slate-900 w-full rounded-2xl border border-slate-200 dark:border-slate-800 shadow-lg p-5 sm:p-6"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-start justify-between gap-3">
           <div className="flex items-center gap-2.5 min-w-0">
-            <div className="w-9 h-9 rounded-lg bg-blue-50 border border-blue-200 text-blue-600 flex items-center justify-center shrink-0">
+            <div className="w-9 h-9 rounded-lg bg-blue-50 dark:bg-blue-950/60 border border-blue-200 dark:border-blue-800/70 text-blue-600 dark:text-blue-400 flex items-center justify-center shrink-0">
               <Lock className="w-4 h-4" />
             </div>
             <div className="min-w-0">
               <h2
                 id="selling-mode-exit-title"
-                className="text-sm sm:text-base font-bold text-slate-900 leading-tight"
+                className="text-sm sm:text-base font-bold text-slate-900 dark:text-slate-100 leading-tight"
               >
                 Exit Selling Mode
               </h2>
-              <p className="text-xs text-slate-500 mt-0.5 truncate">
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 truncate">
                 {currentCashier.name} · PIN Verification
               </p>
             </div>
@@ -135,13 +134,13 @@ export const SellingModeExitModal: React.FC<SellingModeExitModalProps> = ({
             type="button"
             onClick={onClose}
             aria-label="Cancel exiting Selling Mode"
-            className="min-w-[36px] min-h-[36px] flex items-center justify-center rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100 transition cursor-pointer shrink-0"
+            className="min-w-[36px] min-h-[36px] flex items-center justify-center rounded-lg text-slate-400 dark:text-slate-500 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition cursor-pointer shrink-0"
           >
             <X className="w-4 h-4" />
           </button>
         </div>
 
-        <p className="text-xs text-slate-600 mt-3 leading-relaxed border-t border-slate-100 pt-3">
+        <p className="text-xs text-slate-600 dark:text-slate-300 mt-3 leading-relaxed border-t border-slate-100 dark:border-slate-800 pt-3">
           Enter your 4-digit operator or manager PIN to restore all navigation tabs and back-office screens.
         </p>
 
@@ -155,7 +154,7 @@ export const SellingModeExitModal: React.FC<SellingModeExitModalProps> = ({
                 className={`w-3.5 h-3.5 rounded-full transition-all duration-150 ${
                   isFilled
                     ? 'bg-blue-600 scale-110'
-                    : 'bg-slate-100 border border-slate-300'
+                    : 'bg-slate-100 dark:bg-slate-800 border border-slate-300 dark:border-slate-700'
                 }`}
               />
             );
@@ -163,7 +162,7 @@ export const SellingModeExitModal: React.FC<SellingModeExitModalProps> = ({
         </div>
 
         {errorMsg && (
-          <p className="text-xs text-red-600 font-semibold text-center mb-3">
+          <p className="text-xs text-red-600 dark:text-red-400 font-semibold text-center mb-3">
             {errorMsg}
           </p>
         )}
@@ -176,7 +175,7 @@ export const SellingModeExitModal: React.FC<SellingModeExitModalProps> = ({
               type="button"
               onClick={() => handleDigit(digit)}
               disabled={isVerifying}
-              className="min-h-[46px] bg-slate-50 hover:bg-slate-100 active:bg-blue-50 border border-slate-200 rounded-xl font-bold text-base text-slate-800 transition active:scale-95 cursor-pointer disabled:opacity-50"
+              className="min-h-[46px] bg-slate-50 dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 active:bg-blue-50 dark:active:bg-blue-950/60 border border-slate-200 dark:border-slate-700 rounded-xl font-bold text-base text-slate-800 dark:text-slate-100 transition active:scale-95 cursor-pointer disabled:opacity-50"
             >
               {digit}
             </button>
@@ -185,7 +184,7 @@ export const SellingModeExitModal: React.FC<SellingModeExitModalProps> = ({
             type="button"
             onClick={handleClear}
             disabled={isVerifying}
-            className="min-h-[46px] bg-white hover:bg-red-50 text-red-600 border border-slate-200 hover:border-red-200 rounded-xl font-semibold text-xs transition active:scale-95 cursor-pointer disabled:opacity-50"
+            className="min-h-[46px] bg-white dark:bg-slate-800/70 hover:bg-red-50 dark:hover:bg-red-950/40 text-red-600 dark:text-red-300 border border-slate-200 dark:border-slate-700 hover:border-red-200 dark:hover:border-red-800/70 rounded-xl font-semibold text-xs transition active:scale-95 cursor-pointer disabled:opacity-50"
           >
             Clear
           </button>
@@ -193,7 +192,7 @@ export const SellingModeExitModal: React.FC<SellingModeExitModalProps> = ({
             type="button"
             onClick={() => handleDigit('0')}
             disabled={isVerifying}
-            className="min-h-[46px] bg-slate-50 hover:bg-slate-100 active:bg-blue-50 border border-slate-200 rounded-xl font-bold text-base text-slate-800 transition active:scale-95 cursor-pointer disabled:opacity-50"
+            className="min-h-[46px] bg-slate-50 dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 active:bg-blue-50 dark:active:bg-blue-950/60 border border-slate-200 dark:border-slate-700 rounded-xl font-bold text-base text-slate-800 dark:text-slate-100 transition active:scale-95 cursor-pointer disabled:opacity-50"
           >
             0
           </button>
@@ -217,11 +216,11 @@ export const SellingModeExitModal: React.FC<SellingModeExitModalProps> = ({
         <button
           type="button"
           onClick={onClose}
-          className="mt-3 w-full min-h-[40px] text-xs font-semibold text-slate-500 hover:text-slate-800 hover:bg-slate-100 rounded-lg transition cursor-pointer"
+          className="mt-3 w-full min-h-[40px] text-xs font-semibold text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg transition cursor-pointer"
         >
           Stay in Selling Mode
         </button>
       </div>
-    </div>
+    </ModalOverlay>
   );
 };

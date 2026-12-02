@@ -19,6 +19,7 @@ import { soundFx as directSoundFx } from '../utils/audio';
 import { ParsedSupplierInvoice, ParsedInvoiceLineItem } from '../types/aiVision';
 import { SAMPLE_INVOICE_PRESETS, SampleInvoicePreset } from '../data/sampleAiVisionData';
 import { parseSupplierInvoiceWithAi } from '../lib/aiVisionService';
+import { ModalOverlay } from './common/MotionPrimitives';
 
 interface SupplierInvoiceModalProps {
   isOpen: boolean;
@@ -75,8 +76,6 @@ export const SupplierInvoiceModal: React.FC<SupplierInvoiceModalProps> = ({
   const fileInputRef = useRef<HTMLInputElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
-
-  if (!isOpen) return null;
 
   const currency = currentBusiness?.currency || 'KES';
 
@@ -389,9 +388,11 @@ export const SupplierInvoiceModal: React.FC<SupplierInvoiceModalProps> = ({
     : 0;
 
   return (
-    <div
+    <ModalOverlay
+      isOpen={isOpen}
+      onBackdropClick={handleModalClose}
       id="supplier-invoice-digitization-modal"
-      className="fixed inset-0 z-50 bg-black/70 backdrop-blur-xs flex items-center justify-center p-3 sm:p-5 animate-fade-in select-text"
+      containerClassName="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-5 overflow-y-auto select-text"
     >
       <div className="bg-white rounded-3xl border border-slate-200 shadow-2xl max-w-5xl w-full max-h-[92vh] flex flex-col overflow-hidden">
         {/* Modal Top Header */}
@@ -1113,6 +1114,6 @@ export const SupplierInvoiceModal: React.FC<SupplierInvoiceModalProps> = ({
           )}
         </div>
       </div>
-    </div>
+    </ModalOverlay>
   );
 };

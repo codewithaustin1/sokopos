@@ -17,6 +17,13 @@ import { usePos } from '../context/PosContext';
 import { Cashier } from '../types';
 import { RolePrivilegesPanel } from './RolePrivilegesPanel';
 import {
+  FlipList,
+  FlipItem,
+  FlipTableBody,
+  FlipTableRow,
+  ModalOverlay,
+} from './common/MotionPrimitives';
+import {
   isQuotaAtOrAboveLimit,
   getRequiredTierForStaffCount,
 } from '../utils/subscriptionEntitlements';
@@ -386,15 +393,16 @@ export const StaffManagementView: React.FC = () => {
           </div>
 
           {/* Mobile User Cards (< md) */}
-          <div className="md:hidden divide-y divide-slate-100">
+          <div className="md:hidden">
             {systemUsers.length === 0 ? (
               <div className="p-6 text-center text-slate-400 text-xs">No users created yet.</div>
             ) : (
-              systemUsers.map((user) => {
+              <FlipList className="divide-y divide-slate-100">
+              {systemUsers.map((user) => {
                 const branch = locations.find((l) => l.id === user.assignedLocationId);
                 const isAppointed = user.id === appointedDemoCashierId;
                 return (
-                  <div key={user.id} className="p-4 flex flex-col gap-3">
+                  <FlipItem key={user.id} className="p-4 flex flex-col gap-3">
                     <div className="flex items-start justify-between gap-2">
                       <div className="flex items-center gap-2.5">
                         <div
@@ -476,9 +484,10 @@ export const StaffManagementView: React.FC = () => {
                         <span>Delete</span>
                       </button>
                     </div>
-                  </div>
+                  </FlipItem>
                 );
-              })
+              })}
+              </FlipList>
             )}
           </div>
 
@@ -496,12 +505,12 @@ export const StaffManagementView: React.FC = () => {
                   <th className="py-3 px-6 text-right">Actions</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-slate-100">
+              <FlipTableBody className="divide-y divide-slate-100">
                 {systemUsers.map((user) => {
                   const branch = locations.find((l) => l.id === user.assignedLocationId);
                   const isAppointed = user.id === appointedDemoCashierId;
                   return (
-                    <tr key={user.id} className="hover:bg-slate-50/80 transition">
+                    <FlipTableRow key={user.id} className="hover:bg-slate-50/80 transition">
                       <td className="py-4 px-6">
                         <div className="flex items-center gap-3">
                           <div
@@ -574,10 +583,10 @@ export const StaffManagementView: React.FC = () => {
                           <Trash2 className="w-3.5 h-3.5" />
                         </button>
                       </td>
-                    </tr>
+                    </FlipTableRow>
                   );
                 })}
-              </tbody>
+              </FlipTableBody>
             </table>
           </div>
         </div>
@@ -589,8 +598,12 @@ export const StaffManagementView: React.FC = () => {
     )}
 
       {/* Add / Edit System User Modal */}
-      {isAddModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 backdrop-blur-sm p-4">
+      <ModalOverlay
+        isOpen={isAddModalOpen}
+        onBackdropClick={() => {
+          if (!isSubmitting) setIsAddModalOpen(false);
+        }}
+      >
           <div className="bg-white w-full max-w-md rounded-2xl shadow-2xl overflow-hidden border border-slate-200">
             <div className="bg-slate-900 px-6 py-4 text-white flex items-center justify-between">
               <div className="flex items-center gap-2">
@@ -725,8 +738,7 @@ export const StaffManagementView: React.FC = () => {
               </div>
             </form>
           </div>
-        </div>
-      )}
+      </ModalOverlay>
     </div>
   );
 };

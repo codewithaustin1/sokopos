@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { X, Target, Check, Lock } from 'lucide-react';
+import { ModalOverlay } from '../common/MotionPrimitives';
 import { Location } from '../../types';
 import { AnalyticsTarget } from '../../types/reporting';
 import { getDaysInPeriodMonth, getPeriodKey } from '../../utils/biEngine';
@@ -85,8 +86,6 @@ export const BiTargetModal: React.FC<BiTargetModalProps> = ({
     };
   }, [revenueTarget, periodKey]);
 
-  if (!isOpen) return null;
-
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!canEdit) return;
@@ -109,17 +108,16 @@ export const BiTargetModal: React.FC<BiTargetModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
-      <div
-        className="fixed inset-0 bg-slate-900/40 backdrop-blur-[1px]"
-        onClick={onClose}
-        aria-hidden="true"
-      />
+    <ModalOverlay
+      isOpen={isOpen}
+      onBackdropClick={onClose}
+      containerClassName="fixed inset-0 z-50 flex items-center justify-center p-4"
+    >
       <div
         role="dialog"
         aria-modal="true"
         aria-label="Configure Branch Monthly Targets"
-        className="relative z-10 w-full max-w-md bg-white rounded-xl border border-slate-200 shadow-2xl overflow-hidden"
+        className="w-full max-w-md bg-white rounded-xl border border-slate-200 shadow-2xl overflow-hidden"
       >
         <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between">
           <div className="flex items-center gap-2">
@@ -262,6 +260,6 @@ export const BiTargetModal: React.FC<BiTargetModalProps> = ({
           </div>
         </form>
       </div>
-    </div>
+    </ModalOverlay>
   );
 };

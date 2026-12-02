@@ -4,9 +4,15 @@
  */
 
 import { Suspense, useState, useEffect, useCallback, useRef } from 'react';
+import { MotionConfig, AnimatePresence, motion } from 'framer-motion';
 import { PosProvider, usePos } from './context/PosContext';
 import { SignInView } from './components/SignInView';
 import { Lock, AlertTriangle, RefreshCw, X } from 'lucide-react';
+import {
+  useLazyMount,
+  SPRING_ENTER_TRANSITION,
+  QUICK_EXIT_TRANSITION,
+} from './components/common/MotionPrimitives';
 import { PaymentMethod, BusinessPlanTier } from './types';
 import { useBackgroundScanner } from './hooks/useBackgroundScanner';
 import { getSystemPaths, generateSitemapJson } from './utils/sitemapManifest';
@@ -481,6 +487,20 @@ function PosAppContent() {
   const [superAdminModalDefaultTab, setSuperAdminModalDefaultTab] = useState<'tenants' | 'subscriptions' | 'pricing' | 'audit' | 'provision' | 'branding' | 'traffic'>('tenants');
   const lastHandledSessionEpochRef = useRef<number>(0);
 
+  // Retain lazy modal chunks after first open so paired AnimatePresence exit animations complete cleanly
+  const mountScannerModal = useLazyMount(isScannerOpen);
+  const mountPaymentModal = useLazyMount(isPaymentOpen);
+  const mountSubscriptionModal = useLazyMount(isSubscriptionModalOpen);
+  const mountReceiptModal = useLazyMount(Boolean(activeReceipt));
+  const mountRefundReceiptModal = useLazyMount(Boolean(activeRefundReceipt));
+  const mountReturnsModal = useLazyMount(isReturnsModalOpen);
+  const mountSignOutModal = useLazyMount(isSignOutModalOpen);
+  const mountSitemapModal = useLazyMount(isSitemapOpen);
+  const mountMobileMenu = useLazyMount(isMobileMenuOpen && !isSellingMode);
+  const mountAffiliateModal = useLazyMount(isAffiliateModalOpen);
+  const mountUpgradePrompt = useLazyMount(Boolean(upgradePrompt));
+  const mountLegalConsent = useLazyMount(requiresLegalConsent);
+
   // Strict session isolation: reset workspace & modal overlays on logout or fresh login epoch,
   // and open the Super Admin Portal cleanly for super-admin fresh logins.
   useEffect(() => {
@@ -646,6 +666,8 @@ function PosAppContent() {
     enableInputRestoration: true,
   });
 
+  const mountQuickCheckHUD = useLazyMount((unknownBarcodePrompt.isOpen || isQuickCheckOpen) && !isSellingMode);
+
   // Global Esc Handler for Modals & Overlays
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -746,7 +768,7 @@ function PosAppContent() {
         </Suspense>
 
         {/* Global Subscription Activation Modal */}
-        {isSubscriptionModalOpen && (
+        {mountSubscriptionModal && (
           <Suspense fallback={null}>
             <SubscriptionActivationModal
               isOpen={isSubscriptionModalOpen}
@@ -760,7 +782,7 @@ function PosAppContent() {
         )}
 
         {/* Hidden Dynamic Sitemap View triggered by console command */}
-        {isSitemapOpen && (
+        {mountSitemapModal && (
           <Suspense fallback={null}>
             <DynamicSitemapModal
               isOpen={isSitemapOpen}
@@ -769,7 +791,7 @@ function PosAppContent() {
           </Suspense>
         )}
 
-        {upgradePrompt && (
+        {mountUpgradePrompt && (
           <SilentLazyBoundary>
             <Suspense fallback={null}>
               <UpgradePromptModal />
@@ -803,7 +825,7 @@ function PosAppContent() {
         <SignInView onLoginSuccess={navigateToTerminal} />
 
         {/* Hidden Dynamic Sitemap View triggered by console command */}
-        {isSitemapOpen && (
+        {mountSitemapModal && (
           <Suspense fallback={null}>
             <DynamicSitemapModal
               isOpen={isSitemapOpen}
@@ -1026,7 +1048,7 @@ function PosAppContent() {
       )}
 
       {/* Global Modals & Safeguards */}
-      {isScannerOpen && (
+      {mountScannerModal && (
         <SilentLazyBoundary>
           <Suspense fallback={null}>
             <BarcodeScannerModal
@@ -1037,7 +1059,7 @@ function PosAppContent() {
         </SilentLazyBoundary>
       )}
 
-      {isPaymentOpen && (
+      {mountPaymentModal && (
         <Suspense fallback={null}>
           <PaymentModal
             isOpen={isPaymentOpen}
@@ -1047,7 +1069,7 @@ function PosAppContent() {
         </Suspense>
       )}
 
-      {isSubscriptionModalOpen && (
+      {mountSubscriptionModal && (
         <Suspense fallback={null}>
           <SubscriptionActivationModal
             isOpen={isSubscriptionModalOpen}
@@ -1059,17 +1081,17 @@ function PosAppContent() {
         </Suspense>
       )}
 
-      {activeReceipt && (
+      {mountReceiptModal && (
         <Suspense fallback={null}>
           <ReceiptModal />
         </Suspense>
       )}
-      {activeRefundReceipt && (
+      {mountRefundReceiptModal && (
         <Suspense fallback={null}>
           <RefundReceiptModal />
         </Suspense>
       )}
-      {isReturnsModalOpen && (
+      {mountReturnsModal && (
         <Suspense fallback={null}>
           <ReturnsModal />
         </Suspense>
@@ -1081,7 +1103,7 @@ function PosAppContent() {
         </Suspense>
       </SilentLazyBoundary>
 
-      {isSignOutModalOpen && (
+      {mountSignOutModal && (
         <Suspense fallback={null}>
           <SignOutConfirmModal
             isOpen={isSignOutModalOpen}
@@ -1098,7 +1120,7 @@ function PosAppContent() {
       </SilentLazyBoundary>
 
       {/* Inventory Quick-Check / Quick-Add Modal for Unified Unrecognized Barcode Onboarding */}
-      {(unknownBarcodePrompt.isOpen || isQuickCheckOpen) && !isSellingMode && (
+      {mountQuickCheckHUD && (
         <SilentLazyBoundary>
           <Suspense fallback={null}>
             <InventoryQuickCheckHUD
@@ -1123,7 +1145,7 @@ function PosAppContent() {
       </SilentLazyBoundary>
 
       {/* Hidden Dynamic Sitemap View triggered by console command */}
-      {isSitemapOpen && (
+      {mountSitemapModal && (
         <SilentLazyBoundary>
           <Suspense fallback={null}>
             <DynamicSitemapModal
@@ -1135,7 +1157,7 @@ function PosAppContent() {
       )}
 
       {/* Single Immersive Bento Overlay (Managed globally, hidden in Selling Mode) */}
-      {isMobileMenuOpen && !isSellingMode && (
+      {mountMobileMenu && (
         <Suspense fallback={null}>
           <MobileBentoMenuOverlay
             isOpen={isMobileMenuOpen && !isSellingMode}
@@ -1149,7 +1171,7 @@ function PosAppContent() {
         </Suspense>
       )}
 
-      {isAffiliateModalOpen && (
+      {mountAffiliateModal && (
         <SilentLazyBoundary>
           <Suspense fallback={null}>
             <AffiliatePortalModal
@@ -1161,7 +1183,7 @@ function PosAppContent() {
         </SilentLazyBoundary>
       )}
 
-      {upgradePrompt && (
+      {mountUpgradePrompt && (
         <SilentLazyBoundary>
           <Suspense fallback={null}>
             <UpgradePromptModal />
@@ -1170,7 +1192,7 @@ function PosAppContent() {
       )}
 
       {/* Mandatory Initial Merchant Legal Consent Gate (Blocks POS until recorded in Firestore) */}
-      {requiresLegalConsent && (
+      {mountLegalConsent && (
         <SilentLazyBoundary>
           <Suspense fallback={null}>
             <LegalConsentModal
@@ -1182,51 +1204,59 @@ function PosAppContent() {
       )}
 
       {/* Controlled PWA Service Worker Update Banner */}
-      {pwaUpdateReady && (
-        <div
-          role="status"
-          aria-live="polite"
-          className="fixed bottom-4 right-4 z-[90] max-w-sm rounded-xl border border-emerald-200 bg-white dark:bg-slate-900 dark:border-emerald-800 shadow-lg p-3.5 flex items-center gap-3"
-        >
-          <div className="w-8 h-8 rounded-lg bg-emerald-50 dark:bg-emerald-950/60 flex items-center justify-center text-emerald-600 shrink-0">
-            <RefreshCw className="w-4 h-4" />
-          </div>
-          <div className="min-w-0 flex-1">
-            <p className="text-xs font-semibold text-slate-900 dark:text-white">
-              SokoPoS update available
-            </p>
-            <p className="text-[11px] text-slate-500 dark:text-slate-400">
-              Reload when your cart is clear to activate the latest version.
-            </p>
-          </div>
-          <button
-            type="button"
-            onClick={() => {
-              setPwaUpdateReady(false);
-              window.__sokoposApplyUpdate?.();
-            }}
-            className="px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold whitespace-nowrap cursor-pointer"
+      <AnimatePresence>
+        {pwaUpdateReady && (
+          <motion.div
+            key="sokopos-pwa-banner"
+            role="status"
+            aria-live="polite"
+            initial={{ opacity: 0, y: 16, scale: 0.96 }}
+            animate={{ opacity: 1, y: 0, scale: 1, transition: SPRING_ENTER_TRANSITION }}
+            exit={{ opacity: 0, y: 12, scale: 0.96, transition: QUICK_EXIT_TRANSITION }}
+            className="fixed bottom-4 right-4 z-[90] max-w-sm rounded-xl border border-emerald-200 bg-white/95 dark:bg-slate-900/95 dark:border-emerald-800 soko-frosted-backdrop shadow-lg p-3.5 flex items-center gap-3"
           >
-            Update &amp; Reload
-          </button>
-          <button
-            type="button"
-            aria-label="Dismiss update notification"
-            onClick={() => setPwaUpdateReady(false)}
-            className="p-1 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer"
-          >
-            <X className="w-3.5 h-3.5" />
-          </button>
-        </div>
-      )}
+            <div className="w-8 h-8 rounded-lg bg-emerald-50 dark:bg-emerald-950/60 flex items-center justify-center text-emerald-600 shrink-0">
+              <RefreshCw className="w-4 h-4" />
+            </div>
+            <div className="min-w-0 flex-1">
+              <p className="text-xs font-semibold text-slate-900 dark:text-white">
+                SokoPoS update available
+              </p>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                Reload when your cart is clear to activate the latest version.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                setPwaUpdateReady(false);
+                window.__sokoposApplyUpdate?.();
+              }}
+              className="px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold whitespace-nowrap cursor-pointer"
+            >
+              Update &amp; Reload
+            </button>
+            <button
+              type="button"
+              aria-label="Dismiss update notification"
+              onClick={() => setPwaUpdateReady(false)}
+              className="p-1 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </motion.div>
+        )}
+      </AnimatePresence>
     </div>
   );
 }
 
 export default function App() {
   return (
-    <PosProvider>
-      <PosAppContent />
-    </PosProvider>
+    <MotionConfig reducedMotion="user">
+      <PosProvider>
+        <PosAppContent />
+      </PosProvider>
+    </MotionConfig>
   );
 }

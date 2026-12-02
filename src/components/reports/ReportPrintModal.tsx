@@ -1,4 +1,5 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
+import { ModalOverlay } from '../common/MotionPrimitives';
 import {
   Printer,
   Download,
@@ -54,15 +55,20 @@ export const ReportPrintModal: React.FC<ReportPrintModalProps> = ({
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [isOpen, onClose]);
 
-  if (!isOpen || !data) return null;
+  const lastDataRef = useRef<ReportPrintData | null>(data);
+  if (data) {
+    lastDataRef.current = data;
+  }
+  const activeData = data || lastDataRef.current;
 
   const handlePrint = () => {
+    if (!activeData) return;
     setIsPrinting(true);
     audio?.playSuccess?.();
-    showToast(`Sending ${data.meta.title} to printer...`, 'info');
+    showToast(`Sending ${activeData.meta.title} to printer...`, 'info');
 
     try {
-      printReportDocument(data);
+      printReportDocument(activeData);
     } catch (err) {
       console.warn('printReportDocument fallback to window.print():', err);
       window.print();
@@ -72,12 +78,13 @@ export const ReportPrintModal: React.FC<ReportPrintModalProps> = ({
   };
 
   const handleDownloadPdf = () => {
+    if (!activeData) return;
     setIsDownloadingPdf(true);
     audio?.playSuccess?.();
-    showToast(`Generating official PDF for ${data.meta.title}...`, 'info');
+    showToast(`Generating official PDF for ${activeData.meta.title}...`, 'info');
 
     try {
-      downloadReportPdf(data);
+      downloadReportPdf(activeData);
       showToast(`PDF downloaded successfully!`, 'success');
     } catch (err) {
       console.error('PDF generation error:', err);
@@ -88,37 +95,45 @@ export const ReportPrintModal: React.FC<ReportPrintModalProps> = ({
   };
 
   const handleExportCsv = () => {
+    if (!activeData) return;
     audio?.playSuccess?.();
-    const safeName = (data.business?.name || 'sokopos').replace(/[^a-z0-9]/gi, '_').toLowerCase();
-    const filename = `${safeName}_${data.meta.id}_${Date.now()}`;
-    const rawHeaders = data.csvHeaders || data.tableHeaders;
-    const rawRows = data.csvRows || data.tableRows;
+    const safeName = (activeData.business?.name || 'sokopos').replace(/[^a-z0-9]/gi, '_').toLowerCase();
+    const filename = `${safeName}_${activeData.meta.id}_${Date.now()}`;
+    const rawHeaders = activeData.csvHeaders || activeData.tableHeaders;
+    const rawRows = activeData.csvRows || activeData.tableRows;
     const isAction = (h: string) => h.toLowerCase() === 'action' || h.toLowerCase() === 'actions';
     const hasAct = rawHeaders.some(isAction);
     const headers = hasAct ? rawHeaders.filter((h) => !isAction(h)) : rawHeaders;
     const rows = hasAct ? rawRows.map((r) => r.slice(0, headers.length)) : rawRows;
     exportToCsv(filename, headers, rows);
-    showToast(`Exported ${data.meta.title} CSV`, 'success');
+    showToast(`Exported ${activeData.meta.title} CSV`, 'success');
   };
 
   const isActionHeader = (h: string) => h.toLowerCase() === 'action' || h.toLowerCase() === 'actions';
-  const printableHeaders = data.tableHeaders.filter((h) => !isActionHeader(h));
-  const hasActionInTable = printableHeaders.length < data.tableHeaders.length;
-  const printableRows = hasActionInTable ? data.tableRows.map((r) => r.slice(0, printableHeaders.length)) : data.tableRows;
+  const printableHeaders = activeData ? activeData.tableHeaders.filter((h) => !isActionHeader(h)) : [];
+  const hasActionInTable = activeData ? printableHeaders.length < activeData.tableHeaders.length : false;
+  const printableRows = activeData
+    ? hasActionInTable
+      ? activeData.tableRows.map((r) => r.slice(0, printableHeaders.length))
+      : activeData.tableRows
+    : [];
 
   const currentDate = new Date().toLocaleString();
-  const businessName = data.business?.name || 'SokoPoS Retail';
-  const branchName = data.location?.name || 'Main Location';
-  const branchCity = data.location?.city || 'Nairobi';
-  const taxId = data.business?.taxNumber || data.location?.taxId || '';
-  const currency = data.business?.currency || 'KES';
+  const businessName = activeData?.business?.name || 'SokoPoS Retail';
+  const branchName = activeData?.location?.name || 'Main Location';
+  const branchCity = activeData?.location?.city || 'Nairobi';
+  const taxId = activeData?.business?.taxNumber || activeData?.location?.taxId || '';
+  const currency = activeData?.business?.currency || 'KES';
 
   return (
-    <div
+    <ModalOverlay
+      isOpen={Boolean(isOpen && activeData)}
       id="report-print-modal-backdrop"
-      className="fixed inset-0 z-50 overflow-y-auto bg-slate-900/70 backdrop-blur-xs flex items-center justify-center p-3 sm:p-6 print:p-0 print:bg-transparent print:static select-text"
+      onBackdropClick={onClose}
+      containerClassName="fixed inset-0 z-50 overflow-y-auto flex items-center justify-center p-3 sm:p-6 print:p-0 print:bg-transparent print:static select-text"
+      panelClassName="relative z-10 w-full flex items-center justify-center print:block print:static"
     >
-      {/* Modal Container */}
+      {activeData && (
       <div
         id="report-print-modal-container"
         className="bg-white w-full max-w-5xl rounded-2xl shadow-2xl border border-slate-200 overflow-hidden flex flex-col max-h-[92vh] print:max-h-none print:shadow-none print:border-none print:rounded-none"
@@ -131,9 +146,9 @@ export const ReportPrintModal: React.FC<ReportPrintModalProps> = ({
             </div>
             <div>
               <div className="flex items-center gap-2 flex-wrap">
-                <h3 className="text-sm font-bold text-white tracking-tight">{data.meta.title} — Official A4 Print & Export</h3>
+                <h3 className="text-sm font-bold text-white tracking-tight">{activeData.meta.title} — Official A4 Print & Export</h3>
                 <span className="text-[10px] bg-blue-500/20 text-blue-300 font-bold px-2 py-0.5 rounded-full border border-blue-400/30">
-                  {data.meta.phaseLabel}
+                  {activeData.meta.phaseLabel}
                 </span>
               </div>
               <p className="text-xs text-slate-400 mt-0.5">
@@ -213,10 +228,10 @@ export const ReportPrintModal: React.FC<ReportPrintModalProps> = ({
 
                 <div className="sm:text-right border-l-2 sm:border-l-0 pl-3 sm:pl-0 border-blue-600">
                   <div className="text-lg font-black text-blue-800 uppercase tracking-wide">
-                    {data.meta.title}
+                    {activeData.meta.title}
                   </div>
                   <div className="text-xs text-slate-500 font-mono mt-0.5">
-                    Ref: RPT-{data.meta.id.toUpperCase()}-{Date.now().toString().slice(-6)}
+                    Ref: RPT-{activeData.meta.id.toUpperCase()}-{Date.now().toString().slice(-6)}
                   </div>
                 </div>
               </div>
@@ -225,7 +240,7 @@ export const ReportPrintModal: React.FC<ReportPrintModalProps> = ({
               <div className="mt-4 pt-3 border-t border-slate-200 grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px] text-slate-600">
                 <div>
                   <span className="text-slate-400 block uppercase text-[9px] font-bold">Time Range</span>
-                  <span className="font-bold text-slate-800">{formatRangeDisplay(data.dateRange)}</span>
+                  <span className="font-bold text-slate-800">{formatRangeDisplay(activeData.dateRange)}</span>
                 </div>
                 <div>
                   <span className="text-slate-400 block uppercase text-[9px] font-bold">Generated At</span>
@@ -233,7 +248,7 @@ export const ReportPrintModal: React.FC<ReportPrintModalProps> = ({
                 </div>
                 <div>
                   <span className="text-slate-400 block uppercase text-[9px] font-bold">Auditor / User</span>
-                  <span className="font-medium">{data.generatedBy || 'Authorized Auditor'}</span>
+                  <span className="font-medium">{activeData.generatedBy || 'Authorized Auditor'}</span>
                 </div>
                 <div>
                   <span className="text-slate-400 block uppercase text-[9px] font-bold">Currency</span>
@@ -243,9 +258,9 @@ export const ReportPrintModal: React.FC<ReportPrintModalProps> = ({
             </div>
 
             {/* Summary KPI Cards Grid */}
-            {data.summaryCards && data.summaryCards.length > 0 && (
+            {activeData.summaryCards && activeData.summaryCards.length > 0 && (
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 mb-6">
-                {data.summaryCards.map((card, idx) => (
+                {activeData.summaryCards.map((card, idx) => (
                   <div
                     key={idx}
                     className="p-3.5 bg-slate-50 rounded-xl border border-slate-200 text-left"
@@ -344,7 +359,8 @@ export const ReportPrintModal: React.FC<ReportPrintModalProps> = ({
           </div>
         </div>
       </div>
-    </div>
+      )}
+    </ModalOverlay>
   );
 };
 

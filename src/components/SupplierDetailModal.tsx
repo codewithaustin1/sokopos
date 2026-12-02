@@ -15,6 +15,7 @@ import {
 import { Supplier } from '../types';
 import { usePos } from '../context/PosContext';
 import { formatPaymentTermsLabel } from './suppliers/supplierConstants';
+import { ModalOverlay, FlipList, FlipItem } from './common/MotionPrimitives';
 
 interface SupplierDetailModalProps {
   isOpen: boolean;
@@ -67,12 +68,18 @@ export const SupplierDetailModal: React.FC<SupplierDetailModalProps> = ({
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [isOpen, isDeleting, onClose]);
 
+  const lastSupplierRef = useRef<Supplier | null>(supplier);
+  if (supplier) {
+    lastSupplierRef.current = supplier;
+  }
+  const activeSupplier = supplier ?? lastSupplierRef.current;
+
   const { linkedProducts, totalBranchStock, lowStockCount } = useMemo(() => {
-    if (!supplier) {
+    if (!activeSupplier) {
       return { linkedProducts: [], totalBranchStock: 0, lowStockCount: 0 };
     }
     const locId = currentLocation?.id || '';
-    const linked = products.filter((p) => p.supplierId === supplier.id);
+    const linked = products.filter((p) => p.supplierId === activeSupplier.id);
     let totalStock = 0;
     let lowCount = 0;
 
@@ -87,17 +94,17 @@ export const SupplierDetailModal: React.FC<SupplierDetailModalProps> = ({
       totalBranchStock: totalStock,
       lowStockCount: lowCount,
     };
-  }, [products, supplier, currentLocation?.id]);
+  }, [products, activeSupplier, currentLocation?.id]);
 
-  if (!isOpen || !supplier) return null;
+  if (!activeSupplier) return null;
 
   const currency = currentBusiness?.currency || currentLocation?.currency || 'KES';
-  const isActive = supplier.status === 'active';
+  const isActive = activeSupplier.status === 'active';
 
   const handleDelete = async () => {
     setIsDeleting(true);
     try {
-      await deleteSupplier(supplier.id);
+      await deleteSupplier(activeSupplier.id);
       onClose();
     } finally {
       setIsDeleting(false);
@@ -105,12 +112,14 @@ export const SupplierDetailModal: React.FC<SupplierDetailModalProps> = ({
   };
 
   return (
-    <div
+    <ModalOverlay
+      isOpen={isOpen && Boolean(supplier)}
+      onBackdropClick={() => {
+        if (!isDeleting) onClose();
+      }}
       id="supplier-detail-modal"
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby={titleId}
-      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 backdrop-blur-[1px] p-2 sm:p-4"
+      ariaLabelledBy={titleId}
+      containerClassName="fixed inset-0 z-50 flex items-center justify-center p-2 sm:p-4 overflow-y-auto"
     >
       <div className="bg-white w-full max-w-2xl rounded-xl shadow-2xl overflow-hidden border border-slate-200 flex flex-col max-h-[92vh]">
         {/* Header */}
@@ -124,7 +133,7 @@ export const SupplierDetailModal: React.FC<SupplierDetailModalProps> = ({
             </div>
             <div className="min-w-0">
               <h3 id={titleId} className="font-bold text-base sm:text-lg text-white truncate">
-                {supplier.name}
+                {activeSupplier.name}
               </h3>
               <div className="text-xs text-slate-300 flex flex-wrap items-center gap-x-2 gap-y-0.5 mt-0.5">
                 <span
@@ -140,9 +149,9 @@ export const SupplierDetailModal: React.FC<SupplierDetailModalProps> = ({
                   <span>{isActive ? 'Active' : 'Inactive'}</span>
                 </span>
                 <span aria-hidden="true">·</span>
-                <span>{supplier.category || 'General Supplies'}</span>
+                <span>{activeSupplier.category || 'General Supplies'}</span>
                 <span aria-hidden="true">·</span>
-                <span>{formatPaymentTermsLabel(supplier.paymentTerms)}</span>
+                <span>{formatPaymentTermsLabel(activeSupplier.paymentTerms)}</span>
               </div>
             </div>
           </div>
@@ -150,8 +159,8 @@ export const SupplierDetailModal: React.FC<SupplierDetailModalProps> = ({
           <div className="flex items-center gap-1.5 shrink-0">
             <button
               type="button"
-              onClick={() => onEditSupplier(supplier)}
-              aria-label={`Edit profile for ${supplier.name}`}
+              onClick={() => onEditSupplier(activeSupplier)}
+              aria-label={`Edit profile for ${activeSupplier.name}`}
               title="Edit Profile"
               className="min-w-[40px] min-h-[40px] flex items-center justify-center rounded-lg text-slate-300 hover:text-white hover:bg-slate-800 transition cursor-pointer focus-visible:outline-2 focus-visible:outline-white"
             >
@@ -243,7 +252,7 @@ export const SupplierDetailModal: React.FC<SupplierDetailModalProps> = ({
                 <div>
                   <div className="text-xs font-semibold text-slate-600">Lead Time</div>
                   <div className="text-xl font-bold font-mono tabular-nums text-slate-900 mt-0.5">
-                    {supplier.leadTimeDays ?? 2} <span className="text-xs font-sans">days</span>
+                    {activeSupplier.leadTimeDays ?? 2} <span className="text-xs font-sans">days</span>
                   </div>
                   <div className="text-xs text-slate-600">Delivery window</div>
                 </div>
@@ -251,10 +260,10 @@ export const SupplierDetailModal: React.FC<SupplierDetailModalProps> = ({
                 <div>
                   <div className="text-xs font-semibold text-slate-600">Total Purchases</div>
                   <div className="text-base sm:text-lg font-bold font-mono tabular-nums text-slate-900 mt-0.5 truncate">
-                    {currency} {(supplier.totalInvoiced || 0).toLocaleString()}
+                    {currency} {(activeSupplier.totalInvoiced || 0).toLocaleString()}
                   </div>
                   <div className="text-xs text-slate-600 font-mono tabular-nums">
-                    {supplier.ordersCount || 0} shipments
+                    {activeSupplier.ordersCount || 0} shipments
                   </div>
                 </div>
               </div>
@@ -289,42 +298,42 @@ export const SupplierDetailModal: React.FC<SupplierDetailModalProps> = ({
                     Contact &amp; Logistics
                   </h4>
                   <dl className="space-y-2 text-xs text-slate-800">
-                    {supplier.contactPerson && (
+                    {activeSupplier.contactPerson && (
                       <div className="flex items-baseline gap-2">
                         <dt className="text-slate-600 font-medium w-24 shrink-0">Sales Rep:</dt>
-                        <dd className="font-semibold text-slate-900">{supplier.contactPerson}</dd>
+                        <dd className="font-semibold text-slate-900">{activeSupplier.contactPerson}</dd>
                       </div>
                     )}
                     <div className="flex items-baseline gap-2">
                       <dt className="text-slate-600 font-medium w-24 shrink-0">Phone:</dt>
                       <dd>
                         <a
-                          href={`tel:${supplier.phone}`}
+                          href={`tel:${activeSupplier.phone}`}
                           className="font-mono tabular-nums font-semibold text-blue-700 hover:underline focus-visible:outline-2 focus-visible:outline-blue-600 rounded"
                         >
-                          {supplier.phone}
+                          {activeSupplier.phone}
                         </a>
                       </dd>
                     </div>
-                    {supplier.email && (
+                    {activeSupplier.email && (
                       <div className="flex items-baseline gap-2">
                         <dt className="text-slate-600 font-medium w-24 shrink-0">Email:</dt>
                         <dd className="min-w-0">
                           <a
-                            href={`mailto:${supplier.email}`}
+                            href={`mailto:${activeSupplier.email}`}
                             className="text-slate-800 hover:text-blue-700 hover:underline truncate block focus-visible:outline-2 focus-visible:outline-blue-600 rounded"
                           >
-                            {supplier.email}
+                            {activeSupplier.email}
                           </a>
                         </dd>
                       </div>
                     )}
-                    {supplier.address && (
+                    {activeSupplier.address && (
                       <div className="flex items-baseline gap-2">
                         <dt className="text-slate-600 font-medium w-24 shrink-0">Address:</dt>
                         <dd className="text-slate-800">
-                          {supplier.address}
-                          {supplier.city ? `, ${supplier.city}` : ''}
+                          {activeSupplier.address}
+                          {activeSupplier.city ? `, ${activeSupplier.city}` : ''}
                         </dd>
                       </div>
                     )}
@@ -339,30 +348,30 @@ export const SupplierDetailModal: React.FC<SupplierDetailModalProps> = ({
                     <div className="flex items-baseline gap-2">
                       <dt className="text-slate-600 font-medium w-24 shrink-0">Terms:</dt>
                       <dd className="font-semibold text-blue-800">
-                        {formatPaymentTermsLabel(supplier.paymentTerms)}
+                        {formatPaymentTermsLabel(activeSupplier.paymentTerms)}
                       </dd>
                     </div>
-                    {supplier.kraPin && (
+                    {activeSupplier.kraPin && (
                       <div className="flex items-baseline gap-2">
                         <dt className="text-slate-600 font-medium w-24 shrink-0">KRA PIN:</dt>
                         <dd className="font-mono font-semibold text-slate-900">
-                          {supplier.kraPin}
+                          {activeSupplier.kraPin}
                         </dd>
                       </div>
                     )}
-                    {supplier.mpesaPaybillOrTill && (
+                    {activeSupplier.mpesaPaybillOrTill && (
                       <div className="flex items-baseline gap-2">
                         <dt className="text-slate-600 font-medium w-24 shrink-0">M-Pesa:</dt>
                         <dd className="font-mono font-semibold text-emerald-700">
-                          {supplier.mpesaPaybillOrTill}
+                          {activeSupplier.mpesaPaybillOrTill}
                         </dd>
                       </div>
                     )}
-                    {(supplier.bankName || supplier.bankAccount) && (
+                    {(activeSupplier.bankName || activeSupplier.bankAccount) && (
                       <div className="flex items-baseline gap-2">
                         <dt className="text-slate-600 font-medium w-24 shrink-0">Bank:</dt>
                         <dd className="font-mono text-slate-800">
-                          {[supplier.bankName, supplier.bankAccount].filter(Boolean).join(' · ')}
+                          {[activeSupplier.bankName, activeSupplier.bankAccount].filter(Boolean).join(' · ')}
                         </dd>
                       </div>
                     )}
@@ -371,13 +380,13 @@ export const SupplierDetailModal: React.FC<SupplierDetailModalProps> = ({
               </div>
 
               {/* Operational Notes */}
-              {supplier.notes && (
+              {activeSupplier.notes && (
                 <div className="pt-3 border-t border-slate-200">
                   <h4 className="text-xs font-bold text-slate-700 mb-1">
                     Route Schedules &amp; Operational Notes
                   </h4>
                   <p className="text-xs text-slate-700 whitespace-pre-wrap leading-relaxed">
-                    {supplier.notes}
+                    {activeSupplier.notes}
                   </p>
                 </div>
               )}
@@ -396,12 +405,12 @@ export const SupplierDetailModal: React.FC<SupplierDetailModalProps> = ({
                     {linkedProducts.length === 1 ? '' : 's'})
                   </h4>
                   <p className="text-xs text-slate-600">
-                    Inventory items sourced from {supplier.name}
+                    Inventory items sourced from {activeSupplier.name}
                   </p>
                 </div>
                 <button
                   type="button"
-                  onClick={() => onOpenLinkModal(supplier)}
+                  onClick={() => onOpenLinkModal(activeSupplier)}
                   className="min-h-[38px] bg-indigo-600 hover:bg-indigo-700 text-white font-semibold text-xs px-3 py-1.5 rounded-lg transition inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap focus-visible:outline-2 focus-visible:outline-indigo-600"
                 >
                   <Plus className="w-3.5 h-3.5" aria-hidden="true" />
@@ -419,14 +428,14 @@ export const SupplierDetailModal: React.FC<SupplierDetailModalProps> = ({
                   </p>
                   <button
                     type="button"
-                    onClick={() => onOpenLinkModal(supplier)}
+                    onClick={() => onOpenLinkModal(activeSupplier)}
                     className="min-h-[38px] mt-1 bg-indigo-50 text-indigo-800 hover:bg-indigo-100 border border-indigo-200 text-xs font-semibold px-3.5 py-1.5 rounded-lg transition cursor-pointer focus-visible:outline-2 focus-visible:outline-indigo-600"
                   >
                     Select Products to Link
                   </button>
                 </div>
               ) : (
-                <div className="divide-y divide-slate-200 border border-slate-200 rounded-xl overflow-hidden bg-white">
+                <FlipList className="divide-y divide-slate-200 border border-slate-200 rounded-xl overflow-hidden bg-white">
                   {linkedProducts.map((p) => {
                     const currentStock = p.stockByLocation[currentLocation.id] ?? 0;
                     const isLow = currentStock <= p.reorderPoint;
@@ -436,10 +445,8 @@ export const SupplierDetailModal: React.FC<SupplierDetailModalProps> = ({
                         : '0.0';
 
                     return (
-                      <div
-                        key={p.id}
-                        className="p-3 flex items-center justify-between gap-3 hover:bg-slate-50 transition"
-                      >
+                      <FlipItem key={p.id}>
+                        <div className="p-3 flex items-center justify-between gap-3 hover:bg-slate-50 transition">
                         <div className="min-w-0 flex-1">
                           <div className="flex flex-wrap items-center gap-2">
                             <span className="text-xs font-bold text-slate-900 truncate">
@@ -480,7 +487,7 @@ export const SupplierDetailModal: React.FC<SupplierDetailModalProps> = ({
                           <button
                             type="button"
                             onClick={() => linkProductToSupplier(p.id, null)}
-                            aria-label={`Unlink ${p.name} from ${supplier.name}`}
+                            aria-label={`Unlink ${p.name} from ${activeSupplier.name}`}
                             title="Unlink product"
                             className="min-w-[38px] min-h-[38px] flex items-center justify-center text-slate-500 hover:text-red-700 rounded-lg hover:bg-red-50 transition cursor-pointer focus-visible:outline-2 focus-visible:outline-red-600"
                           >
@@ -488,9 +495,10 @@ export const SupplierDetailModal: React.FC<SupplierDetailModalProps> = ({
                           </button>
                         </div>
                       </div>
+                      </FlipItem>
                     );
                   })}
-                </div>
+                </FlipList>
               )}
             </div>
           )}
@@ -503,7 +511,7 @@ export const SupplierDetailModal: React.FC<SupplierDetailModalProps> = ({
                 className="bg-red-50 border border-red-200 rounded-lg p-3 flex flex-wrap items-center justify-between gap-2"
               >
                 <div className="text-xs text-red-900 font-semibold">
-                  Delete supplier &ldquo;{supplier.name}&rdquo;? Linked products will remain in your
+                  Delete supplier &ldquo;{activeSupplier.name}&rdquo;? Linked products will remain in your
                   catalog.
                 </div>
                 <div className="flex items-center gap-2 ml-auto">
@@ -565,6 +573,6 @@ export const SupplierDetailModal: React.FC<SupplierDetailModalProps> = ({
           </button>
         </div>
       </div>
-    </div>
+    </ModalOverlay>
   );
 };

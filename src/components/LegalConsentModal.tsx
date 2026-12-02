@@ -21,6 +21,7 @@ import {
   LegalClauseSection,
 } from '../data/legalContent';
 import { auth } from '../lib/firebase';
+import { ModalOverlay } from './common/MotionPrimitives';
 
 export interface LegalConsentModalProps {
   isOpen: boolean;
@@ -57,8 +58,6 @@ export const LegalConsentModal: React.FC<LegalConsentModalProps> = ({
     setAcceptedOperationalRisks(false);
     setErrorMessage(null);
   }, [currentBusiness?.id, isOpen]);
-
-  if (!isOpen || !currentBusiness) return null;
 
   const hasFirebaseUser = Boolean(auth.currentUser);
   const isOwnerEmailVerified = Boolean(auth.currentUser?.emailVerified);
@@ -124,14 +123,15 @@ export const LegalConsentModal: React.FC<LegalConsentModalProps> = ({
   };
 
   return (
-    <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/75 backdrop-blur-sm p-3 sm:p-6 overflow-y-auto"
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby="legal-consent-modal-title"
-      aria-describedby="legal-consent-modal-desc"
+    <ModalOverlay
+      isOpen={Boolean(isOpen && currentBusiness)}
+      ariaLabelledBy="legal-consent-modal-title"
+      containerClassName="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-6 overflow-y-auto"
+      backdropClassName="bg-slate-950/70 dark:bg-slate-950/85 soko-frosted-backdrop"
+      panelClassName="relative z-10 w-full max-w-2xl my-auto"
     >
-      <div className="w-full max-w-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl shadow-2xl overflow-hidden my-auto flex flex-col max-h-[94vh]">
+      {currentBusiness && (
+      <div className="w-full max-w-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[94vh]">
         {/* Header */}
         <div className="px-5 sm:px-6 pt-5 pb-4 border-b border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-900/90 shrink-0">
           <div className="flex items-start justify-between gap-4">
@@ -485,7 +485,8 @@ export const LegalConsentModal: React.FC<LegalConsentModalProps> = ({
           </div>
         </form>
       </div>
-    </div>
+      )}
+    </ModalOverlay>
   );
 };
 

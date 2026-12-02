@@ -1,4 +1,5 @@
-import React, { useEffect, useMemo } from 'react';
+import React, { useEffect, useMemo, useRef } from 'react';
+import { DrawerOverlay } from '../common/MotionPrimitives';
 import {
   X,
   Package,
@@ -71,7 +72,11 @@ export const BiInspectorDrawer: React.FC<BiInspectorDrawerProps> = ({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [target, onClose]);
 
-  if (!target) return null;
+  const lastTargetRef = useRef<BiInspectorTarget>(target);
+  if (target) {
+    lastTargetRef.current = target;
+  }
+  const activeTarget = target || lastTargetRef.current;
 
   const fmtMoney = (n: number) =>
     `${currency} ${n.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
@@ -558,20 +563,22 @@ export const BiInspectorDrawer: React.FC<BiInspectorDrawerProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-40 flex justify-end">
-      <div
-        className="fixed inset-0 bg-slate-900/35 backdrop-blur-[1px] transition-opacity"
-        onClick={onClose}
-        aria-hidden="true"
-      />
-      <aside
-        aria-label="Business Intelligence Inspector"
-        className="relative z-10 w-full max-w-[460px] bg-white h-full border-l border-slate-200 shadow-2xl flex flex-col animate-in slide-in-from-right duration-150"
-      >
-        {target.type === 'sku' && renderSkuInspector(target.productId)}
-        {target.type === 'category' && renderCategoryInspector(target.category)}
-        {target.type === 'transaction' && renderTransactionInspector(target.transactionId)}
-      </aside>
-    </div>
+    <DrawerOverlay
+      isOpen={Boolean(target && activeTarget)}
+      onBackdropClick={onClose}
+      side="right"
+      zIndexClass="z-40"
+    >
+      {activeTarget && (
+        <aside
+          aria-label="Business Intelligence Inspector"
+          className="w-full h-full bg-white border-l border-slate-200 shadow-2xl flex flex-col"
+        >
+          {activeTarget.type === 'sku' && renderSkuInspector(activeTarget.productId)}
+          {activeTarget.type === 'category' && renderCategoryInspector(activeTarget.category)}
+          {activeTarget.type === 'transaction' && renderTransactionInspector(activeTarget.transactionId)}
+        </aside>
+      )}
+    </DrawerOverlay>
   );
 };

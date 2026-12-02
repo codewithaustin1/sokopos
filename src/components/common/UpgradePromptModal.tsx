@@ -1,9 +1,10 @@
-import React, { useEffect } from 'react';
+import React, { useEffect, useRef } from 'react';
 import { Lock, ArrowUpRight, Check, X, ShieldCheck } from 'lucide-react';
 import { usePos } from '../../context/PosContext';
 import { DEFAULT_PRICING_TIERS } from '../../types/pricing';
 import { formatTierDisplayName } from '../../utils/subscriptionEntitlements';
 import { PricingFeatureText } from '../pricing/PricingFeatureText';
+import { ModalOverlay } from './MotionPrimitives';
 
 export const UpgradePromptModal: React.FC = () => {
   const {
@@ -26,15 +27,20 @@ export const UpgradePromptModal: React.FC = () => {
     }
   }, [upgradePrompt, refreshPricingTiers]);
 
-  if (!upgradePrompt) return null;
+  const lastPromptRef = useRef(upgradePrompt);
+  if (upgradePrompt) {
+    lastPromptRef.current = upgradePrompt;
+  }
+  const activePrompt = upgradePrompt ?? lastPromptRef.current;
 
   const targetTier =
-    pricingTiers.find((t) => t.id === upgradePrompt.requiredTier) ||
-    DEFAULT_PRICING_TIERS.find((t) => t.id === upgradePrompt.requiredTier) ||
+    pricingTiers.find((t) => t.id === activePrompt?.requiredTier) ||
+    DEFAULT_PRICING_TIERS.find((t) => t.id === activePrompt?.requiredTier) ||
     DEFAULT_PRICING_TIERS[2];
 
   const handleProceedToUpgrade = () => {
-    selectCheckoutPackage(upgradePrompt.requiredTier, 'monthly');
+    if (!activePrompt) return;
+    selectCheckoutPackage(activePrompt.requiredTier, 'monthly');
     closeUpgradePrompt();
     setIsSubscriptionModalOpen(true);
   };
@@ -45,24 +51,27 @@ export const UpgradePromptModal: React.FC = () => {
   };
 
   const handleSuperAdminOverridePlan = async () => {
-    if (!currentBusiness?.id) return;
-    await updateBusinessPlan(currentBusiness.id, upgradePrompt.requiredTier);
+    if (!currentBusiness?.id || !activePrompt) return;
+    await updateBusinessPlan(currentBusiness.id, activePrompt.requiredTier);
     closeUpgradePrompt();
   };
 
-  const quotaUsed = upgradePrompt.quotaMetric?.used ?? 0;
-  const quotaLimit = upgradePrompt.quotaMetric?.limit ?? 0;
+  const quotaUsed = activePrompt?.quotaMetric?.used ?? 0;
+  const quotaLimit = activePrompt?.quotaMetric?.limit ?? 0;
   const quotaPercent =
     quotaLimit > 0 ? Math.min(100, Math.round((quotaUsed / quotaLimit) * 100)) : 100;
 
   return (
-    <div
+    <ModalOverlay
+      isOpen={Boolean(upgradePrompt)}
+      onBackdropClick={closeUpgradePrompt}
       id="subscription-upgrade-prompt-modal"
-      className="fixed inset-0 z-70 flex items-center justify-center p-4 bg-slate-950/75 backdrop-blur-xs animate-fade-in"
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby="upgrade-prompt-title"
+      ariaLabelledBy="upgrade-prompt-title"
+      containerClassName="fixed inset-0 z-70 flex items-center justify-center p-4"
+      backdropClassName="bg-slate-950/65 dark:bg-slate-950/80 soko-frosted-backdrop"
+      panelClassName="relative z-10 w-full max-w-lg"
     >
+      {activePrompt && (
       <div className="w-full max-w-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl shadow-2xl overflow-hidden text-slate-900 dark:text-slate-100">
         {/* Top Header */}
         <div className="px-6 py-5 border-b border-slate-200 dark:border-slate-800 flex items-start justify-between gap-4">
@@ -75,14 +84,14 @@ export const UpgradePromptModal: React.FC = () => {
                 <span>Current Plan: {formatTierDisplayName(entitlements.tierId)}</span>
                 <span aria-hidden="true">·</span>
                 <span className="font-medium text-blue-600 dark:text-blue-400">
-                  Requires {formatTierDisplayName(upgradePrompt.requiredTier)}
+                  Requires {formatTierDisplayName(activePrompt.requiredTier)}
                 </span>
               </div>
               <h3
                 id="upgrade-prompt-title"
                 className="text-base font-bold text-slate-900 dark:text-slate-100 mt-1"
               >
-                {upgradePrompt.title}
+                {activePrompt.title}
               </h3>
             </div>
           </div>
@@ -101,15 +110,15 @@ export const UpgradePromptModal: React.FC = () => {
         {/* Body */}
         <div className="px-6 py-5 space-y-5">
           <p className="text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
-            {upgradePrompt.description}
+            {activePrompt.description}
           </p>
 
           {/* Optional Quota Bar */}
-          {upgradePrompt.quotaMetric && upgradePrompt.quotaMetric.limit > 0 && (
+          {activePrompt.quotaMetric && activePrompt.quotaMetric.limit > 0 && (
             <div className="bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg p-4 space-y-2">
               <div className="flex items-center justify-between text-xs">
                 <span className="font-medium text-slate-700 dark:text-slate-300">
-                  {upgradePrompt.quotaMetric.label}
+                  {activePrompt.quotaMetric.label}
                 </span>
                 <span className="font-mono tabular-nums font-semibold text-slate-900 dark:text-slate-100">
                   {quotaUsed} / {quotaLimit} used
@@ -224,6 +233,7 @@ export const UpgradePromptModal: React.FC = () => {
           </div>
         </div>
       </div>
-    </div>
+      )}
+    </ModalOverlay>
   );
 };

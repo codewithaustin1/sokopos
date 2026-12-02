@@ -92,6 +92,11 @@ export const CartLineItem: React.FC<CartLineItemProps> = ({
 
   const handleMinusClick = (e: React.MouseEvent) => {
     e.stopPropagation();
+    if (item.quantity <= 1) {
+      Haptics.warning();
+      onOpenLineItemVoid(item);
+      return;
+    }
     Haptics.light();
     onUpdateQuantity(item.productId, item.quantity - 1);
   };
@@ -226,7 +231,7 @@ export const CartLineItem: React.FC<CartLineItemProps> = ({
             type="button"
             onClick={handleVoidClick}
             className="text-slate-500 dark:text-slate-400 hover:text-[#b91c1c] dark:hover:text-red-400 transition-colors min-w-[44px] min-h-[44px] flex items-center justify-center cursor-pointer touch-manipulation rounded-lg hover:bg-red-50 dark:hover:bg-red-950/40"
-            title="Void line item with supervisor audit"
+            title="Void line item (requires operator PIN)"
             aria-label={`Remove ${item.productName} from cart`}
           >
             <Trash2 className="w-4 h-4" />

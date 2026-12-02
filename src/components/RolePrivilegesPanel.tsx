@@ -19,6 +19,7 @@ import {
   AlertTriangle,
 } from 'lucide-react';
 import { usePos } from '../context/PosContext';
+import { ModalOverlay } from './common/MotionPrimitives';
 import {
   PermissionKey,
   PermissionCategory,
@@ -695,17 +696,13 @@ export const RolePrivilegesPanel: React.FC<RolePrivilegesPanelProps> = React.mem
       </div>
 
       {/* Clone Role Modal */}
-      {showCopyModal && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="clone-role-title"
-          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 backdrop-blur-[2px] p-4"
-          onClick={() => setShowCopyModal(false)}
-        >
+      <ModalOverlay
+        isOpen={showCopyModal}
+        ariaLabelledBy="clone-role-title"
+        onBackdropClick={() => setShowCopyModal(false)}
+      >
           <div
             className="bg-white dark:bg-slate-900 rounded-2xl w-full max-w-sm border border-slate-200 dark:border-slate-800 p-5 space-y-4 shadow-lg"
-            onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-center justify-between pb-3 border-b border-slate-100 dark:border-slate-800">
               <h4 id="clone-role-title" className="font-semibold text-sm text-slate-900 dark:text-slate-100">
@@ -766,21 +763,17 @@ export const RolePrivilegesPanel: React.FC<RolePrivilegesPanelProps> = React.mem
               </button>
             </div>
           </div>
-        </div>
-      )}
+      </ModalOverlay>
 
       {/* Factory Defaults Confirmation Modal */}
-      {showResetConfirmModal && (
-        <div
-          role="alertdialog"
-          aria-modal="true"
-          aria-labelledby="reset-defaults-title"
-          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 backdrop-blur-[2px] p-4"
-          onClick={() => setShowResetConfirmModal(false)}
-        >
+      <ModalOverlay
+        isOpen={showResetConfirmModal}
+        role="alertdialog"
+        ariaLabelledBy="reset-defaults-title"
+        onBackdropClick={() => setShowResetConfirmModal(false)}
+      >
           <div
             className="bg-white dark:bg-slate-900 rounded-2xl w-full max-w-sm border border-slate-200 dark:border-slate-800 p-5 space-y-4 shadow-lg"
-            onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-center gap-2.5">
               <div className="w-8 h-8 rounded-lg bg-amber-50 dark:bg-amber-950/60 text-amber-600 flex items-center justify-center shrink-0">
@@ -810,8 +803,7 @@ export const RolePrivilegesPanel: React.FC<RolePrivilegesPanelProps> = React.mem
               </button>
             </div>
           </div>
-        </div>
-      )}
+      </ModalOverlay>
     </div>
   );
 });

@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { Users, X, Eye, EyeOff, AlertCircle, Loader2 } from 'lucide-react';
 import { Cashier, Location } from '../../types';
+import { ModalOverlay } from '../common/MotionPrimitives';
 
 interface StaffAccountModalProps {
   isOpen: boolean;
@@ -85,8 +86,6 @@ export const StaffAccountModal: React.FC<StaffAccountModalProps> = ({
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [isOpen, isSubmitting, onClose]);
-
-  if (!isOpen) return null;
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -180,19 +179,16 @@ export const StaffAccountModal: React.FC<StaffAccountModalProps> = ({
   };
 
   return (
-    <div
+    <ModalOverlay
+      isOpen={isOpen}
       id="staff-account-modal-backdrop"
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby="staff-account-modal-title"
-      className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-[2px] p-3 sm:p-4 flex items-center justify-center overflow-y-auto"
-      onClick={() => {
+      ariaLabelledBy="staff-account-modal-title"
+      onBackdropClick={() => {
         if (!isSubmitting) onClose();
       }}
     >
       <div
         className="bg-white dark:bg-slate-900 w-full max-w-lg rounded-2xl border border-slate-200 dark:border-slate-800 shadow-lg p-5 sm:p-6 my-auto"
-        onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-start justify-between gap-3 pb-4 border-b border-slate-100 dark:border-slate-800">
           <div className="flex items-center gap-2.5 min-w-0">
@@ -385,6 +381,6 @@ export const StaffAccountModal: React.FC<StaffAccountModalProps> = ({
           </div>
         </form>
       </div>
-    </div>
+    </ModalOverlay>
   );
 };

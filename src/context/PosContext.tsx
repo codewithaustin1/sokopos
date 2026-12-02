@@ -497,6 +497,7 @@ interface PosContextType {
   isPinLocked: boolean;
   setIsPinLocked: (locked: boolean) => void;
   verifyPin: (pin: string) => Promise<boolean>;
+  verifyOperatorPin: (pin: string) => Promise<{ success: boolean; error?: string }>;
 
   // Focused Selling Mode (Hides all tabs across all roles; PIN required to exit)
   isSellingMode: boolean;
@@ -561,6 +562,10 @@ interface PosContextType {
 
   // Cart
   cart: CartItem[];
+  canUndoCart: boolean;
+  canRedoCart: boolean;
+  undoCartAction: () => void;
+  redoCartAction: () => void;
   addToCart: (product: Product, quantity?: number) => void;
   updateCartQuantity: (productId: string, quantity: number) => void;
   removeFromCart: (productId: string) => void;
@@ -3587,6 +3592,54 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     }
   };
 
+  const verifyOperatorPin = async (
+    pin: string
+  ): Promise<{ success: boolean; error?: string }> => {
+    const trimmed = pin.trim();
+    if (!trimmed) {
+      return { success: false, error: 'Operator login PIN is required.' };
+    }
+
+    if (currentCashier.businessId === 'biz-demo' && trimmed === '1234') {
+      return { success: true };
+    }
+
+    const DEFAULT_OWNER_PIN_HASH =
+      '$2b$10$g925CNtpaFfvsV/TNlwblucRcqdLXBHj5NsDDYiXvKkgByQUBVoGq';
+    const effectiveFallbackHash =
+      currentCashier.pin && !isProtectedPin(currentCashier.pin)
+        ? currentCashier.pin
+        : currentCashier.id.startsWith('user-owner-')
+          ? DEFAULT_OWNER_PIN_HASH
+          : undefined;
+
+    try {
+      const result = await verifyStaffPinViaServer({
+        pin: trimmed,
+        cashierId: currentCashier.id,
+        businessId: currentCashier.businessId,
+        usernameOrCode: currentCashier.username || currentCashier.code,
+        fallbackHash: effectiveFallbackHash,
+      });
+
+      if (result.isValid) {
+        return { success: true };
+      }
+
+      soundFx.playError();
+      return {
+        success: false,
+        error: result.error || 'Incorrect login PIN. Please try again.',
+      };
+    } catch (err: any) {
+      soundFx.playError();
+      return {
+        success: false,
+        error: err?.message || 'Verification error. Please retry.',
+      };
+    }
+  };
+
   // Terminal-device Selling Mode (persisted locally across refreshes; applies across all roles)
   const [isSellingMode, setIsSellingMode] = useState<boolean>(() => {
     try {
@@ -6385,8 +6438,31 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     setIsShiftModalOpen(true);
   }, []);
 
-  // 12. Cart State
-  const [cart, setCart] = useState<CartItem[]>([]);
+  // 12. Cart State (with atomic Undo / Redo history stack)
+  const [cartHistory, setCartHistory] = useState<{
+    present: CartItem[];
+    past: CartItem[][];
+    future: CartItem[][];
+  }>({ present: [], past: [], future: [] });
+  const cart = cartHistory.present;
+  const canUndoCart = cartHistory.past.length > 0;
+  const canRedoCart = cartHistory.future.length > 0;
+
+  const commitCart = useCallback((updater: (prev: CartItem[]) => CartItem[]) => {
+    setCartHistory((prev) => {
+      const next = updater(prev.present);
+      if (next === prev.present) return prev;
+      return {
+        present: next,
+        past: [...prev.past.slice(-29), prev.present],
+        future: [],
+      };
+    });
+  }, []);
+
+  const resetCartWith = useCallback((nextCart: CartItem[] = []) => {
+    setCartHistory({ present: nextCart, past: [], future: [] });
+  }, []);
   const [activeReceipt, setActiveReceipt] = useState<Transaction | null>(null);
   const [activeRefundReceipt, setActiveRefundReceipt] = useState<{
     refund: RefundRecord;
@@ -6591,8 +6667,8 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
 
   // Clear cart when tenant switches
   useEffect(() => {
-    setCart([]);
-  }, [activeBusinessId]);
+    resetCartWith([]);
+  }, [activeBusinessId, resetCartWith]);
 
   const isTaxExclusive = currentBusiness?.taxSettings?.pricingType === 'exclusive';
 
@@ -6716,7 +6792,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         total: Number(cartTotal.toFixed(2)),
       };
       persistHeldOrders([newHeld, ...heldOrders].slice(0, 20));
-      setCart([]);
+      resetCartWith([]);
       setSelectedCustomer(null);
       soundFx.playBeep(520, 0.08);
       showToast(
@@ -6727,7 +6803,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       );
       return true;
     },
-    [cart, cartTotal, currentCashier.name, heldOrders, persistHeldOrders, selectedCustomer, showToast]
+    [cart, cartTotal, currentCashier.name, heldOrders, persistHeldOrders, resetCartWith, selectedCustomer, showToast]
   );
 
   const resumeHeldOrder = useCallback(
@@ -6752,7 +6828,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       }
 
       persistHeldOrders(nextHeld);
-      setCart(target.items);
+      resetCartWith(target.items);
 
       if (target.customerId) {
         const matchedCustomer = customers.find((c) => c.id === target.customerId) || null;
@@ -6778,6 +6854,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       customers,
       heldOrders,
       persistHeldOrders,
+      resetCartWith,
       selectedCustomer,
       showToast,
     ]
@@ -6838,7 +6915,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       currentBusiness?.taxSettings
     );
 
-    setCart((prev) => {
+    commitCart((prev) => {
       const itemIndex = prev.findIndex((item) => item.productId === product.id);
       if (itemIndex > -1) {
         return prev.map((item, idx) =>
@@ -6890,7 +6967,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         `Cannot sell ${quantity} units: Only ${currLocStock} available for "${product?.name || 'Item'}".`,
         'warning'
       );
-      setCart((prev) =>
+      commitCart((prev) =>
         prev.map((item) =>
           item.productId === productId ? { ...item, quantity: currLocStock } : item
         )
@@ -6899,19 +6976,62 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     }
 
     Haptics.light();
-    setCart((prev) =>
+    commitCart((prev) =>
       prev.map((item) => (item.productId === productId ? { ...item, quantity } : item))
     );
   };
 
   const removeFromCart = (productId: string) => {
     Haptics.warning();
-    setCart((prev) => prev.filter((item) => item.productId !== productId));
+    commitCart((prev) => prev.filter((item) => item.productId !== productId));
   };
 
   const clearCart = () => {
-    setCart([]);
+    commitCart(() => []);
   };
+
+  const clampCartSnapshotToStock = useCallback(
+    (snapshot: CartItem[]): CartItem[] => {
+      return snapshot
+        .map((item) => {
+          const prod = allProducts.find((p) => p.id === item.productId);
+          if (!prod) return item;
+          const stock = prod.stockByLocation[currentLocation.id] ?? 0;
+          if (stock <= 0) return null;
+          return item.quantity > stock ? { ...item, quantity: stock } : item;
+        })
+        .filter((item): item is CartItem => item !== null);
+    },
+    [allProducts, currentLocation.id]
+  );
+
+  const undoCartAction = useCallback(() => {
+    setCartHistory((prev) => {
+      if (prev.past.length === 0) return prev;
+      const previousCart = prev.past[prev.past.length - 1];
+      const nextPast = prev.past.slice(0, -1);
+      return {
+        present: clampCartSnapshotToStock(previousCart),
+        past: nextPast,
+        future: [prev.present, ...prev.future].slice(0, 30),
+      };
+    });
+    Haptics.light();
+  }, [clampCartSnapshotToStock]);
+
+  const redoCartAction = useCallback(() => {
+    setCartHistory((prev) => {
+      if (prev.future.length === 0) return prev;
+      const nextCart = prev.future[0];
+      const nextFuture = prev.future.slice(1);
+      return {
+        present: clampCartSnapshotToStock(nextCart),
+        past: [...prev.past.slice(-29), prev.present],
+        future: nextFuture,
+      };
+    });
+    Haptics.light();
+  }, [clampCartSnapshotToStock]);
 
   const applyItemDiscount = (
     productId: string,
@@ -6927,7 +7047,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     }
   ) => {
     const itemTarget = cart.find((i) => i.productId === productId);
-    setCart((prev) =>
+    commitCart((prev) =>
       prev.map((item) => {
         if (item.productId !== productId) return item;
         if (value <= 0) {
@@ -8524,7 +8644,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     };
     setAllSyncLogs((prev) => [logEvent, ...prev]);
 
-    clearCart();
+    resetCartWith([]);
     setActiveReceipt(newTx);
     soundFx.playSuccess();
     const roundingNote =
@@ -9326,7 +9446,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       setAllShifts(updatedShiftsSnapshot);
 
       // Clear any pending register cart items and receipts on shift close
-      setCart([]);
+      resetCartWith([]);
       setActiveReceipt(null);
 
       // Automatic OPFS binary checkpoint on every Shift Close
@@ -13933,7 +14053,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         setOlderTransactionsLoadedFrom(null);
 
         // Reset register, receipts, modals, and transient UI state
-        setCart([]);
+        resetCartWith([]);
         setHeldOrders([]);
         setSelectedCustomer(null);
         setActiveReceipt(null);
@@ -14200,6 +14320,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         isPinLocked,
         setIsPinLocked,
         verifyPin,
+        verifyOperatorPin,
 
         products,
         categories,
@@ -14238,6 +14359,10 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         lookupProductByCodeInCloud,
 
         cart,
+        canUndoCart,
+        canRedoCart,
+        undoCartAction,
+        redoCartAction,
         addToCart,
         updateCartQuantity,
         removeFromCart,

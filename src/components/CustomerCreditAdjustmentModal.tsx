@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import {
   X,
   CreditCard,
@@ -10,6 +10,7 @@ import {
 } from 'lucide-react';
 import { Customer } from '../types';
 import { usePos } from '../context/PosContext';
+import { ModalOverlay } from './common/MotionPrimitives';
 
 interface CustomerCreditAdjustmentModalProps {
   isOpen: boolean;
@@ -31,9 +32,15 @@ export const CustomerCreditAdjustmentModal: React.FC<CustomerCreditAdjustmentMod
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [errorMessage, setErrorMessage] = useState('');
 
-  if (!isOpen || !customer) return null;
+  const lastCustomerRef = useRef<Customer | null>(customer);
+  if (customer) {
+    lastCustomerRef.current = customer;
+  }
+  const activeCustomer = customer ?? lastCustomerRef.current;
 
-  const currentBalance = customer.storeCreditBalance || 0;
+  if (!activeCustomer) return null;
+
+  const currentBalance = activeCustomer.storeCreditBalance || 0;
   const isDebt = currentBalance < 0;
   const debtAmount = Math.abs(currentBalance);
 
@@ -72,7 +79,7 @@ export const CustomerCreditAdjustmentModal: React.FC<CustomerCreditAdjustmentMod
           : `Store charge / credit advance (${notes.trim() || 'Manual adjustment'})`;
 
       await adjustCustomerCredit(
-        customer.id,
+        activeCustomer.id,
         simulatedBalanceChange,
         reasonLabel,
         referenceId.trim() || undefined
@@ -87,15 +94,13 @@ export const CustomerCreditAdjustmentModal: React.FC<CustomerCreditAdjustmentMod
   };
 
   return (
-    <div
+    <ModalOverlay
+      isOpen={isOpen && Boolean(customer)}
+      onBackdropClick={onClose}
       id="customer-credit-adjustment-modal"
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-xs p-3 sm:p-4 overflow-y-auto"
-      onClick={onClose}
+      containerClassName="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 overflow-y-auto"
     >
-      <div
-        className="bg-white w-full max-w-md rounded-2xl shadow-2xl overflow-hidden border border-slate-200 flex flex-col max-h-[92vh] animate-in fade-in zoom-in-95 duration-200"
-        onClick={(e) => e.stopPropagation()}
-      >
+      <div className="bg-white w-full max-w-md rounded-2xl shadow-2xl overflow-hidden border border-slate-200 flex flex-col max-h-[92vh]">
         {/* Header */}
         <div className="bg-slate-900 text-white px-5 py-4 flex items-center justify-between shrink-0">
           <div className="flex items-center gap-2.5">
@@ -105,7 +110,7 @@ export const CustomerCreditAdjustmentModal: React.FC<CustomerCreditAdjustmentMod
             <div>
               <h2 className="text-base font-bold tracking-tight">Record Credit / Tab Payment</h2>
               <p className="text-[11px] text-slate-400">
-                {customer.name} ({customer.phone})
+                {activeCustomer.name} ({activeCustomer.phone})
               </p>
             </div>
           </div>
@@ -296,6 +301,6 @@ export const CustomerCreditAdjustmentModal: React.FC<CustomerCreditAdjustmentMod
           </div>
         </form>
       </div>
-    </div>
+    </ModalOverlay>
   );
 };

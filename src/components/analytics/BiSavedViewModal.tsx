@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { X, Bookmark, Pin } from 'lucide-react';
+import { ModalOverlay } from '../common/MotionPrimitives';
 import { BiChartMetric, BiFocusTab, DateRange } from '../../types/reporting';
 
 interface BiSavedViewModalProps {
@@ -40,8 +41,6 @@ export const BiSavedViewModal: React.FC<BiSavedViewModalProps> = ({
     return () => window.removeEventListener('keydown', onKey);
   }, [isOpen, onClose]);
 
-  if (!isOpen) return null;
-
   const focusLabel =
     focusTab === 'sku_margin'
       ? 'SKU Profitability'
@@ -62,17 +61,16 @@ export const BiSavedViewModal: React.FC<BiSavedViewModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
-      <div
-        className="fixed inset-0 bg-slate-900/40 backdrop-blur-[1px]"
-        onClick={onClose}
-        aria-hidden="true"
-      />
+    <ModalOverlay
+      isOpen={isOpen}
+      onBackdropClick={onClose}
+      containerClassName="fixed inset-0 z-50 flex items-center justify-center p-4"
+    >
       <div
         role="dialog"
         aria-modal="true"
         aria-label="Save BI Workspace View"
-        className="relative z-10 w-full max-w-md bg-white rounded-xl border border-slate-200 shadow-2xl overflow-hidden"
+        className="w-full max-w-md bg-white rounded-xl border border-slate-200 shadow-2xl overflow-hidden"
       >
         <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between">
           <div className="flex items-center gap-2">
@@ -149,6 +147,6 @@ export const BiSavedViewModal: React.FC<BiSavedViewModalProps> = ({
           </div>
         </form>
       </div>
-    </div>
+    </ModalOverlay>
   );
 };

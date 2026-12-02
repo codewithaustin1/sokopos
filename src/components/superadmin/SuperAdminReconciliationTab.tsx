@@ -1,4 +1,5 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { FlipList, FlipItem, ModalOverlay } from '../common/MotionPrimitives';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -76,6 +77,11 @@ export const SuperAdminReconciliationTab: React.FC = () => {
   const [activateSubOnSettle, setActivateSubOnSettle] = useState(true);
   const [isSubmittingReconcile, setIsSubmittingReconcile] = useState(false);
   const [reconcileError, setReconcileError] = useState<string | null>(null);
+  const lastReconcileRef = useRef<AdminPaymentRecord | null>(reconcileTarget);
+  if (reconcileTarget) {
+    lastReconcileRef.current = reconcileTarget;
+  }
+  const activeReconcileTarget = reconcileTarget || lastReconcileRef.current;
 
   const loadReconciliationState = useCallback(async (silent = false) => {
     if (silent) setIsRefreshing(true);
@@ -604,14 +610,14 @@ export const SuperAdminReconciliationTab: React.FC = () => {
           </p>
         </div>
       ) : (
-        <div className="space-y-3">
+        <FlipList className="space-y-3">
           {filteredRecords.map((rec) => {
             const isVerifying = verifyingRef === rec.reference;
             const createdLabel = rec.createdAt
               ? new Date(rec.createdAt).toLocaleString()
               : 'Timestamp unavailable';
             return (
-              <div
+              <FlipItem
                 key={rec.reference}
                 className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 sm:p-5 transition hover:border-slate-300 dark:hover:border-slate-700"
               >
@@ -725,30 +731,32 @@ export const SuperAdminReconciliationTab: React.FC = () => {
                     </button>
                   </div>
                 </div>
-              </div>
+              </FlipItem>
             );
           })}
-        </div>
+        </FlipList>
       )}
 
       {/* Manual Reconciliation Dialog */}
-      {reconcileTarget && (
-        <div
-          className="fixed inset-0 z-80 flex items-center justify-center p-4 bg-slate-950/75 backdrop-blur-xs"
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="manual-reconcile-title"
-        >
-          <div className="w-full max-w-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl shadow-2xl overflow-hidden text-slate-900 dark:text-slate-100">
-            <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3">
-              <div>
-                <h3 id="manual-reconcile-title" className="text-sm font-semibold">
-                  Manual Payment Reconciliation
-                </h3>
-                <p className="text-xs text-slate-500 dark:text-slate-400 font-mono mt-0.5">
-                  {reconcileTarget.reference} · KES {Number(reconcileTarget.amountKes || 0).toLocaleString()}
-                </p>
-              </div>
+      <ModalOverlay
+        isOpen={Boolean(reconcileTarget && activeReconcileTarget)}
+        ariaLabelledBy="manual-reconcile-title"
+        containerClassName="fixed inset-0 z-80 flex items-center justify-center p-4 overflow-y-auto"
+        onBackdropClick={() => {
+          if (!isSubmittingReconcile) closeReconcileModal();
+        }}
+      >
+            {activeReconcileTarget && (
+              <div className="w-full max-w-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl shadow-2xl overflow-hidden text-slate-900 dark:text-slate-100">
+                <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3">
+                  <div>
+                    <h3 id="manual-reconcile-title" className="text-sm font-semibold">
+                      Manual Payment Reconciliation
+                    </h3>
+                    <p className="text-xs text-slate-500 dark:text-slate-400 font-mono mt-0.5">
+                      {activeReconcileTarget.reference} · KES {Number(activeReconcileTarget.amountKes || 0).toLocaleString()}
+                    </p>
+                  </div>
               <button
                 type="button"
                 onClick={closeReconcileModal}
@@ -763,18 +771,18 @@ export const SuperAdminReconciliationTab: React.FC = () => {
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-slate-500 dark:text-slate-400">Tenant</span>
                   <span className="font-semibold text-slate-800 dark:text-slate-200">
-                    {reconcileTarget.businessName || reconcileTarget.businessId || 'Unassigned'}
+                    {activeReconcileTarget.businessName || activeReconcileTarget.businessId || 'Unassigned'}
                   </span>
                 </div>
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-slate-500 dark:text-slate-400">Current Status</span>
-                  <span className="font-mono font-semibold uppercase">{reconcileTarget.status}</span>
+                  <span className="font-mono font-semibold uppercase">{activeReconcileTarget.status}</span>
                 </div>
-                {reconcileTarget.planId && (
+                {activeReconcileTarget.planId && (
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-slate-500 dark:text-slate-400">Target Tier</span>
                     <span className="font-semibold uppercase">
-                      {reconcileTarget.planId} ({reconcileTarget.billingCycle || 'monthly'})
+                      {activeReconcileTarget.planId} ({activeReconcileTarget.billingCycle || 'monthly'})
                     </span>
                   </div>
                 )}
@@ -829,7 +837,7 @@ export const SuperAdminReconciliationTab: React.FC = () => {
                 />
               </div>
 
-              {targetStatus === 'success' && reconcileTarget.flowType === 'subscription' && (
+              {targetStatus === 'success' && activeReconcileTarget.flowType === 'subscription' && (
                 <label className="flex items-start gap-2.5 p-3 rounded-lg bg-emerald-50/70 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800/70 text-xs cursor-pointer">
                   <input
                     type="checkbox"
@@ -842,7 +850,7 @@ export const SuperAdminReconciliationTab: React.FC = () => {
                       Activate / extend tenant subscription immediately
                     </strong>
                     <span className="text-emerald-700 dark:text-emerald-400 text-[11px]">
-                      Updates tenant plan to {(reconcileTarget.planId || 'business').toUpperCase()} and sets POS access active.
+                      Updates tenant plan to {(activeReconcileTarget.planId || 'business').toUpperCase()} and sets POS access active.
                     </span>
                   </span>
                 </label>
@@ -900,8 +908,8 @@ export const SuperAdminReconciliationTab: React.FC = () => {
               </div>
             </form>
           </div>
-        </div>
-      )}
+            )}
+          </ModalOverlay>
     </div>
   );
 };

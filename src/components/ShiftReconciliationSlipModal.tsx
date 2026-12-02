@@ -9,6 +9,7 @@ import {
 } from 'lucide-react';
 import { ShiftSession } from '../types';
 import { usePos } from '../context/PosContext';
+import { ModalOverlay } from './common/MotionPrimitives';
 
 interface ShiftReconciliationSlipModalProps {
   shift: ShiftSession | null;
@@ -26,54 +27,64 @@ export const ShiftReconciliationSlipModal: React.FC<ShiftReconciliationSlipModal
   const { currentBusiness, currentLocation, showToast } = usePos();
   const printRef = useRef<HTMLDivElement>(null);
 
-  if (!isOpen || !shift) return null;
+  const lastShiftRef = useRef<ShiftSession | null>(shift);
+  if (shift) {
+    lastShiftRef.current = shift;
+  }
+  const activeShift = shift || lastShiftRef.current;
 
   const currency = currentLocation.currency || 'KES';
-  const isClosed = shift.status === 'closed';
+  const isClosed = activeShift?.status === 'closed';
 
   // Calculate duration
-  const startMs = new Date(shift.openedAt).getTime();
-  const endMs = shift.closedAt ? new Date(shift.closedAt).getTime() : Date.now();
+  const startMs = activeShift ? new Date(activeShift.openedAt).getTime() : Date.now();
+  const endMs = activeShift?.closedAt ? new Date(activeShift.closedAt).getTime() : Date.now();
   const diffMinutes = Math.max(1, Math.round((endMs - startMs) / 60000));
   const hours = Math.floor(diffMinutes / 60);
   const mins = diffMinutes % 60;
   const durationStr = `${hours}h ${mins}m`;
 
   const totalDrops = Number(
-    shift.cashDrops.reduce((acc, d) => acc + d.amount, 0).toFixed(2)
+    (activeShift?.cashDrops || []).reduce((acc, d) => acc + d.amount, 0).toFixed(2)
   );
   const totalExpenses = Number(
-    shift.expenses.reduce((acc, e) => acc + e.amount, 0).toFixed(2)
+    (activeShift?.expenses || []).reduce((acc, e) => acc + e.amount, 0).toFixed(2)
   );
-  const expectedCash =
-    shift.expectedCash !== undefined
-      ? shift.expectedCash
-      : Number((shift.openingFloat + shift.cashSales - shift.cashRefunds - totalDrops - totalExpenses).toFixed(2));
+  const expectedCash = activeShift
+    ? activeShift.expectedCash !== undefined
+      ? activeShift.expectedCash
+      : Number((activeShift.openingFloat + activeShift.cashSales - activeShift.cashRefunds - totalDrops - totalExpenses).toFixed(2))
+    : 0;
 
-  const countedCash = shift.closingCountedCash !== undefined ? shift.closingCountedCash : expectedCash;
-  const variance = shift.cashVariance !== undefined ? shift.cashVariance : Number((countedCash - expectedCash).toFixed(2));
+  const countedCash =
+    activeShift && activeShift.closingCountedCash !== undefined ? activeShift.closingCountedCash : expectedCash;
+  const variance =
+    activeShift && activeShift.cashVariance !== undefined
+      ? activeShift.cashVariance
+      : Number((countedCash - expectedCash).toFixed(2));
 
   const handlePrint = () => {
     window.print();
   };
 
   const handleCopy = () => {
+    if (!activeShift) return;
     const text = `
 ========================================
    ${currentBusiness?.name || 'SokoPoS Store'}
-   ${currentLocation.name} - ${shift.terminalName}
+   ${currentLocation.name} - ${activeShift.terminalName}
 ========================================
 ${isMidShiftXReport ? '*** MID-SHIFT AUDIT (X-REPORT) ***' : '*** SHIFT RECONCILIATION (Z-REPORT) ***'}
-Shift #: ${shift.shiftNumber}
-Cashier: ${shift.cashierName}
-Opened:  ${new Date(shift.openedAt).toLocaleString()}
-${shift.closedAt ? `Closed:  ${new Date(shift.closedAt).toLocaleString()}` : 'Status:  ACTIVE (OPEN)'}
+Shift #: ${activeShift.shiftNumber}
+Cashier: ${activeShift.cashierName}
+Opened:  ${new Date(activeShift.openedAt).toLocaleString()}
+${activeShift.closedAt ? `Closed:  ${new Date(activeShift.closedAt).toLocaleString()}` : 'Status:  ACTIVE (OPEN)'}
 Duration: ${durationStr}
 ----------------------------------------
 CASH DRAWER RECONCILIATION:
-(+) Opening Float:        ${currency} ${shift.openingFloat.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
-(+) Cash Counter Sales:   ${currency} ${shift.cashSales.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
-(-) Cash Returns/Refunds: ${currency} ${shift.cashRefunds.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+(+) Opening Float:        ${currency} ${activeShift.openingFloat.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+(+) Cash Counter Sales:   ${currency} ${activeShift.cashSales.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+(-) Cash Returns/Refunds: ${currency} ${activeShift.cashRefunds.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
 (-) Safe Cash Drops:      ${currency} ${totalDrops.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
 (-) Drawer Expenses:      ${currency} ${totalExpenses.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
 ----------------------------------------
@@ -82,10 +93,10 @@ Actual Counted Cash:      ${currency} ${countedCash.toLocaleString(undefined, { 
 Variance (Over/Short):    ${currency} ${variance >= 0 ? '+' : ''}${variance.toFixed(2)}
 ----------------------------------------
 DIGITAL & TOTAL REVENUE:
-M-Pesa Tender:            ${currency} ${shift.mpesaSales.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
-Card Tender:              ${currency} ${shift.cardSales.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
-Total Gross Turnover:     ${currency} ${shift.totalSales.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
-Total Transactions:       ${shift.transactionCount}
+M-Pesa Tender:            ${currency} ${activeShift.mpesaSales.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+Card Tender:              ${currency} ${activeShift.cardSales.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+Total Gross Turnover:     ${currency} ${activeShift.totalSales.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+Total Transactions:       ${activeShift.transactionCount}
 ========================================
 `.trim();
 
@@ -94,7 +105,11 @@ Total Transactions:       ${shift.transactionCount}
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-3 bg-slate-950/70 backdrop-blur-xs overflow-y-auto animate-in fade-in-50">
+    <ModalOverlay
+      isOpen={Boolean(isOpen && activeShift)}
+      onBackdropClick={onClose}
+    >
+      {activeShift && (
       <div className="bg-white rounded-3xl shadow-2xl border border-slate-200 max-w-md w-full overflow-hidden flex flex-col my-4">
         {/* Modal Top Bar */}
         <div className="flex items-center justify-between px-5 py-4 bg-slate-900 text-white shrink-0">
@@ -107,7 +122,7 @@ Total Transactions:       ${shift.transactionCount}
                 {isMidShiftXReport ? 'Mid-Shift Audit (X-Report)' : 'Shift Close & Cash Reconciliation'}
               </h3>
               <p className="text-[11px] text-slate-400 font-medium">
-                {shift.shiftNumber} • {shift.terminalName}
+                {activeShift.shiftNumber} • {activeShift.terminalName}
               </p>
             </div>
           </div>
@@ -152,24 +167,24 @@ Total Transactions:       ${shift.transactionCount}
             <div className="py-2.5 border-b border-dashed border-slate-300 text-[11px] space-y-1">
               <div className="flex justify-between">
                 <span className="text-slate-500">Shift Number:</span>
-                <span className="font-bold">{shift.shiftNumber}</span>
+                <span className="font-bold">{activeShift.shiftNumber}</span>
               </div>
               <div className="flex justify-between">
                 <span className="text-slate-500">Register Terminal:</span>
-                <span className="font-bold">{shift.terminalName}</span>
+                <span className="font-bold">{activeShift.terminalName}</span>
               </div>
               <div className="flex justify-between">
                 <span className="text-slate-500">Operator / Cashier:</span>
-                <span className="font-bold">{shift.cashierName}</span>
+                <span className="font-bold">{activeShift.cashierName}</span>
               </div>
               <div className="flex justify-between">
                 <span className="text-slate-500">Opened At:</span>
-                <span>{new Date(shift.openedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })} ({new Date(shift.openedAt).toLocaleDateString()})</span>
+                <span>{new Date(activeShift.openedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })} ({new Date(activeShift.openedAt).toLocaleDateString()})</span>
               </div>
-              {shift.closedAt && (
+              {activeShift.closedAt && (
                 <div className="flex justify-between">
                   <span className="text-slate-500">Closed At:</span>
-                  <span>{new Date(shift.closedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })} ({new Date(shift.closedAt).toLocaleDateString()})</span>
+                  <span>{new Date(activeShift.closedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })} ({new Date(activeShift.closedAt).toLocaleDateString()})</span>
                 </div>
               )}
               <div className="flex justify-between">
@@ -186,15 +201,15 @@ Total Transactions:       ${shift.transactionCount}
               </div>
               <div className="flex justify-between text-slate-700">
                 <span>(+) Opening Float</span>
-                <span className="font-bold">{currency} {shift.openingFloat.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</span>
+                <span className="font-bold">{currency} {activeShift.openingFloat.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</span>
               </div>
               <div className="flex justify-between text-emerald-700">
                 <span>(+) Cash Counter Sales Tendered</span>
-                <span className="font-bold">+{currency} {shift.cashSales.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</span>
+                <span className="font-bold">+{currency} {activeShift.cashSales.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</span>
               </div>
-              <div className={`flex justify-between ${shift.cashRefunds > 0 ? 'text-red-600 font-bold' : 'text-slate-400'}`}>
+              <div className={`flex justify-between ${activeShift.cashRefunds > 0 ? 'text-red-600 font-bold' : 'text-slate-400'}`}>
                 <span>(-) Cash Returns / Refunds</span>
-                <span>-{currency} {shift.cashRefunds.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</span>
+                <span>-{currency} {activeShift.cashRefunds.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</span>
               </div>
               <div className={`flex justify-between ${totalDrops > 0 ? 'text-amber-700 font-bold' : 'text-slate-400'}`}>
                 <span>(-) Mid-Shift Safe Drops</span>
@@ -245,12 +260,12 @@ Total Transactions:       ${shift.transactionCount}
             </div>
 
             {/* Petty Cash Itemization if any */}
-            {shift.expenses.length > 0 && (
+            {activeShift.expenses.length > 0 && (
               <div className="py-2.5 border-b border-dashed border-slate-300 space-y-1 text-[10px]">
                 <div className="font-sans font-black text-slate-800 uppercase tracking-wider text-[9px] pb-0.5">
-                  Itemized Drawer Expenses ({shift.expenses.length})
+                  Itemized Drawer Expenses ({activeShift.expenses.length})
                 </div>
-                {shift.expenses.map((e) => (
+                {activeShift.expenses.map((e) => (
                   <div key={e.id} className="flex justify-between items-start text-slate-700">
                     <div className="max-w-[200px]">
                       <span className="font-bold uppercase text-[9px] text-slate-500 mr-1">[{e.category}]</span>
@@ -263,12 +278,12 @@ Total Transactions:       ${shift.transactionCount}
             )}
 
             {/* Mid-Shift Drops if any */}
-            {shift.cashDrops.length > 0 && (
+            {activeShift.cashDrops.length > 0 && (
               <div className="py-2.5 border-b border-dashed border-slate-300 space-y-1 text-[10px]">
                 <div className="font-sans font-black text-slate-800 uppercase tracking-wider text-[9px] pb-0.5">
-                  Safe Cash Drops ({shift.cashDrops.length})
+                  Safe Cash Drops ({activeShift.cashDrops.length})
                 </div>
-                {shift.cashDrops.map((d) => (
+                {activeShift.cashDrops.map((d) => (
                   <div key={d.id} className="flex justify-between text-slate-700">
                     <span>
                       {new Date(d.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })} • {d.reason}
@@ -286,39 +301,39 @@ Total Transactions:       ${shift.transactionCount}
               </div>
               <div className="flex justify-between">
                 <span>M-Pesa Mobile Money:</span>
-                <span className="font-bold">{currency} {shift.mpesaSales.toLocaleString()}</span>
+                <span className="font-bold">{currency} {activeShift.mpesaSales.toLocaleString()}</span>
               </div>
               <div className="flex justify-between">
                 <span>Card Terminal:</span>
-                <span className="font-bold">{currency} {shift.cardSales.toLocaleString()}</span>
+                <span className="font-bold">{currency} {activeShift.cardSales.toLocaleString()}</span>
               </div>
               <div className="flex justify-between">
                 <span>Cash Tendered:</span>
-                <span className="font-bold">{currency} {shift.cashSales.toLocaleString()}</span>
+                <span className="font-bold">{currency} {activeShift.cashSales.toLocaleString()}</span>
               </div>
               <div className="pt-1.5 border-t border-slate-200 flex justify-between font-black text-xs text-slate-950 font-sans">
                 <span>GROSS SALES TURNOVER:</span>
-                <span>{currency} {shift.totalSales.toLocaleString()}</span>
+                <span>{currency} {activeShift.totalSales.toLocaleString()}</span>
               </div>
               <div className="flex justify-between text-[10px] text-slate-500">
                 <span>Completed Orders:</span>
-                <span>{shift.transactionCount} transactions</span>
+                <span>{activeShift.transactionCount} transactions</span>
               </div>
             </div>
 
             {/* Handover & Notes */}
-            {(shift.handoverToCashierName || shift.closingNotes) && (
+            {(activeShift.handoverToCashierName || activeShift.closingNotes) && (
               <div className="py-2.5 border-b border-dashed border-slate-300 text-[10px] space-y-1 text-slate-600">
-                {shift.handoverToCashierName && (
+                {activeShift.handoverToCashierName && (
                   <div className="flex justify-between font-sans">
                     <span className="font-bold">Handover To:</span>
-                    <span>{shift.handoverToCashierName}</span>
+                    <span>{activeShift.handoverToCashierName}</span>
                   </div>
                 )}
-                {shift.closingNotes && (
+                {activeShift.closingNotes && (
                   <div>
                     <span className="font-bold block">Closing Remarks:</span>
-                    <span className="italic">{shift.closingNotes}</span>
+                    <span className="italic">{activeShift.closingNotes}</span>
                   </div>
                 )}
               </div>
@@ -329,7 +344,7 @@ Total Transactions:       ${shift.transactionCount}
               <div className="flex justify-between items-end gap-4">
                 <div className="flex-1 text-center">
                   <div className="border-b border-slate-400 mb-1 h-6"></div>
-                  <span>Cashier: {shift.cashierName}</span>
+                  <span>Cashier: {activeShift.cashierName}</span>
                 </div>
                 <div className="flex-1 text-center">
                   <div className="border-b border-slate-400 mb-1 h-6"></div>
@@ -370,6 +385,7 @@ Total Transactions:       ${shift.transactionCount}
           </div>
         </div>
       </div>
-    </div>
+      )}
+    </ModalOverlay>
   );
 };

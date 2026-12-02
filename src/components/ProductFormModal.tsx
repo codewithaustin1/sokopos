@@ -5,6 +5,7 @@ import { getExpectedTaxRateForCode } from '../utils/etimsFiscalMapper';
 import { usePos } from '../context/PosContext';
 import { PackageScannerModal } from './PackageScannerModal';
 import { ParsedProductPackage } from '../types/aiVision';
+import { ModalOverlay } from './common/MotionPrimitives';
 
 interface ProductFormModalProps {
   isOpen: boolean;
@@ -124,8 +125,6 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
     setAiPopulatedNotice(`Auto-populated from ${data.brand} packaging via Gemini Vision AI`);
   };
 
-  if (!isOpen) return null;
-
   const generateBarcode = () => {
     setBarcode(`616${Math.floor(100000000 + Math.random() * 900000000)}`);
   };
@@ -189,8 +188,14 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
   };
 
   return (
-    <div id="product-form-modal" className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-xs p-2 sm:p-4">
-      <div className="bg-white w-full max-w-xl rounded-2xl shadow-2xl overflow-hidden border border-slate-200 flex flex-col max-h-[96vh] sm:max-h-[92vh]">
+    <>
+      <ModalOverlay
+        isOpen={isOpen}
+        onBackdropClick={onClose}
+        id="product-form-modal"
+        containerClassName="fixed inset-0 z-50 flex items-center justify-center p-2 sm:p-4 overflow-y-auto"
+      >
+        <div className="bg-white w-full max-w-xl rounded-2xl shadow-2xl overflow-hidden border border-slate-200 flex flex-col max-h-[96vh] sm:max-h-[92vh]">
         {/* Header */}
         <div className="flex items-center justify-between px-4 sm:px-6 py-3 sm:py-4 bg-slate-900 text-white shrink-0">
           <div>
@@ -541,7 +546,8 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
             </div>
           </div>
         </form>
-      </div>
+        </div>
+      </ModalOverlay>
 
       <PackageScannerModal
         isOpen={isAiScannerOpen}
@@ -551,6 +557,6 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
           setIsAiScannerOpen(false);
         }}
       />
-    </div>
+    </>
   );
 };

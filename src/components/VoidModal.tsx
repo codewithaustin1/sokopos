@@ -1,7 +1,8 @@
-import React, { useState } from 'react';
-import { AlertTriangle, ShieldCheck, X, Trash2, KeyRound, Loader2 } from 'lucide-react';
+import React, { useState, useRef, useEffect } from 'react';
+import { X, Trash2, KeyRound, Loader2, ChevronDown } from 'lucide-react';
 import { usePos } from '../context/PosContext';
 import { CartItem } from '../types';
+import { ModalOverlay } from './common/MotionPrimitives';
 
 interface VoidModalProps {
   isOpen: boolean;
@@ -34,29 +35,49 @@ export const VoidModal: React.FC<VoidModalProps> = ({
   const {
     currentCashier,
     currentLocation,
-    systemUsers,
-    verifyManagerOverridePin,
+    verifyOperatorPin,
     recordVoid,
     showToast,
-    can,
   } = usePos();
-
-  const isDirectlyAuthorized = can('voidTransactions');
 
   const [selectedReason, setSelectedReason] = useState<string>(COMMON_VOID_REASONS[0]);
   const [customReason, setCustomReason] = useState<string>('');
-  const [managerPin, setManagerPin] = useState<string>('');
-  const [selectedManagerId, setSelectedManagerId] = useState<string>('');
+  const [showOptionalReason, setShowOptionalReason] = useState<boolean>(false);
+  const [operatorPin, setOperatorPin] = useState<string>('');
   const [isVerifyingPin, setIsVerifyingPin] = useState(false);
   const [pinError, setPinError] = useState<string>('');
+  const pinInputRef = useRef<HTMLInputElement | null>(null);
 
-  if (!isOpen) return null;
+  const lastVoidRef = useRef<{
+    voidType: 'line_item' | 'cart_void';
+    item?: CartItem | null;
+    itemsToVoid: CartItem[];
+  }>({ voidType, item, itemsToVoid });
+  if (isOpen && itemsToVoid.length > 0) {
+    lastVoidRef.current = { voidType, item, itemsToVoid };
+  }
+  const activeVoidType = isOpen ? voidType : lastVoidRef.current.voidType;
+  const activeItem = isOpen ? item : lastVoidRef.current.item;
+  const activeItemsToVoid = isOpen && itemsToVoid.length > 0 ? itemsToVoid : lastVoidRef.current.itemsToVoid;
 
-  const eligibleManagers = systemUsers.filter(
-    (u) => can('voidTransactions', u.role)
-  );
+  useEffect(() => {
+    if (isOpen) {
+      setOperatorPin('');
+      setPinError('');
+      setShowOptionalReason(false);
+      setSelectedReason(COMMON_VOID_REASONS[0]);
+      setCustomReason('');
+      const focusTimer = setTimeout(() => {
+        pinInputRef.current?.focus();
+      }, 60);
+      return () => clearTimeout(focusTimer);
+    } else {
+      setOperatorPin('');
+      setPinError('');
+    }
+  }, [isOpen]);
 
-  const totalVoidAmount = itemsToVoid.reduce((sum, it) => {
+  const totalVoidAmount = activeItemsToVoid.reduce((sum, it) => {
     const discountedUnitPrice =
       it.discountType === 'flat'
         ? Math.max(0, it.unitPrice - (it.discountAmount || 0))
@@ -64,51 +85,40 @@ export const VoidModal: React.FC<VoidModalProps> = ({
     return sum + discountedUnitPrice * it.quantity;
   }, 0);
 
-  const finalReason = selectedReason === 'Other Reason' && customReason.trim()
-    ? customReason.trim()
-    : selectedReason;
+  const finalReason =
+    selectedReason === 'Other Reason' && customReason.trim()
+      ? customReason.trim()
+      : selectedReason;
 
-  const handleExecuteVoid = async () => {
-    let authorizingSupervisorId: string | undefined = undefined;
-    let authorizingSupervisorName: string | undefined = undefined;
-    let authorizingSupervisorRole: string | undefined = undefined;
+  const handleExecuteVoid = async (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    if (isVerifyingPin) return;
 
-    // Cashiers require supervisor override PIN
-    if (!isDirectlyAuthorized) {
-      if (!managerPin.trim()) {
-        setPinError('Supervisor Override PIN is required to authorize void.');
-        return;
-      }
-
-      setIsVerifyingPin(true);
-      setPinError('');
-
-      try {
-        const verifyResult = await verifyManagerOverridePin(managerPin, selectedManagerId || undefined);
-        if (!verifyResult.success) {
-          setPinError(verifyResult.error || 'Invalid supervisor PIN. Try again.');
-          setIsVerifyingPin(false);
-          return;
-        }
-
-        authorizingSupervisorId = verifyResult.managerId || selectedManagerId || 'supervisor-mgr';
-        authorizingSupervisorName = verifyResult.managerName || 'Store Supervisor';
-        authorizingSupervisorRole = verifyResult.managerRole || 'supervisor';
-      } catch {
-        setPinError('Failed to verify supervisor PIN. Please retry.');
-        setIsVerifyingPin(false);
-        return;
-      } finally {
-        setIsVerifyingPin(false);
-      }
-    } else {
-      // Manager/Supervisor/Owner is directly performing
-      authorizingSupervisorId = currentCashier.id;
-      authorizingSupervisorName = currentCashier.name;
-      authorizingSupervisorRole = currentCashier.role;
+    if (!operatorPin.trim()) {
+      setPinError('Enter your login PIN to void.');
+      pinInputRef.current?.focus();
+      return;
     }
 
-    // Record the void with non-repudiable operator attribution & supervisor audit field
+    setIsVerifyingPin(true);
+    setPinError('');
+
+    try {
+      const verifyResult = await verifyOperatorPin(operatorPin);
+      if (!verifyResult.success) {
+        setPinError(verifyResult.error || 'Incorrect login PIN. Please try again.');
+        setOperatorPin('');
+        pinInputRef.current?.focus();
+        return;
+      }
+    } catch {
+      setPinError('Failed to verify login PIN. Please retry.');
+      return;
+    } finally {
+      setIsVerifyingPin(false);
+    }
+
+    // Record the void attributed directly to the authenticated active operator
     recordVoid({
       voidType,
       items: itemsToVoid.map((i) => ({
@@ -126,19 +136,15 @@ export const VoidModal: React.FC<VoidModalProps> = ({
         ),
       })),
       reason: finalReason,
-      authorizingSupervisorId,
-      authorizingSupervisorName,
-      authorizingSupervisorRole,
+      authorizingSupervisorId: currentCashier.id,
+      authorizingSupervisorName: currentCashier.name,
+      authorizingSupervisorRole: currentCashier.role,
     });
 
     onConfirmVoid();
 
     showToast(
-      `${voidType === 'cart_void' ? 'Cart Void' : 'Line Void'} recorded (Attributed to ${currentCashier.name}${
-        authorizingSupervisorName && authorizingSupervisorName !== currentCashier.name
-          ? `, Authorized by ${authorizingSupervisorName}`
-          : ''
-      })`,
+      `${voidType === 'cart_void' ? 'Cart Void' : 'Line Void'} recorded (${currentCashier.name})`,
       'info'
     );
 
@@ -146,8 +152,11 @@ export const VoidModal: React.FC<VoidModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-slate-900/60 backdrop-blur-xs animate-in fade-in">
-      <div className="bg-white w-full max-w-md rounded-2xl shadow-2xl border border-slate-200 overflow-hidden flex flex-col">
+    <ModalOverlay isOpen={isOpen} onBackdropClick={onClose}>
+      <form
+        onSubmit={handleExecuteVoid}
+        className="bg-white dark:bg-slate-900 w-full max-w-md rounded-2xl shadow-2xl border border-slate-200 dark:border-slate-800 overflow-hidden flex flex-col"
+      >
         {/* Header */}
         <div className="bg-red-600 text-white px-5 py-4 flex items-center justify-between">
           <div className="flex items-center gap-2.5">
@@ -156,14 +165,15 @@ export const VoidModal: React.FC<VoidModalProps> = ({
             </div>
             <div>
               <h2 className="text-sm sm:text-base font-black">
-                {voidType === 'cart_void' ? 'Authorize Cart Void (Cancel Sale)' : 'Authorize Line Item Void'}
+                {activeVoidType === 'cart_void' ? 'Void Cart Items' : 'Void Added Product'}
               </h2>
               <p className="text-[11px] text-red-100">
-                Audited transaction cancellation • Non-repudiable attribution
+                Enter your operator login PIN to confirm
               </p>
             </div>
           </div>
           <button
+            type="button"
             onClick={onClose}
             className="text-white/80 hover:text-white p-1 rounded-lg hover:bg-white/10 transition cursor-pointer"
           >
@@ -174,21 +184,32 @@ export const VoidModal: React.FC<VoidModalProps> = ({
         {/* Content */}
         <div className="p-5 space-y-4 text-xs">
           {/* Target items summary */}
-          <div className="bg-slate-50 p-3.5 rounded-xl border border-slate-200">
-            <div className="flex justify-between items-center mb-1 text-[11px] text-slate-500 font-bold uppercase tracking-wider">
-              <span>{voidType === 'cart_void' ? `All Cart Items (${itemsToVoid.length})` : 'Void Target Item'}</span>
-              <span>Total: {currentLocation.currency} {totalVoidAmount.toFixed(2)}</span>
+          <div className="bg-slate-50 dark:bg-slate-950 p-3.5 rounded-xl border border-slate-200 dark:border-slate-800">
+            <div className="flex justify-between items-center mb-1 text-[11px] text-slate-500 dark:text-slate-400 font-bold uppercase tracking-wider">
+              <span>
+                {activeVoidType === 'cart_void'
+                  ? `Cart Items (${activeItemsToVoid.length})`
+                  : 'Item to Void'}
+              </span>
+              <span className="font-mono tabular-nums">
+                Total: {currentLocation.currency} {totalVoidAmount.toFixed(2)}
+              </span>
             </div>
-            {item ? (
-              <div className="font-bold text-slate-800 text-sm truncate">
-                {item.quantity}x {item.productName}
+            {activeItem ? (
+              <div className="font-bold text-slate-800 dark:text-slate-100 text-sm truncate">
+                {activeItem.quantity}x {activeItem.productName}
               </div>
             ) : (
               <div className="space-y-1 max-h-24 overflow-y-auto pr-1">
-                {itemsToVoid.map((it) => (
-                  <div key={it.productId} className="flex justify-between text-slate-700 font-medium">
-                    <span className="truncate max-w-[240px]">{it.quantity}x {it.productName}</span>
-                    <span className="font-mono text-slate-500">
+                {activeItemsToVoid.map((it) => (
+                  <div
+                    key={it.productId}
+                    className="flex justify-between text-slate-700 dark:text-slate-300 font-medium"
+                  >
+                    <span className="truncate max-w-[240px]">
+                      {it.quantity}x {it.productName}
+                    </span>
+                    <span className="font-mono tabular-nums text-slate-500 dark:text-slate-400">
                       {currentLocation.currency} {(it.unitPrice * it.quantity).toFixed(2)}
                     </span>
                   </div>
@@ -197,126 +218,113 @@ export const VoidModal: React.FC<VoidModalProps> = ({
             )}
           </div>
 
-          {/* Attribution Info */}
-          <div className="bg-amber-50 border border-amber-200 p-2.5 rounded-xl flex items-center gap-2 text-amber-800 text-[11px]">
-            <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
-            <div>
-              <strong>Performing Operator:</strong> {currentCashier.name} ({currentCashier.role})
-              <span className="block text-[10px] text-amber-700">
-                Attribution follows the authenticated account. Action recorded in audit ledger.
+          {/* Active Operator Login PIN (Only required verification) */}
+          <div className="space-y-3">
+            <div className="flex items-center justify-between bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2">
+              <div className="flex items-center gap-2 min-w-0">
+                <span
+                  className={`w-7 h-7 rounded-lg ${currentCashier.avatarColor || 'bg-blue-600'} text-white text-[11px] font-bold flex items-center justify-center shrink-0`}
+                >
+                  {currentCashier.initials}
+                </span>
+                <div className="min-w-0">
+                  <div className="font-bold text-slate-800 dark:text-slate-100 truncate">
+                    {currentCashier.name}
+                  </div>
+                  <div className="text-[11px] text-slate-500 dark:text-slate-400 font-mono truncate">
+                    {currentCashier.code} · {currentCashier.role.replace('_', ' ')}
+                  </div>
+                </div>
+              </div>
+              <span className="text-[11px] font-semibold text-slate-500 dark:text-slate-400 shrink-0">
+                Active Operator
               </span>
             </div>
-          </div>
 
-          {/* Void Reason Selector */}
-          <div>
-            <label className="block font-bold text-slate-700 mb-1">
-              Select Official Reason for Void <span className="text-red-500">*</span>
-            </label>
-            <select
-              value={selectedReason}
-              onChange={(e) => setSelectedReason(e.target.value)}
-              className="w-full bg-slate-50 border border-slate-300 rounded-xl p-2.5 text-xs text-slate-800 font-medium focus:outline-none focus:border-red-500"
-            >
-              {COMMON_VOID_REASONS.map((r) => (
-                <option key={r} value={r}>
-                  {r}
-                </option>
-              ))}
-            </select>
-          </div>
-
-          {selectedReason === 'Other Reason' && (
             <div>
-              <label className="block font-bold text-slate-700 mb-1">Specify Reason</label>
+              <label
+                htmlFor="void-operator-pin-input"
+                className="flex items-center gap-1.5 text-xs font-bold text-slate-800 dark:text-slate-100 mb-1.5"
+              >
+                <KeyRound className="w-3.5 h-3.5 text-red-600 dark:text-red-400" />
+                <span>Operator Login PIN *</span>
+              </label>
               <input
-                type="text"
-                value={customReason}
-                onChange={(e) => setCustomReason(e.target.value)}
-                placeholder="Enter detailed reason for void..."
-                className="w-full bg-slate-50 border border-slate-300 rounded-xl p-2.5 text-xs text-slate-800 focus:outline-none focus:border-red-500"
+                ref={pinInputRef}
+                id="void-operator-pin-input"
+                type="password"
+                inputMode="numeric"
+                autoComplete="off"
+                maxLength={6}
+                value={operatorPin}
+                onChange={(e) => {
+                  setOperatorPin(e.target.value);
+                  setPinError('');
+                }}
+                placeholder="••••"
+                className="w-full tracking-widest text-center text-lg font-mono bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-slate-100 rounded-xl p-2.5 focus:outline-none focus:ring-2 focus:ring-red-500/30 focus:border-red-500"
               />
-            </div>
-          )}
-
-          {/* Supervisor Override PIN requirement for Cashier */}
-          {!isDirectlyAuthorized ? (
-            <div className="pt-2 border-t border-slate-200 space-y-3">
-              <div className="flex items-center gap-1.5 text-xs font-bold text-slate-800">
-                <KeyRound className="w-4 h-4 text-red-600" />
-                <span>Supervisor Override PIN Required</span>
-              </div>
-              <p className="text-[11px] text-slate-500">
-                Cashier role requires authorization from an active store supervisor or manager.
-              </p>
-
-              {eligibleManagers.length > 1 && (
-                <div>
-                  <label className="block text-[10px] font-bold text-slate-600 mb-1">
-                    Authorizing Supervisor
-                  </label>
-                  <select
-                    value={selectedManagerId}
-                    onChange={(e) => setSelectedManagerId(e.target.value)}
-                    className="w-full bg-slate-50 border border-slate-300 rounded-lg p-2 text-xs"
-                  >
-                    <option value="">Any Eligible Supervisor / Manager</option>
-                    {eligibleManagers.map((m) => (
-                      <option key={m.id} value={m.id}>
-                        {m.name} ({m.role.replace('_', ' ')})
-                      </option>
-                    ))}
-                  </select>
-                </div>
-              )}
-
-              <div>
-                <label className="block text-[10px] font-bold text-slate-600 mb-1">
-                  Supervisor 4-Digit Security PIN
-                </label>
-                <input
-                  type="password"
-                  maxLength={6}
-                  value={managerPin}
-                  onChange={(e) => {
-                    setManagerPin(e.target.value);
-                    setPinError('');
-                  }}
-                  placeholder="••••"
-                  className="w-full tracking-widest text-center text-lg font-mono bg-slate-50 border border-slate-300 rounded-xl p-2.5 focus:outline-none focus:border-red-500"
-                />
-              </div>
-
               {pinError && (
-                <p className="text-xs text-red-600 font-bold text-center animate-shake">
+                <p className="text-xs text-red-600 dark:text-red-400 font-bold text-center mt-1.5 animate-shake">
                   {pinError}
                 </p>
               )}
             </div>
-          ) : (
-            <div className="bg-emerald-50 border border-emerald-200 p-2.5 rounded-xl flex items-center gap-2 text-emerald-800 text-[11px]">
-              <ShieldCheck className="w-4 h-4 text-emerald-600 shrink-0" />
-              <span>
-                Authorized by current operator role (<strong>{currentCashier.role}</strong>). Direct override permitted.
-              </span>
-            </div>
-          )}
+          </div>
+
+          {/* Optional Reason Toggle */}
+          <div className="pt-1 border-t border-slate-200 dark:border-slate-800">
+            <button
+              type="button"
+              onClick={() => setShowOptionalReason((prev) => !prev)}
+              className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200 transition cursor-pointer"
+            >
+              <ChevronDown
+                className={`w-3.5 h-3.5 transition-transform ${showOptionalReason ? 'rotate-180' : ''}`}
+              />
+              <span>Void reason (optional): {finalReason}</span>
+            </button>
+
+            {showOptionalReason && (
+              <div className="mt-2 space-y-2">
+                <select
+                  value={selectedReason}
+                  onChange={(e) => setSelectedReason(e.target.value)}
+                  className="w-full bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-xl p-2 text-xs text-slate-800 dark:text-slate-100 font-medium focus:outline-none focus:border-red-500"
+                >
+                  {COMMON_VOID_REASONS.map((r) => (
+                    <option key={r} value={r}>
+                      {r}
+                    </option>
+                  ))}
+                </select>
+                {selectedReason === 'Other Reason' && (
+                  <input
+                    type="text"
+                    value={customReason}
+                    onChange={(e) => setCustomReason(e.target.value)}
+                    placeholder="Enter optional reason for void..."
+                    className="w-full bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-xl p-2 text-xs text-slate-800 dark:text-slate-100 focus:outline-none focus:border-red-500"
+                  />
+                )}
+              </div>
+            )}
+          </div>
         </div>
 
         {/* Footer Actions */}
-        <div className="bg-slate-50 p-4 border-t border-slate-200 flex gap-2 justify-end">
+        <div className="bg-slate-50 dark:bg-slate-950 p-4 border-t border-slate-200 dark:border-slate-800 flex gap-2 justify-end">
           <button
             type="button"
             onClick={onClose}
-            className="px-4 py-2 text-xs font-bold text-slate-600 hover:bg-slate-200 rounded-xl transition cursor-pointer"
+            className="px-4 py-2 text-xs font-bold text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-800 rounded-xl transition cursor-pointer"
           >
             Cancel
           </button>
           <button
-            type="button"
+            type="submit"
             disabled={isVerifyingPin}
-            onClick={handleExecuteVoid}
-            className="px-4 py-2 text-xs font-bold text-white bg-red-600 hover:bg-red-700 disabled:bg-slate-300 rounded-xl shadow-md transition flex items-center gap-1.5 cursor-pointer disabled:cursor-not-allowed"
+            className="px-4 py-2 text-xs font-bold text-white bg-red-600 hover:bg-red-700 disabled:bg-slate-300 dark:disabled:bg-slate-700 rounded-xl shadow-md transition flex items-center gap-1.5 cursor-pointer disabled:cursor-not-allowed"
           >
             {isVerifyingPin ? (
               <>
@@ -326,12 +334,12 @@ export const VoidModal: React.FC<VoidModalProps> = ({
             ) : (
               <>
                 <Trash2 className="w-3.5 h-3.5" />
-                <span>Confirm Void & Record Audit</span>
+                <span>Confirm Void</span>
               </>
             )}
           </button>
         </div>
-      </div>
-    </div>
+      </form>
+    </ModalOverlay>
   );
 };

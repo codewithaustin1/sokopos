@@ -1,8 +1,5 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
-  Cloud,
-  CloudOff,
-  RefreshCw,
   Scan,
   Lock,
   ChevronDown,
@@ -14,18 +11,23 @@ import {
   Settings,
   Moon,
   Sun,
-  Clock,
   CreditCard,
   Wifi,
   WifiOff,
   ShoppingBag,
 } from 'lucide-react';
+import { AnimatePresence, motion } from 'framer-motion';
 import { usePos } from '../context/PosContext';
 import { ScannerStatusBadge } from './ScannerStatusBadge';
 import { AppLogo } from './common/AppLogo';
 import { PWAInstallButton } from './PWAInstallButton';
 import { GoogleTranslateWidget } from './common/GoogleTranslateWidget';
 import { SellingModeExitModal } from './SellingModeExitModal';
+import {
+  DropdownSurface,
+  DROPDOWN_ENTER_TRANSITION,
+  QUICK_EXIT_TRANSITION,
+} from './common/MotionPrimitives';
 import { isSuperAdminEmail } from '../data/initialData';
 
 interface HeaderProps {
@@ -48,9 +50,6 @@ export const Header: React.FC<HeaderProps> = ({
     setIsPinLocked,
     isOnline,
     setIsOnline,
-    syncStatus,
-    triggerCloudSync,
-    pendingOfflineCount,
     currentUser,
     currentBusiness,
     activeShift,
@@ -66,6 +65,10 @@ export const Header: React.FC<HeaderProps> = ({
     isSellingMode,
     isDemoSession,
     enterSellingMode,
+    canUndoCart,
+    canRedoCart,
+    undoCartAction,
+    redoCartAction,
     t,
   } = usePos();
 
@@ -90,16 +93,30 @@ export const Header: React.FC<HeaderProps> = ({
     openBarcodeScanner();
   };
 
-  const handleSyncClick = () => {
-    if (!isOnline) {
-      showToast(
-        'Offline simulator is active. Switch Network Mode to Online in Terminal Utilities to sync.',
-        'info'
-      );
-      return;
-    }
-    triggerCloudSync();
-  };
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target?.isContentEditable) {
+        return;
+      }
+      if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
+      const key = e.key.toLowerCase();
+      if (key === 'z' && !e.shiftKey) {
+        if (canUndoCart) {
+          e.preventDefault();
+          undoCartAction();
+        }
+      } else if ((key === 'z' && e.shiftKey) || key === 'y') {
+        if (canRedoCart) {
+          e.preventDefault();
+          redoCartAction();
+        }
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [canUndoCart, canRedoCart, undoCartAction, redoCartAction]);
 
   return (
     <header
@@ -111,7 +128,7 @@ export const Header: React.FC<HeaderProps> = ({
       {/* Zone 1: Brand & Active Branch Switcher */}
       <div className="flex items-center gap-2 sm:gap-3.5 min-w-0">
         <AppLogo
-          theme="light"
+          theme={isDarkMode ? 'dark' : 'light'}
           size="md"
           onClick={() => {
             if (isSellingMode) return;
@@ -130,82 +147,83 @@ export const Header: React.FC<HeaderProps> = ({
             type="button"
             onClick={() => setIsLocationMenuOpen(!isLocationMenuOpen)}
             aria-expanded={isLocationMenuOpen}
-            className="flex items-center gap-2 bg-slate-50 hover:bg-slate-100 px-3 min-h-[40px] rounded-lg border border-slate-200/80 transition-colors duration-150 text-xs font-semibold text-slate-800 cursor-pointer whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-blue-600"
+            className="flex items-center gap-2 bg-slate-50 dark:bg-slate-800/80 hover:bg-slate-100 dark:hover:bg-slate-800 px-3 min-h-[40px] rounded-lg border border-slate-200/80 dark:border-slate-700/80 transition-colors duration-150 text-xs font-semibold text-slate-800 dark:text-slate-100 cursor-pointer whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-blue-600"
             title={`Active Branch: ${currentLocation.name}`}
           >
-            <Building2 className="w-4 h-4 text-slate-500 shrink-0" />
+            <Building2 className="w-4 h-4 text-slate-500 dark:text-slate-400 shrink-0" />
             <span className="font-semibold truncate max-w-[160px]">
               {currentLocation.name}
             </span>
-            <ChevronDown className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+            <ChevronDown
+              className={`w-3.5 h-3.5 text-slate-400 dark:text-slate-500 shrink-0 transition-transform duration-150 ${
+                isLocationMenuOpen ? 'rotate-180' : ''
+              }`}
+            />
           </button>
 
-          {isLocationMenuOpen && (
-            <>
-              <div
-                className="fixed inset-0 z-40"
-                onClick={() => setIsLocationMenuOpen(false)}
-              />
-              <div className="absolute top-full left-0 mt-1.5 w-72 bg-white rounded-xl shadow-lg border border-slate-200 p-1.5 z-50">
-                <div className="px-2.5 py-1.5 text-[11px] font-semibold text-slate-400">
-                  Branches · {currentBusiness.name}
-                </div>
-                <div className="space-y-0.5">
-                  {locations.map((loc) => {
-                    const isSelected = loc.id === currentLocation.id;
-                    return (
-                      <button
-                        key={loc.id}
-                        type="button"
-                        onClick={() => {
-                          setCurrentLocationId(loc.id);
-                          setIsLocationMenuOpen(false);
-                        }}
-                        className={`w-full flex items-center justify-between px-2.5 py-2 rounded-lg text-left text-xs transition-colors duration-150 cursor-pointer ${
-                          isSelected
-                            ? 'bg-blue-50 text-blue-700 font-semibold'
-                            : 'hover:bg-slate-50 text-slate-700 font-medium'
-                        }`}
-                      >
-                        <div className="min-w-0">
-                          <div className="flex items-center gap-1.5">
-                            <span className="truncate">{loc.name}</span>
-                            {isSelected && <Check className="w-3.5 h-3.5 text-blue-600 shrink-0" />}
-                          </div>
-                          <div className="text-[11px] text-slate-400 font-normal">
-                            {loc.city} · {loc.code}
-                          </div>
-                        </div>
-                        <span
-                          className={`text-[11px] font-medium whitespace-nowrap shrink-0 ${
-                            loc.isOnline ? 'text-emerald-700' : 'text-slate-400'
-                          }`}
-                        >
-                          {loc.isOnline ? 'Online' : 'Offline'}
-                        </span>
-                      </button>
-                    );
-                  })}
-                </div>
-                {!isSellingMode && (
-                  <div className="pt-1.5 mt-1 border-t border-slate-100">
-                    <button
-                      id="header-manage-branches-btn"
-                      type="button"
-                      onClick={() => {
-                        setIsLocationMenuOpen(false);
-                        openBusinessSettings('branches');
-                      }}
-                      className="w-full flex items-center gap-2 py-2 px-2.5 text-xs font-semibold text-blue-600 hover:bg-blue-50 rounded-lg transition-colors duration-150 cursor-pointer"
+          <DropdownSurface
+            isOpen={isLocationMenuOpen}
+            showBackdrop
+            onClose={() => setIsLocationMenuOpen(false)}
+            className="origin-top-left absolute top-full left-0 mt-1.5 w-72 bg-white dark:bg-slate-900 rounded-xl shadow-lg border border-slate-200 dark:border-slate-800 p-1.5 z-50"
+          >
+            <div className="px-2.5 py-1.5 text-[11px] font-semibold text-slate-400 dark:text-slate-500">
+              Branches · {currentBusiness.name}
+            </div>
+            <div className="space-y-0.5">
+              {locations.map((loc) => {
+                const isSelected = loc.id === currentLocation.id;
+                return (
+                  <button
+                    key={loc.id}
+                    type="button"
+                    onClick={() => {
+                      setCurrentLocationId(loc.id);
+                      setIsLocationMenuOpen(false);
+                    }}
+                    className={`w-full flex items-center justify-between px-2.5 py-2 rounded-lg text-left text-xs transition-colors duration-150 cursor-pointer ${
+                      isSelected
+                        ? 'bg-blue-50 dark:bg-blue-950/50 text-blue-700 dark:text-blue-300 font-semibold'
+                        : 'hover:bg-slate-50 dark:hover:bg-slate-800/80 text-slate-700 dark:text-slate-200 font-medium'
+                    }`}
+                  >
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1.5">
+                        <span className="truncate">{loc.name}</span>
+                        {isSelected && <Check className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400 shrink-0" />}
+                      </div>
+                      <div className="text-[11px] text-slate-400 dark:text-slate-500 font-normal">
+                        {loc.city} · {loc.code}
+                      </div>
+                    </div>
+                    <span
+                      className={`text-[11px] font-medium whitespace-nowrap shrink-0 ${
+                        loc.isOnline ? 'text-emerald-700 dark:text-emerald-400' : 'text-slate-400 dark:text-slate-500'
+                      }`}
                     >
-                      <Store className="w-3.5 h-3.5 shrink-0" />
-                      <span>Manage Branches &amp; Terminals</span>
-                    </button>
-                  </div>
-                )}
+                      {loc.isOnline ? 'Online' : 'Offline'}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+            {!isSellingMode && (
+              <div className="pt-1.5 mt-1 border-t border-slate-100 dark:border-slate-800">
+                <button
+                  id="header-manage-branches-btn"
+                  type="button"
+                  onClick={() => {
+                    setIsLocationMenuOpen(false);
+                    openBusinessSettings('branches');
+                  }}
+                  className="w-full flex items-center gap-2 py-2 px-2.5 text-xs font-semibold text-blue-600 dark:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-950/50 rounded-lg transition-colors duration-150 cursor-pointer"
+                >
+                  <Store className="w-3.5 h-3.5 shrink-0" />
+                  <span>Manage Branches &amp; Terminals</span>
+                </button>
               </div>
-            </>
-          )}
+            )}
+          </DropdownSurface>
         </div>
       </div>
 
@@ -226,7 +244,7 @@ export const Header: React.FC<HeaderProps> = ({
           className={`inline-flex items-center gap-1.5 px-2.5 sm:px-3 min-h-[40px] rounded-lg text-xs font-semibold transition-colors duration-150 cursor-pointer whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-blue-600 ${
             isSellingMode
               ? 'bg-blue-600 hover:bg-blue-700 text-white border border-blue-600'
-              : 'bg-slate-50 hover:bg-slate-100 text-slate-700 border border-slate-200/90'
+              : 'bg-slate-50 dark:bg-slate-800/80 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 border border-slate-200/90 dark:border-slate-700/80'
           }`}
           title={
             isSellingMode
@@ -241,75 +259,52 @@ export const Header: React.FC<HeaderProps> = ({
             </>
           ) : (
             <>
-              <ShoppingBag className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+              <ShoppingBag className="w-3.5 h-3.5 text-slate-500 dark:text-slate-400 shrink-0" />
               <span>Selling Mode</span>
             </>
           )}
         </button>
 
-        {/* Quiet Unified Status Controls */}
-        <div className="hidden sm:flex items-center bg-slate-50 border border-slate-200/80 rounded-lg p-0.5">
+        {/* Register Undo / Redo Action Cluster */}
+        <div
+          className="flex items-center bg-slate-50 dark:bg-slate-800/80 border border-slate-200/80 dark:border-slate-700/80 rounded-lg p-0.5"
+          role="group"
+          aria-label="Cart undo and redo controls"
+        >
           <button
-            id="header-shift-management-btn"
+            id="header-undo-btn"
             type="button"
-            onClick={() => {
-              if (!isSellingMode) {
-                openShiftManagement();
-              }
-            }}
-            className={`hidden md:inline-flex items-center gap-1.5 px-2.5 min-h-[36px] rounded-md text-xs font-semibold transition-colors duration-150 whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-blue-600 ${
-              isSellingMode ? 'cursor-default' : 'cursor-pointer'
-            } ${
-              activeShift
-                ? isSellingMode
-                  ? 'text-emerald-800'
-                  : 'text-emerald-800 hover:bg-white'
-                : isSellingMode
-                ? 'bg-amber-50 text-amber-800'
-                : 'bg-amber-50 text-amber-800 hover:bg-amber-100/70'
-            }`}
-            title={
-              isSellingMode
-                ? 'Active Shift Status (Exit Selling Mode to manage shifts)'
-                : 'Cash Drawer & Shift Session Status'
-            }
+            onClick={undoCartAction}
+            disabled={!canUndoCart}
+            aria-label="Undo last cart action"
+            title={canUndoCart ? 'Undo last cart action (Ctrl+Z)' : 'Nothing to undo'}
+            className="inline-flex items-center gap-1.5 px-2.5 min-h-[36px] rounded-md text-xs font-semibold text-slate-700 dark:text-slate-200 hover:text-slate-900 dark:hover:text-white hover:bg-white dark:hover:bg-slate-900 active:scale-[0.97] transition-all duration-150 cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-transparent focus-visible:outline-2 focus-visible:outline-blue-600"
           >
-            <Clock className={`w-3.5 h-3.5 shrink-0 ${activeShift ? 'text-emerald-600' : 'text-amber-600'}`} />
-            <span className="tabular-nums">
-              {activeShift
-                ? `${t('action_shift_number', 'Shift')} #${activeShift.shiftNumber}`
-                : t('action_open_shift', 'Open Shift')}
-            </span>
+            <img
+              src="/assets/aistudio/undo_00256355.png"
+              alt="Undo"
+              className="w-3.5 h-3.5 object-contain shrink-0 dark:invert"
+            />
+            <span className="hidden md:inline">Undo</span>
           </button>
 
-          <span className="hidden md:block h-4 w-px bg-slate-200 mx-0.5" aria-hidden="true" />
+          <span className="h-4 w-px bg-slate-200 dark:bg-slate-700 mx-0.5" aria-hidden="true" />
 
           <button
-            id="header-cloud-sync-btn"
+            id="header-redo-btn"
             type="button"
-            onClick={handleSyncClick}
-            disabled={syncStatus === 'syncing'}
-            className={`inline-flex items-center gap-1.5 px-2.5 min-h-[36px] rounded-md text-xs font-medium transition-colors duration-150 cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-60 focus-visible:outline-2 focus-visible:outline-blue-600 ${
-              isOnline
-                ? 'text-slate-600 hover:text-slate-900 hover:bg-white'
-                : 'bg-amber-50 text-amber-800 hover:bg-amber-100/70 font-semibold'
-            }`}
-            title={isOnline ? 'Sync Data to Cloud Now' : 'Offline Mode Active'}
+            onClick={redoCartAction}
+            disabled={!canRedoCart}
+            aria-label="Redo cart action"
+            title={canRedoCart ? 'Redo cart action (Ctrl+Y)' : 'Nothing to redo'}
+            className="inline-flex items-center gap-1.5 px-2.5 min-h-[36px] rounded-md text-xs font-semibold text-slate-700 dark:text-slate-200 hover:text-slate-900 dark:hover:text-white hover:bg-white dark:hover:bg-slate-900 active:scale-[0.97] transition-all duration-150 cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-transparent focus-visible:outline-2 focus-visible:outline-blue-600"
           >
-            {syncStatus === 'syncing' ? (
-              <RefreshCw className="w-3.5 h-3.5 animate-spin text-blue-600 shrink-0" />
-            ) : isOnline ? (
-              <Cloud className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
-            ) : (
-              <CloudOff className="w-3.5 h-3.5 text-amber-600 shrink-0" />
-            )}
-            <span className="tabular-nums">
-              {syncStatus === 'syncing'
-                ? 'Syncing'
-                : isOnline
-                ? t('action_synced', 'Synced')
-                : `${t('action_offline', 'Offline')}${pendingOfflineCount > 0 ? ` · ${pendingOfflineCount}` : ''}`}
-            </span>
+            <img
+              src="/assets/aistudio/undo_00256355.png"
+              alt="Redo"
+              className="w-3.5 h-3.5 object-contain shrink-0 -scale-x-100 dark:invert"
+            />
+            <span className="hidden md:inline">Redo</span>
           </button>
         </div>
 
@@ -325,14 +320,14 @@ export const Header: React.FC<HeaderProps> = ({
               });
             }}
             aria-expanded={isUserMenuOpen}
-            className="flex items-center gap-2 min-h-[44px] px-2 py-1 rounded-lg hover:bg-slate-50 transition-colors duration-150 cursor-pointer focus-visible:outline-2 focus-visible:outline-blue-600"
+            className="flex items-center gap-2 min-h-[44px] px-2 py-1 rounded-lg hover:bg-slate-50 dark:hover:bg-slate-800/80 transition-colors duration-150 cursor-pointer focus-visible:outline-2 focus-visible:outline-blue-600"
             title="Account & Terminal Utilities"
           >
             <div className="hidden md:block text-right min-w-0">
-              <div className="text-xs font-semibold text-slate-800 leading-tight truncate max-w-[140px]">
+              <div className="text-xs font-semibold text-slate-800 dark:text-slate-100 leading-tight truncate max-w-[140px]">
                 {currentUser?.name || 'Authorized User'}
               </div>
-              <div className="text-[11px] text-slate-400 font-normal truncate max-w-[140px]">
+              <div className="text-[11px] text-slate-400 dark:text-slate-400 font-normal truncate max-w-[140px]">
                 {isSuperAdmin
                   ? isDemoSession
                     ? 'Store Manager'
@@ -342,31 +337,36 @@ export const Header: React.FC<HeaderProps> = ({
             </div>
             <div
               className={`w-8 h-8 ${
-                isSuperAdmin && !isDemoSession ? 'bg-slate-900 text-white' : 'bg-blue-600 text-white'
+                isSuperAdmin && !isDemoSession ? 'bg-slate-900 dark:bg-slate-800 text-white' : 'bg-blue-600 text-white'
               } rounded-lg flex items-center justify-center text-xs font-bold shrink-0`}
             >
               {currentUser?.initials || 'U'}
             </div>
-            <ChevronDown className="w-3.5 h-3.5 text-slate-400 hidden sm:block shrink-0" />
+            <ChevronDown
+              className={`w-3.5 h-3.5 text-slate-400 dark:text-slate-500 hidden sm:block shrink-0 transition-transform duration-150 ${
+                isUserMenuOpen ? 'rotate-180' : ''
+              }`}
+            />
           </button>
 
-          {isUserMenuOpen && currentUser && (
-            <>
-              <div
-                className="fixed inset-0 z-40"
-                onClick={() => {
-                  setIsUserMenuOpen(false);
-                  setIsUtilitiesExpanded(false);
-                }}
-              />
-              <div className="absolute top-full right-0 mt-1.5 w-72 sm:w-80 bg-white rounded-xl shadow-xl border border-slate-200 p-2 z-50 text-xs max-h-[min(560px,calc(100vh-4.5rem))] overflow-y-auto modal-scrollbar overscroll-contain">
+          <DropdownSurface
+            isOpen={Boolean(isUserMenuOpen && currentUser)}
+            showBackdrop
+            onClose={() => {
+              setIsUserMenuOpen(false);
+              setIsUtilitiesExpanded(false);
+            }}
+            className="origin-top-right absolute top-full right-0 mt-1.5 w-72 sm:w-80 bg-white dark:bg-slate-900 rounded-xl shadow-xl border border-slate-200 dark:border-slate-800 p-2 z-50 text-xs max-h-[min(560px,calc(100vh-4.5rem))] overflow-y-auto modal-scrollbar overscroll-contain"
+          >
+            {currentUser && (
+              <>
                 {/* User Summary */}
-                <div className="px-3 py-2.5 bg-slate-50 rounded-lg mb-1.5">
-                  <div className="font-bold text-slate-900 truncate">{currentUser.name}</div>
-                  <div className="text-[11px] text-slate-500 break-all">
+                <div className="px-3 py-2.5 bg-slate-50 dark:bg-slate-950/70 rounded-lg mb-1.5 border border-transparent dark:border-slate-800/80">
+                  <div className="font-bold text-slate-900 dark:text-slate-100 truncate">{currentUser.name}</div>
+                  <div className="text-[11px] text-slate-500 dark:text-slate-400 break-all">
                     {isSuperAdminEmail(currentUser.email) ? 'support@sokopos.co.ke' : currentUser.email}
                   </div>
-                  <div className="mt-1 text-[11px] text-slate-500 capitalize">
+                  <div className="mt-1 text-[11px] text-slate-500 dark:text-slate-400 capitalize">
                     {currentUser.role === 'super_admin'
                       ? isDemoSession
                         ? 'Store Manager'
@@ -378,7 +378,7 @@ export const Header: React.FC<HeaderProps> = ({
                 </div>
 
                 {/* Essential Account Actions */}
-                <div className="space-y-0.5 mb-1.5 pb-1.5 border-b border-slate-100">
+                <div className="space-y-0.5 mb-1.5 pb-1.5 border-b border-slate-100 dark:border-slate-800">
                   {!isSellingMode && (
                     <button
                       id="user-menu-business-settings-btn"
@@ -387,12 +387,12 @@ export const Header: React.FC<HeaderProps> = ({
                         setIsUserMenuOpen(false);
                         openBusinessSettings('profile');
                       }}
-                      className="w-full min-h-[40px] flex items-center gap-2.5 px-3 py-2 rounded-lg text-left font-semibold text-slate-800 hover:bg-slate-100 transition-colors duration-150 cursor-pointer"
+                      className="w-full min-h-[40px] flex items-center gap-2.5 px-3 py-2 rounded-lg text-left font-semibold text-slate-800 dark:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800/80 transition-colors duration-150 cursor-pointer"
                     >
-                      <Settings className="w-4 h-4 text-slate-500 shrink-0" />
+                      <Settings className="w-4 h-4 text-slate-500 dark:text-slate-400 shrink-0" />
                       <div className="min-w-0">
                         <div className="leading-tight">Store Settings</div>
-                        <div className="text-[11px] text-slate-400 font-normal">
+                        <div className="text-[11px] text-slate-400 dark:text-slate-500 font-normal">
                           Profile, Taxes, Hardware &amp; PINs
                         </div>
                       </div>
@@ -407,9 +407,9 @@ export const Header: React.FC<HeaderProps> = ({
                         setIsUserMenuOpen(false);
                         openSuperAdminModal('tenants');
                       }}
-                      className="w-full min-h-[40px] flex items-center gap-2.5 px-3 py-2 rounded-lg text-left font-medium text-slate-700 hover:bg-slate-100 transition-colors duration-150 cursor-pointer"
+                      className="w-full min-h-[40px] flex items-center gap-2.5 px-3 py-2 rounded-lg text-left font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800/80 transition-colors duration-150 cursor-pointer"
                     >
-                      <Shield className="w-4 h-4 text-slate-500 shrink-0" />
+                      <Shield className="w-4 h-4 text-slate-500 dark:text-slate-400 shrink-0" />
                       <span>Platform Console</span>
                     </button>
                   )}
@@ -421,37 +421,44 @@ export const Header: React.FC<HeaderProps> = ({
                       setIsUserMenuOpen(false);
                       setIsPinLocked(true);
                     }}
-                    className="w-full min-h-[40px] flex items-center gap-2.5 px-3 py-2 rounded-lg text-left font-medium text-slate-700 hover:bg-slate-100 transition-colors duration-150 cursor-pointer"
+                    className="w-full min-h-[40px] flex items-center gap-2.5 px-3 py-2 rounded-lg text-left font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800/80 transition-colors duration-150 cursor-pointer"
                   >
-                    <Lock className="w-4 h-4 text-slate-500 shrink-0" />
+                    <Lock className="w-4 h-4 text-slate-500 dark:text-slate-400 shrink-0" />
                     <span>{t('action_lock_terminal', 'Lock Register (Enter PIN)')}</span>
                   </button>
                 </div>
 
                 {/* Progressive Disclosure: Terminal Utilities Accordion */}
-                <div className="mb-1.5 pb-1.5 border-b border-slate-100">
+                <div className="mb-1.5 pb-1.5 border-b border-slate-100 dark:border-slate-800">
                   <button
                     id="user-menu-utilities-toggle-btn"
                     type="button"
                     aria-expanded={isUtilitiesExpanded}
                     onClick={() => setIsUtilitiesExpanded((prev) => !prev)}
-                    className="w-full min-h-[40px] flex items-center justify-between px-3 py-2 rounded-lg text-left font-medium text-slate-600 hover:text-slate-900 hover:bg-slate-100 transition-colors duration-150 cursor-pointer"
+                    className="w-full min-h-[40px] flex items-center justify-between px-3 py-2 rounded-lg text-left font-medium text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-slate-800/80 transition-colors duration-150 cursor-pointer"
                   >
                     <span className="flex items-center gap-2">
                       <span>Terminal Utilities</span>
                       {!isOnline && (
-                        <span className="text-[10px] font-semibold text-amber-700">· Offline</span>
+                        <span className="text-[10px] font-semibold text-amber-700 dark:text-amber-400">· Offline</span>
                       )}
                     </span>
                     <ChevronDown
-                      className={`w-3.5 h-3.5 text-slate-400 transition-transform duration-150 ${
+                      className={`w-3.5 h-3.5 text-slate-400 dark:text-slate-500 transition-transform duration-150 ${
                         isUtilitiesExpanded ? 'rotate-180' : ''
                       }`}
                     />
                   </button>
 
-                  {isUtilitiesExpanded && (
-                    <div className="mt-1 space-y-0.5 pl-1">
+                  <AnimatePresence initial={false}>
+                    {isUtilitiesExpanded && (
+                      <motion.div
+                        key="header-utilities-panel"
+                        initial={{ opacity: 0, y: -4 }}
+                        animate={{ opacity: 1, y: 0, transition: DROPDOWN_ENTER_TRANSITION }}
+                        exit={{ opacity: 0, y: -4, transition: QUICK_EXIT_TRANSITION }}
+                        className="mt-1 space-y-0.5 pl-1"
+                      >
                       {!isSellingMode && (
                         <button
                           id="user-menu-pricing-plans-btn"
@@ -460,15 +467,15 @@ export const Header: React.FC<HeaderProps> = ({
                             setIsUserMenuOpen(false);
                             openPricingPage();
                           }}
-                          className="w-full flex items-center justify-between px-3 py-2 rounded-lg text-left font-medium text-slate-700 hover:bg-slate-100 transition-colors duration-150 cursor-pointer"
+                          className="w-full flex items-center justify-between px-3 py-2 rounded-lg text-left font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800/80 transition-colors duration-150 cursor-pointer"
                         >
                           <span className="flex items-center gap-2.5 min-w-0">
-                            <CreditCard className="w-4 h-4 text-slate-500 shrink-0" />
+                            <CreditCard className="w-4 h-4 text-slate-500 dark:text-slate-400 shrink-0" />
                             <span className="truncate">POS Packages &amp; Plan</span>
                           </span>
                           <span
                             className={`text-[11px] font-semibold capitalize whitespace-nowrap shrink-0 ${
-                              !isSubscriptionActive && !isSuperAdmin ? 'text-amber-600' : 'text-slate-500'
+                              !isSubscriptionActive && !isSuperAdmin ? 'text-amber-600 dark:text-amber-400' : 'text-slate-500 dark:text-slate-400'
                             }`}
                           >
                             {!isSubscriptionActive && !isSuperAdmin
@@ -482,13 +489,13 @@ export const Header: React.FC<HeaderProps> = ({
                         id="header-barcode-scanner-btn"
                         type="button"
                         onClick={handleOpenScanner}
-                        className="w-full flex items-center justify-between px-3 py-2 rounded-lg text-left font-medium text-slate-700 hover:bg-slate-100 transition-colors duration-150 cursor-pointer"
+                        className="w-full flex items-center justify-between px-3 py-2 rounded-lg text-left font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800/80 transition-colors duration-150 cursor-pointer"
                       >
                         <span className="flex items-center gap-2.5">
-                          <Scan className="w-4 h-4 text-slate-500 shrink-0" />
+                          <Scan className="w-4 h-4 text-slate-500 dark:text-slate-400 shrink-0" />
                           <span>{t('action_scan', 'Optical Barcode Scanner')}</span>
                         </span>
-                        <kbd className="text-[10px] font-mono text-slate-500 bg-slate-100 border border-slate-200 px-1.5 py-0.5 rounded">
+                        <kbd className="text-[10px] font-mono text-slate-500 dark:text-slate-400 bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 px-1.5 py-0.5 rounded">
                           F2
                         </kbd>
                       </button>
@@ -500,20 +507,20 @@ export const Header: React.FC<HeaderProps> = ({
                           setIsUserMenuOpen(false);
                           setIsScannerDiagOpen(true);
                         }}
-                        className="w-full flex items-center justify-between px-3 py-2 rounded-lg text-left font-medium text-slate-700 hover:bg-slate-100 transition-colors duration-150 cursor-pointer"
+                        className="w-full flex items-center justify-between px-3 py-2 rounded-lg text-left font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800/80 transition-colors duration-150 cursor-pointer"
                       >
                         <span className="flex items-center gap-2.5">
-                          <Scan className="w-4 h-4 text-slate-500 shrink-0" />
+                          <Scan className="w-4 h-4 text-slate-500 dark:text-slate-400 shrink-0" />
                           <span>Scanner Diagnostics</span>
                         </span>
-                        <span className="text-[11px] font-medium text-emerald-700">Ready</span>
+                        <span className="text-[11px] font-medium text-emerald-700 dark:text-emerald-400">Ready</span>
                       </button>
 
                       <button
                         id="header-theme-toggle-btn"
                         type="button"
                         onClick={toggleDarkMode}
-                        className="w-full flex items-center justify-between px-3 py-2 rounded-lg text-left font-medium text-slate-700 hover:bg-slate-100 transition-colors duration-150 cursor-pointer"
+                        className="w-full flex items-center justify-between px-3 py-2 rounded-lg text-left font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800/80 transition-colors duration-150 cursor-pointer"
                       >
                         <span className="flex items-center gap-2.5">
                           {isDarkMode ? (
@@ -523,7 +530,7 @@ export const Header: React.FC<HeaderProps> = ({
                           )}
                           <span>Appearance</span>
                         </span>
-                        <span className="text-[11px] text-slate-500 font-medium">
+                        <span className="text-[11px] text-slate-500 dark:text-slate-400 font-medium">
                           {isDarkMode ? 'Dim Dark' : 'Light'}
                         </span>
                       </button>
@@ -532,20 +539,20 @@ export const Header: React.FC<HeaderProps> = ({
                         id="header-toggle-offline-btn"
                         type="button"
                         onClick={() => setIsOnline(!isOnline)}
-                        className="w-full flex items-center justify-between px-3 py-2 rounded-lg text-left font-medium text-slate-700 hover:bg-slate-100 transition-colors duration-150 cursor-pointer"
+                        className="w-full flex items-center justify-between px-3 py-2 rounded-lg text-left font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800/80 transition-colors duration-150 cursor-pointer"
                         title="Toggle Network Simulation (Online/Offline Mode)"
                       >
                         <span className="flex items-center gap-2.5">
                           {isOnline ? (
-                            <Wifi className="w-4 h-4 text-slate-500 shrink-0" />
+                            <Wifi className="w-4 h-4 text-slate-500 dark:text-slate-400 shrink-0" />
                           ) : (
-                            <WifiOff className="w-4 h-4 text-amber-600 shrink-0" />
+                            <WifiOff className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
                           )}
                           <span>Network Mode</span>
                         </span>
                         <span
                           className={`text-[11px] font-medium ${
-                            isOnline ? 'text-emerald-700' : 'text-amber-700'
+                            isOnline ? 'text-emerald-700 dark:text-emerald-400' : 'text-amber-700 dark:text-amber-400'
                           }`}
                         >
                           {isOnline ? 'Online' : 'Simulated Offline'}
@@ -557,8 +564,9 @@ export const Header: React.FC<HeaderProps> = ({
                       </div>
 
                       <PWAInstallButton variant="menu-item" />
-                    </div>
-                  )}
+                      </motion.div>
+                    )}
+                  </AnimatePresence>
                 </div>
 
                 {/* Sign Out */}
@@ -573,21 +581,21 @@ export const Header: React.FC<HeaderProps> = ({
                       logout();
                     }
                   }}
-                  className="w-full min-h-[40px] flex items-center justify-between px-3 py-2 rounded-lg text-left font-semibold text-red-600 hover:bg-red-50 transition-colors duration-150 cursor-pointer"
+                  className="w-full min-h-[40px] flex items-center justify-between px-3 py-2 rounded-lg text-left font-semibold text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40 transition-colors duration-150 cursor-pointer"
                 >
                   <span className="flex items-center gap-2.5">
-                    <LogOut className="w-4 h-4 text-red-500 shrink-0" />
+                    <LogOut className="w-4 h-4 text-red-500 dark:text-red-400 shrink-0" />
                     <span>{t('action_logout', 'Sign Out of POS')}</span>
                   </span>
                   {activeShift && (
-                    <span className="text-[11px] font-medium text-red-600">
+                    <span className="text-[11px] font-medium text-red-600 dark:text-red-400">
                       Shift Open
                     </span>
                   )}
                 </button>
-              </div>
-            </>
-          )}
+              </>
+            )}
+          </DropdownSurface>
         </div>
       </div>
 

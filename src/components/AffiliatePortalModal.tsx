@@ -27,6 +27,7 @@ import {
 } from '../lib/affiliateService';
 import { AffiliateCommission, AffiliatePayout, AffiliateProfile, AffiliateReferral } from '../types';
 import { auth } from '../lib/firebase';
+import { ModalOverlay } from './common/MotionPrimitives';
 
 interface AffiliatePortalModalProps {
   isOpen: boolean;
@@ -113,8 +114,6 @@ export const AffiliatePortalModal: React.FC<AffiliatePortalModalProps> = ({
   useEffect(() => {
     if (defaultName && !enrollName) setEnrollName(defaultName);
   }, [defaultName, enrollName]);
-
-  if (!isOpen) return null;
 
   const referralUrl =
     affiliate?.code && typeof window !== 'undefined'
@@ -232,13 +231,15 @@ export const AffiliatePortalModal: React.FC<AffiliatePortalModalProps> = ({
   });
 
   return (
-    <div
+    <ModalOverlay
+      isOpen={isOpen}
+      onBackdropClick={onClose}
       id="affiliate-portal-modal"
-      className="fixed inset-0 z-60 flex items-center justify-center p-3 sm:p-5 bg-slate-950/75 backdrop-blur-sm text-slate-900"
-      role="dialog"
-      aria-modal="true"
+      containerClassName="fixed inset-0 z-60 flex items-center justify-center p-3 sm:p-5 overflow-y-auto"
+      backdropClassName="bg-slate-950/60 dark:bg-slate-950/80 soko-frosted-backdrop"
+      panelClassName="relative z-10 w-full max-w-4xl"
     >
-      <div className="bg-white rounded-2xl w-full max-w-4xl border border-slate-200 shadow-2xl flex flex-col max-h-[92vh] overflow-hidden">
+      <div className="bg-white rounded-2xl w-full max-w-4xl border border-slate-200 shadow-2xl flex flex-col max-h-[92vh] overflow-hidden text-slate-900">
         {/* Top Bar */}
         <div className="px-6 py-4 border-b border-slate-200 flex items-center justify-between gap-4 shrink-0 bg-white">
           <div className="min-w-0">
@@ -866,6 +867,6 @@ export const AffiliatePortalModal: React.FC<AffiliatePortalModalProps> = ({
           )}
         </div>
       </div>
-    </div>
+    </ModalOverlay>
   );
 };

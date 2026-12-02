@@ -2,6 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { Shield, Loader2, LogOut } from 'lucide-react';
 import { usePos } from '../context/PosContext';
 import { AppLogo } from './common/AppLogo';
+import { ModalOverlay } from './common/MotionPrimitives';
 
 export const PinLockModal: React.FC = () => {
   const {
@@ -11,6 +12,7 @@ export const PinLockModal: React.FC = () => {
     currentLocation,
     forceLogoutSession,
     logout,
+    isDarkMode,
   } = usePos();
 
   const [pinInput, setPinInput] = useState('');
@@ -49,8 +51,6 @@ export const PinLockModal: React.FC = () => {
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [isPinLocked, isVerifying, pinInput]);
-
-  if (!isPinLocked) return null;
 
   const performVerification = async (pin: string) => {
     if (isVerifying) return;
@@ -97,40 +97,43 @@ export const PinLockModal: React.FC = () => {
   };
 
   return (
-    <div
+    <ModalOverlay
+      isOpen={isPinLocked}
       id="pin-lock-screen"
-      className="fixed inset-0 z-50 overflow-y-auto bg-slate-900/80 backdrop-blur-sm p-3 sm:p-4 md:p-6 flex justify-center items-center"
+      containerClassName="fixed inset-0 z-50 overflow-y-auto p-3 sm:p-4 md:p-6 flex justify-center items-center"
+      backdropClassName="bg-slate-900/75 dark:bg-slate-950/85 soko-frosted-backdrop"
+      panelClassName="relative z-10 w-full max-w-md my-auto"
     >
-      <div className="bg-slate-50 w-full max-w-md rounded-2xl shadow-2xl border border-slate-200 p-5 sm:p-7 flex flex-col my-auto max-h-[92vh] overflow-y-auto modal-scrollbar overscroll-contain">
+      <div className="bg-slate-50 dark:bg-slate-950 w-full max-w-md rounded-2xl shadow-2xl border border-slate-200 dark:border-slate-800 p-5 sm:p-7 flex flex-col max-h-[92vh] overflow-y-auto modal-scrollbar overscroll-contain">
         {/* Top Branding */}
         <div className="flex justify-between items-center mb-4 sm:mb-6 shrink-0">
-          <AppLogo theme="light" size="md" />
-          <span className="text-xs font-semibold text-slate-600 truncate max-w-[160px]">
+          <AppLogo theme={isDarkMode ? 'dark' : 'light'} size="md" />
+          <span className="text-xs font-semibold text-slate-600 dark:text-slate-400 truncate max-w-[160px]">
             {currentLocation.name}
           </span>
         </div>
 
         {/* PIN Auth Card with Dedicated Scrolling Protection */}
-        <div className="bg-white p-4 sm:p-6 rounded-2xl shadow-md border border-slate-200 flex flex-col items-center shrink-0">
+        <div className="bg-white dark:bg-slate-900 p-4 sm:p-6 rounded-2xl shadow-md border border-slate-200 dark:border-slate-800 flex flex-col items-center shrink-0">
           {/* Cashier Avatar */}
           <div
-            className={`w-14 h-14 sm:w-16 sm:h-16 ${currentCashier.avatarColor} text-white rounded-xl flex items-center justify-center font-black text-xl sm:text-2xl mb-1.5 border-2 border-white shadow-md shrink-0`}
+            className={`w-14 h-14 sm:w-16 sm:h-16 ${currentCashier.avatarColor} text-white rounded-xl flex items-center justify-center font-black text-xl sm:text-2xl mb-1.5 border-2 border-white dark:border-slate-800 shadow-md shrink-0`}
           >
             {currentCashier.initials}
           </div>
 
-          <h2 className="text-sm sm:text-base font-bold text-slate-800">{currentCashier.name}</h2>
-          <p className="text-xs text-slate-500 font-mono tabular-nums mb-2">
+          <h2 className="text-sm sm:text-base font-bold text-slate-800 dark:text-slate-100">{currentCashier.name}</h2>
+          <p className="text-xs text-slate-500 dark:text-slate-400 font-mono tabular-nums mb-2">
             {currentCashier.code} · {currentCashier.role}
           </p>
 
           {/* Shift attribution notice */}
-          <div className="w-full border-y border-slate-200 py-2.5 mb-2.5 text-center">
-            <div className="flex items-center justify-center gap-1.5 text-xs font-bold text-slate-700">
-              <Shield className="w-3.5 h-3.5 text-blue-600 shrink-0" />
+          <div className="w-full border-y border-slate-200 dark:border-slate-800 py-2.5 mb-2.5 text-center">
+            <div className="flex items-center justify-center gap-1.5 text-xs font-bold text-slate-700 dark:text-slate-200">
+              <Shield className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400 shrink-0" />
               <span>Till locked for this shift</span>
             </div>
-            <p className="text-[11px] text-slate-500 mt-0.5 leading-snug">
+            <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 leading-snug">
               Enter your 4-digit PIN to resume selling so every sale stays under your name.
             </p>
           </div>
@@ -145,7 +148,7 @@ export const PinLockModal: React.FC = () => {
                   className={`w-3.5 h-3.5 sm:w-4 sm:h-4 rounded-full transition-all ${
                     isFilled
                       ? 'bg-blue-600 scale-110 shadow-xs'
-                      : 'bg-slate-200 border border-slate-300'
+                      : 'bg-slate-200 dark:bg-slate-800 border border-slate-300 dark:border-slate-700'
                   }`}
                 />
               );
@@ -153,7 +156,7 @@ export const PinLockModal: React.FC = () => {
           </div>
 
           {errorMsg && (
-            <p className="text-xs text-red-600 font-bold mt-1 text-center animate-shake">
+            <p className="text-xs text-red-600 dark:text-red-400 font-bold mt-1 text-center animate-shake">
               {errorMsg}
             </p>
           )}
@@ -165,7 +168,7 @@ export const PinLockModal: React.FC = () => {
                 key={num}
                 type="button"
                 onClick={() => handleDigit(num)}
-                className="h-11 sm:h-12 bg-slate-50 hover:bg-slate-100 active:bg-blue-50 font-bold text-base sm:text-lg text-slate-800 rounded-xl border border-slate-200 shadow-2xs transition active:scale-95 cursor-pointer"
+                className="h-11 sm:h-12 bg-slate-50 dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 active:bg-blue-50 dark:active:bg-blue-950/60 font-bold text-base sm:text-lg text-slate-800 dark:text-slate-100 rounded-xl border border-slate-200 dark:border-slate-700 shadow-2xs transition active:scale-95 cursor-pointer"
               >
                 {num}
               </button>
@@ -173,14 +176,14 @@ export const PinLockModal: React.FC = () => {
             <button
               type="button"
               onClick={handleClear}
-              className="h-11 sm:h-12 bg-red-50 text-red-600 hover:bg-red-100 active:bg-red-200 font-bold text-xs rounded-xl border border-red-100 transition active:scale-95 cursor-pointer"
+              className="h-11 sm:h-12 bg-red-50 dark:bg-red-950/40 text-red-600 dark:text-red-300 hover:bg-red-100 dark:hover:bg-red-900/50 active:bg-red-200 dark:active:bg-red-900 font-bold text-xs rounded-xl border border-red-100 dark:border-red-900/60 transition active:scale-95 cursor-pointer"
             >
               CLEAR
             </button>
             <button
               type="button"
               onClick={() => handleDigit('0')}
-              className="h-11 sm:h-12 bg-slate-50 hover:bg-slate-100 active:bg-blue-50 font-bold text-base sm:text-lg text-slate-800 rounded-xl border border-slate-200 shadow-2xs transition active:scale-95 cursor-pointer"
+              className="h-11 sm:h-12 bg-slate-50 dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 active:bg-blue-50 dark:active:bg-blue-950/60 font-bold text-base sm:text-lg text-slate-800 dark:text-slate-100 rounded-xl border border-slate-200 dark:border-slate-700 shadow-2xs transition active:scale-95 cursor-pointer"
             >
               0
             </button>
@@ -204,7 +207,7 @@ export const PinLockModal: React.FC = () => {
                 logout();
               }
             }}
-            className="mt-3 sm:mt-4 min-h-[40px] text-xs font-semibold text-slate-500 hover:text-red-600 transition flex items-center gap-1.5 cursor-pointer py-2 px-3 rounded-lg hover:bg-slate-100 whitespace-nowrap"
+            className="mt-3 sm:mt-4 min-h-[40px] text-xs font-semibold text-slate-500 dark:text-slate-400 hover:text-red-600 dark:hover:text-red-400 transition flex items-center gap-1.5 cursor-pointer py-2 px-3 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap"
           >
             <LogOut className="w-3.5 h-3.5 shrink-0" />
             <span>Not {currentCashier.name.split(' ')[0]}? Switch cashier</span>
@@ -212,11 +215,11 @@ export const PinLockModal: React.FC = () => {
         </div>
 
         {/* Footer */}
-        <div className="flex justify-between items-center text-[11px] sm:text-xs text-slate-500 border-t border-slate-200 pt-3 sm:pt-4 mt-4 sm:mt-5 shrink-0">
+        <div className="flex justify-between items-center text-[11px] sm:text-xs text-slate-500 dark:text-slate-400 border-t border-slate-200 dark:border-slate-800 pt-3 sm:pt-4 mt-4 sm:mt-5 shrink-0">
           <span>Ready to resume shift</span>
           <span className="font-mono tabular-nums">Help: +254 740 463 021</span>
         </div>
       </div>
-    </div>
+    </ModalOverlay>
   );
 };

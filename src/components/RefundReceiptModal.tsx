@@ -26,6 +26,7 @@ import {
   isPlaceholderOrRepeatedKraPin,
   canViewUnmaskedCustomerPii,
 } from '../utils/privacyAndKraSecurity';
+import { ModalOverlay } from './common/MotionPrimitives';
 
 export const RefundReceiptModal: React.FC = () => {
   const {
@@ -46,14 +47,19 @@ export const RefundReceiptModal: React.FC = () => {
   const [isBluetoothPrinting, setIsBluetoothPrinting] = useState(false);
   const [isRetryingCreditNote, setIsRetryingCreditNote] = useState(false);
 
-  if (!activeRefundReceipt) return null;
+  const lastRefundRef = useRef(activeRefundReceipt);
+  if (activeRefundReceipt) {
+    lastRefundRef.current = activeRefundReceipt;
+  }
+  const displayRefund = activeRefundReceipt ?? lastRefundRef.current;
 
-  const { refund, originalTx } = activeRefundReceipt;
+  const refund = displayRefund?.refund;
+  const originalTx = displayRefund?.originalTx;
   const isDemoRefund = Boolean(
-    isDemoSession || currentUser?.isDemoSession || isDemoBusinessId(originalTx.businessId)
+    isDemoSession || currentUser?.isDemoSession || (originalTx && isDemoBusinessId(originalTx.businessId))
   );
   const etimsRelayEnabled = isEtimsRelayEnabled(currentBusiness?.taxSettings);
-  const etimsCn = refund.etimsCreditNote;
+  const etimsCn = refund?.etimsCreditNote;
   const isCnVerified = Boolean(!isDemoRefund && isCreditNoteEtimsVerified(etimsCn));
   const isCnFailed = Boolean(!isDemoRefund && etimsCn?.status === 'FAILED');
   const showCnEtimsSection = shouldShowCreditNoteEtimsInfo(
@@ -64,7 +70,7 @@ export const RefundReceiptModal: React.FC = () => {
   const showDemoCnNote = Boolean(isDemoRefund && etimsRelayEnabled);
 
   const handleRetryCreditNote = async () => {
-    if (isRetryingCreditNote) return;
+    if (isRetryingCreditNote || !originalTx || !refund) return;
     setIsRetryingCreditNote(true);
     try {
       await retryRefundCreditNote(originalTx.id, refund.id);
@@ -74,6 +80,7 @@ export const RefundReceiptModal: React.FC = () => {
   };
 
   const handlePrint = async () => {
+    if (!originalTx || !refund) return;
     if (printerType === 'bluetooth') {
       setIsBluetoothPrinting(true);
       try {
@@ -144,30 +151,40 @@ export const RefundReceiptModal: React.FC = () => {
     setActiveRefundReceipt(null);
   };
 
-  const voucherText = formatRefundVoucherText(
-    refund,
-    currentLocation,
-    currentBusiness?.name,
-    currentBusiness?.taxNumber,
-    { etimsRelayEnabled }
-  );
+  const voucherText = refund
+    ? formatRefundVoucherText(
+        refund,
+        currentLocation,
+        currentBusiness?.name,
+        currentBusiness?.taxNumber,
+        { etimsRelayEnabled }
+      )
+    : '';
 
-  const totalRestockedCount = refund.items.reduce(
-    (sum, item) => sum + (item.restockToInventory ? item.quantity : 0),
-    0
-  );
+  const totalRestockedCount = refund
+    ? refund.items.reduce(
+        (sum, item) => sum + (item.restockToInventory ? item.quantity : 0),
+        0
+      )
+    : 0;
 
   return (
-    <div
+    <>
+    <ModalOverlay
+      isOpen={Boolean(activeRefundReceipt && refund && originalTx)}
+      onBackdropClick={handleClose}
       id="refund-receipt-display-modal"
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-xs p-2 sm:p-4 overflow-y-auto"
+      containerClassName="fixed inset-0 z-50 flex items-center justify-center p-2 sm:p-4 overflow-y-auto"
+      backdropClassName="bg-slate-950/55 dark:bg-slate-950/75 soko-frosted-backdrop"
+      panelClassName="relative z-10 w-full max-w-[400px] my-auto"
     >
-      <div className="bg-slate-200/90 p-3 sm:p-6 rounded-2xl shadow-2xl flex flex-col items-center max-h-[96vh] sm:max-h-[95vh] overflow-y-auto w-full max-w-[400px]">
+      {refund && originalTx && (
+      <div className="bg-slate-200/90 dark:bg-slate-900 border border-transparent dark:border-slate-800 p-3 sm:p-6 rounded-2xl shadow-2xl flex flex-col items-center max-h-[96vh] sm:max-h-[95vh] overflow-y-auto w-full">
         {/* Printable Thermal Refund Voucher Canvas */}
         <div
           ref={receiptRef}
           id="receipt-printable-canvas"
-          className="receipt-printable-canvas bg-white w-full max-w-[380px] rounded-xl shadow-xl border border-slate-300 p-4 sm:p-6 flex flex-col justify-between text-slate-800 font-mono text-xs select-text"
+          className="receipt-printable-canvas bg-white print:bg-white w-full max-w-[380px] rounded-xl shadow-xl border border-slate-300 dark:border-slate-700 print:border-0 p-4 sm:p-6 flex flex-col justify-between text-slate-800 print:text-black font-mono text-xs select-text"
         >
           {/* Header */}
           <div className="text-center space-y-1 pb-3 border-b border-dashed border-slate-300">
@@ -468,15 +485,15 @@ export const RefundReceiptModal: React.FC = () => {
           <button
             id="refund-share-voucher-btn"
             onClick={handleOpenShare}
-            className="flex-1 bg-white hover:bg-slate-100 text-slate-700 border border-slate-300 py-2.5 rounded-xl font-bold text-xs shadow-xs transition flex items-center justify-center gap-1.5 cursor-pointer"
+            className="flex-1 bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-100 border border-slate-300 dark:border-slate-700 py-2.5 rounded-xl font-bold text-xs shadow-xs transition flex items-center justify-center gap-1.5 cursor-pointer"
             title="Share credit note via WhatsApp, SMS, Email, or System Share"
           >
-            <MessageSquare className="w-4 h-4 text-blue-600" />
+            <MessageSquare className="w-4 h-4 text-blue-600 dark:text-blue-400" />
             <span>SMS / Share</span>
           </button>
           <button
             onClick={handleClose}
-            className="bg-slate-900 hover:bg-slate-800 text-white px-4 py-2.5 rounded-xl font-bold text-xs shadow-md transition flex items-center gap-1 cursor-pointer"
+            className="bg-slate-900 dark:bg-slate-700 hover:bg-slate-800 dark:hover:bg-slate-600 text-white px-4 py-2.5 rounded-xl font-bold text-xs shadow-md transition flex items-center gap-1 cursor-pointer"
             title="Close and return to POS"
           >
             <X className="w-4 h-4" />
@@ -484,25 +501,29 @@ export const RefundReceiptModal: React.FC = () => {
           </button>
         </div>
       </div>
+      )}
+    </ModalOverlay>
 
       {/* Share Modal Dialog for Credit Note */}
-      <ReceiptShareModal
-        isOpen={isShareModalOpen}
-        onClose={() => setIsShareModalOpen(false)}
-        customText={voucherText}
-        customTitle={`Credit Note #${refund.refundNumber}`}
-        customSubtitle={`-${currentLocation.currency} ${refund.totalRefund.toFixed(2)}`}
-        defaultPhone={
-          canViewUnmaskedCustomerPii(currentUser?.role, isSuperAdmin)
-            ? refund.customerPhone
-            : undefined
-        }
-        location={currentLocation}
-        businessName={currentBusiness?.name}
-        businessTaxNumber={currentBusiness?.taxNumber}
-        etimsRelayEnabled={etimsRelayEnabled}
-        showToast={showToast}
-      />
-    </div>
+      {refund && (
+        <ReceiptShareModal
+          isOpen={isShareModalOpen}
+          onClose={() => setIsShareModalOpen(false)}
+          customText={voucherText}
+          customTitle={`Credit Note #${refund.refundNumber}`}
+          customSubtitle={`-${currentLocation.currency} ${refund.totalRefund.toFixed(2)}`}
+          defaultPhone={
+            canViewUnmaskedCustomerPii(currentUser?.role, isSuperAdmin)
+              ? refund.customerPhone
+              : undefined
+          }
+          location={currentLocation}
+          businessName={currentBusiness?.name}
+          businessTaxNumber={currentBusiness?.taxNumber}
+          etimsRelayEnabled={etimsRelayEnabled}
+          showToast={showToast}
+        />
+      )}
+    </>
   );
 };

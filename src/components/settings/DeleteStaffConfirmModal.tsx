@@ -1,6 +1,7 @@
 import React, { useEffect, useRef } from 'react';
 import { AlertTriangle, X } from 'lucide-react';
 import { Cashier } from '../../types';
+import { ModalOverlay } from '../common/MotionPrimitives';
 
 interface DeleteStaffConfirmModalProps {
   targetUser: Cashier | null;
@@ -34,21 +35,24 @@ export const DeleteStaffConfirmModal: React.FC<DeleteStaffConfirmModalProps> = (
     };
   }, [targetUser, onCancel]);
 
-  if (!targetUser) return null;
+  const lastTargetRef = useRef<Cashier | null>(targetUser);
+  if (targetUser) {
+    lastTargetRef.current = targetUser;
+  }
+  const activeUser = targetUser || lastTargetRef.current;
 
   return (
-    <div
+    <ModalOverlay
+      isOpen={Boolean(targetUser && activeUser)}
       id="delete-staff-confirm-modal"
       role="alertdialog"
-      aria-modal="true"
-      aria-labelledby="delete-staff-title"
-      aria-describedby="delete-staff-description"
-      className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-[2px] p-3 sm:p-4 flex items-center justify-center"
-      onClick={onCancel}
+      ariaLabelledBy="delete-staff-title"
+      onBackdropClick={onCancel}
     >
+      {activeUser && (
       <div
+        aria-describedby="delete-staff-description"
         className="bg-white dark:bg-slate-900 w-full max-w-md rounded-2xl border border-slate-200 dark:border-slate-800 shadow-lg p-5 sm:p-6"
-        onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-start justify-between gap-3">
           <div className="flex items-center gap-2.5">
@@ -63,7 +67,7 @@ export const DeleteStaffConfirmModal: React.FC<DeleteStaffConfirmModalProps> = (
                 Remove Staff Account
               </h3>
               <p className="text-xs text-slate-500 dark:text-slate-400">
-                {targetUser.name} · @{targetUser.username}
+                {activeUser.name} · @{activeUser.username}
               </p>
             </div>
           </div>
@@ -81,7 +85,7 @@ export const DeleteStaffConfirmModal: React.FC<DeleteStaffConfirmModalProps> = (
           id="delete-staff-description"
           className="text-xs text-slate-600 dark:text-slate-300 mt-3 leading-relaxed border-t border-slate-100 dark:border-slate-800 pt-3"
         >
-          Removing <strong className="text-slate-900 dark:text-slate-100">{targetUser.name}</strong> revokes their terminal PIN login immediately. Historical sales and shift records remain intact in audit logs.
+          Removing <strong className="text-slate-900 dark:text-slate-100">{activeUser.name}</strong> revokes their terminal PIN login immediately. Historical sales and shift records remain intact in audit logs.
         </p>
 
         <div className="flex flex-col-reverse sm:flex-row sm:justify-end gap-2 mt-5">
@@ -95,13 +99,14 @@ export const DeleteStaffConfirmModal: React.FC<DeleteStaffConfirmModalProps> = (
           </button>
           <button
             type="button"
-            onClick={() => onConfirm(targetUser)}
+            onClick={() => onConfirm(activeUser)}
             className="min-h-[44px] sm:min-h-[38px] px-4 py-2 text-xs font-semibold text-white bg-red-600 hover:bg-red-700 rounded-lg transition cursor-pointer"
           >
             Remove Account
           </button>
         </div>
       </div>
-    </div>
+      )}
+    </ModalOverlay>
   );
 };

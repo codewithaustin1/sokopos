@@ -15,6 +15,7 @@ import {
 } from 'lucide-react';
 import QRCode from 'qrcode';
 import { usePos } from '../context/PosContext';
+import { ModalOverlay } from './common/MotionPrimitives';
 
 interface CustomerFacingMpesaQrModalProps {
   isOpen: boolean;
@@ -108,8 +109,6 @@ export const CustomerFacingMpesaQrModal: React.FC<CustomerFacingMpesaQrModalProp
     currentLocation.name,
   ]);
 
-  if (!isOpen) return null;
-
   const handleCopyPayload = () => {
     if (!qrString) return;
     navigator.clipboard.writeText(qrString);
@@ -143,16 +142,20 @@ export const CustomerFacingMpesaQrModal: React.FC<CustomerFacingMpesaQrModalProp
   };
 
   return (
-    <div
+    <ModalOverlay
+      isOpen={isOpen}
+      onBackdropClick={onClose}
       id="customer-mpesa-qr-backdrop"
-      className="fixed inset-0 z-[100] bg-black/85 backdrop-blur-md flex items-center justify-center p-3 sm:p-6 overflow-y-auto animate-in fade-in duration-200"
+      containerClassName="fixed inset-0 z-[100] flex items-center justify-center p-3 sm:p-6 overflow-y-auto"
+      backdropClassName="bg-slate-950/75 dark:bg-slate-950/85 soko-frosted-backdrop"
+      panelClassName={`relative z-10 w-full ${isFullscreen ? 'max-w-none' : 'max-w-2xl'}`}
     >
       <div
         ref={containerRef}
         id="customer-mpesa-qr-card"
-        className={`bg-white rounded-3xl shadow-2xl border border-emerald-500/30 w-full overflow-hidden flex flex-col transition-all duration-300 ${
+        className={`bg-white dark:bg-slate-900 rounded-3xl shadow-2xl border border-emerald-500/30 dark:border-emerald-500/40 w-full overflow-hidden flex flex-col transition-all duration-200 ${
           isFullscreen
-            ? 'fixed inset-2 sm:inset-4 max-w-none h-[calc(100vh-1rem)] sm:h-[calc(100vh-2rem)] z-[110]'
+            ? 'h-[calc(100vh-1rem)] sm:h-[calc(100vh-2rem)]'
             : 'max-w-2xl max-h-[94vh]'
         }`}
       >
@@ -202,17 +205,17 @@ export const CustomerFacingMpesaQrModal: React.FC<CustomerFacingMpesaQrModalProp
         </div>
 
         {/* Content Body */}
-        <div className="flex-1 overflow-y-auto p-4 sm:p-6 bg-slate-50/60 flex flex-col items-center justify-between gap-5">
+        <div className="flex-1 overflow-y-auto p-4 sm:p-6 bg-slate-50/60 dark:bg-slate-950/70 flex flex-col items-center justify-between gap-5">
           {/* QR Type Selector & Credential Pill */}
-          <div className="w-full flex flex-col sm:flex-row items-center justify-between gap-3 bg-white p-2 sm:p-2.5 rounded-2xl border border-slate-200 shadow-xs">
-            <div className="flex bg-slate-100 p-1 rounded-xl w-full sm:w-auto">
+          <div className="w-full flex flex-col sm:flex-row items-center justify-between gap-3 bg-white dark:bg-slate-900 p-2 sm:p-2.5 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-xs">
+            <div className="flex bg-slate-100 dark:bg-slate-800/80 p-1 rounded-xl w-full sm:w-auto">
               <button
                 type="button"
                 onClick={() => setMpesaType('buy_goods')}
                 className={`flex-1 sm:flex-none px-3.5 py-1.5 rounded-lg text-xs font-bold transition flex items-center justify-center gap-1.5 cursor-pointer ${
                   mpesaType === 'buy_goods'
                     ? 'bg-emerald-600 text-white shadow-xs'
-                    : 'text-slate-600 hover:text-slate-900'
+                    : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
                 }`}
               >
                 <span>Buy Goods (Till)</span>
@@ -223,7 +226,7 @@ export const CustomerFacingMpesaQrModal: React.FC<CustomerFacingMpesaQrModalProp
                 className={`flex-1 sm:flex-none px-3.5 py-1.5 rounded-lg text-xs font-bold transition flex items-center justify-center gap-1.5 cursor-pointer ${
                   mpesaType === 'paybill'
                     ? 'bg-emerald-600 text-white shadow-xs'
-                    : 'text-slate-600 hover:text-slate-900'
+                    : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
                 }`}
               >
                 <span>Paybill (Business No)</span>
@@ -231,37 +234,37 @@ export const CustomerFacingMpesaQrModal: React.FC<CustomerFacingMpesaQrModalProp
             </div>
 
             {/* Editable or Displayed Credentials */}
-            <div className="flex items-center gap-2 text-xs font-bold text-slate-700">
+            <div className="flex items-center gap-2 text-xs font-bold text-slate-700 dark:text-slate-200">
               {mpesaType === 'buy_goods' ? (
-                <div className="flex items-center gap-1.5 bg-emerald-50 border border-emerald-200 px-3 py-1.5 rounded-xl text-emerald-900">
-                  <span className="text-[11px] text-emerald-700 font-semibold uppercase">Till:</span>
+                <div className="flex items-center gap-1.5 bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800/70 px-3 py-1.5 rounded-xl text-emerald-900 dark:text-emerald-200">
+                  <span className="text-[11px] text-emerald-700 dark:text-emerald-300 font-semibold uppercase">Till:</span>
                   <input
                     type="text"
                     value={tillNumber}
                     onChange={(e) => setTillNumber(e.target.value)}
-                    className="w-24 bg-white border border-emerald-300 rounded px-1.5 py-0.5 text-xs font-mono font-black text-emerald-950 focus:outline-hidden focus:ring-1 focus:ring-emerald-500"
+                    className="w-24 bg-white dark:bg-slate-950 border border-emerald-300 dark:border-emerald-700 rounded px-1.5 py-0.5 text-xs font-mono font-black text-emerald-950 dark:text-emerald-100 focus:outline-hidden focus:ring-1 focus:ring-emerald-500"
                     placeholder="882910"
                   />
                 </div>
               ) : (
                 <div className="flex items-center gap-2">
-                  <div className="flex items-center gap-1 bg-emerald-50 border border-emerald-200 px-2.5 py-1.5 rounded-xl text-emerald-900">
-                    <span className="text-[10px] text-emerald-700 uppercase">Paybill:</span>
+                  <div className="flex items-center gap-1 bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800/70 px-2.5 py-1.5 rounded-xl text-emerald-900 dark:text-emerald-200">
+                    <span className="text-[10px] text-emerald-700 dark:text-emerald-300 uppercase">Paybill:</span>
                     <input
                       type="text"
                       value={paybillNumber}
                       onChange={(e) => setPaybillNumber(e.target.value)}
-                      className="w-20 bg-white border border-emerald-300 rounded px-1.5 py-0.5 text-xs font-mono font-black text-emerald-950 focus:outline-hidden"
+                      className="w-20 bg-white dark:bg-slate-950 border border-emerald-300 dark:border-emerald-700 rounded px-1.5 py-0.5 text-xs font-mono font-black text-emerald-950 dark:text-emerald-100 focus:outline-hidden"
                       placeholder="522522"
                     />
                   </div>
-                  <div className="flex items-center gap-1 bg-emerald-50 border border-emerald-200 px-2.5 py-1.5 rounded-xl text-emerald-900">
-                    <span className="text-[10px] text-emerald-700 uppercase">Acc:</span>
+                  <div className="flex items-center gap-1 bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800/70 px-2.5 py-1.5 rounded-xl text-emerald-900 dark:text-emerald-200">
+                    <span className="text-[10px] text-emerald-700 dark:text-emerald-300 uppercase">Acc:</span>
                     <input
                       type="text"
                       value={accountNumber}
                       onChange={(e) => setAccountNumber(e.target.value)}
-                      className="w-24 bg-white border border-emerald-300 rounded px-1.5 py-0.5 text-xs font-mono font-black text-emerald-950 focus:outline-hidden"
+                      className="w-24 bg-white dark:bg-slate-950 border border-emerald-300 dark:border-emerald-700 rounded px-1.5 py-0.5 text-xs font-mono font-black text-emerald-950 dark:text-emerald-100 focus:outline-hidden"
                       placeholder="ACCOUNT"
                     />
                   </div>
@@ -274,21 +277,21 @@ export const CustomerFacingMpesaQrModal: React.FC<CustomerFacingMpesaQrModalProp
           <div className="w-full flex flex-col items-center justify-center">
             {/* Amount Banner */}
             <div className="text-center mb-3">
-              <span className="text-[11px] font-black uppercase tracking-widest text-slate-400">
+              <span className="text-[11px] font-black uppercase tracking-widest text-slate-400 dark:text-slate-500">
                 Exact Amount Due
               </span>
-              <div className="text-3xl sm:text-4xl font-black text-emerald-600 tracking-tight flex items-baseline justify-center gap-1.5">
-                <span className="text-lg sm:text-xl font-bold text-slate-600">
+              <div className="text-3xl sm:text-4xl font-black text-emerald-600 dark:text-emerald-400 tracking-tight flex items-baseline justify-center gap-1.5">
+                <span className="text-lg sm:text-xl font-bold text-slate-600 dark:text-slate-300">
                   {currentLocation.currency}
                 </span>
                 <span>{amount.toLocaleString('en-KE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</span>
               </div>
-              <p className="text-xs text-slate-500 font-medium mt-0.5">
+              <p className="text-xs text-slate-500 dark:text-slate-400 font-medium mt-0.5">
                 Pre-filled automatically into the customer&apos;s phone
               </p>
             </div>
 
-            {/* QR Canvas Card */}
+            {/* QR Canvas Card (Keep crisp white background for reliable camera QR scanning) */}
             <div className="relative p-4 sm:p-5 bg-white rounded-3xl border-2 border-emerald-500 shadow-xl flex flex-col items-center justify-center group">
               {/* Decorative M-PESA badge on top */}
               <div className="absolute -top-3.5 bg-emerald-600 text-white text-[11px] font-black uppercase px-3 py-0.5 rounded-full shadow-sm flex items-center gap-1">
@@ -324,63 +327,63 @@ export const CustomerFacingMpesaQrModal: React.FC<CustomerFacingMpesaQrModalProp
 
             {/* Step by Step Customer Instructions */}
             <div className="mt-4 grid grid-cols-1 sm:grid-cols-3 gap-2 w-full max-w-xl text-center">
-              <div className="bg-white p-2.5 rounded-xl border border-slate-200 text-slate-700 shadow-2xs">
-                <div className="w-6 h-6 rounded-full bg-emerald-100 text-emerald-800 font-black text-xs mx-auto flex items-center justify-center mb-1">
+              <div className="bg-white dark:bg-slate-900 p-2.5 rounded-xl border border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-200 shadow-2xs">
+                <div className="w-6 h-6 rounded-full bg-emerald-100 dark:bg-emerald-950/60 text-emerald-800 dark:text-emerald-300 font-black text-xs mx-auto flex items-center justify-center mb-1">
                   1
                 </div>
-                <div className="font-bold text-xs text-slate-800">Open Camera</div>
-                <div className="text-[11px] text-slate-500">Or Safaricom M-Pesa App</div>
+                <div className="font-bold text-xs text-slate-800 dark:text-slate-100">Open Camera</div>
+                <div className="text-[11px] text-slate-500 dark:text-slate-400">Or Safaricom M-Pesa App</div>
               </div>
-              <div className="bg-white p-2.5 rounded-xl border border-slate-200 text-slate-700 shadow-2xs">
-                <div className="w-6 h-6 rounded-full bg-emerald-100 text-emerald-800 font-black text-xs mx-auto flex items-center justify-center mb-1">
+              <div className="bg-white dark:bg-slate-900 p-2.5 rounded-xl border border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-200 shadow-2xs">
+                <div className="w-6 h-6 rounded-full bg-emerald-100 dark:bg-emerald-950/60 text-emerald-800 dark:text-emerald-300 font-black text-xs mx-auto flex items-center justify-center mb-1">
                   2
                 </div>
-                <div className="font-bold text-xs text-slate-800">Scan QR Code</div>
-                <div className="text-[11px] text-slate-500">Amount & Till pre-fill</div>
+                <div className="font-bold text-xs text-slate-800 dark:text-slate-100">Scan QR Code</div>
+                <div className="text-[11px] text-slate-500 dark:text-slate-400">Amount & Till pre-fill</div>
               </div>
-              <div className="bg-white p-2.5 rounded-xl border border-slate-200 text-slate-700 shadow-2xs">
-                <div className="w-6 h-6 rounded-full bg-emerald-100 text-emerald-800 font-black text-xs mx-auto flex items-center justify-center mb-1">
+              <div className="bg-white dark:bg-slate-900 p-2.5 rounded-xl border border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-200 shadow-2xs">
+                <div className="w-6 h-6 rounded-full bg-emerald-100 dark:bg-emerald-950/60 text-emerald-800 dark:text-emerald-300 font-black text-xs mx-auto flex items-center justify-center mb-1">
                   3
                 </div>
-                <div className="font-bold text-xs text-slate-800">Enter M-Pesa PIN</div>
-                <div className="text-[11px] text-slate-500">Payment completes instantly</div>
+                <div className="font-bold text-xs text-slate-800 dark:text-slate-100">Enter M-Pesa PIN</div>
+                <div className="text-[11px] text-slate-500 dark:text-slate-400">Payment completes instantly</div>
               </div>
             </div>
           </div>
 
           {/* Quick Utility Actions */}
-          <div className="w-full flex items-center justify-between gap-2 border-t border-slate-200 pt-3 text-xs text-slate-600">
+          <div className="w-full flex items-center justify-between gap-2 border-t border-slate-200 dark:border-slate-800 pt-3 text-xs text-slate-600 dark:text-slate-300">
             <div className="flex items-center gap-2">
               <button
                 type="button"
                 onClick={handleDownloadQr}
-                className="px-2.5 py-1.5 rounded-lg bg-white hover:bg-slate-100 border border-slate-200 font-medium transition flex items-center gap-1 cursor-pointer"
+                className="px-2.5 py-1.5 rounded-lg bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 border border-slate-200 dark:border-slate-700 font-medium transition flex items-center gap-1 cursor-pointer"
                 title="Download QR as PNG"
               >
-                <Download className="w-3.5 h-3.5 text-slate-500" />
+                <Download className="w-3.5 h-3.5 text-slate-500 dark:text-slate-400" />
                 <span>Save Image</span>
               </button>
               <button
                 type="button"
                 onClick={handleCopyPayload}
-                className="px-2.5 py-1.5 rounded-lg bg-white hover:bg-slate-100 border border-slate-200 font-medium transition flex items-center gap-1 cursor-pointer"
+                className="px-2.5 py-1.5 rounded-lg bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 border border-slate-200 dark:border-slate-700 font-medium transition flex items-center gap-1 cursor-pointer"
                 title="Copy raw QR text"
               >
                 {isCopied ? (
                   <>
-                    <Check className="w-3.5 h-3.5 text-emerald-600" />
-                    <span className="text-emerald-700 font-bold">Copied!</span>
+                    <Check className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                    <span className="text-emerald-700 dark:text-emerald-300 font-bold">Copied!</span>
                   </>
                 ) : (
                   <>
-                    <Copy className="w-3.5 h-3.5 text-slate-500" />
+                    <Copy className="w-3.5 h-3.5 text-slate-500 dark:text-slate-400" />
                     <span>Copy Payload</span>
                   </>
                 )}
               </button>
             </div>
 
-            <div className="flex items-center gap-1.5 text-[11px] text-emerald-700 font-semibold bg-emerald-50 px-2.5 py-1 rounded-lg border border-emerald-200">
+            <div className="flex items-center gap-1.5 text-[11px] text-emerald-700 dark:text-emerald-300 font-semibold bg-emerald-50 dark:bg-emerald-950/40 px-2.5 py-1 rounded-lg border border-emerald-200 dark:border-emerald-800/70">
               <ShieldCheck className="w-3.5 h-3.5" />
               <span>Safaricom M-Pesa Certified</span>
             </div>
@@ -388,11 +391,11 @@ export const CustomerFacingMpesaQrModal: React.FC<CustomerFacingMpesaQrModalProp
         </div>
 
         {/* Footer: Cashier Confirmation Button */}
-        <div className="bg-white border-t border-slate-200 px-5 py-3.5 sm:px-6 flex items-center justify-between gap-3 shrink-0">
+        <div className="bg-white dark:bg-slate-900 border-t border-slate-200 dark:border-slate-800 px-5 py-3.5 sm:px-6 flex items-center justify-between gap-3 shrink-0">
           <button
             type="button"
             onClick={onClose}
-            className="px-4 py-2.5 rounded-xl border border-slate-300 text-slate-700 font-bold text-xs hover:bg-slate-50 transition cursor-pointer"
+            className="px-4 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 font-bold text-xs hover:bg-slate-50 dark:hover:bg-slate-800 transition cursor-pointer"
           >
             Close / Return to POS
           </button>
@@ -418,6 +421,6 @@ export const CustomerFacingMpesaQrModal: React.FC<CustomerFacingMpesaQrModalProp
           </button>
         </div>
       </div>
-    </div>
+    </ModalOverlay>
   );
 };

@@ -20,6 +20,7 @@ import { usePos } from '../context/PosContext';
 import { BarcodeRenderer } from './BarcodeRenderer';
 import { QrCodeRenderer } from './QrCodeRenderer';
 import { generateLabelsPdf, LabelPrintItem } from '../utils/labelPdfGenerator';
+import { ModalOverlay } from './common/MotionPrimitives';
 
 interface ProductLabelPrintModalProps {
   isOpen: boolean;
@@ -199,8 +200,6 @@ export const ProductLabelPrintModal: React.FC<ProductLabelPrintModalProps> = ({
     setTimeout(() => setIsCopiedList(false), 2500);
   };
 
-  if (!isOpen) return null;
-
   // Max width of printable paper preview depending on format
   const printableWidthClass =
     paperFormat === '58mm'
@@ -212,9 +211,11 @@ export const ProductLabelPrintModal: React.FC<ProductLabelPrintModalProps> = ({
       : 'w-[80mm] max-w-[320px]';
 
   return (
-    <div
+    <ModalOverlay
+      isOpen={isOpen}
+      onBackdropClick={onClose}
       id="product-labels-modal"
-      className="fixed inset-0 z-50 flex items-center justify-center p-2 sm:p-4 bg-slate-950/75 backdrop-blur-xs overflow-y-auto animate-in fade-in-50"
+      containerClassName="fixed inset-0 z-50 flex items-center justify-center p-2 sm:p-4 overflow-y-auto"
     >
       <div className="bg-white rounded-3xl shadow-2xl border border-slate-200 max-w-5xl w-full overflow-hidden flex flex-col my-auto max-h-[96vh]">
         {/* Top Header Bar (Screen Only) */}
@@ -746,6 +747,6 @@ export const ProductLabelPrintModal: React.FC<ProductLabelPrintModalProps> = ({
           </div>
         </div>
       </div>
-    </div>
+    </ModalOverlay>
   );
 };

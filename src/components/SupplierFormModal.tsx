@@ -15,6 +15,7 @@ import {
 import { Supplier, SupplierPaymentTerms } from '../types';
 import { usePos } from '../context/PosContext';
 import { validateKraPinStrict } from '../utils/privacyAndKraSecurity';
+import { ModalOverlay } from './common/MotionPrimitives';
 
 interface SupplierFormModalProps {
   isOpen: boolean;
@@ -271,8 +272,6 @@ export const SupplierFormModal: React.FC<SupplierFormModalProps> = ({
     showToast('Supplier draft cleared', 'info');
   };
 
-  if (!isOpen) return null;
-
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMessage('');
@@ -346,12 +345,14 @@ export const SupplierFormModal: React.FC<SupplierFormModalProps> = ({
   };
 
   return (
-    <div
+    <ModalOverlay
+      isOpen={isOpen}
+      onBackdropClick={() => {
+        if (!isSubmitting) onClose();
+      }}
       id="supplier-form-modal"
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby={titleId}
-      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 backdrop-blur-[1px] p-2 sm:p-4"
+      ariaLabelledBy={titleId}
+      containerClassName="fixed inset-0 z-50 flex items-center justify-center p-2 sm:p-4 overflow-y-auto"
     >
       <div className="bg-white w-full max-w-xl rounded-xl shadow-2xl overflow-hidden border border-slate-200 flex flex-col max-h-[94vh]">
         {/* Header */}
@@ -755,6 +756,6 @@ export const SupplierFormModal: React.FC<SupplierFormModalProps> = ({
           </div>
         </form>
       </div>
-    </div>
+    </ModalOverlay>
   );
 };

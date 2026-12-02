@@ -1,6 +1,8 @@
 import React, { useState, useEffect } from 'react';
 import { Scan, ShieldCheck, CheckCircle2, X } from 'lucide-react';
+import { AnimatePresence, motion } from 'framer-motion';
 import { ScannerBurstMetadata } from '../utils/backgroundScanner';
+import { SPRING_ENTER_TRANSITION, QUICK_EXIT_TRANSITION } from './common/MotionPrimitives';
 
 export const ScannerInterceptHUD: React.FC = () => {
   const [activeAlert, setActiveAlert] = useState<ScannerBurstMetadata | null>(null);
@@ -28,14 +30,18 @@ export const ScannerInterceptHUD: React.FC = () => {
     };
   }, []);
 
-  if (!activeAlert) return null;
-
   return (
-    <div
-      id="scanner-intercept-hud"
-      className="fixed bottom-16 sm:bottom-6 right-4 sm:right-6 z-50 animate-in slide-in-from-bottom-5 fade-in-50 duration-200 pointer-events-auto"
-    >
-      <div className="bg-slate-900/95 text-white shadow-2xl rounded-2xl p-3 border border-slate-700/80 backdrop-blur-md flex items-center gap-3 max-w-sm">
+    <AnimatePresence>
+      {activeAlert && (
+        <motion.div
+          key={activeAlert.timestamp}
+          id="scanner-intercept-hud"
+          initial={{ opacity: 0, y: 18, scale: 0.96 }}
+          animate={{ opacity: 1, y: 0, scale: 1, transition: SPRING_ENTER_TRANSITION }}
+          exit={{ opacity: 0, y: 12, scale: 0.96, transition: QUICK_EXIT_TRANSITION }}
+          className="fixed bottom-16 sm:bottom-6 right-4 sm:right-6 z-50 pointer-events-auto"
+        >
+          <div className="bg-slate-900/90 text-white shadow-2xl rounded-2xl p-3 border border-slate-700/80 soko-frosted-backdrop flex items-center gap-3 max-w-sm">
         <div className="w-8 h-8 rounded-xl bg-blue-600/30 border border-blue-400/40 text-blue-400 flex items-center justify-center shrink-0">
           <Scan className="w-4 h-4 animate-pulse" />
         </div>
@@ -68,7 +74,9 @@ export const ScannerInterceptHUD: React.FC = () => {
         >
           <X className="w-3.5 h-3.5" />
         </button>
-      </div>
-    </div>
+          </div>
+        </motion.div>
+      )}
+    </AnimatePresence>
   );
 };

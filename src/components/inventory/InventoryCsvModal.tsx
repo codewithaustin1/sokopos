@@ -7,6 +7,7 @@ import {
   ParsedCsvProductRow,
 } from '../../utils/inventoryCsv';
 import { getRequiredTierForProductCount } from '../../utils/subscriptionEntitlements';
+import { ModalOverlay } from '../common/MotionPrimitives';
 
 interface InventoryCsvModalProps {
   isOpen: boolean;
@@ -75,8 +76,6 @@ export const InventoryCsvModal: React.FC<InventoryCsvModalProps> = ({ isOpen, on
     if (locations.length === 1) return `Stock (${locations[0].name})`;
     return locations.map((loc) => `Stock (${loc.name})`).join(', ');
   }, [locations]);
-
-  if (!isOpen) return null;
 
   const handleFileChange = (file: File | undefined) => {
     if (!file) return;
@@ -166,12 +165,12 @@ export const InventoryCsvModal: React.FC<InventoryCsvModalProps> = ({ isOpen, on
       : counts.validNew + (duplicatePolicy === 'update' ? counts.duplicates : 0);
 
   return (
-    <div
+    <ModalOverlay
+      isOpen={isOpen}
+      onBackdropClick={handleClose}
       id="inventory-csv-import-modal"
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby={titleId}
-      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/55 backdrop-blur-[1px] p-3 sm:p-4"
+      ariaLabelledBy={titleId}
+      containerClassName="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 overflow-y-auto"
     >
       <div className="bg-white w-full max-w-2xl rounded-xl border border-slate-200 shadow-2xl overflow-hidden flex flex-col max-h-[90vh]">
         <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between gap-3 shrink-0">
@@ -419,6 +418,6 @@ export const InventoryCsvModal: React.FC<InventoryCsvModalProps> = ({ isOpen, on
           </button>
         </div>
       </div>
-    </div>
+    </ModalOverlay>
   );
 };

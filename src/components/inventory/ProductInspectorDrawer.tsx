@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useState, useRef } from 'react';
 import {
   X,
   Edit2,
@@ -17,6 +17,7 @@ import {
 import { Product } from '../../types';
 import { usePos } from '../../context/PosContext';
 import { BarcodeRenderer } from '../BarcodeRenderer';
+import { DrawerOverlay } from '../common/MotionPrimitives';
 
 interface ProductInspectorDrawerProps {
   product: Product | null;
@@ -78,27 +79,33 @@ export const ProductInspectorDrawer: React.FC<ProductInspectorDrawerProps> = ({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [product, onClose]);
 
-  if (!product) return null;
+  const lastProductRef = useRef<Product | null>(product);
+  if (product) {
+    lastProductRef.current = product;
+  }
+  const activeProduct = product ?? lastProductRef.current;
+
+  if (!activeProduct) return null;
 
   const totalUnits = locations.reduce(
-    (sum, loc) => sum + (product.stockByLocation?.[loc.id] ?? 0),
+    (sum, loc) => sum + (activeProduct.stockByLocation?.[loc.id] ?? 0),
     0
   );
-  const currentLocStock = product.stockByLocation?.[currentLocation.id] ?? 0;
+  const currentLocStock = activeProduct.stockByLocation?.[currentLocation.id] ?? 0;
   const marginPct =
-    product.sellingPrice > 0
-      ? (((product.sellingPrice - product.buyingPrice) / product.sellingPrice) * 100).toFixed(1)
+    activeProduct.sellingPrice > 0
+      ? (((activeProduct.sellingPrice - activeProduct.buyingPrice) / activeProduct.sellingPrice) * 100).toFixed(1)
       : '0.0';
-  const profitPerUnit = product.sellingPrice - product.buyingPrice;
+  const profitPerUnit = activeProduct.sellingPrice - activeProduct.buyingPrice;
 
   const handleSaveQuickPrices = (e: React.FormEvent) => {
     e.preventDefault();
     if (!canManage) return;
     const nextSell = Math.max(0, parseFloat(sellingInput) || 0);
-    const nextBuy = canViewCost ? Math.max(0, parseFloat(buyingInput) || 0) : product.buyingPrice;
+    const nextBuy = canViewCost ? Math.max(0, parseFloat(buyingInput) || 0) : activeProduct.buyingPrice;
     const nextReorder = Math.max(0, parseInt(reorderInput, 10) || 0);
 
-    updateProduct(product.id, {
+    updateProduct(activeProduct.id, {
       buyingPrice: nextBuy,
       sellingPrice: nextSell,
       reorderPoint: nextReorder,
@@ -110,32 +117,33 @@ export const ProductInspectorDrawer: React.FC<ProductInspectorDrawerProps> = ({
     if (!canManage) return;
     const clean = Math.max(0, Math.round(nextVal));
     setBranchDrafts((prev) => ({ ...prev, [locId]: String(clean) }));
-    adjustStock(product.id, locId, clean, stockReason || 'Drawer cycle count');
+    adjustStock(activeProduct.id, locId, clean, stockReason || 'Drawer cycle count');
   };
 
   return (
-    <div className="fixed inset-0 z-40 flex justify-end">
-      <div
-        className="fixed inset-0 bg-slate-900/35 backdrop-blur-[1px] transition-opacity"
-        onClick={onClose}
-        aria-hidden="true"
-      />
+    <DrawerOverlay
+      isOpen={Boolean(product)}
+      onBackdropClick={onClose}
+      side="right"
+      zIndexClass="z-40"
+      panelClassName="relative z-10 h-full w-full max-w-[440px]"
+    >
       <aside
-        aria-label={`Product details for ${product.name}`}
-        className="relative z-10 w-full max-w-[440px] bg-white h-full border-l border-slate-200 shadow-2xl flex flex-col animate-in slide-in-from-right duration-150"
+        aria-label={`Product details for ${activeProduct.name}`}
+        className="w-full h-full bg-white border-l border-slate-200 shadow-2xl flex flex-col"
       >
         {/* Header */}
         <div className="px-5 py-4 border-b border-slate-200 flex items-start justify-between gap-3 shrink-0">
           <div className="min-w-0">
             <div className="flex items-center gap-2 text-xs text-slate-500">
-              <span className="font-mono font-semibold text-slate-700 tabular-nums">{product.sku}</span>
+              <span className="font-mono font-semibold text-slate-700 tabular-nums">{activeProduct.sku}</span>
               <span aria-hidden="true">·</span>
-              <span>{product.category || 'All'}</span>
+              <span>{activeProduct.category || 'All'}</span>
               <span aria-hidden="true">·</span>
-              <span className="capitalize">{product.unit || 'piece'}</span>
+              <span className="capitalize">{activeProduct.unit || 'piece'}</span>
             </div>
             <h3 className="text-base font-bold text-slate-900 mt-1 leading-snug break-words">
-              {product.name}
+              {activeProduct.name}
             </h3>
           </div>
           <button
@@ -231,13 +239,13 @@ export const ProductInspectorDrawer: React.FC<ProductInspectorDrawerProps> = ({
                 <div>
                   <div className="text-[11px] text-slate-500">Selling Price</div>
                   <div className="text-base font-bold text-slate-900 font-mono tabular-nums mt-0.5">
-                    {currentLocation.currency} {product.sellingPrice.toFixed(2)}
+                    {currentLocation.currency} {activeProduct.sellingPrice.toFixed(2)}
                   </div>
                 </div>
                 <div>
                   <div className="text-[11px] text-slate-500">Buying Cost</div>
                   <div className="text-base font-semibold text-slate-700 font-mono tabular-nums mt-0.5">
-                    {canViewCost ? `${currentLocation.currency} ${product.buyingPrice.toFixed(2)}` : '••••'}
+                    {canViewCost ? `${currentLocation.currency} ${activeProduct.buyingPrice.toFixed(2)}` : '••••'}
                   </div>
                 </div>
                 <div>
@@ -251,7 +259,7 @@ export const ProductInspectorDrawer: React.FC<ProductInspectorDrawerProps> = ({
                 <div>
                   <div className="text-[11px] text-slate-500">Reorder Alert Level</div>
                   <div className="text-xs font-semibold text-slate-800 font-mono tabular-nums mt-0.5">
-                    {product.reorderPoint} {product.unit || 'units'}
+                    {activeProduct.reorderPoint} {activeProduct.unit || 'units'}
                   </div>
                 </div>
               </div>
@@ -288,11 +296,11 @@ export const ProductInspectorDrawer: React.FC<ProductInspectorDrawerProps> = ({
 
             <div className="divide-y divide-slate-100">
               {locations.map((loc) => {
-                const qty = product.stockByLocation?.[loc.id] ?? 0;
+                const qty = activeProduct.stockByLocation?.[loc.id] ?? 0;
                 const draftVal = branchDrafts[loc.id] ?? String(qty);
                 const parsedDraft = parseInt(draftVal, 10);
                 const hasPendingInput = !isNaN(parsedDraft) && parsedDraft !== qty;
-                const isLow = qty > 0 && qty <= product.reorderPoint;
+                const isLow = qty > 0 && qty <= activeProduct.reorderPoint;
                 const isOut = qty === 0;
 
                 return (
@@ -377,7 +385,7 @@ export const ProductInspectorDrawer: React.FC<ProductInspectorDrawerProps> = ({
                   Supplier
                 </span>
                 <span className="font-medium text-slate-800">
-                  {product.supplierName || 'Unlinked'}
+                  {activeProduct.supplierName || 'Unlinked'}
                 </span>
               </div>
               <div className="flex items-center justify-between gap-2">
@@ -385,7 +393,7 @@ export const ProductInspectorDrawer: React.FC<ProductInspectorDrawerProps> = ({
                   <Tag className="w-3.5 h-3.5 text-slate-400" />
                   Category
                 </span>
-                <span className="font-medium text-slate-800">{product.category || 'All'}</span>
+                <span className="font-medium text-slate-800">{activeProduct.category || 'All'}</span>
               </div>
               <div className="flex items-center justify-between gap-2">
                 <span className="text-slate-500 flex items-center gap-1.5">
@@ -393,20 +401,20 @@ export const ProductInspectorDrawer: React.FC<ProductInspectorDrawerProps> = ({
                   {currentLocation.name} Value
                 </span>
                 <span className="font-mono font-semibold tabular-nums text-slate-800">
-                  {currentLocation.currency} {(currentLocStock * product.sellingPrice).toLocaleString()}
+                  {currentLocation.currency} {(currentLocStock * activeProduct.sellingPrice).toLocaleString()}
                 </span>
               </div>
             </div>
 
-            {product.description && (
+            {activeProduct.description && (
               <div className="pt-2.5 border-t border-slate-100">
                 <div className="text-[11px] text-slate-500 mb-0.5">Description</div>
-                <p className="text-xs text-slate-700 leading-relaxed">{product.description}</p>
+                <p className="text-xs text-slate-700 leading-relaxed">{activeProduct.description}</p>
               </div>
             )}
 
             <div className="pt-2.5 border-t border-slate-100 flex flex-col items-center bg-slate-50/70 rounded-lg p-3">
-              <BarcodeRenderer value={product.barcode || product.sku} height={38} width={1.5} />
+              <BarcodeRenderer value={activeProduct.barcode || activeProduct.sku} height={38} width={1.5} />
             </div>
           </section>
         </div>
@@ -416,7 +424,7 @@ export const ProductInspectorDrawer: React.FC<ProductInspectorDrawerProps> = ({
           <div className="flex items-center gap-1.5">
             <button
               type="button"
-              onClick={() => onPrintLabel(product)}
+              onClick={() => onPrintLabel(activeProduct)}
               className="px-3 py-2 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700 flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
             >
               <Printer className="w-3.5 h-3.5 text-slate-500" />
@@ -425,7 +433,7 @@ export const ProductInspectorDrawer: React.FC<ProductInspectorDrawerProps> = ({
             {canTransfer && (
               <button
                 type="button"
-                onClick={() => onTransfer(product)}
+                onClick={() => onTransfer(activeProduct)}
                 className="px-3 py-2 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700 flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
               >
                 <ArrowRightLeft className="w-3.5 h-3.5 text-slate-500" />
@@ -435,7 +443,7 @@ export const ProductInspectorDrawer: React.FC<ProductInspectorDrawerProps> = ({
             {canManage && (
               <button
                 type="button"
-                onClick={() => onClone(product)}
+                onClick={() => onClone(activeProduct)}
                 className="px-3 py-2 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700 flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
                 title="Duplicate item with a fresh SKU & barcode"
               >
@@ -450,7 +458,7 @@ export const ProductInspectorDrawer: React.FC<ProductInspectorDrawerProps> = ({
               <>
                 <button
                   type="button"
-                  onClick={() => onDelete(product)}
+                  onClick={() => onDelete(activeProduct)}
                   className="px-3 py-2 rounded-lg border border-rose-200 bg-white hover:bg-rose-50 text-xs font-semibold text-rose-700 flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
                 >
                   <Trash2 className="w-3.5 h-3.5" />
@@ -458,7 +466,7 @@ export const ProductInspectorDrawer: React.FC<ProductInspectorDrawerProps> = ({
                 </button>
                 <button
                   type="button"
-                  onClick={() => onEditFull(product)}
+                  onClick={() => onEditFull(activeProduct)}
                   className="px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
                 >
                   <Edit2 className="w-3.5 h-3.5" />
@@ -469,6 +477,6 @@ export const ProductInspectorDrawer: React.FC<ProductInspectorDrawerProps> = ({
           </div>
         </div>
       </aside>
-    </div>
+    </DrawerOverlay>
   );
 };

@@ -40,13 +40,22 @@ import { ItemDiscountModal } from './ItemDiscountModal';
 import { VoidModal } from './VoidModal';
 import { CustomerSelectModal } from './CustomerSelectModal';
 import { CartLineItem } from './CartLineItem';
-import { ShiftSessionClosedCard } from './shift/ShiftSessionClosedCard';
 import { ShiftInitializationCard } from './shift/ShiftInitializationCard';
 import { SetupChecklistCard } from './common/SetupChecklistCard';
+import { AnimatePresence, motion } from 'framer-motion';
 import { Haptics } from '../utils/haptics';
 import { roundCashHalfUp, hasCents } from '../utils/cashRounding';
 import { calculateMonthlyTargetPacing, getPeriodKey } from '../utils/biEngine';
 import { getItemLineTotal } from '../utils/discountUtils';
+import {
+  DropdownSurface,
+  FlipList,
+  FlipItem,
+  FlipTableBody,
+  FlipTableRow,
+  SPRING_ENTER_TRANSITION,
+  QUICK_EXIT_TRANSITION,
+} from './common/MotionPrimitives';
 
 interface RegisterViewProps {
   onProceedToPayment: (method?: PaymentMethod) => void;
@@ -119,7 +128,6 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
   const [isDiscountModalOpen, setIsDiscountModalOpen] = useState<boolean>(false);
   const [isCustomerSelectOpen, setIsCustomerSelectOpen] = useState<boolean>(false);
 
-  const [isInitializingShift, setIsInitializingShift] = useState<boolean>(false);
   const [isQuickActionsOpen, setIsQuickActionsOpen] = useState<boolean>(false);
   const [isHeldOrdersOpen, setIsHeldOrdersOpen] = useState<boolean>(false);
   const [isBreakdownOpen, setIsBreakdownOpen] = useState<boolean>(false);
@@ -488,41 +496,11 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
         className="flex-1 h-full w-full flex items-center justify-center p-3 sm:p-4 md:p-6 bg-slate-100 dark:bg-slate-950 overflow-y-auto"
       >
         <div className="my-auto w-full flex flex-col items-center justify-center gap-4">
-          {!isInitializingShift ? (
-            <>
-              <SetupChecklistCard
-                onNavigateTab={onNavigateTab}
-                className="max-w-3xl w-full"
-              />
-              <ShiftSessionClosedCard
-                onOpenShiftClick={() => setIsInitializingShift(true)}
-              />
-            </>
-          ) : (
-            <div className="w-full flex flex-col items-center animate-in fade-in zoom-in-95 duration-150">
-              <div className="max-w-lg w-full mb-3 flex items-center justify-between px-1">
-                <button
-                  type="button"
-                  onClick={() => setIsInitializingShift(false)}
-                  className="text-xs font-bold text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white flex items-center gap-1.5 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800 px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 shadow-2xs transition cursor-pointer"
-                >
-                  ← Back to Closed Status
-                </button>
-                {!isSellingMode && (
-                  <button
-                    type="button"
-                    onClick={openShiftManagement}
-                    className="text-xs font-bold text-[#132c54] dark:text-blue-400 hover:underline cursor-pointer"
-                  >
-                    Open in Shift &amp; Till Tab →
-                  </button>
-                )}
-              </div>
-              <ShiftInitializationCard
-                onSuccess={() => setIsInitializingShift(false)}
-              />
-            </div>
-          )}
+          <SetupChecklistCard
+            onNavigateTab={onNavigateTab}
+            className="max-w-3xl w-full"
+          />
+          <ShiftInitializationCard />
         </div>
       </div>
     );
@@ -708,8 +686,10 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
             </div>
 
             {/* Recent Searches Dropdown Popover */}
-            {isSearchFocused && (
-              <div className="absolute top-full left-0 right-0 mt-1.5 z-40 bg-white dark:bg-slate-900 rounded-xl shadow-lg border border-slate-300 dark:border-slate-700 py-1.5 overflow-hidden">
+            <DropdownSurface
+              isOpen={isSearchFocused}
+              className="absolute top-full left-0 right-0 mt-1.5 z-40 bg-white dark:bg-slate-900 rounded-xl shadow-lg border border-slate-300 dark:border-slate-700 py-1.5 overflow-hidden"
+            >
                 <div className="flex items-center justify-between px-3 py-1.5 border-b border-slate-200 dark:border-slate-800 text-[11px]">
                   <div className="flex items-center gap-1.5 font-bold text-slate-700 dark:text-slate-300">
                     <Clock className="w-3.5 h-3.5 text-slate-500 dark:text-slate-400" />
@@ -772,8 +752,7 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
                     </p>
                   </div>
                 )}
-              </div>
-            )}
+            </DropdownSurface>
           </div>
 
           {/* Segmented View Switcher: Product Cards vs Express Table */}
@@ -828,8 +807,10 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
               <span className="hidden xl:inline">More</span>
             </button>
 
-            {isQuickActionsOpen && (
-              <div className="absolute right-0 top-full mt-1.5 w-64 bg-white dark:bg-slate-900 rounded-xl shadow-lg border border-slate-300 dark:border-slate-700 p-1.5 z-40 text-xs">
+            <DropdownSurface
+              isOpen={isQuickActionsOpen}
+              className="absolute right-0 top-full mt-1.5 w-64 bg-white dark:bg-slate-900 rounded-xl shadow-lg border border-slate-300 dark:border-slate-700 p-1.5 z-40 text-xs"
+            >
                 <button
                   type="button"
                   onClick={() => {
@@ -907,8 +888,7 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
                     <kbd className="font-mono font-semibold text-slate-900 dark:text-slate-100">Enter / Space</kbd>
                   </div>
                 </div>
-              </div>
-            )}
+            </DropdownSurface>
           </div>
         </div>
 
@@ -1055,7 +1035,7 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
               </div>
             </div>
           ) : catalogViewMode === 'cards' ? (
-            <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5 sm:gap-3">
+            <FlipList className="grid grid-cols-2 sm:grid-cols-3 gap-2.5 sm:gap-3">
               {paginatedRegisterProducts.map((prod) => {
                 const stock = prod.stockByLocation[currentLocation.id] ?? 0;
                 const isOutOfStock = stock <= 0;
@@ -1063,25 +1043,25 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
                 const inCart = cart.find((item) => item.productId === prod.id);
 
                 return (
-                  <button
-                    key={prod.id}
-                    type="button"
-                    disabled={isOutOfStock}
-                    onClick={() => {
-                      if (searchQuery.trim()) {
-                        saveRecentSearch(searchQuery.trim());
-                      }
-                      addToCart(prod);
-                    }}
-                    title={isOutOfStock ? `Cannot sell ${prod.name}: 0 stock available` : `Add ${prod.name} to cart`}
-                    className={`rounded-xl p-3.5 min-h-[96px] flex flex-col justify-between text-left transition-all duration-150 select-none relative touch-manipulation ${
-                      isOutOfStock
-                        ? 'bg-slate-100 dark:bg-slate-900/60 border border-slate-300 dark:border-slate-800 opacity-65 cursor-not-allowed'
-                        : inCart
-                        ? 'bg-blue-50/70 dark:bg-blue-950/40 border-2 border-[#1d4ed8] dark:border-blue-500 cursor-pointer hover:bg-blue-50 dark:hover:bg-blue-950/60 active:scale-[0.98]'
-                        : 'bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-800 cursor-pointer hover:border-[#1d4ed8] dark:hover:border-blue-500 active:scale-[0.98] group'
-                    }`}
-                  >
+                  <FlipItem key={prod.id} className="h-full">
+                    <button
+                      type="button"
+                      disabled={isOutOfStock}
+                      onClick={() => {
+                        if (searchQuery.trim()) {
+                          saveRecentSearch(searchQuery.trim());
+                        }
+                        addToCart(prod);
+                      }}
+                      title={isOutOfStock ? `Cannot sell ${prod.name}: 0 stock available` : `Add ${prod.name} to cart`}
+                      className={`w-full h-full rounded-xl p-3.5 min-h-[96px] flex flex-col justify-between text-left transition-all duration-150 select-none relative touch-manipulation ${
+                        isOutOfStock
+                          ? 'bg-slate-100 dark:bg-slate-900/60 border border-slate-300 dark:border-slate-800 opacity-65 cursor-not-allowed'
+                          : inCart
+                          ? 'bg-blue-50/70 dark:bg-blue-950/40 border-2 border-[#1d4ed8] dark:border-blue-500 cursor-pointer hover:bg-blue-50 dark:hover:bg-blue-950/60 active:scale-[0.98]'
+                          : 'bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-800 cursor-pointer hover:border-[#1d4ed8] dark:hover:border-blue-500 active:scale-[0.98] group'
+                      }`}
+                    >
                     {inCart && (
                       <div className="absolute top-2.5 right-2.5 bg-[#1d4ed8] text-white text-[11px] font-mono font-bold tabular-nums min-w-[24px] h-[24px] px-1.5 rounded-md flex items-center justify-center">
                         {inCart.quantity}
@@ -1118,10 +1098,11 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
                         </div>
                       </div>
                     </div>
-                  </button>
+                    </button>
+                  </FlipItem>
                 );
               })}
-            </div>
+            </FlipList>
           ) : (
             /* Express Table Mode: High-Density Supermarket Tabular Scan & Touch Entry */
             <div className="bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-800 rounded-xl overflow-hidden">
@@ -1139,7 +1120,7 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
                       </th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-slate-200 dark:divide-slate-800 text-xs sm:text-[13px]">
+                  <FlipTableBody className="divide-y divide-slate-200 dark:divide-slate-800 text-xs sm:text-[13px]">
                     {paginatedRegisterProducts.map((prod) => {
                       const stock = prod.stockByLocation[currentLocation.id] ?? 0;
                       const isOutOfStock = stock <= 0;
@@ -1148,7 +1129,7 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
                       const rowSubtotal = inCart ? getItemLineTotal(inCart) : 0;
 
                       return (
-                        <tr
+                        <FlipTableRow
                           key={prod.id}
                           className={`transition-colors ${
                             isOutOfStock
@@ -1253,10 +1234,10 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
                               <span className="text-slate-400 dark:text-slate-500">—</span>
                             )}
                           </td>
-                        </tr>
+                        </FlipTableRow>
                       );
                     })}
-                  </tbody>
+                  </FlipTableBody>
                 </table>
               </div>
             </div>
@@ -1410,8 +1391,10 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
                   <span className="tabular-nums">Held ({heldOrders.length})</span>
                 </button>
 
-                {isHeldOrdersOpen && (
-                  <div className="absolute left-0 top-full mt-1.5 w-72 sm:w-80 bg-white dark:bg-slate-900 rounded-xl shadow-lg border border-slate-300 dark:border-slate-700 p-2 z-40 text-xs">
+                <DropdownSurface
+                  isOpen={isHeldOrdersOpen}
+                  className="absolute left-0 top-full mt-1.5 w-72 sm:w-80 bg-white dark:bg-slate-900 rounded-xl shadow-lg border border-slate-300 dark:border-slate-700 p-2 z-40 text-xs"
+                >
                     <div className="px-2 py-1.5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
                       <span className="font-bold text-slate-900 dark:text-slate-100">Held Orders</span>
                       <span className="text-[11px] font-semibold text-slate-600 dark:text-slate-400 tabular-nums">
@@ -1463,8 +1446,7 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
                         );
                       })}
                     </div>
-                  </div>
-                )}
+                </DropdownSurface>
               </div>
             )}
 
@@ -1511,19 +1493,22 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
               </button>
             </div>
           ) : (
-            cart.map((item) => (
-              <CartLineItem
-                key={item.productId}
-                item={item}
-                currency={currentLocation.currency}
-                onUpdateQuantity={updateCartQuantity}
-                onOpenDiscountModal={(it) => {
-                  setSelectedDiscountItem(it);
-                  setIsDiscountModalOpen(true);
-                }}
-                onOpenLineItemVoid={handleOpenLineItemVoid}
-              />
-            ))
+            <FlipList className="divide-y divide-slate-200 dark:divide-slate-800">
+              {cart.map((item) => (
+                <FlipItem key={item.productId}>
+                  <CartLineItem
+                    item={item}
+                    currency={currentLocation.currency}
+                    onUpdateQuantity={updateCartQuantity}
+                    onOpenDiscountModal={(it) => {
+                      setSelectedDiscountItem(it);
+                      setIsDiscountModalOpen(true);
+                    }}
+                    onOpenLineItemVoid={handleOpenLineItemVoid}
+                  />
+                </FlipItem>
+              ))}
+            </FlipList>
           )}
         </div>
 
@@ -1600,36 +1585,43 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
                 />
               </button>
 
-              {isBreakdownOpen && (
-                <div className="mt-1.5 p-2.5 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-800 space-y-1 text-[11px] text-slate-700 dark:text-slate-300">
-                  <div className="flex justify-between">
-                    <span>Net (Ex-Tax)</span>
-                    <span className="font-mono font-bold tabular-nums text-slate-900 dark:text-slate-100">
-                      {currentLocation.currency} {cartSubtotal.toFixed(2)}
-                    </span>
-                  </div>
-                  <div className="flex justify-between items-center">
-                    <span>
-                      {currentBusiness?.taxSettings?.taxLabel || 'VAT'} ·{' '}
-                      {isTaxExclusive ? 'Exclusive' : 'Inclusive'}
-                      {cartTaxBreakdown && cartTaxBreakdown.length > 1 ? ` · ${cartTaxBreakdown.length} Rates` : ''}
-                    </span>
-                    <span className="font-mono font-bold tabular-nums text-slate-900 dark:text-slate-100">
-                      {currentLocation.currency} {cartTax.toFixed(2)}
-                    </span>
-                  </div>
-                  {hasCents(cartTotal) && (
-                    <div className="pt-1 border-t border-slate-200 dark:border-slate-800 flex justify-between items-center tabular-nums">
-                      <span>
-                        Cash: <strong className="font-mono text-slate-900 dark:text-slate-100">{currentLocation.currency} {roundCashHalfUp(cartTotal).toFixed(2)}</strong>
-                      </span>
-                      <span>
-                        Electronic: <strong className="font-mono text-slate-900 dark:text-slate-100">{currentLocation.currency} {cartTotal.toFixed(2)}</strong>
+              <AnimatePresence initial={false}>
+                {isBreakdownOpen && (
+                  <motion.div
+                    initial={{ opacity: 0, y: -4 }}
+                    animate={{ opacity: 1, y: 0, transition: SPRING_ENTER_TRANSITION }}
+                    exit={{ opacity: 0, y: -4, transition: QUICK_EXIT_TRANSITION }}
+                    className="mt-1.5 p-2.5 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-800 space-y-1 text-[11px] text-slate-700 dark:text-slate-300"
+                  >
+                    <div className="flex justify-between">
+                      <span>Net (Ex-Tax)</span>
+                      <span className="font-mono font-bold tabular-nums text-slate-900 dark:text-slate-100">
+                        {currentLocation.currency} {cartSubtotal.toFixed(2)}
                       </span>
                     </div>
-                  )}
-                </div>
-              )}
+                    <div className="flex justify-between items-center">
+                      <span>
+                        {currentBusiness?.taxSettings?.taxLabel || 'VAT'} ·{' '}
+                        {isTaxExclusive ? 'Exclusive' : 'Inclusive'}
+                        {cartTaxBreakdown && cartTaxBreakdown.length > 1 ? ` · ${cartTaxBreakdown.length} Rates` : ''}
+                      </span>
+                      <span className="font-mono font-bold tabular-nums text-slate-900 dark:text-slate-100">
+                        {currentLocation.currency} {cartTax.toFixed(2)}
+                      </span>
+                    </div>
+                    {hasCents(cartTotal) && (
+                      <div className="pt-1 border-t border-slate-200 dark:border-slate-800 flex justify-between items-center tabular-nums">
+                        <span>
+                          Cash: <strong className="font-mono text-slate-900 dark:text-slate-100">{currentLocation.currency} {roundCashHalfUp(cartTotal).toFixed(2)}</strong>
+                        </span>
+                        <span>
+                          Electronic: <strong className="font-mono text-slate-900 dark:text-slate-100">{currentLocation.currency} {cartTotal.toFixed(2)}</strong>
+                        </span>
+                      </div>
+                    )}
+                  </motion.div>
+                )}
+              </AnimatePresence>
             </div>
           )}
 
@@ -1823,72 +1815,77 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
       />
 
       {/* Mobile Sticky Quick Checkout Strip (Flush above bottom nav, or flush to bottom in Selling Mode) */}
-      {cart.length > 0 && mobileActiveView === 'catalog' && (
-        <aside
-          id="mobile-sticky-cart-pill"
-          aria-label="Active order quick checkout bar"
-          className={`md:hidden fixed inset-x-0 z-30 bg-white dark:bg-slate-900 border-t border-slate-300 dark:border-slate-800 px-3 py-1.5 flex items-center justify-between gap-2 ${
-            isSellingMode
-              ? 'bottom-0 pb-[max(0.375rem,env(safe-area-inset-bottom,0px))]'
-              : 'bottom-[calc(54px+env(safe-area-inset-bottom,0px))]'
-          }`}
-        >
-          <button
-            type="button"
-            onClick={() => {
-              Haptics.light();
-              setMobileActiveView('cart');
-            }}
-            className="flex items-center gap-2 min-w-0 flex-1 min-h-[44px] text-left cursor-pointer active:opacity-80"
-            title="Inspect Active Order"
+      <AnimatePresence>
+        {cart.length > 0 && mobileActiveView === 'catalog' && (
+          <motion.aside
+            id="mobile-sticky-cart-pill"
+            aria-label="Active order quick checkout bar"
+            initial={{ opacity: 0, y: 16 }}
+            animate={{ opacity: 1, y: 0, transition: SPRING_ENTER_TRANSITION }}
+            exit={{ opacity: 0, y: 16, transition: QUICK_EXIT_TRANSITION }}
+            className={`md:hidden fixed inset-x-0 z-30 bg-white dark:bg-slate-900 border-t border-slate-300 dark:border-slate-800 px-3 py-1.5 flex items-center justify-between gap-2 ${
+              isSellingMode
+                ? 'bottom-0 pb-[max(0.375rem,env(safe-area-inset-bottom,0px))]'
+                : 'bottom-[calc(54px+env(safe-area-inset-bottom,0px))]'
+            }`}
           >
-            <div className="w-8 h-8 rounded-lg bg-blue-50 dark:bg-blue-950/60 border border-blue-200 dark:border-blue-800 text-[#1d4ed8] dark:text-blue-400 flex items-center justify-center shrink-0">
-              <ShoppingCart className="w-4 h-4" />
-            </div>
-            <div className="min-w-0">
-              <div className="text-xs font-bold text-slate-900 dark:text-slate-100 flex items-center gap-1 truncate tabular-nums">
-                <span>{totalCartCount}×</span>
-                <span className="text-[#1d4ed8] dark:text-blue-400 font-mono">
-                  {currentLocation.currency} {cartTotal.toFixed(0)}
-                </span>
-              </div>
-              <div className="text-[11px] text-slate-600 dark:text-slate-400 truncate flex items-center gap-0.5">
-                <span>Order</span>
-                <ChevronRight className="w-3 h-3 text-slate-500 dark:text-slate-400 inline" />
-              </div>
-            </div>
-          </button>
-
-          <div className="flex items-center gap-1.5 shrink-0">
             <button
               type="button"
               onClick={() => {
                 Haptics.light();
-                settleExactCash();
+                setMobileActiveView('cart');
               }}
-              className="bg-white dark:bg-slate-900 hover:bg-emerald-50 dark:hover:bg-emerald-950/40 border-2 border-[#059E39] dark:border-emerald-500 text-[#059E39] dark:text-emerald-400 font-bold text-xs min-h-[44px] px-3 rounded-xl flex items-center gap-1 transition-colors duration-150 cursor-pointer shrink-0 whitespace-nowrap"
-              title="1-Tap Exact Cash Checkout"
+              className="flex items-center gap-2 min-w-0 flex-1 min-h-[44px] text-left cursor-pointer active:opacity-80"
+              title="Inspect Active Order"
             >
-              <Banknote className="w-3.5 h-3.5 shrink-0" />
-              <span>Exact</span>
+              <div className="w-8 h-8 rounded-lg bg-blue-50 dark:bg-blue-950/60 border border-blue-200 dark:border-blue-800 text-[#1d4ed8] dark:text-blue-400 flex items-center justify-center shrink-0">
+                <ShoppingCart className="w-4 h-4" />
+              </div>
+              <div className="min-w-0">
+                <div className="text-xs font-bold text-slate-900 dark:text-slate-100 flex items-center gap-1 truncate tabular-nums">
+                  <span>{totalCartCount}×</span>
+                  <span className="text-[#1d4ed8] dark:text-blue-400 font-mono">
+                    {currentLocation.currency} {cartTotal.toFixed(0)}
+                  </span>
+                </div>
+                <div className="text-[11px] text-slate-600 dark:text-slate-400 truncate flex items-center gap-0.5">
+                  <span>Order</span>
+                  <ChevronRight className="w-3 h-3 text-slate-500 dark:text-slate-400 inline" />
+                </div>
+              </div>
             </button>
 
-            <button
-              type="button"
-              onClick={() => {
-                Haptics.light();
-                onProceedToPayment('mpesa');
-              }}
-              className="bg-emerald-600 hover:bg-emerald-700 active:bg-emerald-800 text-white font-bold text-xs min-h-[44px] px-3.5 rounded-xl flex items-center gap-1 transition-colors duration-150 cursor-pointer shrink-0 whitespace-nowrap"
-              title="Pay via M-Pesa QR or STK Push"
-            >
-              <Smartphone className="w-3.5 h-3.5 shrink-0" />
-              <span>M-Pesa</span>
-              <ArrowRight className="w-3.5 h-3.5 shrink-0" />
-            </button>
-          </div>
-        </aside>
-      )}
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                onClick={() => {
+                  Haptics.light();
+                  settleExactCash();
+                }}
+                className="bg-white dark:bg-slate-900 hover:bg-emerald-50 dark:hover:bg-emerald-950/40 border-2 border-[#059E39] dark:border-emerald-500 text-[#059E39] dark:text-emerald-400 font-bold text-xs min-h-[44px] px-3 rounded-xl flex items-center gap-1 transition-colors duration-150 cursor-pointer shrink-0 whitespace-nowrap"
+                title="1-Tap Exact Cash Checkout"
+              >
+                <Banknote className="w-3.5 h-3.5 shrink-0" />
+                <span>Exact</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  Haptics.light();
+                  onProceedToPayment('mpesa');
+                }}
+                className="bg-emerald-600 hover:bg-emerald-700 active:bg-emerald-800 text-white font-bold text-xs min-h-[44px] px-3.5 rounded-xl flex items-center gap-1 transition-colors duration-150 cursor-pointer shrink-0 whitespace-nowrap"
+                title="Pay via M-Pesa QR or STK Push"
+              >
+                <Smartphone className="w-3.5 h-3.5 shrink-0" />
+                <span>M-Pesa</span>
+                <ArrowRight className="w-3.5 h-3.5 shrink-0" />
+              </button>
+            </div>
+          </motion.aside>
+        )}
+      </AnimatePresence>
     </div>
   );
 };

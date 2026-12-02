@@ -11,6 +11,7 @@ import {
 } from 'lucide-react';
 import { useBackgroundScanner } from '../hooks/useBackgroundScanner';
 import { usePos } from '../context/PosContext';
+import { ModalOverlay } from './common/MotionPrimitives';
 
 interface ScannerStatusBadgeProps {
   onScan?: (code: string) => void;
@@ -100,13 +101,11 @@ export const ScannerStatusBadge: React.FC<ScannerStatusBadgeProps> = ({
       )}
 
       {/* Diagnostics & Verification Modal */}
-      {isOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-3 bg-slate-900/60 backdrop-blur-xs animate-in fade-in-50">
-          <div
-            className="fixed inset-0"
-            onClick={() => setIsOpen(false)}
-          />
-          <div className="relative bg-white rounded-2xl shadow-2xl border border-slate-200 w-full max-w-md p-5 z-10 space-y-4">
+      <ModalOverlay
+        isOpen={isOpen}
+        onBackdropClick={() => setIsOpen(false)}
+      >
+          <div className="bg-white rounded-2xl shadow-2xl border border-slate-200 w-full max-w-md p-5 space-y-4">
             {/* Header */}
             <div className="flex items-center justify-between pb-3 border-b border-slate-100">
               <div className="flex items-center gap-2">
@@ -279,8 +278,7 @@ export const ScannerStatusBadge: React.FC<ScannerStatusBadgeProps> = ({
               </button>
             </div>
           </div>
-        </div>
-      )}
+      </ModalOverlay>
     </>
   );
 };

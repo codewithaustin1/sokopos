@@ -31,6 +31,7 @@ import {
   maskKraPin,
   isPlaceholderOrRepeatedKraPin,
 } from '../utils/privacyAndKraSecurity';
+import { ModalOverlay } from './common/MotionPrimitives';
 
 export const ReceiptModal: React.FC = () => {
   const {
@@ -57,10 +58,16 @@ export const ReceiptModal: React.FC = () => {
   const [qrCodeDataUrl, setQrCodeDataUrl] = useState<string>('');
   const [isRetryingEtims, setIsRetryingEtims] = useState<boolean>(false);
 
+  const lastReceiptRef = useRef(activeReceipt);
+  if (activeReceipt) {
+    lastReceiptRef.current = activeReceipt;
+  }
+  const displayReceipt = activeReceipt ?? lastReceiptRef.current;
+
   const isDemoReceipt = Boolean(
     isDemoSession ||
       currentUser?.isDemoSession ||
-      (activeReceipt && isDemoBusinessId(activeReceipt.businessId))
+      (displayReceipt && isDemoBusinessId(displayReceipt.businessId))
   );
   const etimsRelayEnabled = isEtimsRelayEnabled(currentBusiness?.taxSettings);
   const kraQrEnabled = isKraQrEnabled(currentBusiness?.taxSettings);
@@ -195,12 +202,10 @@ export const ReceiptModal: React.FC = () => {
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [activeReceipt, setActiveReceipt]);
 
-  if (!activeReceipt) return null;
-
   const handleDownloadPdf = () => {
-    if (!activeReceipt) return;
+    if (!displayReceipt) return;
     const { fileName, url } = generateReceiptPdf({
-      transaction: activeReceipt,
+      transaction: displayReceipt,
       location: currentLocation,
       businessName: currentBusiness?.name,
       businessTaxNumber: currentBusiness?.taxNumber,
@@ -225,25 +230,30 @@ export const ReceiptModal: React.FC = () => {
   };
 
   const handleInitiateReturn = () => {
-    const tx = activeReceipt;
+    if (!displayReceipt) return;
+    const tx = displayReceipt;
     setActiveReceipt(null);
     openReturnsModal(tx);
   };
 
   const handleRetryEtims = async () => {
-    if (!activeReceipt || isRetryingEtims) return;
+    if (!displayReceipt || isRetryingEtims) return;
     setIsRetryingEtims(true);
     try {
-      await retryTransactionEtims(activeReceipt.id);
+      await retryTransactionEtims(displayReceipt.id);
     } finally {
       setIsRetryingEtims(false);
     }
   };
 
-  const isFullyRefunded = activeReceipt.status === 'refunded';
-  const isPartiallyRefunded = activeReceipt.status === 'partially_refunded';
-  const hasRefunds = (activeReceipt.refunds && activeReceipt.refunds.length > 0) || (activeReceipt.totalRefunded && activeReceipt.totalRefunded > 0);
-  const etims = activeReceipt.etimsData;
+  const isFullyRefunded = displayReceipt?.status === 'refunded';
+  const isPartiallyRefunded = displayReceipt?.status === 'partially_refunded';
+  const hasRefunds = Boolean(
+    displayReceipt &&
+      ((displayReceipt.refunds && displayReceipt.refunds.length > 0) ||
+        (displayReceipt.totalRefunded && displayReceipt.totalRefunded > 0))
+  );
+  const etims = displayReceipt?.etimsData;
   const isEtimsVerified = Boolean(!isDemoReceipt && isTransactionEtimsVerified(etims));
   const isEtimsFailed = Boolean(!isDemoReceipt && etims?.status === 'FAILED');
   const showEtimsSection = shouldShowSaleEtimsInfo(etims, etimsRelayEnabled, isDemoReceipt);
@@ -258,37 +268,50 @@ export const ReceiptModal: React.FC = () => {
       ? 'max-w-[420px]'
       : 'max-w-[360px]';
 
+  const receiptContainerMaxWidth =
+    receiptFormat === 'standard'
+      ? 'max-w-[460px]'
+      : receiptFormat === '58mm'
+      ? 'max-w-[320px]'
+      : 'max-w-[400px]';
+
   return (
-    <div
+    <>
+    <ModalOverlay
+      isOpen={Boolean(activeReceipt && displayReceipt)}
+      onBackdropClick={handleClose}
       id="receipt-display-modal"
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-xs p-2 sm:p-4 overflow-y-auto"
+      containerClassName="fixed inset-0 z-50 flex items-center justify-center p-2 sm:p-4 overflow-y-auto"
+      backdropClassName="bg-slate-950/55 dark:bg-slate-950/75 soko-frosted-backdrop"
+      panelClassName={`relative z-10 w-full ${receiptContainerMaxWidth} my-auto`}
     >
-      <div className={`bg-slate-100 border border-slate-200 p-3 sm:p-4 rounded-2xl shadow-lg flex flex-col items-center max-h-[96vh] sm:max-h-[95vh] overflow-y-auto w-full ${receiptFormat === 'standard' ? 'max-w-[460px]' : receiptFormat === '58mm' ? 'max-w-[320px]' : 'max-w-[400px]'}`}>
+      {displayReceipt && (
+      <div className="bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-3 sm:p-4 rounded-2xl shadow-lg flex flex-col items-center max-h-[96vh] sm:max-h-[95vh] overflow-y-auto w-full">
         
         {/* Quick Auto-Print Preference Toggle Banner */}
-        <div className="no-print w-full mb-3 px-3 py-2 rounded-xl bg-white border border-slate-200 flex items-center justify-between">
+        <div className="no-print w-full mb-3 px-3 py-2 rounded-xl bg-white dark:bg-slate-950/80 border border-slate-200 dark:border-slate-800 flex items-center justify-between">
           <div className="flex items-center gap-2">
             <div
               className={`w-7 h-7 rounded-lg flex items-center justify-center transition-colors ${
                 autoPrintReceipt
-                  ? 'bg-emerald-50 text-emerald-700'
-                  : 'bg-slate-100 text-slate-500'
+                  ? 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-400'
+                  : 'bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400'
               }`}
             >
               <Printer className="w-4 h-4" />
             </div>
             <div className="text-left">
               <div className="flex items-center gap-1.5">
-                <span className="text-xs font-semibold text-slate-900 leading-tight">
+                <span className="text-xs font-semibold text-slate-900 dark:text-slate-100 leading-tight">
                   Auto-Print on Checkout
                 </span>
-                <span className={`text-[11px] font-medium ${autoPrintReceipt ? 'text-emerald-700' : 'text-slate-400'}`}>
+                <span className={`text-[11px] font-medium ${autoPrintReceipt ? 'text-emerald-700 dark:text-emerald-400' : 'text-slate-400 dark:text-slate-500'}`}>
                   · {autoPrintReceipt ? 'Enabled' : 'Manual'}
                 </span>
               </div>
-              <span className="text-[11px] text-slate-500 block leading-tight mt-0.5">
+              <span className="text-[11px] text-slate-500 dark:text-slate-400 block leading-tight mt-0.5">
                 {isAutoPrinting ? (
-                  <span className="text-blue-700 font-medium inline-flex items-center gap-1">
+                  <span className="text-blue-700 dark:text-blue-400 font-medium inline-flex items-center gap-1">
                     <span className="w-2.5 h-2.5 border-2 border-blue-200 border-t-blue-600 rounded-full animate-spin inline-block" />
                     <span>
                       {printerType === 'bluetooth' ? 'Dispatching Bluetooth print...' : 'Opening print dialog...'}
@@ -310,7 +333,7 @@ export const ReceiptModal: React.FC = () => {
             aria-checked={autoPrintReceipt}
             onClick={toggleAutoPrintReceipt}
             className={`relative inline-flex h-5 w-10 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-hidden focus:ring-2 focus:ring-emerald-500 focus:ring-offset-1 ${
-              autoPrintReceipt ? 'bg-emerald-600' : 'bg-slate-300'
+              autoPrintReceipt ? 'bg-emerald-600' : 'bg-slate-300 dark:bg-slate-700'
             }`}
             title={autoPrintReceipt ? 'Turn off Auto-Print' : 'Turn on Auto-Print'}
           >
@@ -326,7 +349,7 @@ export const ReceiptModal: React.FC = () => {
         <div
           ref={receiptRef}
           id="receipt-printable-canvas"
-          className={`receipt-printable-canvas receipt-format-${receiptFormat || 'standard'} bg-white w-full ${receiptMaxWidthClass} rounded-xl border border-slate-200 p-4 sm:p-6 flex flex-col justify-between text-slate-800 font-mono text-xs select-text`}
+          className={`receipt-printable-canvas receipt-format-${receiptFormat || 'standard'} bg-white print:bg-white w-full ${receiptMaxWidthClass} rounded-xl border border-slate-200 dark:border-slate-700 print:border-0 p-4 sm:p-6 flex flex-col justify-between text-slate-800 print:text-black font-mono text-xs select-text`}
         >
           {/* Header */}
           <div className="text-center space-y-1 pb-3 border-b border-dashed border-slate-300">
@@ -340,7 +363,7 @@ export const ReceiptModal: React.FC = () => {
                 <RotateCcw className="w-3 h-3 text-amber-700" /> Partially Refunded
               </div>
             )}
-            {activeReceipt.isReprint && (
+            {displayReceipt.isReprint && (
               <div className="inline-flex items-center gap-1 bg-blue-100 text-blue-900 border border-blue-200 px-2.5 py-0.5 rounded-md text-[10px] font-black uppercase tracking-wider mb-1">
                 <Printer className="w-3 h-3 text-blue-700" /> Duplicate Receipt • Manager Reprint
               </div>
@@ -384,64 +407,64 @@ export const ReceiptModal: React.FC = () => {
           <div className="text-left text-[11px] space-y-1 py-3 border-b border-dashed border-slate-300">
             <div className="flex justify-between">
               <span className="text-slate-500">Receipt No:</span>
-              <span className="font-bold text-slate-900">{activeReceipt.receiptNumber}</span>
+              <span className="font-bold text-slate-900">{displayReceipt.receiptNumber}</span>
             </div>
             <div className="flex justify-between">
               <span className="text-slate-500">Date/Time:</span>
-              <span>{new Date(activeReceipt.timestamp).toLocaleString()}</span>
+              <span>{new Date(displayReceipt.timestamp).toLocaleString()}</span>
             </div>
             <div className="flex justify-between">
               <span className="text-slate-500">Cashier:</span>
-              <span>{activeReceipt.cashierName}</span>
+              <span>{displayReceipt.cashierName}</span>
             </div>
             <div className="flex justify-between">
               <span className="text-slate-500">Terminal:</span>
-              <span>{activeReceipt.terminalName}</span>
+              <span>{displayReceipt.terminalName}</span>
             </div>
             <div className="flex justify-between items-center">
               <span className="text-slate-500">Payment:</span>
               <span className="font-bold text-emerald-700 uppercase">
-                {activeReceipt.paymentMethod === 'split'
+                {displayReceipt.paymentMethod === 'split'
                   ? 'SPLIT TENDER'
-                  : activeReceipt.paymentMethod === 'loyalty_points'
+                  : displayReceipt.paymentMethod === 'loyalty_points'
                   ? 'LOYALTY POINTS'
-                  : activeReceipt.paymentMethod === 'store_credit'
+                  : displayReceipt.paymentMethod === 'store_credit'
                   ? 'STORE CREDIT'
-                  : activeReceipt.paymentMethod}
-                {activeReceipt.paymentDetails.mpesaCode && ` (${activeReceipt.paymentDetails.mpesaCode})`}
-                {activeReceipt.paymentDetails.cardLast4 && ` (*${activeReceipt.paymentDetails.cardLast4})`}
+                  : displayReceipt.paymentMethod}
+                {displayReceipt.paymentDetails.mpesaCode && ` (${displayReceipt.paymentDetails.mpesaCode})`}
+                {displayReceipt.paymentDetails.cardLast4 && ` (*${displayReceipt.paymentDetails.cardLast4})`}
               </span>
             </div>
 
             {/* Customer Account Details & Loyalty Balance if assigned */}
-            {activeReceipt.customerName && (
+            {displayReceipt.customerName && (
               <div className="pt-2 mt-1.5 border-t border-slate-200/80 space-y-1.5">
                 <div className="flex justify-between">
                   <span className="text-slate-500">Customer:</span>
-                  <span className="font-bold text-slate-900">{activeReceipt.customerName}</span>
+                  <span className="font-bold text-slate-900">{displayReceipt.customerName}</span>
                 </div>
-                {activeReceipt.customerPhone && (
+                {displayReceipt.customerPhone && (
                   <div className="flex justify-between">
                     <span className="text-slate-500">Phone:</span>
                     <span className="font-mono text-slate-700">
-                      {maskPhoneNumber(activeReceipt.customerPhone)}
+                      {maskPhoneNumber(displayReceipt.customerPhone)}
                     </span>
                   </div>
                 )}
-                {activeReceipt.etimsData?.customerTin && (
+                {displayReceipt.etimsData?.customerTin && (
                   <div className="flex justify-between">
                     <span className="text-slate-500">Buyer PIN:</span>
                     <span className="font-mono text-slate-700">
-                      {maskKraPin(activeReceipt.etimsData.customerTin)}
+                      {maskKraPin(displayReceipt.etimsData.customerTin)}
                     </span>
                   </div>
                 )}
 
                 {/* Loyalty Rewards Ledger for Existing Customer */}
-                {(activeReceipt.customerPreviousPoints !== undefined ||
-                  activeReceipt.customerCurrentPoints !== undefined ||
-                  (activeReceipt.loyaltyPointsEarned !== undefined && activeReceipt.loyaltyPointsEarned > 0) ||
-                  (activeReceipt.loyaltyPointsRedeemed !== undefined && activeReceipt.loyaltyPointsRedeemed > 0)) && (
+                {(displayReceipt.customerPreviousPoints !== undefined ||
+                  displayReceipt.customerCurrentPoints !== undefined ||
+                  (displayReceipt.loyaltyPointsEarned !== undefined && displayReceipt.loyaltyPointsEarned > 0) ||
+                  (displayReceipt.loyaltyPointsRedeemed !== undefined && displayReceipt.loyaltyPointsRedeemed > 0)) && (
                   <div className="mt-1.5 pt-2 border-t border-dashed border-amber-300/80 space-y-1 text-left">
                     <div className="text-[11px] font-bold text-amber-900 flex items-center justify-between pb-1">
                       <span className="flex items-center gap-1">
@@ -453,24 +476,24 @@ export const ReceiptModal: React.FC = () => {
                     <div className="flex justify-between text-[11px] text-slate-700">
                       <span>Previous Points Balance:</span>
                       <span className="font-mono font-bold text-slate-900">
-                        {activeReceipt.customerPreviousPoints ?? 0} pts
+                        {displayReceipt.customerPreviousPoints ?? 0} pts
                       </span>
                     </div>
 
-                    {activeReceipt.loyaltyPointsEarned !== undefined && activeReceipt.loyaltyPointsEarned > 0 && (
+                    {displayReceipt.loyaltyPointsEarned !== undefined && displayReceipt.loyaltyPointsEarned > 0 && (
                       <div className="flex justify-between text-[11px] text-emerald-800 font-semibold">
                         <span>+ Points Earned This Sale:</span>
                         <span className="font-mono font-bold">
-                          +{activeReceipt.loyaltyPointsEarned} pts
+                          +{displayReceipt.loyaltyPointsEarned} pts
                         </span>
                       </div>
                     )}
 
-                    {activeReceipt.loyaltyPointsRedeemed !== undefined && activeReceipt.loyaltyPointsRedeemed > 0 && (
+                    {displayReceipt.loyaltyPointsRedeemed !== undefined && displayReceipt.loyaltyPointsRedeemed > 0 && (
                       <div className="flex justify-between text-[11px] text-rose-700 font-semibold">
                         <span>- Points Redeemed:</span>
                         <span className="font-mono font-bold">
-                          -{activeReceipt.loyaltyPointsRedeemed} pts
+                          -{displayReceipt.loyaltyPointsRedeemed} pts
                         </span>
                       </div>
                     )}
@@ -478,24 +501,24 @@ export const ReceiptModal: React.FC = () => {
                     <div className="flex justify-between text-[11px] text-amber-950 font-black pt-1 border-t border-amber-200/80">
                       <span>Current Points Balance:</span>
                       <span className="font-mono text-xs font-black text-amber-900">
-                        {activeReceipt.customerCurrentPoints !== undefined
-                          ? activeReceipt.customerCurrentPoints
-                          : ((activeReceipt.customerPreviousPoints ?? 0) + (activeReceipt.loyaltyPointsEarned || 0) - (activeReceipt.loyaltyPointsRedeemed || 0))} pts
+                        {displayReceipt.customerCurrentPoints !== undefined
+                          ? displayReceipt.customerCurrentPoints
+                          : ((displayReceipt.customerPreviousPoints ?? 0) + (displayReceipt.loyaltyPointsEarned || 0) - (displayReceipt.loyaltyPointsRedeemed || 0))} pts
                       </span>
                     </div>
                   </div>
                 )}
 
-                {activeReceipt.paymentMethod === 'store_credit' && activeReceipt.newStoreCreditBalance !== undefined && (
+                {displayReceipt.paymentMethod === 'store_credit' && displayReceipt.newStoreCreditBalance !== undefined && (
                   <div className="flex justify-between text-indigo-800 font-bold pt-0.5">
                     <span>Store Credit Tab Balance:</span>
-                    <span className="font-mono">{currentLocation.currency} {activeReceipt.newStoreCreditBalance.toFixed(2)}</span>
+                    <span className="font-mono">{currentLocation.currency} {displayReceipt.newStoreCreditBalance.toFixed(2)}</span>
                   </div>
                 )}
               </div>
             )}
 
-            {activeReceipt.syncedToCloud && (
+            {displayReceipt.syncedToCloud && (
               <div className="flex justify-between items-center text-[10px] text-blue-600 font-semibold pt-0.5">
                 <span>Cloud Status:</span>
                 <span className="flex items-center gap-1">
@@ -511,7 +534,7 @@ export const ReceiptModal: React.FC = () => {
               <span>QTY / ITEM</span>
               <span>AMOUNT</span>
             </div>
-            {activeReceipt.items.map((it, idx) => {
+            {displayReceipt.items.map((it, idx) => {
               const discountedUnit = getItemDiscountedUnitPrice(it);
               const lineTotal = discountedUnit * it.quantity;
               const discountBadge = formatDiscountBadge(it, currentLocation.currency);
@@ -538,21 +561,21 @@ export const ReceiptModal: React.FC = () => {
             <div className="flex justify-between text-slate-600">
               <span>Net Subtotal:</span>
               <span>
-                {currentLocation.currency} {activeReceipt.subtotal.toFixed(2)}
+                {currentLocation.currency} {displayReceipt.subtotal.toFixed(2)}
               </span>
             </div>
             <div className="flex justify-between text-slate-600">
-              <span>{activeReceipt.taxLabel || currentBusiness?.taxSettings?.taxLabel || 'VAT'} ({activeReceipt.pricingType === 'exclusive' ? 'Exclusive' : 'Inclusive'}):</span>
+              <span>{displayReceipt.taxLabel || currentBusiness?.taxSettings?.taxLabel || 'VAT'} ({displayReceipt.pricingType === 'exclusive' ? 'Exclusive' : 'Inclusive'}):</span>
               <span className="font-semibold font-mono">
-                {currentLocation.currency} {activeReceipt.taxAmount.toFixed(2)}
+                {currentLocation.currency} {displayReceipt.taxAmount.toFixed(2)}
               </span>
             </div>
-            {activeReceipt.taxBreakdown && activeReceipt.taxBreakdown.length > 0 && (
+            {displayReceipt.taxBreakdown && displayReceipt.taxBreakdown.length > 0 && (
               <div className="py-2 border-t border-b border-dashed border-slate-200 text-left space-y-1 my-1">
                 <div className="text-[10px] font-semibold text-slate-600">
                   Fiscal Tax Breakdown:
                 </div>
-                {activeReceipt.taxBreakdown.map((tb) => (
+                {displayReceipt.taxBreakdown.map((tb) => (
                   <div key={`${tb.code}-${tb.rate}`} className="flex justify-between text-[10px] text-slate-600">
                     <span>
                       <strong className="font-mono text-slate-800">[{tb.code}]</strong> {tb.name} ({tb.ratePercent}%):
@@ -564,19 +587,19 @@ export const ReceiptModal: React.FC = () => {
                 ))}
               </div>
             )}
-            {activeReceipt.rawTotal !== undefined && activeReceipt.roundingAmount !== undefined && activeReceipt.roundingAmount !== 0 && (
+            {displayReceipt.rawTotal !== undefined && displayReceipt.roundingAmount !== undefined && displayReceipt.roundingAmount !== 0 && (
               <>
                 <div className="flex justify-between text-slate-600 text-[11px]">
                   <span>Cart Total (Exact):</span>
                   <span>
-                    {currentLocation.currency} {activeReceipt.rawTotal.toFixed(2)}
+                    {currentLocation.currency} {displayReceipt.rawTotal.toFixed(2)}
                   </span>
                 </div>
                 <div className="flex justify-between text-slate-600 text-[11px]">
                   <span>Cash Rounding (Half-up):</span>
                   <span>
-                    {activeReceipt.roundingAmount >= 0 ? '+' : ''}
-                    {currentLocation.currency} {activeReceipt.roundingAmount.toFixed(2)}
+                    {displayReceipt.roundingAmount >= 0 ? '+' : ''}
+                    {currentLocation.currency} {displayReceipt.roundingAmount.toFixed(2)}
                   </span>
                 </div>
               </>
@@ -585,54 +608,54 @@ export const ReceiptModal: React.FC = () => {
             <div className="flex justify-between text-sm font-black text-slate-900 pt-2 border-t border-slate-200">
               <span>
                 TOTAL PAID (
-                {activeReceipt.paymentMethod === 'loyalty_points'
+                {displayReceipt.paymentMethod === 'loyalty_points'
                   ? 'LOYALTY POINTS'
-                  : activeReceipt.paymentMethod === 'store_credit'
+                  : displayReceipt.paymentMethod === 'store_credit'
                   ? 'STORE CREDIT'
-                  : activeReceipt.paymentMethod.toUpperCase()}
+                  : displayReceipt.paymentMethod.toUpperCase()}
                 ):
               </span>
               <span>
-                {currentLocation.currency} {activeReceipt.total.toFixed(2)}
+                {currentLocation.currency} {displayReceipt.total.toFixed(2)}
               </span>
             </div>
 
-            {activeReceipt.paymentMethod !== 'cash' && activeReceipt.total % 1 !== 0 && (
+            {displayReceipt.paymentMethod !== 'cash' && displayReceipt.total % 1 !== 0 && (
               <div className="text-[9px] text-slate-500 text-right italic">
                 Exact electronic settlement (no rounding applied)
               </div>
             )}
 
-            {activeReceipt.paymentMethod === 'cash' &&
-              activeReceipt.paymentDetails.cashTendered !== undefined && (
+            {displayReceipt.paymentMethod === 'cash' &&
+              displayReceipt.paymentDetails.cashTendered !== undefined && (
                 <div className="pt-2 text-[10px] text-slate-500 space-y-0.5">
                   <div className="flex justify-between">
                     <span>Cash Tendered:</span>
                     <span>
                       {currentLocation.currency}{' '}
-                      {activeReceipt.paymentDetails.cashTendered.toFixed(2)}
+                      {displayReceipt.paymentDetails.cashTendered.toFixed(2)}
                     </span>
                   </div>
                   <div className="flex justify-between font-bold text-slate-700">
                     <span>Change Returned:</span>
                     <span>
                       {currentLocation.currency}{' '}
-                      {(activeReceipt.paymentDetails.cashChange ?? 0).toFixed(2)}
+                      {(displayReceipt.paymentDetails.cashChange ?? 0).toFixed(2)}
                     </span>
                   </div>
                 </div>
               )}
 
-            {activeReceipt.paymentMethod === 'split' && (
+            {displayReceipt.paymentMethod === 'split' && (
               <div className="pt-2 text-[10px] text-slate-600 space-y-1 border-t border-dashed border-slate-200 mt-1">
                 <div className="font-semibold text-slate-800 text-[10px] pb-1 flex justify-between items-center">
                   <span>Split Tender Breakdown</span>
                   <span className="text-emerald-700 font-mono font-bold">
-                    {activeReceipt.paymentDetails.splitBreakdown?.length || 2} Methods
+                    {displayReceipt.paymentDetails.splitBreakdown?.length || 2} Methods
                   </span>
                 </div>
-                {activeReceipt.paymentDetails.splitBreakdown && activeReceipt.paymentDetails.splitBreakdown.length > 0 ? (
-                  activeReceipt.paymentDetails.splitBreakdown.map((b, idx) => (
+                {displayReceipt.paymentDetails.splitBreakdown && displayReceipt.paymentDetails.splitBreakdown.length > 0 ? (
+                  displayReceipt.paymentDetails.splitBreakdown.map((b, idx) => (
                     <div key={b.id || idx} className="flex justify-between items-center py-0.5">
                       <span className="font-medium text-slate-700 capitalize flex items-center gap-1">
                         <span>
@@ -657,11 +680,11 @@ export const ReceiptModal: React.FC = () => {
                   ))
                 ) : (
                   <>
-                    {activeReceipt.paymentDetails.cashTendered !== undefined && (
+                    {displayReceipt.paymentDetails.cashTendered !== undefined && (
                       <div className="flex justify-between">
                         <span>Cash Tender:</span>
                         <span className="font-mono font-bold">
-                          {currentLocation.currency} {activeReceipt.paymentDetails.cashTendered.toFixed(2)}
+                          {currentLocation.currency} {displayReceipt.paymentDetails.cashTendered.toFixed(2)}
                         </span>
                       </div>
                     )}
@@ -669,16 +692,16 @@ export const ReceiptModal: React.FC = () => {
                       <span>Electronic / Other:</span>
                       <span className="font-mono font-bold">
                         {currentLocation.currency}{' '}
-                        {(activeReceipt.total - (activeReceipt.paymentDetails.cashTendered || 0)).toFixed(2)}
+                        {(displayReceipt.total - (displayReceipt.paymentDetails.cashTendered || 0)).toFixed(2)}
                       </span>
                     </div>
                   </>
                 )}
-                {(activeReceipt.paymentDetails.cashChange ?? 0) > 0 && (
+                {(displayReceipt.paymentDetails.cashChange ?? 0) > 0 && (
                   <div className="flex justify-between text-blue-700 font-bold pt-1 border-t border-slate-200">
                     <span>Cash Change Returned:</span>
                     <span className="font-mono">
-                      {currentLocation.currency} {(activeReceipt.paymentDetails.cashChange ?? 0).toFixed(2)}
+                      {currentLocation.currency} {(displayReceipt.paymentDetails.cashChange ?? 0).toFixed(2)}
                     </span>
                   </div>
                 )}
@@ -692,12 +715,12 @@ export const ReceiptModal: React.FC = () => {
                   <span>Cumulative Refunded:</span>
                   <span>
                     -{currentLocation.currency}{' '}
-                    {(activeReceipt.totalRefunded || (activeReceipt.refunds?.reduce((s, r) => s + r.totalRefund, 0) ?? 0)).toFixed(2)}
+                    {(displayReceipt.totalRefunded || (displayReceipt.refunds?.reduce((s, r) => s + r.totalRefund, 0) ?? 0)).toFixed(2)}
                   </span>
                 </div>
-                {activeReceipt.refunds && activeReceipt.refunds.length > 0 && (
+                {displayReceipt.refunds && displayReceipt.refunds.length > 0 && (
                   <div className="text-[9px] text-amber-700 space-y-0.5">
-                    {activeReceipt.refunds.map((ref, i) => (
+                    {displayReceipt.refunds.map((ref, i) => (
                       <div key={i} className="flex justify-between">
                         <span>{ref.refundNumber} ({ref.refundReason})</span>
                         <span className="font-mono">-{ref.totalRefund.toFixed(2)}</span>
@@ -709,7 +732,7 @@ export const ReceiptModal: React.FC = () => {
                   <span>Net Retained Revenue:</span>
                   <span className="font-mono">
                     {currentLocation.currency}{' '}
-                    {Math.max(0, activeReceipt.total - (activeReceipt.totalRefunded || 0)).toFixed(2)}
+                    {Math.max(0, displayReceipt.total - (displayReceipt.totalRefunded || 0)).toFixed(2)}
                   </span>
                 </div>
               </div>
@@ -723,7 +746,7 @@ export const ReceiptModal: React.FC = () => {
               ||||| | |||||| ||| ||||| ||||| ||||
             </div>
             <span className="text-[10px] font-mono text-slate-400 mt-1">
-              *{activeReceipt.receiptNumber}*
+              *{displayReceipt.receiptNumber}*
             </span>
 
             {/* Scannable KRA eTIMS Dynamic QR Code (Only rendered when genuinely KRA-verified) */}
@@ -817,7 +840,7 @@ export const ReceiptModal: React.FC = () => {
                     <div className="text-[9px] font-mono text-slate-600 flex justify-between px-1 tabular-nums">
                       <span>Trader Inv:</span>
                       <span className="font-bold text-slate-800">
-                        {etims?.traderInvoiceNumber || activeReceipt.receiptNumber}
+                        {etims?.traderInvoiceNumber || displayReceipt.receiptNumber}
                       </span>
                     </div>
                     {etims?.lastError && (
@@ -897,9 +920,9 @@ export const ReceiptModal: React.FC = () => {
           {!isSellingMode && !isFullyRefunded && (
             <button
               onClick={handleInitiateReturn}
-              className="w-full min-h-[40px] bg-white hover:bg-slate-50 text-slate-700 border border-slate-300 py-2 rounded-xl font-semibold text-xs transition flex items-center justify-center gap-1.5 cursor-pointer"
+              className="w-full min-h-[40px] bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-100 border border-slate-300 dark:border-slate-700 py-2 rounded-xl font-semibold text-xs transition flex items-center justify-center gap-1.5 cursor-pointer"
             >
-              <RotateCcw className="w-3.5 h-3.5 text-slate-500" />
+              <RotateCcw className="w-3.5 h-3.5 text-slate-500 dark:text-slate-400" />
               <span>{isPartiallyRefunded ? 'Return Additional Items' : 'Process Return / Refund'}</span>
             </button>
           )}
@@ -907,19 +930,19 @@ export const ReceiptModal: React.FC = () => {
           <div className="grid grid-cols-3 gap-1.5 sm:gap-2">
             <button
               onClick={handleDownloadPdf}
-              className="min-h-[44px] bg-white hover:bg-slate-50 text-slate-700 border border-slate-300 py-2 rounded-xl font-semibold text-xs transition flex items-center justify-center gap-1 cursor-pointer"
+              className="min-h-[44px] bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-100 border border-slate-300 dark:border-slate-700 py-2 rounded-xl font-semibold text-xs transition flex items-center justify-center gap-1 cursor-pointer"
               title="Download official 80mm PDF receipt"
             >
-              <Download className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+              <Download className="w-3.5 h-3.5 text-slate-500 dark:text-slate-400 shrink-0" />
               <span>PDF</span>
             </button>
             <button
               id="receipt-sms-share-btn"
               onClick={handleOpenShare}
-              className="min-h-[44px] bg-white hover:bg-slate-50 text-slate-700 border border-slate-300 py-2 rounded-xl font-semibold text-xs transition flex items-center justify-center gap-1 cursor-pointer"
+              className="min-h-[44px] bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-100 border border-slate-300 dark:border-slate-700 py-2 rounded-xl font-semibold text-xs transition flex items-center justify-center gap-1 cursor-pointer"
               title="Share receipt via Instagram, WhatsApp, SMS, Email, or PDF"
             >
-              <Share2 className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+              <Share2 className="w-3.5 h-3.5 text-slate-500 dark:text-slate-400 shrink-0" />
               <span>Share</span>
             </button>
             <button
@@ -933,18 +956,22 @@ export const ReceiptModal: React.FC = () => {
           </div>
         </div>
       </div>
+      )}
+    </ModalOverlay>
 
       {/* Share Modal Dialog */}
-      <ReceiptShareModal
-        isOpen={isShareModalOpen}
-        onClose={() => setIsShareModalOpen(false)}
-        transaction={activeReceipt}
-        location={currentLocation}
-        businessName={currentBusiness?.name}
-        businessTaxNumber={currentBusiness?.taxNumber}
-        etimsRelayEnabled={etimsRelayEnabled}
-        showToast={showToast}
-      />
-    </div>
+      {displayReceipt && (
+        <ReceiptShareModal
+          isOpen={isShareModalOpen}
+          onClose={() => setIsShareModalOpen(false)}
+          transaction={displayReceipt}
+          location={currentLocation}
+          businessName={currentBusiness?.name}
+          businessTaxNumber={currentBusiness?.taxNumber}
+          etimsRelayEnabled={etimsRelayEnabled}
+          showToast={showToast}
+        />
+      )}
+    </>
   );
 };

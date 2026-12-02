@@ -13,6 +13,7 @@ import {
 import { usePos } from '../context/PosContext';
 import { StoreSalesBackup } from '../types';
 import { isSuperAdminEmail } from '../data/initialData';
+import { ModalOverlay } from './common/MotionPrimitives';
 
 interface ResetStoreModalProps {
   isOpen: boolean;
@@ -66,8 +67,6 @@ export const ResetStoreModal: React.FC<ResetStoreModalProps> = ({
 
   const authStatus = canResetStore(targetBizId);
 
-  if (!isOpen) return null;
-
   const handleExecuteReset = async () => {
     if (!isMatch || isPurging || !authStatus.allowed) return;
 
@@ -101,13 +100,16 @@ export const ResetStoreModal: React.FC<ResetStoreModalProps> = ({
   };
 
   return (
-    <div
+    <ModalOverlay
+      isOpen={isOpen}
       id="reset-store-modal-overlay"
-      className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-slate-900/80 backdrop-blur-sm overflow-y-auto animate-fadeIn"
+      onBackdropClick={() => {
+        if (!isPurging) handleClose();
+      }}
     >
       <div
         id="reset-store-modal-dialog"
-        className="bg-white rounded-2xl shadow-2xl border border-slate-200 w-full max-w-xl overflow-hidden my-6 transition-all transform animate-scaleUp"
+        className="bg-white rounded-2xl shadow-2xl border border-slate-200 w-full max-w-xl overflow-hidden my-6"
       >
         {/* Modal Header */}
         <div className="bg-gradient-to-r from-rose-600 via-rose-700 to-amber-700 px-6 py-5 text-white flex items-start justify-between">
@@ -383,6 +385,6 @@ export const ResetStoreModal: React.FC<ResetStoreModalProps> = ({
           )}
         </div>
       </div>
-    </div>
+    </ModalOverlay>
   );
 };

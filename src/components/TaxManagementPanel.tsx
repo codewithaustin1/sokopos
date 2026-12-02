@@ -27,6 +27,7 @@ import {
 import { SettingsSectionHeader } from './common/SettingsSectionHeader';
 import { TenantDigitaxCredentialsPanel } from './common/TenantDigitaxCredentialsPanel';
 import { validateKraPinStrict } from '../utils/privacyAndKraSecurity';
+import { ModalOverlay } from './common/MotionPrimitives';
 
 export const TaxManagementPanel: React.FC = () => {
   const {
@@ -1456,8 +1457,10 @@ export const TaxManagementPanel: React.FC = () => {
       </div>
 
       {/* Add / Edit Rule Modal */}
-      {isEditingRule && (
-        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4">
+      <ModalOverlay
+        isOpen={isEditingRule}
+        onBackdropClick={() => setIsEditingRule(false)}
+      >
           <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-xl max-w-lg w-full p-5 sm:p-6 space-y-4">
             <div className="flex items-center justify-between border-b border-slate-200 dark:border-slate-800 pb-3">
               <h3 className="font-semibold text-sm text-slate-900 dark:text-slate-100">
@@ -1607,8 +1610,7 @@ export const TaxManagementPanel: React.FC = () => {
               </div>
             </form>
           </div>
-        </div>
-      )}
+      </ModalOverlay>
     </div>
   );
 };

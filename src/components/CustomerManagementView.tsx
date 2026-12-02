@@ -23,6 +23,12 @@ import { CustomerFormModal } from './CustomerFormModal';
 import { CustomerCreditAdjustmentModal } from './CustomerCreditAdjustmentModal';
 import { CustomerDetailModal } from './CustomerDetailModal';
 import {
+  FlipList,
+  FlipItem,
+  FlipTableBody,
+  FlipTableRow,
+} from './common/MotionPrimitives';
+import {
   canViewUnmaskedCustomerPii,
   isCustomerAnonymized,
   maskPhoneNumber,
@@ -613,7 +619,7 @@ export const CustomerManagementView: React.FC<CustomerManagementViewProps> = ({
                       <th scope="col" className="py-2.5 pl-3 pr-5 text-right">Actions</th>
                     </tr>
                   </thead>
-                  <tbody className="text-xs divide-y divide-slate-100 text-slate-700">
+                  <FlipTableBody className="text-xs divide-y divide-slate-100 text-slate-700">
                     {filteredCustomers.map((cust) => {
                       const balance = cust.storeCreditBalance || 0;
                       const hasDebt = balance < 0;
@@ -627,7 +633,7 @@ export const CustomerManagementView: React.FC<CustomerManagementViewProps> = ({
                         : maskPhoneNumber(cust.phone);
 
                       return (
-                        <tr
+                        <FlipTableRow
                           key={cust.id}
                           className={`transition-colors ${
                             isSelected ? 'bg-blue-50/50' : 'hover:bg-slate-50/90'
@@ -757,16 +763,16 @@ export const CustomerManagementView: React.FC<CustomerManagementViewProps> = ({
                               )}
                             </div>
                           </td>
-                        </tr>
+                        </FlipTableRow>
                       );
                     })}
-                  </tbody>
+                  </FlipTableBody>
                 </table>
               </div>
             </div>
 
             {/* Mobile Cards (< md): Clean Hairline Layout with >=44px Touch Targets */}
-            <div className="md:hidden space-y-2.5">
+            <FlipList className="md:hidden space-y-2.5">
               {filteredCustomers.map((cust) => {
                 const balance = cust.storeCreditBalance || 0;
                 const hasDebt = balance < 0;
@@ -780,14 +786,14 @@ export const CustomerManagementView: React.FC<CustomerManagementViewProps> = ({
                   : maskPhoneNumber(cust.phone);
 
                 return (
-                  <article
-                    key={cust.id}
-                    className={`bg-white border rounded-xl p-3.5 space-y-3 ${
-                      isSelected
-                        ? 'border-blue-500 bg-blue-50/20'
-                        : 'border-slate-200'
-                    }`}
-                  >
+                  <FlipItem key={cust.id}>
+                    <article
+                      className={`bg-white border rounded-xl p-3.5 space-y-3 ${
+                        isSelected
+                          ? 'border-blue-500 bg-blue-50/20'
+                          : 'border-slate-200'
+                      }`}
+                    >
                     <div className="flex items-start justify-between gap-2">
                       <div className="min-w-0">
                         <div className="flex items-center gap-2 flex-wrap">
@@ -921,10 +927,11 @@ export const CustomerManagementView: React.FC<CustomerManagementViewProps> = ({
                         </button>
                       )}
                     </div>
-                  </article>
+                    </article>
+                  </FlipItem>
                 );
               })}
-            </div>
+            </FlipList>
           </>
         )}
       </div>

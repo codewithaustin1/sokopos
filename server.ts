@@ -9522,38 +9522,6 @@ Extract:
     }
   }
 
-  async function deleteFirestoreDoc(
-    collection: string,
-    docId: string,
-    preferredBearerToken?: string
-  ): Promise<boolean> {
-    if (!docId) return false;
-    const candidates = await resolveFirestoreCandidateTokens(preferredBearerToken, true);
-    if (candidates.length === 0) return false;
-    const url = `${firestoreCollectionUrl(collection)}/${encodeURIComponent(docId)}`;
-
-    for (let i = 0; i < candidates.length; i++) {
-      const { token, source } = candidates[i];
-      try {
-        const resp = await fetch(url, {
-          method: 'DELETE',
-          headers: { Authorization: `Bearer ${token}` },
-        });
-        if (resp.ok || resp.status === 404) {
-          return true;
-        }
-        if ((resp.status === 401 || resp.status === 403) && source === 'adc') {
-          cachedAdcToken = null;
-          gcpTokenFirestoreCooldownUntil = Date.now() + GCP_FIRESTORE_DENIED_COOLDOWN_MS;
-          continue;
-        }
-      } catch {
-        // try next token
-      }
-    }
-    return false;
-  }
-
   async function getPublicFirestoreDoc(
     collection: string,
     docId: string

@@ -34,6 +34,7 @@ import { auth } from '../lib/firebase';
 import { formatTierDisplayName, normalizePlanTier } from '../utils/subscriptionEntitlements';
 import { printSubscriptionReceipt } from '../utils/subscriptionReceiptPrint';
 import { HardenedKenyanPhoneInput } from './common/HardenedKenyanPhoneInput';
+import { ModalOverlay } from './common/MotionPrimitives';
 
 interface SubscriptionActivationModalProps {
   isOpen: boolean;
@@ -670,13 +671,15 @@ export const SubscriptionActivationModal: React.FC<SubscriptionActivationModalPr
   const effectiveAmount = paidAmountKes ?? payableAmount;
 
   return (
-    <div
+    <ModalOverlay
+      isOpen={isOpen}
+      onBackdropClick={handleCloseModal}
       id="subscription-activation-modal"
-      className="fixed inset-0 z-60 flex items-center justify-center p-3 sm:p-5 bg-slate-950/85 backdrop-blur-md animate-fade-in text-slate-800"
-      role="dialog"
-      aria-modal="true"
+      containerClassName="fixed inset-0 z-60 flex items-center justify-center p-3 sm:p-5 overflow-y-auto"
+      backdropClassName="bg-slate-950/65 dark:bg-slate-950/85 soko-frosted-backdrop"
+      panelClassName="relative z-10 w-full max-w-2xl my-auto"
     >
-      <div className="bg-white rounded-3xl w-full max-w-2xl shadow-2xl border border-slate-200 flex flex-col max-h-[94vh] overflow-hidden">
+      <div className="bg-white rounded-3xl w-full max-w-2xl shadow-2xl border border-slate-200 flex flex-col max-h-[94vh] overflow-hidden text-slate-800">
         {/* Modal Header */}
         <div className="px-6 py-4.5 bg-gradient-to-r from-slate-900 via-indigo-950 to-slate-900 text-white flex items-center justify-between shrink-0">
           <div className="flex items-center gap-3">
@@ -1121,6 +1124,6 @@ export const SubscriptionActivationModal: React.FC<SubscriptionActivationModalPr
           )}
         </div>
       </div>
-    </div>
+    </ModalOverlay>
   );
 };

@@ -49,6 +49,13 @@ import { BulkInventoryActionModal, BulkActionMode } from './inventory/BulkInvent
 import { InventoryCsvModal } from './inventory/InventoryCsvModal';
 import { exportProductsToCsv } from '../utils/inventoryCsv';
 import { ParsedProductPackage } from '../types/aiVision';
+import {
+  DropdownSurface,
+  FlipList,
+  FlipItem,
+  FlipTableBody,
+  FlipTableRow,
+} from './common/MotionPrimitives';
 
 type SortField = 'name' | 'sku' | 'buyingPrice' | 'sellingPrice' | 'margin' | 'stock';
 type SortDirection = 'asc' | 'desc';
@@ -572,8 +579,10 @@ export const InventoryView: React.FC = () => {
               <ChevronDown className="w-3.5 h-3.5 text-slate-400" />
             </button>
 
-            {isToolsMenuOpen && (
-              <div className="absolute right-0 mt-1.5 w-60 bg-white rounded-xl border border-slate-200 shadow-md py-1.5 z-30">
+            <DropdownSurface
+              isOpen={isToolsMenuOpen}
+              className="absolute right-0 mt-1.5 w-60 bg-white rounded-xl border border-slate-200 shadow-md py-1.5 z-30"
+            >
                 <div className="px-3 py-1 text-[11px] font-semibold text-slate-400">
                   Catalog &amp; Labels
                 </div>
@@ -688,8 +697,7 @@ export const InventoryView: React.FC = () => {
                     {!canUseTransfers && <Lock className="w-3 h-3 text-slate-400 shrink-0" />}
                   </button>
                 )}
-              </div>
-            )}
+            </DropdownSurface>
           </div>
 
           {canManage && (
@@ -961,24 +969,25 @@ export const InventoryView: React.FC = () => {
               )}
             </div>
           ) : (
-            paginatedProducts.map((p) => {
-              const currentStock = p.stockByLocation[currentLocation.id] ?? 0;
-              const isOutOfStock = currentStock === 0;
-              const isLowStock = currentStock > 0 && currentStock <= p.reorderPoint;
-              const margin =
-                p.sellingPrice > 0
-                  ? (((p.sellingPrice - p.buyingPrice) / p.sellingPrice) * 100).toFixed(1)
-                  : '0.0';
+            <FlipList className="space-y-2.5">
+              {paginatedProducts.map((p) => {
+                const currentStock = p.stockByLocation[currentLocation.id] ?? 0;
+                const isOutOfStock = currentStock === 0;
+                const isLowStock = currentStock > 0 && currentStock <= p.reorderPoint;
+                const margin =
+                  p.sellingPrice > 0
+                    ? (((p.sellingPrice - p.buyingPrice) / p.sellingPrice) * 100).toFixed(1)
+                    : '0.0';
 
-              return (
-                <div
-                  key={p.id}
-                  className={`bg-white rounded-xl border p-3.5 flex flex-col gap-2.5 transition ${
-                    selectedProductIds.has(p.id)
-                      ? 'border-blue-500 bg-blue-50/20'
-                      : 'border-slate-200'
-                  }`}
-                >
+                return (
+                  <FlipItem key={p.id}>
+                    <div
+                      className={`bg-white rounded-xl border p-3.5 flex flex-col gap-2.5 transition ${
+                        selectedProductIds.has(p.id)
+                          ? 'border-blue-500 bg-blue-50/20'
+                          : 'border-slate-200'
+                      }`}
+                    >
                   <div className="flex items-start justify-between gap-2">
                     <div className="flex items-start gap-2.5 min-w-0 flex-1">
                       <input
@@ -1119,9 +1128,11 @@ export const InventoryView: React.FC = () => {
                       )}
                     </div>
                   </div>
-                </div>
-              );
-            })
+                    </div>
+                  </FlipItem>
+                );
+              })}
+            </FlipList>
           )}
 
           {/* Mobile Classic Pagination Bar (< md) */}
@@ -1270,9 +1281,9 @@ export const InventoryView: React.FC = () => {
                 </tr>
               </thead>
 
-              <tbody className="text-xs divide-y divide-slate-100 text-slate-700">
+              <FlipTableBody className="text-xs divide-y divide-slate-100 text-slate-700">
                 {filteredProducts.length === 0 ? (
-                  <tr>
+                  <FlipTableRow key="empty-inventory-row">
                     <td colSpan={dynamicColSpan} className="p-10 text-center">
                       <div className="max-w-sm mx-auto space-y-2">
                         <p className="text-sm font-semibold text-slate-700">
@@ -1317,7 +1328,7 @@ export const InventoryView: React.FC = () => {
                         </div>
                       </div>
                     </td>
-                  </tr>
+                  </FlipTableRow>
                 ) : (
                   paginatedProducts.map((p) => {
                     const currentStock = p.stockByLocation[currentLocation.id] ?? 0;
@@ -1331,7 +1342,7 @@ export const InventoryView: React.FC = () => {
                     const isSelected = selectedProductIds.has(p.id);
 
                     return (
-                      <tr
+                      <FlipTableRow
                         key={p.id}
                         className={`transition-colors group ${
                           isInspected
@@ -1564,15 +1575,19 @@ export const InventoryView: React.FC = () => {
                                 <MoreHorizontal className="w-4 h-4" />
                               </button>
 
-                              {openRowMenuId === p.id && rowMenuPosition && (
-                                <div
-                                  style={{
-                                    top: rowMenuPosition.top,
-                                    bottom: rowMenuPosition.bottom,
-                                    right: rowMenuPosition.right,
-                                  }}
-                                  className="fixed w-48 bg-white rounded-xl border border-slate-200 shadow-md py-1 z-50 text-left"
-                                >
+                              <DropdownSurface
+                                isOpen={Boolean(openRowMenuId === p.id && rowMenuPosition)}
+                                style={
+                                  rowMenuPosition
+                                    ? {
+                                        top: rowMenuPosition.top,
+                                        bottom: rowMenuPosition.bottom,
+                                        right: rowMenuPosition.right,
+                                      }
+                                    : undefined
+                                }
+                                className="fixed w-48 bg-white rounded-xl border border-slate-200 shadow-md py-1 z-50 text-left"
+                              >
                                   <button
                                     type="button"
                                     onClick={() => {
@@ -1638,16 +1653,15 @@ export const InventoryView: React.FC = () => {
                                       </button>
                                     </>
                                   )}
-                                </div>
-                              )}
+                              </DropdownSurface>
                             </div>
                           </div>
                         </td>
-                      </tr>
+                      </FlipTableRow>
                     );
                   })
                 )}
-              </tbody>
+              </FlipTableBody>
             </table>
           </div>
 

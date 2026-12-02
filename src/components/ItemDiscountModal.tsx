@@ -1,4 +1,5 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
+import { motion } from 'framer-motion';
 import {
   X,
   Tag,
@@ -17,6 +18,7 @@ import { CartItem } from '../types';
 import { usePos } from '../context/PosContext';
 import { soundFx } from '../utils/audio';
 import { calculateMonthlyTargetPacing, getPeriodKey } from '../utils/biEngine';
+import { ModalOverlay, SPRING_ENTER_TRANSITION } from './common/MotionPrimitives';
 
 interface ItemDiscountModalProps {
   isOpen: boolean;
@@ -140,18 +142,24 @@ export const ItemDiscountModal: React.FC<ItemDiscountModalProps> = ({
     }
   }, [isOpen, item, eligibleManagers]);
 
-  if (!isOpen || !item) return null;
+  const lastItemRef = useRef<CartItem | null>(item);
+  if (item) {
+    lastItemRef.current = item;
+  }
+  const activeItem = item ?? lastItemRef.current;
+
+  if (!activeItem) return null;
 
   // Calculations preview
-  const originalUnitPrice = item.unitPrice;
+  const originalUnitPrice = activeItem.unitPrice;
   const currentDiscountAmount =
     discountType === 'flat'
       ? Math.min(originalUnitPrice, Math.max(0, flatAmount))
       : Math.min(originalUnitPrice, originalUnitPrice * (Math.min(100, Math.max(0, percentValue)) / 100));
 
   const discountedUnitPrice = Math.max(0, originalUnitPrice - currentDiscountAmount);
-  const totalLineSavings = currentDiscountAmount * item.quantity;
-  const newTotalLinePrice = discountedUnitPrice * item.quantity;
+  const totalLineSavings = currentDiscountAmount * activeItem.quantity;
+  const newTotalLinePrice = discountedUnitPrice * activeItem.quantity;
 
   const handleApplyPreset = (type: 'flat' | 'percentage', value: number) => {
     setDiscountType(type);
@@ -165,13 +173,13 @@ export const ItemDiscountModal: React.FC<ItemDiscountModalProps> = ({
 
     // If already authorized, apply immediately with 1-tap convenience!
     if (isDirectlyAuthorized || overrideAuthorizedBy) {
-      applyItemDiscount(item.productId, type, value, {
+      applyItemDiscount(activeItem.productId, type, value, {
         reason: selectedReason,
         authorizedBy: overrideAuthorizedBy || currentCashier.name,
       });
       soundFx.playSuccess();
       showToast(
-        `Applied ${type === 'flat' ? `-${currentLocation.currency} ${value}` : `-${value}%`} discount to ${item.productName}`,
+        `Applied ${type === 'flat' ? `-${currentLocation.currency} ${value}` : `-${value}%`} discount to ${activeItem.productName}`,
         'success'
       );
       onClose();
@@ -200,13 +208,13 @@ export const ItemDiscountModal: React.FC<ItemDiscountModalProps> = ({
     }
 
     if (isDirectlyAuthorized || overrideAuthorizedBy) {
-      applyItemDiscount(item.productId, discountType, val, {
+      applyItemDiscount(activeItem.productId, discountType, val, {
         reason: selectedReason,
         authorizedBy: overrideAuthorizedBy || currentCashier.name,
       });
       soundFx.playSuccess();
       showToast(
-        `Applied ${discountType === 'flat' ? `-${currentLocation.currency} ${val.toFixed(2)}` : `-${val}%`} to ${item.productName}`,
+        `Applied ${discountType === 'flat' ? `-${currentLocation.currency} ${val.toFixed(2)}` : `-${val}%`} to ${activeItem.productName}`,
         'success'
       );
       onClose();
@@ -217,9 +225,9 @@ export const ItemDiscountModal: React.FC<ItemDiscountModalProps> = ({
   };
 
   const handleRemoveDiscount = () => {
-    removeItemDiscount(item.productId);
+    removeItemDiscount(activeItem.productId);
     soundFx.playBeep(450, 0.08);
-    showToast(`Removed discount from ${item.productName}`, 'info');
+    showToast(`Removed discount from ${activeItem.productName}`, 'info');
     onClose();
   };
 
@@ -242,7 +250,7 @@ export const ItemDiscountModal: React.FC<ItemDiscountModalProps> = ({
 
         // Commit discount with distinct performing operator and authorizing supervisor audit fields
         const val = discountType === 'flat' ? flatAmount : percentValue;
-        applyItemDiscount(item.productId, discountType, val, {
+        applyItemDiscount(activeItem.productId, discountType, val, {
           reason: selectedReason,
           authorizedBy: authName,
           authorizingSupervisorId: result.managerId || selectedManagerId || 'supervisor-mgr',
@@ -286,10 +294,10 @@ export const ItemDiscountModal: React.FC<ItemDiscountModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-slate-900/60 backdrop-blur-xs animate-in fade-in">
-      <div className="bg-white rounded-2xl shadow-2xl border border-slate-200 w-full max-w-md overflow-hidden flex flex-col max-h-[92vh]">
+    <ModalOverlay isOpen={Boolean(isOpen && item)} onBackdropClick={onClose}>
+      <div className="bg-white dark:bg-slate-900 rounded-2xl shadow-2xl border border-slate-200 dark:border-slate-800 w-full max-w-md overflow-hidden flex flex-col max-h-[92vh]">
         {/* Header */}
-        <div className="px-5 py-4 bg-slate-900 text-white flex items-center justify-between">
+        <div className="px-5 py-4 bg-slate-900 dark:bg-slate-950 text-white flex items-center justify-between border-b border-slate-800">
           <div className="flex items-center gap-2.5">
             <div className="w-8 h-8 rounded-lg bg-emerald-500/20 border border-emerald-500/30 flex items-center justify-center text-emerald-400">
               <Tag className="w-4 h-4" />
@@ -297,7 +305,7 @@ export const ItemDiscountModal: React.FC<ItemDiscountModalProps> = ({
             <div>
               <h3 className="font-bold text-sm tracking-tight">Line Item Discount</h3>
               <p className="text-[11px] text-slate-400 truncate max-w-[240px]">
-                {item.productName}
+                {activeItem.productName}
               </p>
             </div>
           </div>
@@ -311,16 +319,16 @@ export const ItemDiscountModal: React.FC<ItemDiscountModalProps> = ({
         </div>
 
         {/* Item Summary Bar */}
-        <div className="px-5 py-2.5 bg-slate-50 border-b border-slate-200 flex items-center justify-between text-xs">
+        <div className="px-5 py-2.5 bg-slate-50 dark:bg-slate-950/70 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between text-xs">
           <div className="flex items-center gap-2">
-            <span className="text-slate-500 font-mono">SKU: {item.sku}</span>
-            <span className="text-slate-300">•</span>
-            <span className="font-bold text-slate-700">Qty: {item.quantity}</span>
+            <span className="text-slate-500 dark:text-slate-400 font-mono">SKU: {activeItem.sku}</span>
+            <span className="text-slate-300 dark:text-slate-700">•</span>
+            <span className="font-bold text-slate-700 dark:text-slate-200">Qty: {activeItem.quantity}</span>
           </div>
           <div className="flex items-center gap-1.5 font-mono">
-            <span className="text-slate-500 text-[11px]">Unit Price:</span>
-            <span className="font-bold text-slate-800">
-              {currentLocation.currency} {item.unitPrice.toFixed(2)}
+            <span className="text-slate-500 dark:text-slate-400 text-[11px]">Unit Price:</span>
+            <span className="font-bold text-slate-800 dark:text-slate-100">
+              {currentLocation.currency} {activeItem.unitPrice.toFixed(2)}
             </span>
           </div>
         </div>
@@ -328,36 +336,36 @@ export const ItemDiscountModal: React.FC<ItemDiscountModalProps> = ({
         {/* Cashier Permission Status Banner */}
         <div className="px-5 pt-3 pb-1">
           {isDirectlyAuthorized || overrideAuthorizedBy ? (
-            <div className="p-2.5 bg-emerald-50 border border-emerald-200 rounded-xl flex items-center justify-between text-xs text-emerald-900">
+            <div className="p-2.5 bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800/70 rounded-xl flex items-center justify-between text-xs text-emerald-900 dark:text-emerald-200">
               <div className="flex items-center gap-2">
-                <ShieldCheck className="w-4 h-4 text-emerald-600 shrink-0" />
+                <ShieldCheck className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
                 <div>
                   <span className="font-bold">
                     {overrideAuthorizedBy
                       ? `Authorized by ${overrideAuthorizedBy}`
                       : `${currentCashier.name} (${currentCashier.role.replace('_', ' ')})`}
                   </span>
-                  <p className="text-[10px] text-emerald-700">
+                  <p className="text-[10px] text-emerald-700 dark:text-emerald-300/90">
                     Pre-approved for instant line item markdown
                   </p>
                 </div>
               </div>
-              <span className="text-[10px] bg-emerald-100 text-emerald-800 font-black px-2 py-0.5 rounded-md uppercase tracking-wider">
+              <span className="text-[10px] bg-emerald-100 dark:bg-emerald-900/60 text-emerald-800 dark:text-emerald-200 font-black px-2 py-0.5 rounded-md uppercase tracking-wider">
                 Authorized
               </span>
             </div>
           ) : (
-            <div className="p-2.5 bg-amber-50 border border-amber-200 rounded-xl flex items-center justify-between text-xs text-amber-900">
+            <div className="p-2.5 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800/70 rounded-xl flex items-center justify-between text-xs text-amber-900 dark:text-amber-200">
               <div className="flex items-center gap-2">
-                <ShieldAlert className="w-4 h-4 text-amber-600 shrink-0" />
+                <ShieldAlert className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
                 <div>
                   <span className="font-bold">{currentCashier.name} (Cashier)</span>
-                  <p className="text-[10px] text-amber-700">
+                  <p className="text-[10px] text-amber-700 dark:text-amber-300/90">
                     Requires Manager / Supervisor PIN approval
                   </p>
                 </div>
               </div>
-              <span className="text-[10px] bg-amber-100 text-amber-800 font-black px-2 py-0.5 rounded-md uppercase tracking-wider">
+              <span className="text-[10px] bg-amber-100 dark:bg-amber-900/60 text-amber-800 dark:text-amber-200 font-black px-2 py-0.5 rounded-md uppercase tracking-wider">
                 PIN Required
               </span>
             </div>
@@ -368,34 +376,38 @@ export const ItemDiscountModal: React.FC<ItemDiscountModalProps> = ({
         <div className="p-5 space-y-4 overflow-y-auto flex-1">
           {/* VIEW A: MANAGER PIN OVERRIDE STEP */}
           {isPromptingManagerPin ? (
-            <div className="space-y-4 animate-in fade-in">
-              <div className="bg-amber-50/70 border border-amber-200 rounded-xl p-3.5 text-xs text-amber-900 flex items-start gap-3">
-                <KeyRound className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
+            <motion.div
+              initial={{ opacity: 0, y: 6 }}
+              animate={{ opacity: 1, y: 0, transition: SPRING_ENTER_TRANSITION }}
+              className="space-y-4"
+            >
+              <div className="bg-amber-50/70 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800/70 rounded-xl p-3.5 text-xs text-amber-900 dark:text-amber-200 flex items-start gap-3">
+                <KeyRound className="w-5 h-5 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
                 <div className="space-y-1">
-                  <h4 className="font-bold text-amber-900">
+                  <h4 className="font-bold text-amber-900 dark:text-amber-200">
                     Manager Override Authorization
                   </h4>
-                  <p className="text-[11px] text-amber-800 leading-relaxed">
+                  <p className="text-[11px] text-amber-800 dark:text-amber-300/90 leading-relaxed">
                     Cashier <span className="font-bold">{currentCashier.name}</span> is applying a discount of{' '}
-                    <span className="font-bold text-amber-950">
+                    <span className="font-bold text-amber-950 dark:text-amber-100">
                       {discountType === 'flat'
                         ? `- ${currentLocation.currency} ${flatAmount}`
                         : `- ${percentValue}%`}
                     </span>{' '}
-                    on <span className="font-bold">{item.productName}</span>.
+                    on <span className="font-bold">{activeItem.productName}</span>.
                   </p>
                 </div>
               </div>
 
               {/* Manager Selection */}
               <div>
-                <label className="block text-xs font-bold text-slate-700 mb-1">
+                <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">
                   Approving Manager / Supervisor
                 </label>
                 <select
                   value={selectedManagerId}
                   onChange={(e) => setSelectedManagerId(e.target.value)}
-                  className="w-full bg-slate-50 border border-slate-300 rounded-xl px-3 py-2 text-xs font-bold text-slate-800 focus:outline-hidden focus:border-blue-500"
+                  className="w-full bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-xl px-3 py-2 text-xs font-bold text-slate-800 dark:text-slate-100 focus:outline-hidden focus:border-blue-500"
                 >
                   {eligibleManagers.map((mgr) => (
                     <option key={mgr.id} value={mgr.id}>
@@ -408,7 +420,7 @@ export const ItemDiscountModal: React.FC<ItemDiscountModalProps> = ({
 
               {/* PIN Input & Keypad */}
               <div>
-                <label className="block text-xs font-bold text-slate-700 mb-1">
+                <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">
                   Enter Manager 4-Digit Security PIN
                 </label>
                 <div className="flex items-center gap-2">
@@ -423,9 +435,9 @@ export const ItemDiscountModal: React.FC<ItemDiscountModalProps> = ({
                       }}
                       placeholder="••••"
                       autoFocus
-                      className="w-full text-center tracking-widest text-lg font-mono font-bold py-2 bg-slate-50 border border-slate-300 rounded-xl text-slate-900 focus:outline-hidden focus:border-blue-600"
+                      className="w-full text-center tracking-widest text-lg font-mono font-bold py-2 bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-xl text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-600 focus:outline-hidden focus:border-blue-600"
                     />
-                    <Lock className="w-4 h-4 text-slate-400 absolute left-3 top-3" />
+                    <Lock className="w-4 h-4 text-slate-400 dark:text-slate-500 absolute left-3 top-3" />
                   </div>
                   <button
                     type="button"
@@ -445,7 +457,7 @@ export const ItemDiscountModal: React.FC<ItemDiscountModalProps> = ({
                 </div>
 
                 {pinError && (
-                  <p className="text-xs text-red-600 font-bold mt-1.5 flex items-center gap-1">
+                  <p className="text-xs text-red-600 dark:text-red-400 font-bold mt-1.5 flex items-center gap-1">
                     <AlertCircle className="w-3.5 h-3.5" />
                     <span>{pinError}</span>
                   </p>
@@ -459,7 +471,7 @@ export const ItemDiscountModal: React.FC<ItemDiscountModalProps> = ({
                     key={digit}
                     type="button"
                     onClick={() => appendPinDigit(digit)}
-                    className="h-10 bg-slate-100 hover:bg-slate-200 text-slate-800 font-black text-sm rounded-lg transition active:scale-95 cursor-pointer"
+                    className="h-10 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-100 font-black text-sm rounded-lg transition active:scale-95 cursor-pointer"
                   >
                     {digit}
                   </button>
@@ -467,28 +479,28 @@ export const ItemDiscountModal: React.FC<ItemDiscountModalProps> = ({
                 <button
                   type="button"
                   onClick={clearPin}
-                  className="h-10 bg-slate-200 hover:bg-slate-300 text-slate-600 font-bold text-xs rounded-lg transition cursor-pointer"
+                  className="h-10 bg-slate-200 dark:bg-slate-800/80 hover:bg-slate-300 dark:hover:bg-slate-700 text-slate-600 dark:text-slate-300 font-bold text-xs rounded-lg transition cursor-pointer"
                 >
                   Clear
                 </button>
                 <button
                   type="button"
                   onClick={() => appendPinDigit('0')}
-                  className="h-10 bg-slate-100 hover:bg-slate-200 text-slate-800 font-black text-sm rounded-lg transition active:scale-95 cursor-pointer"
+                  className="h-10 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-100 font-black text-sm rounded-lg transition active:scale-95 cursor-pointer"
                 >
                   0
                 </button>
                 <button
                   type="button"
                   onClick={backspacePin}
-                  className="h-10 bg-slate-200 hover:bg-slate-300 text-slate-600 font-bold text-xs rounded-lg transition cursor-pointer"
+                  className="h-10 bg-slate-200 dark:bg-slate-800/80 hover:bg-slate-300 dark:hover:bg-slate-700 text-slate-600 dark:text-slate-300 font-bold text-xs rounded-lg transition cursor-pointer"
                 >
                   ⌫
                 </button>
               </div>
 
               {/* Demo Hint */}
-              <div className="p-2 bg-slate-100 rounded-lg text-[10px] text-slate-500 text-center font-mono">
+              <div className="p-2 bg-slate-100 dark:bg-slate-800/70 rounded-lg text-[10px] text-slate-500 dark:text-slate-400 text-center font-mono">
                 Store Demo PINs: David Omondi (3456) • Sarah Wanjiku (2345) • Admin (1234)
               </div>
 
@@ -496,12 +508,12 @@ export const ItemDiscountModal: React.FC<ItemDiscountModalProps> = ({
                 <button
                   type="button"
                   onClick={() => setIsPromptingManagerPin(false)}
-                  className="text-xs text-slate-500 hover:text-slate-800 font-bold cursor-pointer"
+                  className="text-xs text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-100 font-bold cursor-pointer"
                 >
                   ← Back to Discount Selection
                 </button>
               </div>
-            </div>
+            </motion.div>
           ) : (
             /* VIEW B: MAIN DISCOUNT SELECTION & PRESETS */
             <>
@@ -517,8 +529,8 @@ export const ItemDiscountModal: React.FC<ItemDiscountModalProps> = ({
                   <div
                     className={`p-2.5 rounded-xl border text-xs flex items-start gap-2 ${
                       itemExceedsCeiling
-                        ? 'bg-rose-50 border-rose-200 text-rose-800'
-                        : 'bg-amber-50 border-amber-200 text-amber-900'
+                        ? 'bg-rose-50 dark:bg-rose-950/40 border-rose-200 dark:border-rose-800/70 text-rose-800 dark:text-rose-200'
+                        : 'bg-amber-50 dark:bg-amber-950/40 border-amber-200 dark:border-amber-800/70 text-amber-900 dark:text-amber-200'
                     }`}
                   >
                     <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
@@ -538,7 +550,7 @@ export const ItemDiscountModal: React.FC<ItemDiscountModalProps> = ({
               })()}
 
               {/* Type Switcher: Flat Amount vs. Percentage */}
-              <div className="flex bg-slate-100 p-1 rounded-xl">
+              <div className="flex bg-slate-100 dark:bg-slate-800/80 p-1 rounded-xl">
                 <button
                   type="button"
                   onClick={() => {
@@ -547,11 +559,11 @@ export const ItemDiscountModal: React.FC<ItemDiscountModalProps> = ({
                   }}
                   className={`flex-1 py-2 rounded-lg text-xs font-bold transition flex items-center justify-center gap-1.5 cursor-pointer ${
                     discountType === 'flat'
-                      ? 'bg-white text-slate-900 shadow-xs'
-                      : 'text-slate-500 hover:text-slate-800'
+                      ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
+                      : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
                   }`}
                 >
-                  <DollarSign className="w-3.5 h-3.5 text-emerald-600" />
+                  <DollarSign className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
                   <span>Flat Amount (- KES)</span>
                 </button>
                 <button
@@ -562,11 +574,11 @@ export const ItemDiscountModal: React.FC<ItemDiscountModalProps> = ({
                   }}
                   className={`flex-1 py-2 rounded-lg text-xs font-bold transition flex items-center justify-center gap-1.5 cursor-pointer ${
                     discountType === 'percentage'
-                      ? 'bg-white text-slate-900 shadow-xs'
-                      : 'text-slate-500 hover:text-slate-800'
+                      ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
+                      : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
                   }`}
                 >
-                  <Percent className="w-3.5 h-3.5 text-blue-600" />
+                  <Percent className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
                   <span>Percentage (- %)</span>
                 </button>
               </div>
@@ -574,7 +586,7 @@ export const ItemDiscountModal: React.FC<ItemDiscountModalProps> = ({
               {/* SECTION 1: FLAT PRESETS */}
               {discountType === 'flat' ? (
                 <div className="space-y-3">
-                  <label className="block text-xs font-bold text-slate-700">
+                  <label className="block text-xs font-bold text-slate-700 dark:text-slate-300">
                     Quick Tap Flat Presets
                   </label>
                   <div className="grid grid-cols-3 gap-2">
@@ -584,8 +596,8 @@ export const ItemDiscountModal: React.FC<ItemDiscountModalProps> = ({
                       onClick={() => handleApplyPreset('flat', 50)}
                       className={`p-3 rounded-xl border text-center transition cursor-pointer ${
                         flatAmount === 50
-                          ? 'bg-emerald-600 text-white border-emerald-600 shadow-sm ring-2 ring-emerald-300'
-                          : 'bg-emerald-50/60 hover:bg-emerald-100/80 text-emerald-900 border-emerald-200'
+                          ? 'bg-emerald-600 text-white border-emerald-600 shadow-sm ring-2 ring-emerald-300 dark:ring-emerald-500/40'
+                          : 'bg-emerald-50/60 dark:bg-emerald-950/30 hover:bg-emerald-100/80 dark:hover:bg-emerald-900/40 text-emerald-900 dark:text-emerald-200 border-emerald-200 dark:border-emerald-800/70'
                       }`}
                     >
                       <div className="text-[10px] font-bold uppercase opacity-80">Popular</div>
@@ -598,13 +610,13 @@ export const ItemDiscountModal: React.FC<ItemDiscountModalProps> = ({
                       onClick={() => handleApplyPreset('flat', 20)}
                       className={`p-3 rounded-xl border text-center transition cursor-pointer ${
                         flatAmount === 20
-                          ? 'bg-emerald-600 text-white border-emerald-600 shadow-sm ring-2 ring-emerald-300'
-                          : 'bg-white hover:bg-slate-50 text-slate-800 border-slate-200'
+                          ? 'bg-emerald-600 text-white border-emerald-600 shadow-sm ring-2 ring-emerald-300 dark:ring-emerald-500/40'
+                          : 'bg-white dark:bg-slate-800/60 hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-800 dark:text-slate-100 border-slate-200 dark:border-slate-700'
                       }`}
                     >
-                      <div className="text-[10px] text-slate-400 font-bold uppercase">Small</div>
+                      <div className={`text-[10px] font-bold uppercase ${flatAmount === 20 ? 'text-emerald-100' : 'text-slate-400 dark:text-slate-400'}`}>Small</div>
                       <div className="text-base font-black tracking-tight">- 20 KES</div>
-                      <div className="text-[10px] text-slate-500">Instant Apply</div>
+                      <div className={`text-[10px] ${flatAmount === 20 ? 'text-emerald-50' : 'text-slate-500 dark:text-slate-400'}`}>Instant Apply</div>
                     </button>
 
                     <button
@@ -612,24 +624,24 @@ export const ItemDiscountModal: React.FC<ItemDiscountModalProps> = ({
                       onClick={() => handleApplyPreset('flat', 100)}
                       className={`p-3 rounded-xl border text-center transition cursor-pointer ${
                         flatAmount === 100
-                          ? 'bg-emerald-600 text-white border-emerald-600 shadow-sm ring-2 ring-emerald-300'
-                          : 'bg-white hover:bg-slate-50 text-slate-800 border-slate-200'
+                          ? 'bg-emerald-600 text-white border-emerald-600 shadow-sm ring-2 ring-emerald-300 dark:ring-emerald-500/40'
+                          : 'bg-white dark:bg-slate-800/60 hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-800 dark:text-slate-100 border-slate-200 dark:border-slate-700'
                       }`}
                     >
-                      <div className="text-[10px] text-slate-400 font-bold uppercase">Major</div>
+                      <div className={`text-[10px] font-bold uppercase ${flatAmount === 100 ? 'text-emerald-100' : 'text-slate-400 dark:text-slate-400'}`}>Major</div>
                       <div className="text-base font-black tracking-tight">- 100 KES</div>
-                      <div className="text-[10px] text-slate-500">Instant Apply</div>
+                      <div className={`text-[10px] ${flatAmount === 100 ? 'text-emerald-50' : 'text-slate-500 dark:text-slate-400'}`}>Instant Apply</div>
                     </button>
                   </div>
 
                   {/* Custom Flat Amount Input */}
                   <div className="pt-1">
-                    <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                    <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-400 mb-1">
                       Or Enter Custom Flat Discount ({currentLocation.currency})
                     </label>
                     <div className="flex gap-2">
                       <div className="relative flex-1">
-                        <span className="absolute left-3 top-2.5 text-xs font-bold text-slate-400">
+                        <span className="absolute left-3 top-2.5 text-xs font-bold text-slate-400 dark:text-slate-500">
                           {currentLocation.currency}
                         </span>
                         <input
@@ -644,7 +656,7 @@ export const ItemDiscountModal: React.FC<ItemDiscountModalProps> = ({
                             if (!isNaN(n)) setFlatAmount(n);
                           }}
                           placeholder="e.g. 50"
-                          className="w-full pl-12 pr-3 py-2 bg-slate-50 border border-slate-300 rounded-xl text-xs font-bold text-slate-900 focus:outline-hidden focus:border-emerald-500"
+                          className="w-full pl-12 pr-3 py-2 bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-xl text-xs font-bold text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-600 focus:outline-hidden focus:border-emerald-500"
                         />
                       </div>
                       <button
@@ -660,7 +672,7 @@ export const ItemDiscountModal: React.FC<ItemDiscountModalProps> = ({
               ) : (
                 /* SECTION 2: PERCENTAGE PRESETS */
                 <div className="space-y-3">
-                  <label className="block text-xs font-bold text-slate-700">
+                  <label className="block text-xs font-bold text-slate-700 dark:text-slate-300">
                     Quick Tap Percentage Presets
                   </label>
                   <div className="grid grid-cols-4 gap-1.5 sm:gap-2">
@@ -670,8 +682,8 @@ export const ItemDiscountModal: React.FC<ItemDiscountModalProps> = ({
                       onClick={() => handleApplyPreset('percentage', 10)}
                       className={`p-2.5 rounded-xl border text-center transition cursor-pointer ${
                         percentValue === 10
-                          ? 'bg-blue-600 text-white border-blue-600 shadow-sm ring-2 ring-blue-300'
-                          : 'bg-blue-50/60 hover:bg-blue-100/80 text-blue-900 border-blue-200'
+                          ? 'bg-blue-600 text-white border-blue-600 shadow-sm ring-2 ring-blue-300 dark:ring-blue-500/40'
+                          : 'bg-blue-50/60 dark:bg-blue-950/30 hover:bg-blue-100/80 dark:hover:bg-blue-900/40 text-blue-900 dark:text-blue-200 border-blue-200 dark:border-blue-800/70'
                       }`}
                     >
                       <div className="text-[9px] font-bold uppercase opacity-80">Popular</div>
@@ -683,11 +695,11 @@ export const ItemDiscountModal: React.FC<ItemDiscountModalProps> = ({
                       onClick={() => handleApplyPreset('percentage', 5)}
                       className={`p-2.5 rounded-xl border text-center transition cursor-pointer ${
                         percentValue === 5
-                          ? 'bg-blue-600 text-white border-blue-600 shadow-sm ring-2 ring-blue-300'
-                          : 'bg-white hover:bg-slate-50 text-slate-800 border-slate-200'
+                          ? 'bg-blue-600 text-white border-blue-600 shadow-sm ring-2 ring-blue-300 dark:ring-blue-500/40'
+                          : 'bg-white dark:bg-slate-800/60 hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-800 dark:text-slate-100 border-slate-200 dark:border-slate-700'
                       }`}
                     >
-                      <div className="text-[9px] text-slate-400 font-bold uppercase">Minor</div>
+                      <div className={`text-[9px] font-bold uppercase ${percentValue === 5 ? 'text-blue-100' : 'text-slate-400 dark:text-slate-400'}`}>Minor</div>
                       <div className="text-sm sm:text-base font-black">- 5%</div>
                     </button>
 
@@ -696,11 +708,11 @@ export const ItemDiscountModal: React.FC<ItemDiscountModalProps> = ({
                       onClick={() => handleApplyPreset('percentage', 15)}
                       className={`p-2.5 rounded-xl border text-center transition cursor-pointer ${
                         percentValue === 15
-                          ? 'bg-blue-600 text-white border-blue-600 shadow-sm ring-2 ring-blue-300'
-                          : 'bg-white hover:bg-slate-50 text-slate-800 border-slate-200'
+                          ? 'bg-blue-600 text-white border-blue-600 shadow-sm ring-2 ring-blue-300 dark:ring-blue-500/40'
+                          : 'bg-white dark:bg-slate-800/60 hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-800 dark:text-slate-100 border-slate-200 dark:border-slate-700'
                       }`}
                     >
-                      <div className="text-[9px] text-slate-400 font-bold uppercase">Loyalty</div>
+                      <div className={`text-[9px] font-bold uppercase ${percentValue === 15 ? 'text-blue-100' : 'text-slate-400 dark:text-slate-400'}`}>Loyalty</div>
                       <div className="text-sm sm:text-base font-black">- 15%</div>
                     </button>
 
@@ -709,18 +721,18 @@ export const ItemDiscountModal: React.FC<ItemDiscountModalProps> = ({
                       onClick={() => handleApplyPreset('percentage', 20)}
                       className={`p-2.5 rounded-xl border text-center transition cursor-pointer ${
                         percentValue === 20
-                          ? 'bg-blue-600 text-white border-blue-600 shadow-sm ring-2 ring-blue-300'
-                          : 'bg-white hover:bg-slate-50 text-slate-800 border-slate-200'
+                          ? 'bg-blue-600 text-white border-blue-600 shadow-sm ring-2 ring-blue-300 dark:ring-blue-500/40'
+                          : 'bg-white dark:bg-slate-800/60 hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-800 dark:text-slate-100 border-slate-200 dark:border-slate-700'
                       }`}
                     >
-                      <div className="text-[9px] text-slate-400 font-bold uppercase">Staff</div>
+                      <div className={`text-[9px] font-bold uppercase ${percentValue === 20 ? 'text-blue-100' : 'text-slate-400 dark:text-slate-400'}`}>Staff</div>
                       <div className="text-sm sm:text-base font-black">- 20%</div>
                     </button>
                   </div>
 
                   {/* Custom Percentage Input */}
                   <div className="pt-1">
-                    <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                    <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-400 mb-1">
                       Or Enter Custom Percentage (%)
                     </label>
                     <div className="flex gap-2">
@@ -737,9 +749,9 @@ export const ItemDiscountModal: React.FC<ItemDiscountModalProps> = ({
                             if (!isNaN(n)) setPercentValue(n);
                           }}
                           placeholder="e.g. 10"
-                          className="w-full px-3 py-2 bg-slate-50 border border-slate-300 rounded-xl text-xs font-bold text-slate-900 focus:outline-hidden focus:border-blue-500"
+                          className="w-full px-3 py-2 bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-xl text-xs font-bold text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-600 focus:outline-hidden focus:border-blue-500"
                         />
-                        <span className="absolute right-3 top-2.5 text-xs font-bold text-slate-400">
+                        <span className="absolute right-3 top-2.5 text-xs font-bold text-slate-400 dark:text-slate-500">
                           %
                         </span>
                       </div>
@@ -756,14 +768,14 @@ export const ItemDiscountModal: React.FC<ItemDiscountModalProps> = ({
               )}
 
               {/* Live Price & Savings Preview Card */}
-              <div className="bg-slate-50 border border-slate-200 rounded-xl p-3.5 space-y-2">
+              <div className="bg-slate-50 dark:bg-slate-950/70 border border-slate-200 dark:border-slate-800 rounded-xl p-3.5 space-y-2">
                 <div className="flex justify-between items-center text-xs">
-                  <span className="text-slate-500">Original Unit Price:</span>
-                  <span className="font-mono text-slate-700">
+                  <span className="text-slate-500 dark:text-slate-400">Original Unit Price:</span>
+                  <span className="font-mono text-slate-700 dark:text-slate-200">
                     {currentLocation.currency} {originalUnitPrice.toFixed(2)}
                   </span>
                 </div>
-                <div className="flex justify-between items-center text-xs text-emerald-700 font-bold">
+                <div className="flex justify-between items-center text-xs text-emerald-700 dark:text-emerald-400 font-bold">
                   <span>
                     Discount Applied (
                     {discountType === 'flat'
@@ -775,20 +787,20 @@ export const ItemDiscountModal: React.FC<ItemDiscountModalProps> = ({
                     - {currentLocation.currency} {currentDiscountAmount.toFixed(2)} / ea
                   </span>
                 </div>
-                <div className="border-t border-slate-200 pt-2 flex justify-between items-center">
+                <div className="border-t border-slate-200 dark:border-slate-800 pt-2 flex justify-between items-center">
                   <div>
-                    <div className="text-[10px] text-slate-500 uppercase font-bold tracking-wider">
-                      New Line Total ({item.quantity} units)
+                    <div className="text-[10px] text-slate-500 dark:text-slate-400 uppercase font-bold tracking-wider">
+                      New Line Total ({activeItem.quantity} units)
                     </div>
-                    <div className="text-xs text-emerald-600 font-bold">
+                    <div className="text-xs text-emerald-600 dark:text-emerald-400 font-bold">
                       Save {currentLocation.currency} {totalLineSavings.toFixed(2)}
                     </div>
                   </div>
                   <div className="text-right">
-                    <span className="text-xs line-through text-slate-400 mr-2 font-mono">
-                      {currentLocation.currency} {(originalUnitPrice * item.quantity).toFixed(2)}
+                    <span className="text-xs line-through text-slate-400 dark:text-slate-500 mr-2 font-mono">
+                      {currentLocation.currency} {(originalUnitPrice * activeItem.quantity).toFixed(2)}
                     </span>
-                    <span className="text-base font-black text-slate-900 font-mono">
+                    <span className="text-base font-black text-slate-900 dark:text-slate-100 font-mono">
                       {currentLocation.currency} {newTotalLinePrice.toFixed(2)}
                     </span>
                   </div>
@@ -797,7 +809,7 @@ export const ItemDiscountModal: React.FC<ItemDiscountModalProps> = ({
 
               {/* Discount Reason Tag Chips */}
               <div>
-                <label className="block text-[11px] font-bold text-slate-600 mb-1.5">
+                <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-400 mb-1.5">
                   Markdown Justification / Audit Reason
                 </label>
                 <div className="flex flex-wrap gap-1.5">
@@ -815,8 +827,8 @@ export const ItemDiscountModal: React.FC<ItemDiscountModalProps> = ({
                       onClick={() => setSelectedReason(r)}
                       className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold transition cursor-pointer ${
                         selectedReason === r
-                          ? 'bg-slate-900 text-white'
-                          : 'bg-slate-100 hover:bg-slate-200 text-slate-700'
+                          ? 'bg-slate-900 dark:bg-blue-600 text-white'
+                          : 'bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300'
                       }`}
                     >
                       {r}
@@ -827,11 +839,11 @@ export const ItemDiscountModal: React.FC<ItemDiscountModalProps> = ({
 
               {/* Action Buttons */}
               <div className="pt-2 flex items-center gap-2">
-                {(item.discountPercent > 0 || (item.discountAmount || 0) > 0) && (
+                {(activeItem.discountPercent > 0 || (activeItem.discountAmount || 0) > 0) && (
                   <button
                     type="button"
                     onClick={handleRemoveDiscount}
-                    className="px-3 py-2.5 bg-red-50 hover:bg-red-100 text-red-700 border border-red-200 rounded-xl text-xs font-bold transition flex items-center gap-1.5 cursor-pointer"
+                    className="px-3 py-2.5 bg-red-50 dark:bg-red-950/40 hover:bg-red-100 dark:hover:bg-red-900/50 text-red-700 dark:text-red-300 border border-red-200 dark:border-red-800/70 rounded-xl text-xs font-bold transition flex items-center gap-1.5 cursor-pointer"
                   >
                     <RotateCcw className="w-3.5 h-3.5" />
                     <span>Clear</span>
@@ -853,6 +865,6 @@ export const ItemDiscountModal: React.FC<ItemDiscountModalProps> = ({
           )}
         </div>
       </div>
-    </div>
+    </ModalOverlay>
   );
 };

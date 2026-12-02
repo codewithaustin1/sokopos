@@ -38,6 +38,7 @@ import { CustomerFacingMpesaQrModal } from './CustomerFacingMpesaQrModal';
 import { CustomerSelectModal } from './CustomerSelectModal';
 import { initiateServerPayment, verifyServerPayment } from '../lib/paymentService';
 import { HardenedKenyanPhoneInput } from './common/HardenedKenyanPhoneInput';
+import { ModalOverlay } from './common/MotionPrimitives';
 
 interface PaymentModalProps {
   isOpen: boolean;
@@ -1028,10 +1029,16 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [isOpen, onClose, isProcessing, hasZeroStock, selectedMethod, tenderedAmount, currentGuardrail.payableAmount, handleCompletePayment, cashPayable, selectedCustomer, isSplitValid, activeShift, loyaltySettings.enabled, canRedeemLoyalty, hasEnoughLoyaltyPoints]);
 
-  if (!isOpen) return null;
-
   return (
-    <div id="payment-checkout-modal" className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-xs p-2 sm:p-4">
+    <>
+    <ModalOverlay
+      isOpen={isOpen}
+      onBackdropClick={onClose}
+      id="payment-checkout-modal"
+      containerClassName="fixed inset-0 z-50 flex items-center justify-center p-2 sm:p-4"
+      backdropClassName="bg-slate-950/55 dark:bg-slate-950/75 soko-frosted-backdrop"
+      panelClassName="relative z-10 w-full max-w-3xl"
+    >
       <div className="bg-white dark:bg-slate-900 w-full max-w-3xl rounded-2xl shadow-lg overflow-hidden border border-slate-200 dark:border-slate-800 flex flex-col max-h-[96vh] sm:max-h-[92vh]">
         {/* Header */}
         <div className="bg-white dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 h-16 px-4 sm:px-6 flex items-center justify-between shrink-0">
@@ -2989,6 +2996,7 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
           </div>
         </div>
       </div>
+    </ModalOverlay>
 
       {/* Dedicated Customer Facing M-Pesa QR Modal */}
       <CustomerFacingMpesaQrModal
@@ -3030,6 +3038,6 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
         onClose={() => setIsCustomerSelectOpen(false)}
         onSelectCustomer={(c) => setSelectedCustomer(c)}
       />
-    </div>
+    </>
   );
 };

@@ -3,6 +3,7 @@ import { X, Link as LinkIcon, Search, Plus, Trash2 } from 'lucide-react';
 import { Supplier } from '../types';
 import { usePos } from '../context/PosContext';
 import { formatPaymentTermsLabel } from './suppliers/supplierConstants';
+import { ModalOverlay, FlipList, FlipItem } from './common/MotionPrimitives';
 
 interface LinkSupplierModalProps {
   isOpen: boolean;
@@ -45,19 +46,25 @@ export const LinkSupplierModal: React.FC<LinkSupplierModalProps> = ({
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [isOpen, pendingProductId, onClose]);
 
+  const lastSupplierRef = useRef<Supplier | null>(supplier);
+  if (supplier) {
+    lastSupplierRef.current = supplier;
+  }
+  const activeSupplier = supplier ?? lastSupplierRef.current;
+
   const { linkedProducts, unlinkedProducts } = useMemo(() => {
-    if (!supplier) return { linkedProducts: [], unlinkedProducts: [] };
+    if (!activeSupplier) return { linkedProducts: [], unlinkedProducts: [] };
     const linked = [];
     const unlinked = [];
     for (const p of products) {
-      if (p.supplierId === supplier.id) {
+      if (p.supplierId === activeSupplier.id) {
         linked.push(p);
       } else {
         unlinked.push(p);
       }
     }
     return { linkedProducts: linked, unlinkedProducts: unlinked };
-  }, [products, supplier]);
+  }, [products, activeSupplier]);
 
   const filteredUnlinked = useMemo(() => {
     const q = deferredSearch.trim().toLowerCase();
@@ -71,14 +78,14 @@ export const LinkSupplierModal: React.FC<LinkSupplierModalProps> = ({
     );
   }, [unlinkedProducts, deferredSearch]);
 
-  if (!isOpen || !supplier) return null;
+  if (!activeSupplier) return null;
 
   const visibleUnlinked = filteredUnlinked.slice(0, MAX_UNLINKED_VISIBLE);
 
   const handleLink = async (productId: string) => {
     setPendingProductId(productId);
     try {
-      await linkProductToSupplier(productId, supplier.id);
+      await linkProductToSupplier(productId, activeSupplier.id);
     } finally {
       setPendingProductId(null);
     }
@@ -94,12 +101,14 @@ export const LinkSupplierModal: React.FC<LinkSupplierModalProps> = ({
   };
 
   return (
-    <div
+    <ModalOverlay
+      isOpen={isOpen && Boolean(supplier)}
+      onBackdropClick={() => {
+        if (!pendingProductId) onClose();
+      }}
       id="link-supplier-modal"
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby={titleId}
-      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 backdrop-blur-[1px] p-2 sm:p-4"
+      ariaLabelledBy={titleId}
+      containerClassName="fixed inset-0 z-50 flex items-center justify-center p-2 sm:p-4 overflow-y-auto"
     >
       <div className="bg-white w-full max-w-2xl rounded-xl shadow-2xl overflow-hidden border border-slate-200 flex flex-col max-h-[92vh]">
         {/* Header */}
@@ -113,11 +122,11 @@ export const LinkSupplierModal: React.FC<LinkSupplierModalProps> = ({
             </div>
             <div className="min-w-0">
               <h3 id={titleId} className="font-bold text-sm sm:text-base text-white truncate">
-                Link Inventory Catalog to {supplier.name}
+                Link Inventory Catalog to {activeSupplier.name}
               </h3>
               <p className="text-xs text-slate-300 truncate">
-                {formatPaymentTermsLabel(supplier.paymentTerms)} · Lead time:{' '}
-                {supplier.leadTimeDays ?? 2} days
+                {formatPaymentTermsLabel(activeSupplier.paymentTerms)} · Lead time:{' '}
+                {activeSupplier.leadTimeDays ?? 2} days
               </p>
             </div>
           </div>
@@ -152,31 +161,30 @@ export const LinkSupplierModal: React.FC<LinkSupplierModalProps> = ({
                 products.
               </p>
             ) : (
-              <div className="divide-y divide-slate-100 border border-slate-200 rounded-lg max-h-48 overflow-y-auto bg-white">
+              <FlipList className="divide-y divide-slate-100 border border-slate-200 rounded-lg max-h-48 overflow-y-auto bg-white">
                 {linkedProducts.map((p) => (
-                  <div
-                    key={p.id}
-                    className="px-3 py-2 flex items-center justify-between gap-3 hover:bg-slate-50 transition"
-                  >
-                    <div className="min-w-0">
-                      <div className="text-xs font-semibold text-slate-900 truncate">{p.name}</div>
-                      <div className="text-xs text-slate-600 font-mono">
-                        {p.sku} · {p.category}
+                  <FlipItem key={p.id}>
+                    <div className="px-3 py-2 flex items-center justify-between gap-3 hover:bg-slate-50 transition">
+                      <div className="min-w-0">
+                        <div className="text-xs font-semibold text-slate-900 truncate">{p.name}</div>
+                        <div className="text-xs text-slate-600 font-mono">
+                          {p.sku} · {p.category}
+                        </div>
                       </div>
+                      <button
+                        type="button"
+                        onClick={() => handleUnlink(p.id)}
+                        disabled={Boolean(pendingProductId)}
+                        aria-label={`Unlink ${p.name} from ${activeSupplier.name}`}
+                        title="Unlink from supplier"
+                        className="min-w-[38px] min-h-[38px] flex items-center justify-center text-slate-500 hover:text-red-700 rounded-lg hover:bg-red-50 transition cursor-pointer disabled:opacity-45 shrink-0 focus-visible:outline-2 focus-visible:outline-red-600"
+                      >
+                        <Trash2 className="w-4 h-4" aria-hidden="true" />
+                      </button>
                     </div>
-                    <button
-                      type="button"
-                      onClick={() => handleUnlink(p.id)}
-                      disabled={Boolean(pendingProductId)}
-                      aria-label={`Unlink ${p.name} from ${supplier.name}`}
-                      title="Unlink from supplier"
-                      className="min-w-[38px] min-h-[38px] flex items-center justify-center text-slate-500 hover:text-red-700 rounded-lg hover:bg-red-50 transition cursor-pointer disabled:opacity-45 shrink-0 focus-visible:outline-2 focus-visible:outline-red-600"
-                    >
-                      <Trash2 className="w-4 h-4" aria-hidden="true" />
-                    </button>
-                  </div>
+                  </FlipItem>
                 ))}
-              </div>
+              </FlipList>
             )}
           </section>
 
@@ -213,40 +221,41 @@ export const LinkSupplierModal: React.FC<LinkSupplierModalProps> = ({
                   No unlinked catalog items found matching &ldquo;{searchQuery}&rdquo;
                 </div>
               ) : (
-                visibleUnlinked.map((p) => (
-                  <div
-                    key={p.id}
-                    className="p-2.5 flex items-center justify-between gap-3 hover:bg-slate-50 transition"
-                  >
-                    <div className="min-w-0">
-                      <div className="text-xs font-semibold text-slate-900 truncate">{p.name}</div>
-                      <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-slate-600 font-mono">
-                        <span>{p.sku}</span>
-                        <span aria-hidden="true">·</span>
-                        <span>{p.category}</span>
-                        {p.supplierName && (
-                          <>
+                <FlipList className="divide-y divide-slate-100">
+                  {visibleUnlinked.map((p) => (
+                    <FlipItem key={p.id}>
+                      <div className="p-2.5 flex items-center justify-between gap-3 hover:bg-slate-50 transition">
+                        <div className="min-w-0">
+                          <div className="text-xs font-semibold text-slate-900 truncate">{p.name}</div>
+                          <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-slate-600 font-mono">
+                            <span>{p.sku}</span>
                             <span aria-hidden="true">·</span>
-                            <span className="text-amber-800 font-sans font-semibold">
-                              Currently: {p.supplierName}
-                            </span>
-                          </>
-                        )}
-                      </div>
-                    </div>
+                            <span>{p.category}</span>
+                            {p.supplierName && (
+                              <>
+                                <span aria-hidden="true">·</span>
+                                <span className="text-amber-800 font-sans font-semibold">
+                                  Currently: {p.supplierName}
+                                </span>
+                              </>
+                            )}
+                          </div>
+                        </div>
 
-                    <button
-                      type="button"
-                      onClick={() => handleLink(p.id)}
-                      disabled={Boolean(pendingProductId)}
-                      aria-label={`Link ${p.name} to ${supplier.name}`}
-                      className="min-h-[38px] bg-indigo-50 hover:bg-indigo-600 hover:text-white text-indigo-800 border border-indigo-200 px-3 py-1.5 rounded-lg text-xs font-semibold transition inline-flex items-center gap-1 cursor-pointer disabled:opacity-45 shrink-0 whitespace-nowrap focus-visible:outline-2 focus-visible:outline-indigo-600"
-                    >
-                      <Plus className="w-3.5 h-3.5" aria-hidden="true" />
-                      <span>Link</span>
-                    </button>
-                  </div>
-                ))
+                        <button
+                          type="button"
+                          onClick={() => handleLink(p.id)}
+                          disabled={Boolean(pendingProductId)}
+                          aria-label={`Link ${p.name} to ${activeSupplier.name}`}
+                          className="min-h-[38px] bg-indigo-50 hover:bg-indigo-600 hover:text-white text-indigo-800 border border-indigo-200 px-3 py-1.5 rounded-lg text-xs font-semibold transition inline-flex items-center gap-1 cursor-pointer disabled:opacity-45 shrink-0 whitespace-nowrap focus-visible:outline-2 focus-visible:outline-indigo-600"
+                        >
+                          <Plus className="w-3.5 h-3.5" aria-hidden="true" />
+                          <span>Link</span>
+                        </button>
+                      </div>
+                    </FlipItem>
+                  ))}
+                </FlipList>
               )}
             </div>
 
@@ -270,6 +279,6 @@ export const LinkSupplierModal: React.FC<LinkSupplierModalProps> = ({
           </button>
         </div>
       </div>
-    </div>
+    </ModalOverlay>
   );
 };

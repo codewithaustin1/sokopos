@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { X, ArrowRightLeft, CheckCircle2 } from 'lucide-react';
 import { Product } from '../types';
 import { usePos } from '../context/PosContext';
+import { ModalOverlay } from './common/MotionPrimitives';
 
 interface StockTransferModalProps {
   isOpen: boolean;
@@ -25,8 +26,6 @@ export const StockTransferModal: React.FC<StockTransferModalProps> = ({
   );
   const [quantity, setQuantity] = useState<string>('5');
 
-  if (!isOpen) return null;
-
   const product = products.find((p) => p.id === selectedProductId) || products[0];
   const availableInFrom = product ? product.stockByLocation[fromLocationId] ?? 0 : 0;
   const availableInTo = product ? product.stockByLocation[toLocationId] ?? 0 : 0;
@@ -43,7 +42,12 @@ export const StockTransferModal: React.FC<StockTransferModalProps> = ({
   };
 
   return (
-    <div id="stock-transfer-modal" className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-xs p-2 sm:p-4">
+    <ModalOverlay
+      isOpen={isOpen}
+      onBackdropClick={onClose}
+      id="stock-transfer-modal"
+      containerClassName="fixed inset-0 z-50 flex items-center justify-center p-2 sm:p-4 overflow-y-auto"
+    >
       <div className="bg-white w-full max-w-lg rounded-2xl shadow-2xl overflow-hidden border border-slate-200 flex flex-col max-h-[96vh] sm:max-h-[90vh]">
         {/* Header */}
         <div className="flex items-center justify-between px-4 sm:px-6 py-3 sm:py-4 bg-slate-900 text-white shrink-0">
@@ -178,6 +182,6 @@ export const StockTransferModal: React.FC<StockTransferModalProps> = ({
           </div>
         </form>
       </div>
-    </div>
+    </ModalOverlay>
   );
 };

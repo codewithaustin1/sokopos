@@ -2602,7 +2602,7 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
               closeAuthModal();
             }
           }}
-          className="fixed inset-0 z-[100] bg-slate-950/60 backdrop-blur-md flex items-center justify-center p-3 sm:p-4 overflow-y-auto animate-in fade-in duration-200"
+          className="fixed inset-0 z-[100] bg-slate-950/60 soko-frosted-backdrop flex items-center justify-center p-3 sm:p-4 overflow-y-auto animate-in fade-in duration-200"
         >
           <div
             ref={modalCardRef}

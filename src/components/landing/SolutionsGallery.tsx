@@ -410,13 +410,13 @@ export const SolutionsGallery: React.FC<SolutionsGalleryProps> = ({
                 setModalIndustryId(null);
               }
             }}
-            className="fixed inset-0 z-[110] bg-slate-950/60 backdrop-blur-sm flex items-center justify-center p-4 sm:p-6 overflow-y-auto animate-in fade-in duration-150"
+            className="fixed inset-0 z-[110] bg-slate-950/55 soko-frosted-backdrop flex items-center justify-center p-4 sm:p-6 overflow-y-auto animate-fade-in"
           >
             <div
               role="dialog"
               aria-modal="true"
               aria-labelledby="solution-detail-title"
-              className="w-full max-w-4xl bg-white rounded-2xl border border-[#e2e8f0] shadow-2xl overflow-hidden my-auto text-[#090d16]"
+              className="w-full max-w-4xl bg-white rounded-2xl border border-[#e2e8f0] shadow-2xl overflow-hidden my-auto text-[#090d16] animate-in fade-in zoom-in-95 duration-150"
               style={{
                 fontFamily: '"Bricolage Grotesque", system-ui, -apple-system, "Segoe UI", sans-serif',
               }}

@@ -12,6 +12,14 @@
 }
 
 @layer base {
+  :root {
+    --ease-spring: cubic-bezier(0.16, 1, 0.3, 1);
+    --ease-exit: cubic-bezier(0.4, 0, 1, 1);
+    --dur-spring: 180ms;
+    --dur-dropdown: 160ms;
+    --dur-exit: 135ms;
+  }
+
   body {
     font-family: var(--font-sans);
     color: #1e293b;
@@ -34,6 +42,95 @@
     color: #f8fafc;
     background-color: #090d16;
   }
+}
+
+/* =========================================================================
+   SPRING PHYSICS KEYFRAMES & LAYERED FROSTED OVERLAY BRIDGE
+   Compositor-only (transform + opacity) animations using cubic-bezier(0.16, 1, 0.3, 1)
+   ========================================================================= */
+
+@keyframes soko-spring-enter {
+  0% {
+    opacity: var(--soko-enter-opacity, 1);
+    transform: translate3d(var(--soko-enter-x, 0), var(--soko-enter-y, 0), 0)
+      scale(var(--soko-enter-scale, 1));
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes soko-backdrop-enter {
+  0% {
+    opacity: 0;
+  }
+  100% {
+    opacity: 1;
+  }
+}
+
+.animate-in {
+  --soko-enter-opacity: 0;
+  --soko-enter-scale: 1;
+  --soko-enter-x: 0;
+  --soko-enter-y: 0;
+  --soko-enter-duration: 180ms;
+  animation: soko-spring-enter var(--soko-enter-duration) cubic-bezier(0.16, 1, 0.3, 1) both;
+  will-change: transform, opacity;
+}
+
+.animate-fade-in,
+.animate-fadeIn {
+  animation: soko-backdrop-enter 180ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.fade-in {
+  --soko-enter-opacity: 0;
+}
+
+.fade-in-50 {
+  --soko-enter-opacity: 0.25;
+}
+
+.zoom-in-95 {
+  --soko-enter-scale: 0.96;
+  --soko-enter-y: 8px;
+}
+
+.slide-in-from-right {
+  --soko-enter-x: 28px;
+  --soko-enter-opacity: 0.85;
+}
+
+.slide-in-from-left {
+  --soko-enter-x: -28px;
+  --soko-enter-opacity: 0.85;
+}
+
+.slide-in-from-bottom-4 {
+  --soko-enter-y: 16px;
+}
+
+.slide-in-from-bottom-5 {
+  --soko-enter-y: 20px;
+}
+
+.slide-in-from-top-2 {
+  --soko-enter-y: -8px;
+}
+
+.duration-150 {
+  --soko-enter-duration: 160ms;
+}
+
+.duration-200 {
+  --soko-enter-duration: 180ms;
+}
+
+.soko-frosted-backdrop {
+  backdrop-filter: blur(10px) saturate(135%);
+  -webkit-backdrop-filter: blur(10px) saturate(135%);
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -300,7 +397,7 @@ html.dark .bg-slate-900\/60,
 html.dark .bg-slate-900\/70,
 html.dark .bg-black\/50,
 html.dark .bg-black\/60 {
-  background-color: rgba(2, 6, 23, 0.85) !important;
+  background-color: rgba(2, 6, 23, 0.76) !important;
 }
 
 /* Ensure thermal receipts always retain white paper look */
@@ -333,11 +430,19 @@ html.dark .bg-black\/60 {
   #sidebar-nav,
   #mobile-bottom-nav,
   .no-print,
+  .soko-overlay-backdrop,
   button,
   #payment-checkout-modal,
   #business-profile-settings-modal-backdrop,
   #reset-store-modal-backdrop {
     display: none !important;
+  }
+
+  .animate-in,
+  .soko-print-static {
+    animation: none !important;
+    transform: none !important;
+    transition: none !important;
   }
 
   /* -------------------------------------------------------------

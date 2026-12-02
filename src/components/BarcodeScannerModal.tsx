@@ -28,6 +28,7 @@ import { soundFx } from '../utils/audio';
 import { BarcodeVisual } from './BarcodeVisual';
 import { Product } from '../types';
 import { simulateHardwareBarcodeBurst } from '../utils/backgroundScanner';
+import { ModalOverlay } from './common/MotionPrimitives';
 
 interface BarcodeScannerModalProps {
   isOpen: boolean;
@@ -585,15 +586,17 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({ isOpen
     return scanHistory.reduce((sum, item) => sum + item.count, 0);
   }, [scanHistory]);
 
-  if (!isOpen) return null;
-
   return (
-    <div
+    <ModalOverlay
+      isOpen={isOpen}
+      onBackdropClick={onClose}
       id="barcode-scanner-modal"
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-xs p-2 sm:p-4 overflow-y-auto animate-fade-in"
+      containerClassName="fixed inset-0 z-50 flex items-center justify-center p-2 sm:p-4 overflow-y-auto"
+      backdropClassName="bg-slate-950/60 dark:bg-slate-950/80 soko-frosted-backdrop"
+      panelClassName="relative z-10 w-full max-w-2xl my-auto"
     >
       <div
-        className="bg-white w-full max-w-2xl rounded-2xl sm:rounded-3xl shadow-2xl overflow-hidden border border-slate-200 flex flex-col max-h-[96vh] sm:max-h-[90vh] my-auto"
+        className="bg-white w-full max-w-2xl rounded-2xl sm:rounded-3xl shadow-2xl overflow-hidden border border-slate-200 flex flex-col max-h-[96vh] sm:max-h-[90vh]"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Modal Header */}
@@ -1338,6 +1341,6 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({ isOpen
           </button>
         </div>
       </div>
-    </div>
+    </ModalOverlay>
   );
 };

@@ -12,6 +12,7 @@ import {
 } from 'lucide-react';
 import { usePos } from '../context/PosContext';
 import { Category } from '../types';
+import { ModalOverlay, FlipList, FlipItem } from './common/MotionPrimitives';
 
 interface CategoryManagerModalProps {
   isOpen: boolean;
@@ -61,8 +62,6 @@ export const CategoryManagerModal: React.FC<CategoryManagerModalProps> = ({
 
   // Delete confirm state
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
-
-  if (!isOpen) return null;
 
   const handleStartAdd = () => {
     setIsAddingNew(true);
@@ -155,7 +154,7 @@ export const CategoryManagerModal: React.FC<CategoryManagerModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4 animate-in fade-in duration-150">
+    <ModalOverlay isOpen={isOpen} onBackdropClick={onClose}>
       <div className="bg-white dark:bg-slate-900 w-full max-w-xl rounded-2xl shadow-2xl border border-slate-200 dark:border-slate-800 flex flex-col max-h-[90vh] overflow-hidden">
         {/* Header */}
         <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between bg-slate-50/50 dark:bg-slate-800/40">
@@ -301,7 +300,7 @@ export const CategoryManagerModal: React.FC<CategoryManagerModalProps> = ({
           )}
 
           {/* List of Categories */}
-          <div className="space-y-2">
+          <FlipList className="space-y-2">
             {categoryList.map((cat) => {
               const isDefaultAll = cat.name.toLowerCase() === 'all';
               const isEditing = editingId === cat.id;
@@ -315,10 +314,8 @@ export const CategoryManagerModal: React.FC<CategoryManagerModalProps> = ({
 
               if (isEditing) {
                 return (
-                  <div
-                    key={cat.id}
-                    className="p-3 bg-slate-50 dark:bg-slate-800/80 border border-blue-400 dark:border-blue-600 rounded-xl space-y-2.5"
-                  >
+                  <FlipItem key={cat.id}>
+                    <div className="p-3 bg-slate-50 dark:bg-slate-800/80 border border-blue-400 dark:border-blue-600 rounded-xl space-y-2.5">
                     <div className="flex items-center justify-between">
                       <span className="text-xs font-bold text-slate-800 dark:text-slate-200">
                         Edit Category
@@ -393,14 +390,13 @@ export const CategoryManagerModal: React.FC<CategoryManagerModalProps> = ({
                       </div>
                     </div>
                   </div>
+                  </FlipItem>
                 );
               }
 
               return (
-                <div
-                  key={cat.id}
-                  className="flex items-center justify-between p-3 rounded-xl border border-slate-200 dark:border-slate-800 hover:bg-slate-50 dark:hover:bg-slate-800/40 transition group"
-                >
+                <FlipItem key={cat.id}>
+                  <div className="flex items-center justify-between p-3 rounded-xl border border-slate-200 dark:border-slate-800 hover:bg-slate-50 dark:hover:bg-slate-800/40 transition group">
                   <div className="flex items-center gap-3 min-w-0">
                     <span
                       className="w-3.5 h-3.5 rounded-full shrink-0 shadow-2xs"
@@ -477,9 +473,10 @@ export const CategoryManagerModal: React.FC<CategoryManagerModalProps> = ({
                     )}
                   </div>
                 </div>
+                </FlipItem>
               );
             })}
-          </div>
+          </FlipList>
         </div>
 
         {/* Footer */}
@@ -496,6 +493,6 @@ export const CategoryManagerModal: React.FC<CategoryManagerModalProps> = ({
           </button>
         </div>
       </div>
-    </div>
+    </ModalOverlay>
   );
 };

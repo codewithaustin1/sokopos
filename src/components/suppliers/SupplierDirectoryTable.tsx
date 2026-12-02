@@ -15,6 +15,7 @@ import {
   SortDirection,
   SupplierSortKey,
 } from './supplierConstants';
+import { FlipTableBody, FlipTableRow } from '../common/MotionPrimitives';
 
 interface SupplierTableRowProps {
   supplier: Supplier;
@@ -30,7 +31,7 @@ const SupplierTableRow: React.FC<SupplierTableRowProps> = React.memo(
     const isActive = supplier.status === 'active';
 
     return (
-      <tr className="hover:bg-slate-50/90 transition-colors">
+      <FlipTableRow className="hover:bg-slate-50/90 transition-colors">
         <td className="py-2.5 pl-5 pr-3 align-middle">
           <button
             type="button"
@@ -124,7 +125,7 @@ const SupplierTableRow: React.FC<SupplierTableRowProps> = React.memo(
             </button>
           </div>
         </td>
-      </tr>
+      </FlipTableRow>
     );
   }
 );
@@ -217,7 +218,7 @@ export const SupplierDirectoryTable: React.FC<SupplierDirectoryTableProps> = Rea
               </th>
             </tr>
           </thead>
-          <tbody className="text-xs divide-y divide-slate-100 text-slate-800 bg-white">
+          <FlipTableBody className="text-xs divide-y divide-slate-100 text-slate-800 bg-white">
             {suppliers.map((supp) => (
               <SupplierTableRow
                 key={supp.id}
@@ -229,7 +230,7 @@ export const SupplierDirectoryTable: React.FC<SupplierDirectoryTableProps> = Rea
                 onLink={onLink}
               />
             ))}
-          </tbody>
+          </FlipTableBody>
         </table>
       </div>
     );

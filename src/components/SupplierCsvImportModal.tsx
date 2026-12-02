@@ -17,6 +17,7 @@ import {
   downloadSupplierCsvTemplate,
   downloadSupplierValidationReport,
 } from '../utils/supplierCsv';
+import { ModalOverlay } from './common/MotionPrimitives';
 
 interface SupplierCsvImportModalProps {
   isOpen: boolean;
@@ -61,8 +62,6 @@ export const SupplierCsvImportModal: React.FC<SupplierCsvImportModalProps> = ({
     if (filterTab === 'all') return analysis.rows;
     return analysis.rows.filter((r) => r.status === filterTab);
   }, [analysis, filterTab]);
-
-  if (!isOpen) return null;
 
   const resetAndClose = () => {
     setStep('upload');
@@ -172,12 +171,14 @@ export const SupplierCsvImportModal: React.FC<SupplierCsvImportModalProps> = ({
   };
 
   return (
-    <div
+    <ModalOverlay
+      isOpen={isOpen}
+      onBackdropClick={() => {
+        if (!isCommitting) resetAndClose();
+      }}
       id="supplier-csv-import-modal"
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby="supplier-csv-modal-title"
-      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/55 backdrop-blur-[1px] p-3 sm:p-4"
+      ariaLabelledBy="supplier-csv-modal-title"
+      containerClassName="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 overflow-y-auto"
     >
       <div className="bg-white w-full max-w-3xl rounded-xl border border-slate-200 shadow-2xl overflow-hidden flex flex-col max-h-[92vh]">
         {/* Header */}
@@ -588,6 +589,6 @@ export const SupplierCsvImportModal: React.FC<SupplierCsvImportModalProps> = ({
           </div>
         </div>
       </div>
-    </div>
+    </ModalOverlay>
   );
 };

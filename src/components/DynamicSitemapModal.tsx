@@ -18,6 +18,7 @@ import {
   generateSitemapXml,
   generateSitemapJson,
 } from '../utils/sitemapManifest';
+import { ModalOverlay } from './common/MotionPrimitives';
 
 interface DynamicSitemapModalProps {
   isOpen: boolean;
@@ -63,8 +64,6 @@ export const DynamicSitemapModal: React.FC<DynamicSitemapModalProps> = ({
     });
   }, [systemPaths, activeCategory, searchQuery]);
 
-  if (!isOpen) return null;
-
   const publicCount = systemPaths.filter((p) => !p.authRequired).length;
   const protectedCount = systemPaths.filter((p) => p.authRequired).length;
 
@@ -90,15 +89,17 @@ export const DynamicSitemapModal: React.FC<DynamicSitemapModalProps> = ({
   };
 
   return (
-    <div
+    <ModalOverlay
+      isOpen={isOpen}
+      onBackdropClick={onClose}
       id="dynamic-sitemap-modal-overlay"
-      className="fixed inset-0 z-[150] flex items-center justify-center bg-slate-950/85 backdrop-blur-md p-3 sm:p-5 animate-in fade-in duration-200"
+      ariaLabelledBy="sitemap-modal-title"
+      containerClassName="fixed inset-0 z-[150] flex items-center justify-center p-3 sm:p-5"
+      backdropClassName="bg-slate-950/75 dark:bg-slate-950/85 soko-frosted-backdrop"
+      panelClassName="relative z-10 w-full max-w-5xl"
     >
       <div
-        className="w-full max-w-5xl bg-slate-900 border border-slate-700/80 rounded-2xl sm:rounded-3xl shadow-2xl shadow-blue-950/60 overflow-hidden flex flex-col max-h-[92vh] text-slate-100 animate-in zoom-in-95 duration-150"
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby="sitemap-modal-title"
+        className="w-full max-w-5xl bg-slate-900 border border-slate-700/80 rounded-2xl sm:rounded-3xl shadow-2xl shadow-blue-950/60 overflow-hidden flex flex-col max-h-[92vh] text-slate-100"
       >
         {/* Header Bar */}
         <div className="bg-slate-950 px-4 sm:px-6 py-4 border-b border-slate-800 flex items-center justify-between shrink-0">
@@ -384,6 +385,6 @@ export const DynamicSitemapModal: React.FC<DynamicSitemapModalProps> = ({
           </button>
         </div>
       </div>
-    </div>
+    </ModalOverlay>
   );
 };

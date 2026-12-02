@@ -1,5 +1,7 @@
 import React, { useEffect, useRef } from 'react';
 import { createPortal } from 'react-dom';
+import { AnimatePresence, motion } from 'framer-motion';
+import { SPRING_ENTER_TRANSITION, QUICK_EXIT_TRANSITION } from './MotionPrimitives';
 import {
   X,
   ArrowRight,
@@ -241,28 +243,33 @@ export const MobileSlideDrawer: React.FC<MobileSlideDrawerProps> = ({
   }
 
   return createPortal(
-    <>
-      {/* Semi-Transparent Dark Backdrop */}
-      <div
-        id="menu-backdrop"
-        onClick={onClose}
-        className={`backdrop-fade fixed inset-0 z-40 bg-slate-900/60 backdrop-blur-xs ${
-          isOpen ? 'opacity-100 visible' : 'opacity-0 invisible pointer-events-none'
-        }`}
-        aria-hidden="true"
-      />
+    <AnimatePresence>
+      {isOpen && (
+        <>
+          {/* Semi-Transparent Frosted Backdrop */}
+          <motion.div
+            key="mobile-drawer-backdrop"
+            id="menu-backdrop"
+            onClick={onClose}
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1, transition: SPRING_ENTER_TRANSITION }}
+            exit={{ opacity: 0, transition: QUICK_EXIT_TRANSITION }}
+            className="soko-overlay-backdrop no-print fixed inset-0 z-40 bg-slate-950/55 dark:bg-slate-950/75 soko-frosted-backdrop"
+            aria-hidden="true"
+          />
 
-      {/* Slide-In Drawer Navigation Menu */}
-      <aside
-        id="slide-menu"
-        ref={slideMenuRef}
-        tabIndex={-1}
-        aria-label="Mobile Navigation Drawer"
-        aria-hidden={!isOpen}
-        className={`drawer-slide fixed top-0 right-0 bottom-0 z-50 w-full max-w-xs bg-white shadow-2xl flex flex-col ${
-          isOpen ? 'translate-x-0' : 'translate-x-full'
-        }`}
-      >
+          {/* Slide-In Drawer Navigation Menu */}
+          <motion.aside
+            key="mobile-drawer-panel"
+            id="slide-menu"
+            ref={slideMenuRef}
+            tabIndex={-1}
+            aria-label="Mobile Navigation Drawer"
+            initial={{ opacity: 0.85, x: 40 }}
+            animate={{ opacity: 1, x: 0, transition: SPRING_ENTER_TRANSITION }}
+            exit={{ opacity: 0, x: 32, transition: QUICK_EXIT_TRANSITION }}
+            className="fixed top-0 right-0 bottom-0 z-50 w-full max-w-xs bg-white shadow-2xl flex flex-col"
+          >
         {/* Drawer Header */}
         <div className="p-5 border-b border-slate-100 flex items-center justify-between bg-slate-50/50 shrink-0">
           <div className="flex items-center gap-2.5 text-slate-900 font-bold text-lg min-w-0">
@@ -490,8 +497,10 @@ export const MobileSlideDrawer: React.FC<MobileSlideDrawerProps> = ({
             &copy; 2026 Sokoplus Horizon &middot; SokoPoS&trade; &middot; All rights reserved
           </div>
         </div>
-      </aside>
-    </>,
+      </motion.aside>
+        </>
+      )}
+    </AnimatePresence>,
     document.body
   );
 };

@@ -1,4 +1,4 @@
-import React, { useEffect, useId, useMemo, useState } from 'react';
+import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
 import {
   X,
   Check,
@@ -18,6 +18,7 @@ import {
   resolveKraTaxTypeCode,
 } from '../../utils/etimsFiscalMapper';
 import { resolveDynamicTaxRate } from '../../utils/taxResolver';
+import { ModalOverlay } from '../common/MotionPrimitives';
 
 export type BulkActionMode =
   | 'all'
@@ -84,6 +85,11 @@ export const BulkInventoryActionModal: React.FC<BulkInventoryActionModalProps> =
 
   const canViewCost = can('viewCostPrice');
   const titleId = useId();
+  const lastProductsRef = useRef<Product[]>(selectedProducts);
+  if (selectedProducts.length > 0) {
+    lastProductsRef.current = selectedProducts;
+  }
+  const activeProducts = selectedProducts.length > 0 ? selectedProducts : lastProductsRef.current;
 
   // Independent field-group enable toggles
   const [enableSellingPrice, setEnableSellingPrice] = useState(false);
@@ -239,7 +245,7 @@ export const BulkInventoryActionModal: React.FC<BulkInventoryActionModalProps> =
     const nextCategoryValue = customCategory.trim() || categoryValue || 'All';
     const chosenSupplier = suppliers.find((s) => s.id === supplierValue) || null;
 
-    return selectedProducts.map((p) => {
+    return activeProducts.map((p) => {
       const updates: Partial<Product> = {};
 
       const oldSelling = p.sellingPrice;
@@ -362,7 +368,7 @@ export const BulkInventoryActionModal: React.FC<BulkInventoryActionModalProps> =
       };
     });
   }, [
-    selectedProducts,
+    activeProducts,
     enableSellingPrice,
     priceOp,
     priceAmount,
@@ -401,8 +407,6 @@ export const BulkInventoryActionModal: React.FC<BulkInventoryActionModalProps> =
     return { belowCostCount, zeroStockCount };
   }, [projectedRows]);
 
-  if (!isOpen || selectedProducts.length === 0) return null;
-
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (activeFieldCount === 0 || validationErrors.length > 0) return;
@@ -422,8 +426,8 @@ export const BulkInventoryActionModal: React.FC<BulkInventoryActionModalProps> =
     if (enableCategory) changedParts.push('category');
     if (enableSupplier) changedParts.push('supplier');
 
-    const summaryLabel = `Bulk updated ${changedParts.join(', ')} for ${selectedProducts.length} product${
-      selectedProducts.length === 1 ? '' : 's'
+    const summaryLabel = `Bulk updated ${changedParts.join(', ')} for ${activeProducts.length} product${
+      activeProducts.length === 1 ? '' : 's'
     }`;
 
     bulkUpdateProducts(
@@ -451,12 +455,12 @@ export const BulkInventoryActionModal: React.FC<BulkInventoryActionModalProps> =
   };
 
   return (
-    <div
+    <ModalOverlay
+      isOpen={isOpen && selectedProducts.length > 0}
+      onBackdropClick={onClose}
       id="bulk-inventory-edit-modal"
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby={titleId}
-      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/55 backdrop-blur-[1px] p-2 sm:p-4"
+      ariaLabelledBy={titleId}
+      containerClassName="fixed inset-0 z-50 flex items-center justify-center p-2 sm:p-4 overflow-y-auto"
     >
       <div className="bg-white w-full max-w-5xl rounded-2xl border border-slate-200 shadow-2xl overflow-hidden flex flex-col max-h-[94vh]">
         {/* Header */}
@@ -471,7 +475,7 @@ export const BulkInventoryActionModal: React.FC<BulkInventoryActionModalProps> =
               </h3>
               <p className="text-[11px] sm:text-xs text-slate-300 flex items-center gap-1.5 truncate">
                 <span className="font-mono font-semibold text-emerald-400 tabular-nums">
-                  {selectedProducts.length} {selectedProducts.length === 1 ? 'SKU' : 'SKUs'} selected
+                  {activeProducts.length} {activeProducts.length === 1 ? 'SKU' : 'SKUs'} selected
                 </span>
                 <span aria-hidden="true" className="text-slate-500">·</span>
                 <span className="tabular-nums">
@@ -941,7 +945,7 @@ export const BulkInventoryActionModal: React.FC<BulkInventoryActionModalProps> =
                   <span className="font-bold text-slate-900">Live Impact Preview</span>
                   <span className="text-slate-300" aria-hidden="true">·</span>
                   <span className="text-slate-600 tabular-nums">
-                    {selectedProducts.length} SKUs
+                    {activeProducts.length} SKUs
                   </span>
                   {enableStock && (
                     <>
@@ -990,7 +994,7 @@ export const BulkInventoryActionModal: React.FC<BulkInventoryActionModalProps> =
                     No fields enabled yet
                   </p>
                   <p className="text-xs text-slate-500 mt-1 max-w-xs leading-relaxed">
-                    Check one or more sections on the left to preview exact before-and-after values for your {selectedProducts.length} selected items.
+                    Check one or more sections on the left to preview exact before-and-after values for your {activeProducts.length} selected items.
                   </p>
                 </div>
               ) : (
@@ -1163,7 +1167,7 @@ export const BulkInventoryActionModal: React.FC<BulkInventoryActionModalProps> =
             <div className="text-xs text-slate-600 tabular-nums">
               {activeFieldCount === 0
                 ? 'Enable at least one field to continue'
-                : `${activeFieldCount} field${activeFieldCount === 1 ? '' : 's'} queued across ${selectedProducts.length} item${selectedProducts.length === 1 ? '' : 's'}`}
+                : `${activeFieldCount} field${activeFieldCount === 1 ? '' : 's'} queued across ${activeProducts.length} item${activeProducts.length === 1 ? '' : 's'}`}
             </div>
 
             <div className="flex items-center gap-2 ml-auto">
@@ -1180,12 +1184,12 @@ export const BulkInventoryActionModal: React.FC<BulkInventoryActionModalProps> =
                 className="min-h-[38px] px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-700 disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
               >
                 <Check className="w-3.5 h-3.5" />
-                <span>Apply to {selectedProducts.length} Items</span>
+                <span>Apply to {activeProducts.length} Items</span>
               </button>
             </div>
           </div>
         </form>
       </div>
-    </div>
+    </ModalOverlay>
   );
 };
