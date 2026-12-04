@@ -12,6 +12,7 @@ export const PinLockModal: React.FC = () => {
     currentLocation,
     forceLogoutSession,
     logout,
+    isAuthTransitioning,
     isDarkMode,
   } = usePos();
 
@@ -53,7 +54,7 @@ export const PinLockModal: React.FC = () => {
   }, [isPinLocked, isVerifying, pinInput]);
 
   const performVerification = async (pin: string) => {
-    if (isVerifying) return;
+    if (isVerifying || isAuthTransitioning) return;
     setIsVerifying(true);
     setErrorMsg(null);
     try {
@@ -71,7 +72,7 @@ export const PinLockModal: React.FC = () => {
   };
 
   const handleDigit = (digit: string) => {
-    if (isVerifying) return;
+    if (isVerifying || isAuthTransitioning) return;
     if (pinInput.length < 4) {
       const nextPin = pinInput + digit;
       setPinInput(nextPin);
@@ -86,13 +87,13 @@ export const PinLockModal: React.FC = () => {
   };
 
   const handleClear = () => {
-    if (isVerifying) return;
+    if (isVerifying || isAuthTransitioning) return;
     setPinInput('');
     setErrorMsg(null);
   };
 
   const handleEnter = () => {
-    if (isVerifying || pinInput.length === 0) return;
+    if (isVerifying || isAuthTransitioning || pinInput.length === 0) return;
     performVerification(pinInput);
   };
 
@@ -200,17 +201,19 @@ export const PinLockModal: React.FC = () => {
           {/* Switch Account Action */}
           <button
             type="button"
+            disabled={isAuthTransitioning}
             onClick={() => {
+              if (isAuthTransitioning) return;
               if (typeof forceLogoutSession === 'function') {
                 forceLogoutSession('admin_action', undefined, 'Operator switched at locked terminal');
               } else {
                 logout();
               }
             }}
-            className="mt-3 sm:mt-4 min-h-[40px] text-xs font-semibold text-slate-500 dark:text-slate-400 hover:text-red-600 dark:hover:text-red-400 transition flex items-center gap-1.5 cursor-pointer py-2 px-3 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap"
+            className="mt-3 sm:mt-4 min-h-[40px] text-xs font-semibold text-slate-500 dark:text-slate-400 hover:text-red-600 dark:hover:text-red-400 disabled:opacity-50 disabled:cursor-not-allowed transition flex items-center gap-1.5 cursor-pointer py-2 px-3 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap"
           >
             <LogOut className="w-3.5 h-3.5 shrink-0" />
-            <span>Not {currentCashier.name.split(' ')[0]}? Switch cashier</span>
+            <span>{isAuthTransitioning ? 'Switching operator...' : `Not ${currentCashier.name.split(' ')[0]}? Switch cashier`}</span>
           </button>
         </div>
 

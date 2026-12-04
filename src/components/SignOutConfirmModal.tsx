@@ -22,11 +22,13 @@ export const SignOutConfirmModal: React.FC<SignOutConfirmModalProps> = ({
     logout,
     activeShift,
     isDemoSession,
+    isAuthTransitioning,
   } = usePos();
 
   const isShiftOpen = !!activeShift && activeShift.status === 'open';
 
   const handleConfirmSignOut = () => {
+    if (isAuthTransitioning) return;
     const success = logout();
     if (success) {
       onClose();
@@ -157,11 +159,12 @@ export const SignOutConfirmModal: React.FC<SignOutConfirmModalProps> = ({
             <button
               type="button"
               id="confirm-signout-btn"
+              disabled={isAuthTransitioning}
               onClick={handleConfirmSignOut}
-              className="min-h-[44px] bg-red-600 hover:bg-red-700 active:bg-red-800 text-white text-xs font-bold px-5 py-2 rounded-xl transition shadow-xs flex items-center gap-2 cursor-pointer whitespace-nowrap"
+              className="min-h-[44px] bg-red-600 hover:bg-red-700 active:bg-red-800 disabled:opacity-60 disabled:cursor-not-allowed text-white text-xs font-bold px-5 py-2 rounded-xl transition shadow-xs flex items-center gap-2 cursor-pointer whitespace-nowrap"
             >
               <LogOut className="w-4 h-4 shrink-0" />
-              <span>Sign out now</span>
+              <span>{isAuthTransitioning ? 'Signing out...' : 'Sign out now'}</span>
             </button>
           </div>
         </div>

@@ -58,6 +58,7 @@ export const Header: React.FC<HeaderProps> = ({
     openShiftManagement,
     isSuperAdmin,
     logout,
+    isAuthTransitioning,
     openBusinessSettings,
     isDarkMode,
     toggleDarkMode,
@@ -586,7 +587,9 @@ export const Header: React.FC<HeaderProps> = ({
                 <button
                   id="user-menu-signout-btn"
                   type="button"
+                  disabled={isAuthTransitioning}
                   onClick={() => {
+                    if (isAuthTransitioning) return;
                     setIsUserMenuOpen(false);
                     if (openSignOutModal) {
                       openSignOutModal();
@@ -594,7 +597,7 @@ export const Header: React.FC<HeaderProps> = ({
                       logout();
                     }
                   }}
-                  className="w-full min-h-[40px] flex items-center justify-between px-3 py-2 rounded-lg text-left font-semibold text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40 transition-colors duration-150 cursor-pointer"
+                  className="w-full min-h-[40px] flex items-center justify-between px-3 py-2 rounded-lg text-left font-semibold text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40 disabled:opacity-50 disabled:cursor-not-allowed transition-colors duration-150 cursor-pointer"
                 >
                   <span className="flex items-center gap-2.5">
                     <LogOut className="w-4 h-4 text-red-500 dark:text-red-400 shrink-0" />

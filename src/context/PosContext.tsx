@@ -260,6 +260,7 @@ import {
   saveStaffCredentialOnServer,
   checkStaffIdentityAvailabilityOnServer,
   fetchStaffTerminalBootstrap,
+  setStaffTerminalToken,
   clearStaffTerminalToken,
   getStaffTerminalToken,
   syncStaffOutboxViaServer,
@@ -307,6 +308,7 @@ interface PosContextType {
   currentUser: AuthUser | null;
   isFirebaseAuthLoading: boolean;
   isAuthTransitioning: boolean;
+  lastStaffLoginError: string | null;
   activateTerminalSession: () => void;
   sessionEpoch: number;
   foreignOutboxSummary: ForeignOutboxSummary;
@@ -335,7 +337,12 @@ interface PosContextType {
   appointedDemoCashier: Cashier | null;
   appointDemoCashier: (cashierId: string) => void;
   isDemoSession: boolean;
-  loginWithGoogle: (email: string, name?: string, newBusinessName?: string) => boolean;
+  loginWithGoogle: (
+    email: string,
+    name?: string,
+    newBusinessName?: string,
+    options?: { cachedBusinesses?: Business[] }
+  ) => boolean;
   loginWithCredentials: (username: string, pin: string, isDemo?: boolean) => Promise<boolean>;
   logout: () => boolean;
   provisionBusiness: (name: string, ownerEmail: string, ownerName: string, plan: BusinessPlanTier) => Business;
@@ -896,7 +903,7 @@ const PosContext = createContext<PosContextType | undefined>(undefined);
 
 // Lightweight synchronous boot/UI preference keys retained in localStorage.
 // Heavy operational POS entities, logs, branding assets, and the sync outbox reside in IndexedDB + OPFS.
-const STORAGE_KEYS = {
+export const STORAGE_KEYS = {
   CURRENT_USER: 'sokopos_auth_user_v2',
   IS_LOGGED_OUT: 'sokopos_is_logged_out_v2',
   ACTIVE_BIZ_ID: 'sokopos_active_biz_v2',
@@ -982,6 +989,36 @@ export function getStableBusinessIdForEmail(email: string): string {
 }
 
 const OFFLINE_OWNER_VERIFIER_KEY = 'sokopos_offline_owner_verifier_v1';
+const OFFLINE_OWNER_ATTEMPTS_KEY = 'sokopos_offline_owner_attempts_v1';
+const OFFLINE_OWNER_MAX_ATTEMPTS = 5;
+const OFFLINE_OWNER_LOCKOUT_MS = 15 * 60 * 1000;
+
+function withTimeout<T>(promise: Promise<T>, ms: number, fallbackValue: T): Promise<T> {
+  return new Promise<T>((resolve) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        resolve(fallbackValue);
+      }
+    }, ms);
+    promise
+      .then((val) => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          resolve(val);
+        }
+      })
+      .catch(() => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          resolve(fallbackValue);
+        }
+      });
+  });
+}
 
 function toHexBytes(bytes: Uint8Array): string {
   return Array.from(bytes)
@@ -1014,48 +1051,118 @@ async function deriveOfflineOwnerDigest(password: string, saltBytes: Uint8Array)
   return toHexBytes(new Uint8Array(bits));
 }
 
+function resetOfflineOwnerAttempts(email?: string): void {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return;
+    if (!email) {
+      localStorage.removeItem(OFFLINE_OWNER_ATTEMPTS_KEY);
+      return;
+    }
+    const raw = localStorage.getItem(OFFLINE_OWNER_ATTEMPTS_KEY);
+    if (!raw) return;
+    const parsed = JSON.parse(raw) as Record<string, { count: number; lockedUntil: number }>;
+    const normalized = email.trim().toLowerCase();
+    if (parsed && typeof parsed === 'object' && normalized in parsed) {
+      delete parsed[normalized];
+      localStorage.setItem(OFFLINE_OWNER_ATTEMPTS_KEY, JSON.stringify(parsed));
+    }
+  } catch {
+    // Ignore storage unavailability
+  }
+}
+
 async function saveOfflineOwnerVerifier(email: string, password: string): Promise<void> {
   try {
     if (typeof window === 'undefined' || !window.crypto?.subtle) return;
+    const normalized = email.trim().toLowerCase();
     const salt = window.crypto.getRandomValues(new Uint8Array(16));
     const hashHex = await deriveOfflineOwnerDigest(password, salt);
     localStorage.setItem(
       OFFLINE_OWNER_VERIFIER_KEY,
       JSON.stringify({
-        email: email.trim().toLowerCase(),
+        email: normalized,
         saltHex: toHexBytes(salt),
         hashHex,
         updatedAt: new Date().toISOString(),
       })
     );
+    resetOfflineOwnerAttempts(normalized);
   } catch {
     // Ignore storage/WebCrypto unavailability
   }
 }
 
-async function verifyOfflineOwnerPassword(email: string, password: string): Promise<boolean> {
+async function verifyOfflineOwnerPassword(
+  email: string,
+  password: string
+): Promise<{ ok: boolean; error?: string }> {
   try {
-    if (typeof window === 'undefined' || !window.crypto?.subtle) return false;
+    if (typeof window === 'undefined' || !window.crypto?.subtle) {
+      return { ok: false };
+    }
+    const normalized = email.trim().toLowerCase();
+    const now = Date.now();
+    let attemptsMap: Record<string, { count: number; lockedUntil: number }> = {};
+    try {
+      const rawAttempts = localStorage.getItem(OFFLINE_OWNER_ATTEMPTS_KEY);
+      if (rawAttempts) {
+        const parsedAttempts = JSON.parse(rawAttempts);
+        if (parsedAttempts && typeof parsedAttempts === 'object') {
+          attemptsMap = parsedAttempts;
+        }
+      }
+    } catch {
+      attemptsMap = {};
+    }
+
+    const currentRecord = attemptsMap[normalized] || { count: 0, lockedUntil: 0 };
+    if (currentRecord.lockedUntil > now) {
+      const minsLeft = Math.max(1, Math.ceil((currentRecord.lockedUntil - now) / 60_000));
+      return {
+        ok: false,
+        error: `Too many offline sign-in attempts. Try again in ${minsLeft} minute${minsLeft === 1 ? '' : 's'} or reconnect to the internet.`,
+      };
+    }
+
     const raw = localStorage.getItem(OFFLINE_OWNER_VERIFIER_KEY);
-    if (!raw) return false;
+    if (!raw) return { ok: false };
     const parsed = JSON.parse(raw) as { email?: string; saltHex?: string; hashHex?: string };
     if (
       !parsed?.email ||
       !parsed?.saltHex ||
       !parsed?.hashHex ||
-      parsed.email !== email.trim().toLowerCase()
+      parsed.email !== normalized
     ) {
-      return false;
+      return { ok: false };
     }
     const computed = await deriveOfflineOwnerDigest(password, fromHexBytes(parsed.saltHex));
-    if (computed.length !== parsed.hashHex.length) return false;
+    if (computed.length !== parsed.hashHex.length) return { ok: false };
     let diff = 0;
     for (let i = 0; i < computed.length; i++) {
       diff |= computed.charCodeAt(i) ^ parsed.hashHex.charCodeAt(i);
     }
-    return diff === 0;
+    if (diff === 0) {
+      resetOfflineOwnerAttempts(normalized);
+      return { ok: true };
+    }
+
+    const nextCount = (currentRecord.lockedUntil > 0 && currentRecord.lockedUntil <= now ? 0 : currentRecord.count) + 1;
+    const nextLockedUntil = nextCount >= OFFLINE_OWNER_MAX_ATTEMPTS ? now + OFFLINE_OWNER_LOCKOUT_MS : 0;
+    attemptsMap[normalized] = { count: nextCount, lockedUntil: nextLockedUntil };
+    try {
+      localStorage.setItem(OFFLINE_OWNER_ATTEMPTS_KEY, JSON.stringify(attemptsMap));
+    } catch {
+      // ignore storage quota
+    }
+    if (nextLockedUntil > now) {
+      return {
+        ok: false,
+        error: 'Too many offline sign-in attempts. Terminal offline unlock is paused for 15 minutes.',
+      };
+    }
+    return { ok: false };
   } catch {
-    return false;
+    return { ok: false };
   }
 }
 
@@ -1070,6 +1177,36 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
   const authTransitionEpochRef = useRef<number>(0);
   const isTearingDownSessionRef = useRef<boolean>(false);
   const activeManualLoginRef = useRef<boolean>(false);
+  const hasInitialAuthSettledRef = useRef<boolean>(false);
+  const activeListenersRef = useRef<Set<() => void>>(new Set());
+  const authMutexRef = useRef<Promise<void>>(Promise.resolve());
+
+  const registerActiveListener = useCallback((unsub: () => void): (() => void) => {
+    activeListenersRef.current.add(unsub);
+    return () => {
+      activeListenersRef.current.delete(unsub);
+      try {
+        unsub();
+      } catch {
+        // Ignore teardown noise
+      }
+    };
+  }, []);
+
+  const runSerializedAuthOp = useCallback(async <T,>(operation: () => Promise<T>): Promise<T> => {
+    const previous = authMutexRef.current;
+    let release!: () => void;
+    authMutexRef.current = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    await previous.catch(() => {});
+    try {
+      return await operation();
+    } finally {
+      release();
+    }
+  }, []);
+
   const resetClientSessionStateRef = useRef<
     (options?: {
       preserveDemoIntent?: boolean;
@@ -1079,6 +1216,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     }) => Promise<void>
   >(async () => {});
   const [isAuthTransitioning, setIsAuthTransitioning] = useState<boolean>(false);
+  const [lastStaffLoginError, setLastStaffLoginError] = useState<string | null>(null);
   const [sessionEpoch, setSessionEpoch] = useState<number>(0);
   const [isForeignOutboxDismissed, setIsForeignOutboxDismissed] = useState<boolean>(false);
   const [isStorageHydrated, setIsStorageHydrated] = useState<boolean>(false);
@@ -1366,32 +1504,44 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     userEmail: string,
     displayName?: string,
     customStoreName?: string,
-    options?: { ignoreCachedBusinesses?: boolean }
+    options?: { ignoreCachedBusinesses?: boolean; cachedBusinesses?: Business[] }
   ): Promise<{ winner: Business; purgedCount: number; isExistingAccount: boolean }> => {
     const normalizedEmail = userEmail.toLowerCase().trim();
     const isSuperAdminEmail = normalizedEmail === SUPER_ADMIN_EMAIL.toLowerCase();
     const now = new Date().toISOString();
 
-    // Verify strictly against owner's businesses in Firestore (never inherit stale cached businesses on fresh login)
-    let candidateBusinesses = options?.ignoreCachedBusinesses ? [] : [...businesses];
+    const fallbackCached = Array.isArray(options?.cachedBusinesses)
+      ? options.cachedBusinesses
+      : businesses;
+
+    // Verify strictly against owner's businesses in Firestore (falling back cleanly to cached matches when offline)
+    let candidateBusinesses = options?.ignoreCachedBusinesses
+      ? [...fallbackCached.filter((b) => b.ownerEmail && b.ownerEmail.toLowerCase().trim() === normalizedEmail)]
+      : [...fallbackCached];
     const remoteBusinessIds = new Set<string>();
-    try {
-      const [ownerMatches, superAdminBiz] = await Promise.all([
-        getBusinessesByOwnerEmailFromFirestore(normalizedEmail),
-        isSuperAdminEmail ? getBusinessByIdFromFirestore('biz-upfront') : Promise.resolve(null),
-      ]);
-      const remoteBizs = [...ownerMatches, ...(superAdminBiz ? [superAdminBiz] : [])];
-      if (remoteBizs.length > 0) {
-        const map = new Map<string, Business>();
-        candidateBusinesses.forEach((b) => map.set(b.id, b));
-        remoteBizs.forEach((b) => {
-          if (b?.id) remoteBusinessIds.add(b.id);
-          map.set(b.id, b);
-        });
-        candidateBusinesses = Array.from(map.values());
+    if (isOnlineRef.current) {
+      try {
+        const [ownerMatches, superAdminBiz] = await withTimeout(
+          Promise.all([
+            getBusinessesByOwnerEmailFromFirestore(normalizedEmail),
+            isSuperAdminEmail ? getBusinessByIdFromFirestore('biz-upfront') : Promise.resolve(null),
+          ]),
+          4500,
+          [[], null] as [Business[], Business | null]
+        );
+        const remoteBizs = [...ownerMatches, ...(superAdminBiz ? [superAdminBiz] : [])];
+        if (remoteBizs.length > 0) {
+          const map = new Map<string, Business>();
+          candidateBusinesses.forEach((b) => map.set(b.id, b));
+          remoteBizs.forEach((b) => {
+            if (b?.id) remoteBusinessIds.add(b.id);
+            map.set(b.id, b);
+          });
+          candidateBusinesses = Array.from(map.values());
+        }
+      } catch (err) {
+        console.warn('Could not fetch remote businesses for uniqueness check:', err);
       }
-    } catch (err) {
-      console.warn('Could not fetch remote businesses for uniqueness check:', err);
     }
 
     // 1. Find all businesses associated with this email in database or local state
@@ -1422,7 +1572,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       winner = { ...sorted[0], lastLoginAt: now };
       conflicts = sorted.slice(1);
     } else if (isSuperAdminEmail) {
-      const upfrontBiz = businesses.find((b) => b.id === 'biz-upfront') || INITIAL_BUSINESSES[0];
+      const upfrontBiz = fallbackCached.find((b) => b.id === 'biz-upfront') || INITIAL_BUSINESSES[0];
       winner = { ...upfrontBiz, lastLoginAt: now };
       isExistingAccount = true;
     } else {
@@ -1474,17 +1624,21 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       return nextBizs;
     });
 
-    // 4. Sync winner business document to Firestore BEFORE ensuring tenant defaults / user profile writes
-    if (auth.currentUser && (auth.currentUser.emailVerified || isSuperAdminEmail)) {
+    // 4. Sync winner business document to Firestore cleanly with bounded timeout (skip blocking when offline)
+    if (isOnlineRef.current && auth.currentUser && (auth.currentUser.emailVerified || isSuperAdminEmail)) {
       try {
         if (remoteBusinessIds.has(winner.id) && !isSuperAdminEmail) {
-          await updateBusinessInFirestore(winner.id, { lastLoginAt: winner.lastLoginAt });
+          await withTimeout(updateBusinessInFirestore(winner.id, { lastLoginAt: winner.lastLoginAt }), 4000, undefined);
         } else if (isSuperAdminEmail) {
-          await saveBusinessToFirestore(winner);
+          await withTimeout(saveBusinessToFirestore(winner), 4000, undefined);
         } else {
-          await ensureBusinessDocInFirestore(winner, normalizedEmail, {
-            skipInitialGet: !isExistingAccount,
-          });
+          await withTimeout(
+            ensureBusinessDocInFirestore(winner, normalizedEmail, {
+              skipInitialGet: !isExistingAccount,
+            }),
+            4000,
+            { ok: false, error: 'Timed out syncing business profile' }
+          );
         }
       } catch (e) {
         console.warn('Firestore sync winner note:', e);
@@ -1518,7 +1672,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     idToken?: string;
     isSuperAdminEmail?: boolean;
   }): Promise<void> => {
-    if (params.isSuperAdminEmail) return;
+    if (params.isSuperAdminEmail || !isOnlineRef.current) return;
     const attr = getCapturedReferralAttribution();
     const isPartnerPending = Boolean(
       typeof sessionStorage !== 'undefined' &&
@@ -1552,14 +1706,20 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
 
   // Firebase Real Connection Validation & Auth State Synchronizer
   useEffect(() => {
-    // Safety watchdog: ensure initial loading skeleton resolves within 1200ms even if Firebase auth is delayed in iframe
+    // Safety watchdog: resolves initial loading state if Firebase Auth persistence takes longer than 4.5s
     const watchdogTimer = setTimeout(() => {
-      setIsFirebaseAuthLoading(false);
-    }, 1200);
+      if (!hasInitialAuthSettledRef.current) {
+        setIsFirebaseAuthLoading(false);
+      }
+    }, 4500);
 
     const unsubscribe = onAuthStateChanged(auth, async (fbUser: FirebaseUser | null) => {
+      hasInitialAuthSettledRef.current = true;
       clearTimeout(watchdogTimer);
       if (isTearingDownSessionRef.current || activeManualLoginRef.current) {
+        if (!activeManualLoginRef.current && !isTearingDownSessionRef.current) {
+          setIsFirebaseAuthLoading(false);
+        }
         return;
       }
       const eventEpoch = authTransitionEpochRef.current;
@@ -1598,19 +1758,25 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
 
         setPendingVerificationEmail(null);
 
-        let tokenResult = await fbUser.getIdTokenResult();
+        let tokenResult = await fbUser.getIdTokenResult().catch(() => null);
         if (authTransitionEpochRef.current !== eventEpoch || isTearingDownSessionRef.current || activeManualLoginRef.current) {
           return;
         }
-        let idToken = tokenResult.token;
-        if (fbUser.emailVerified && tokenResult.claims?.email_verified !== true) {
-          idToken = await fbUser.getIdToken(true);
-          tokenResult = await fbUser.getIdTokenResult();
+        let idToken = tokenResult?.token || '';
+        if (isOnlineRef.current && fbUser.emailVerified && tokenResult?.claims?.email_verified !== true) {
+          try {
+            idToken = await withTimeout(fbUser.getIdToken(true), 4000, idToken);
+            tokenResult = (await fbUser.getIdTokenResult().catch(() => tokenResult)) || tokenResult;
+          } catch {
+            // Retain cached token offline/on transient network stall
+          }
           if (authTransitionEpochRef.current !== eventEpoch || isTearingDownSessionRef.current || activeManualLoginRef.current) {
             return;
           }
         }
-        const expirationTime = new Date(tokenResult.expirationTime).getTime();
+        const expirationTime = tokenResult?.expirationTime
+          ? new Date(tokenResult.expirationTime).getTime()
+          : Date.now() + 3600 * 1000;
 
         const pendingStoreName = sessionStorage.getItem('sokopos_pending_store_name') || undefined;
         if (pendingStoreName) {
@@ -1622,7 +1788,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
           normalizedEmail,
           fbUser.displayName || undefined,
           pendingStoreName,
-          { ignoreCachedBusinesses: true }
+          { ignoreCachedBusinesses: true, cachedBusinesses: businesses }
         );
         if (authTransitionEpochRef.current !== eventEpoch || isTearingDownSessionRef.current || activeManualLoginRef.current) {
           return;
@@ -1654,16 +1820,22 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         };
 
         const capturedAttr = isSuperAdminEmail ? null : getCapturedReferralAttribution();
-        await saveUserProfileToFirestore({
-          uid: fbUser.uid,
-          email: fbUser.email,
-          role,
-          businessId: targetBizId,
-          displayName: fbUser.displayName || '',
-          ...(capturedAttr?.affiliateId ? { referredByAffiliateId: capturedAttr.affiliateId } : {}),
-          ...(capturedAttr?.code ? { referredByCode: capturedAttr.code } : {}),
-          ...(capturedAttr ? { referredAt: new Date().toISOString() } : {}),
-        });
+        if (isOnlineRef.current) {
+          await withTimeout(
+            saveUserProfileToFirestore({
+              uid: fbUser.uid,
+              email: fbUser.email,
+              role,
+              businessId: targetBizId,
+              displayName: fbUser.displayName || '',
+              ...(capturedAttr?.affiliateId ? { referredByAffiliateId: capturedAttr.affiliateId } : {}),
+              ...(capturedAttr?.code ? { referredByCode: capturedAttr.code } : {}),
+              ...(capturedAttr ? { referredAt: new Date().toISOString() } : {}),
+            }),
+            3500,
+            false
+          );
+        }
         if (authTransitionEpochRef.current !== eventEpoch || isTearingDownSessionRef.current || activeManualLoginRef.current) {
           return;
         }
@@ -10054,24 +10226,139 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     ]
   );
 
+  const preserveShiftBeforeTeardown = useCallback(
+    async (
+      updatedShift: ShiftSession,
+      updatedShiftsSnapshot: ShiftSession[],
+      eventType: 'shift_closed_logout' | 'shift_interrupted_logout',
+      details: string
+    ) => {
+      const targetBizId = updatedShift.businessId || activeBusinessId;
+      if (!targetBizId || isDemoBusinessId(targetBizId)) return;
+
+      const opfsPromise = createOpfsBinarySnapshot({
+        businessId: targetBizId,
+        businessName: currentBusiness?.name || targetBizId,
+        trigger: 'shift_close',
+        data: {
+          businesses: businesses.filter((b) => b.id === targetBizId),
+          products: allProducts.filter((p) => p.businessId === targetBizId),
+          categories: allCategories.filter((c) => c.businessId === targetBizId),
+          locations: allLocations.filter((l) => l.businessId === targetBizId),
+          systemUsers: allSystemUsers.filter((u) => u.businessId === targetBizId),
+          customers: allCustomers.filter((c) => c.businessId === targetBizId),
+          suppliers: allSuppliers.filter((s) => s.businessId === targetBizId),
+          transactions: allTransactions.filter((t) => t.businessId === targetBizId),
+          shifts: updatedShiftsSnapshot.filter((s) => s.businessId === targetBizId),
+          biRollups: allAnalyticsRollups.filter((r) => r.businessId === targetBizId),
+          biTargets: allAnalyticsTargets.filter((t) => t.businessId === targetBizId),
+          biSavedViews: allAnalyticsSavedViews.filter((v) => v.businessId === targetBizId),
+          outbox: outboxItems.filter((o) => o.businessId === targetBizId),
+        },
+      }).catch(() => null);
+
+      const logId = `${eventType}-${updatedShift.id}-${Date.now()}`;
+      const logPayload = {
+        id: logId,
+        businessId: targetBizId,
+        timestamp: new Date().toISOString(),
+        locationId: updatedShift.locationId || currentLocation.id,
+        locationName: currentLocation.name || 'Main Branch',
+        type: 'heartbeat' as const,
+        recordsAffected: 1,
+        status: isOnlineRef.current ? ('success' as const) : ('queued' as const),
+        details,
+        shiftSnapshot: updatedShift,
+      };
+      const outboxEntry = buildOutboxEntry({
+        businessId: targetBizId,
+        collectionName: 'sync_logs',
+        docId: logId,
+        operation: 'upsert',
+        payload: logPayload,
+        label: `Shift #${updatedShift.shiftNumber} ${updatedShift.status}`,
+      });
+
+      await Promise.all([
+        withTimeout(opfsPromise, 1200, null),
+        enqueueOutboxMutations([outboxEntry]).catch(() => {}),
+      ]);
+
+      if (isOnlineRef.current && (auth.currentUser || getStaffTerminalToken())) {
+        await withTimeout(dispatchOutboxEntryImmediately(outboxEntry), 1500, undefined);
+      }
+    },
+    [
+      activeBusinessId,
+      allAnalyticsRollups,
+      allAnalyticsSavedViews,
+      allAnalyticsTargets,
+      allCategories,
+      allCustomers,
+      allLocations,
+      allProducts,
+      allSuppliers,
+      allSystemUsers,
+      allTransactions,
+      businesses,
+      currentBusiness?.name,
+      currentLocation.id,
+      currentLocation.name,
+      dispatchOutboxEntryImmediately,
+      outboxItems,
+    ]
+  );
+
   // 12.6 Forced Logout & Interrupted Sessions (Edge Case 4)
   // Forced logout (timeout, admin action, or system restart) must preserve attribution to the affected user
   // and flag the session as interrupted, not closed.
   const forceLogoutSession = useCallback(
     (reason: 'timeout' | 'admin_action' | 'system_restart', adminEmail?: string, note?: string) => {
+      if (isTearingDownSessionRef.current) return;
+      isTearingDownSessionRef.current = true;
+      setIsAuthTransitioning(true);
+
+      let interruptedShift: ShiftSession | null = null;
+      let updatedShiftsSnapshot: ShiftSession[] = allShifts;
+
       if (activeShift && activeShift.status === 'open') {
-        const interruptedShift: ShiftSession = {
+        const shiftTxs = transactions.filter(
+          (t) =>
+            t.timestamp >= activeShift.openedAt &&
+            (!t.shiftId || t.shiftId === activeShift.id)
+        );
+        const cashSales = shiftTxs
+          .filter((t) => t.status === 'completed' && t.paymentMethod === 'cash')
+          .reduce((s, t) => s + t.total, 0);
+        const cashRefunds = shiftTxs
+          .filter((t) => (t.status === 'refunded' || t.status === 'partially_refunded') && t.paymentMethod === 'cash')
+          .reduce((s, t) => s + (t.totalRefunded || t.total), 0);
+        const mpesaSales = shiftTxs
+          .filter((t) => t.status === 'completed' && t.paymentMethod === 'mpesa')
+          .reduce((s, t) => s + t.total, 0);
+        const cardSales = shiftTxs
+          .filter((t) => t.status === 'completed' && t.paymentMethod === 'card')
+          .reduce((s, t) => s + t.total, 0);
+
+        interruptedShift = {
           ...activeShift,
           status: 'interrupted',
           interruptedAt: new Date().toISOString(),
           interruptionReason: reason,
           interruptedByAdminEmail: adminEmail,
           interruptionNote: note || `Session interrupted due to ${reason}`,
+          cashSales,
+          cashRefunds,
+          mpesaSales,
+          cardSales,
+          totalSales: cashSales + mpesaSales + cardSales,
+          transactionCount: shiftTxs.length,
         };
 
-        setAllShifts((prev) =>
-          prev.map((s) => (s.id === activeShift.id ? interruptedShift : s))
+        updatedShiftsSnapshot = allShifts.map((s) =>
+          s.id === activeShift.id ? interruptedShift! : s
         );
+        setAllShifts(updatedShiftsSnapshot);
 
         if (reason === 'admin_action') {
           logAdminActivity({
@@ -10086,13 +10373,32 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         }
       }
 
+      if (reason === 'admin_action') {
+        try {
+          localStorage.removeItem(OFFLINE_OWNER_VERIFIER_KEY);
+          resetOfflineOwnerAttempts();
+        } catch {
+          // ignore
+        }
+      }
+
       localStorage.setItem(STORAGE_KEYS.IS_LOGGED_OUT, 'true');
       localStorage.setItem(STORAGE_KEYS.SESSION_CLEAN_EXIT, 'true');
 
-      void resetClientSessionStateRef.current({
-        signOutFirebase: true,
-        markLoggedOut: true,
-        preservePendingCheckout: false,
+      void runSerializedAuthOp(async () => {
+        if (interruptedShift) {
+          await preserveShiftBeforeTeardown(
+            interruptedShift,
+            updatedShiftsSnapshot,
+            'shift_interrupted_logout',
+            `Shift #${interruptedShift.shiftNumber} interrupted (${reason}) for ${interruptedShift.cashierName}. Total sales: ${interruptedShift.totalSales || 0}.`
+          );
+        }
+        await resetClientSessionStateRef.current({
+          signOutFirebase: true,
+          markLoggedOut: true,
+          preservePendingCheckout: false,
+        });
       });
 
       const reasonLabels = {
@@ -10106,7 +10412,15 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         'info'
       );
     },
-    [activeShift, logAdminActivity, showToast]
+    [
+      activeShift,
+      allShifts,
+      logAdminActivity,
+      preserveShiftBeforeTeardown,
+      runSerializedAuthOp,
+      showToast,
+      transactions,
+    ]
   );
 
   const resumeInterruptedShift = useCallback(
@@ -11458,9 +11772,9 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     }
 
     let isDisposed = false;
-    let unsubProducts: (() => void) | undefined;
-    let unsubLocations: (() => void) | undefined;
-    let unsubTransactions: (() => void) | undefined;
+    let releaseProducts: (() => void) | undefined;
+    let releaseLocations: (() => void) | undefined;
+    let releaseTransactions: (() => void) | undefined;
 
     // Session-cached 1x fetches for static metadata (categories & staff)
     refreshTenantCategories(false).catch(() => {});
@@ -11471,78 +11785,88 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
 
       // Load only the initial page (25 items) from Firestore if this session has not initialized paging yet
       if (!productsPageCursorRef.current[activeBusinessId]?.initialized) {
-        void getTenantProductsPageFromFirestore(activeBusinessId, { pageSize: PRODUCT_PAGE_SIZE }).then((pageRes) => {
-          if (isDisposed) return;
-          productsPageCursorRef.current[activeBusinessId] = {
-            lastDoc: pageRes.lastDoc,
-            hasMore: pageRes.hasMore,
-            initialized: true,
-          };
-          setHasMoreCloudProductsByBiz((prev) => ({
-            ...prev,
-            [activeBusinessId]: pageRes.hasMore,
-          }));
-          if (pageRes.products.length > 0) {
-            mergeCloudProductsIntoTenantCache(activeBusinessId, pageRes.products);
-            setInventoryLastFetchedAt(new Date().toISOString());
-          }
-        });
-      }
-
-      void getTerminalMeta<string>(cursorKey).then((storedCursor) => {
-        if (isDisposed) return;
-        const effectiveDeltaStart = storedCursor || new Date().toISOString();
-        if (!storedCursor) {
-          void setTerminalMeta(cursorKey, effectiveDeltaStart);
-        }
-        unsubProducts = subscribeToTenantProductsDelta(
-          activeBusinessId,
-          effectiveDeltaStart,
-          (delta) => {
-            if (isDisposed) return;
-            if (!delta.isFromCache) {
+        void getTenantProductsPageFromFirestore(activeBusinessId, { pageSize: PRODUCT_PAGE_SIZE })
+          .then((pageRes) => {
+            if (isDisposed || !auth.currentUser) return;
+            productsPageCursorRef.current[activeBusinessId] = {
+              lastDoc: pageRes.lastDoc,
+              hasMore: pageRes.hasMore,
+              initialized: true,
+            };
+            setHasMoreCloudProductsByBiz((prev) => ({
+              ...prev,
+              [activeBusinessId]: pageRes.hasMore,
+            }));
+            if (pageRes.products.length > 0) {
+              mergeCloudProductsIntoTenantCache(activeBusinessId, pageRes.products);
               setInventoryLastFetchedAt(new Date().toISOString());
             }
-            if (delta.maxUpdatedAt) {
-              void setTerminalMeta(cursorKey, delta.maxUpdatedAt);
-            }
+          })
+          .catch(() => {});
+      }
 
-            setAllProducts((prev) => {
-              const currentTenantLocal = prev.filter((p) => p.businessId === activeBusinessId);
-              const otherTenants = prev.filter((p) => p.businessId !== activeBusinessId);
-
-              const pendingOffline = currentTenantLocal.filter((p) => p.isPendingCloudSync);
-              if (pendingOffline.length > 0) {
-                flushPendingDocsBatch(
-                  pendingOffline.map((p) => ({
-                    collectionName: 'products' as const,
-                    id: p.id,
-                    data: { ...p, isPendingCloudSync: false },
-                  }))
-                ).catch((err) => console.warn('Auto-sync offline products batch:', err));
+      void getTerminalMeta<string>(cursorKey)
+        .then((storedCursor) => {
+          if (isDisposed || !auth.currentUser) return;
+          const effectiveDeltaStart = storedCursor || new Date().toISOString();
+          if (!storedCursor) {
+            void setTerminalMeta(cursorKey, effectiveDeltaStart);
+          }
+          const rawUnsub = subscribeToTenantProductsDelta(
+            activeBusinessId,
+            effectiveDeltaStart,
+            (delta) => {
+              if (isDisposed || !auth.currentUser) return;
+              if (!delta.isFromCache) {
+                setInventoryLastFetchedAt(new Date().toISOString());
+              }
+              if (delta.maxUpdatedAt) {
+                void setTerminalMeta(cursorKey, delta.maxUpdatedAt);
               }
 
-              const map = new Map<string, Product>();
-              currentTenantLocal.forEach((p) => map.set(p.id, p));
-              delta.upserts.forEach((r) => map.set(r.id, { ...r, isPendingCloudSync: false }));
-              delta.deletedIds.forEach((id) => map.delete(id));
-              pendingOffline.forEach((p) => {
-                if (!map.has(p.id)) {
-                  map.set(p.id, p);
+              setAllProducts((prev) => {
+                const currentTenantLocal = prev.filter((p) => p.businessId === activeBusinessId);
+                const otherTenants = prev.filter((p) => p.businessId !== activeBusinessId);
+
+                const pendingOffline = currentTenantLocal.filter((p) => p.isPendingCloudSync);
+                if (pendingOffline.length > 0) {
+                  flushPendingDocsBatch(
+                    pendingOffline.map((p) => ({
+                      collectionName: 'products' as const,
+                      id: p.id,
+                      data: { ...p, isPendingCloudSync: false },
+                    }))
+                  ).catch((err) => console.warn('Auto-sync offline products batch:', err));
                 }
+
+                const map = new Map<string, Product>();
+                currentTenantLocal.forEach((p) => map.set(p.id, p));
+                delta.upserts.forEach((r) => map.set(r.id, { ...r, isPendingCloudSync: false }));
+                delta.deletedIds.forEach((id) => map.delete(id));
+                pendingOffline.forEach((p) => {
+                  if (!map.has(p.id)) {
+                    map.set(p.id, p);
+                  }
+                });
+
+                const tenantResult = (map.size > 0 || pendingOffline.length > 0)
+                  ? Array.from(map.values())
+                  : currentTenantLocal;
+
+                return [...tenantResult, ...otherTenants];
               });
-
-              const tenantResult = (map.size > 0 || pendingOffline.length > 0)
-                ? Array.from(map.values())
-                : currentTenantLocal;
-
-              return [...tenantResult, ...otherTenants];
-            });
+            }
+          );
+          if (isDisposed) {
+            rawUnsub();
+          } else {
+            releaseProducts = registerActiveListener(rawUnsub);
           }
-        );
-      });
+        })
+        .catch(() => {});
 
-      unsubLocations = subscribeToTenantLocations(activeBusinessId, (remoteLocs) => {
+      const rawUnsubLocations = subscribeToTenantLocations(activeBusinessId, (remoteLocs) => {
+        if (isDisposed || !auth.currentUser) return;
         if (Array.isArray(remoteLocs)) {
           setAllLocations((prev) => {
             const currentTenantLocal = prev.filter((l) => l.businessId === activeBusinessId);
@@ -11575,10 +11899,12 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
           });
         }
       });
+      releaseLocations = registerActiveListener(rawUnsubLocations);
 
-      unsubTransactions = subscribeToTenantTransactions(
+      const rawUnsubTransactions = subscribeToTenantTransactions(
         activeBusinessId,
         (remoteTxs) => {
+          if (isDisposed || !auth.currentUser) return;
           if (Array.isArray(remoteTxs)) {
             setAllTransactions((prev) => {
               const currentTenantLocal = prev.filter((t) => t.businessId === activeBusinessId);
@@ -11616,15 +11942,16 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         },
         { windowDays: 7, maxDocs: 4000 }
       );
+      releaseTransactions = registerActiveListener(rawUnsubTransactions);
     } catch (subErr) {
       console.warn('Firestore subscription notice:', subErr);
     }
 
     return () => {
       isDisposed = true;
-      if (unsubProducts) unsubProducts();
-      if (unsubLocations) unsubLocations();
-      if (unsubTransactions) unsubTransactions();
+      if (releaseProducts) releaseProducts();
+      if (releaseLocations) releaseLocations();
+      if (releaseTransactions) releaseTransactions();
     };
   }, [
     activeBusinessId,
@@ -11634,6 +11961,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     isActiveTenantSubscriptionAuthorized,
     refreshTenantCategories,
     refreshTenantStaff,
+    registerActiveListener,
   ]);
 
   const seedTenantDataToFirestoreAction = async () => {
@@ -11662,570 +11990,662 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
   };
 
   // 14. Authentication Operations (Google OAuth & Credentials)
-  const loginWithFirebaseGoogle = async (customStoreName?: string): Promise<boolean> => {
-    const hadPriorUser = Boolean(currentUserRef.current);
-    activeManualLoginRef.current = true;
-    setIsTerminalDbActivated(true);
-    try {
-      setIsFirebaseAuthLoading(true);
-      await resetClientSessionStateRef.current({
-        signOutFirebase: true,
-        markLoggedOut: false,
-        preservePendingCheckout: !hadPriorUser,
-      });
-      localStorage.removeItem(STORAGE_KEYS.IS_LOGGED_OUT);
-      const loginEpoch = authTransitionEpochRef.current;
+  const loginWithFirebaseGoogle = (customStoreName?: string): Promise<boolean> =>
+    runSerializedAuthOp(async () => {
+      const hadPriorUser = Boolean(currentUserRef.current);
+      const cachedBusinessesSnapshot = [...businesses];
+      activeManualLoginRef.current = true;
+      setIsTerminalDbActivated(true);
+      let timeoutId: ReturnType<typeof setTimeout> | undefined;
+      try {
+        setIsFirebaseAuthLoading(true);
+        const loginEpoch = authTransitionEpochRef.current;
 
-      // Always invoke fresh Google account selection popup (never reuse prior auth.currentUser)
-      const popupPromise = signInWithPopup(auth, googleProvider);
-      const timeoutPromise = new Promise<never>((_, reject) =>
-        setTimeout(() => reject(new Error('Google authorization popup timed out. Please allow popups or use Direct Sign-In.')), 20000)
-      );
-      const userCredential = await Promise.race([popupPromise, timeoutPromise]);
-      const firebaseUser = userCredential.user;
+        // Open Google account selector BEFORE wiping the existing session so popup cancellation preserves active state
+        const popupPromise = signInWithPopup(auth, googleProvider);
+        const timeoutPromise = new Promise<never>((_, reject) => {
+          timeoutId = setTimeout(
+            () =>
+              reject(
+                new Error(
+                  'Google authorization popup timed out. Please allow popups or use Email & Password.'
+                )
+              ),
+            20000
+          );
+        });
+        const userCredential = await Promise.race([popupPromise, timeoutPromise]);
+        if (timeoutId) clearTimeout(timeoutId);
+        const firebaseUser = userCredential.user;
 
-      if (!firebaseUser || !firebaseUser.email) {
-        throw new Error('No user data returned from Google Authentication.');
-      }
-      if (authTransitionEpochRef.current !== loginEpoch) {
-        return false;
-      }
-
-      const idToken = await firebaseUser.getIdToken().catch(() => '');
-      const tokenResult = await firebaseUser.getIdTokenResult().catch(() => null);
-      const expirationTime = tokenResult?.expirationTime
-        ? new Date(tokenResult.expirationTime).getTime()
-        : Date.now() + 3600 * 1000;
-
-      const normalizedEmail = firebaseUser.email.toLowerCase().trim();
-      const isSuperAdminEmail = normalizedEmail === SUPER_ADMIN_EMAIL.toLowerCase();
-
-      // Enforce uniqueness strictly against server records (ignore prior cached businesses)
-      const { winner: matchedBiz, isExistingAccount } = await prioritizeAccountAndPurgeConflicts(
-        normalizedEmail,
-        firebaseUser.displayName || undefined,
-        customStoreName,
-        { ignoreCachedBusinesses: true }
-      );
-      if (authTransitionEpochRef.current !== loginEpoch) {
-        return false;
-      }
-
-      const targetBizId = isSuperAdminEmail ? 'biz-upfront' : matchedBiz.id;
-
-      const role: UserRole = isSuperAdminEmail
-        ? 'super_admin'
-        : matchedBiz
-        ? 'business_owner'
-        : 'manager';
-
-      const authUser: AuthUser = {
-        id: firebaseUser.uid,
-        firebaseUid: firebaseUser.uid,
-        email: firebaseUser.email,
-        name: firebaseUser.displayName || (isSuperAdminEmail ? 'Platform Support' : 'Google User'),
-        initials: (firebaseUser.displayName || (isSuperAdminEmail ? 'PS' : firebaseUser.email.substring(0, 2))).substring(0, 2).toUpperCase(),
-        avatarUrl: firebaseUser.photoURL || undefined,
-        authProvider: 'firebase',
-        role,
-        businessId: targetBizId,
-        businessName: matchedBiz?.name || (isSuperAdminEmail ? 'Upfront Retail Solutions' : 'Business Account'),
-        createdAt: firebaseUser.metadata.creationTime || new Date().toISOString(),
-        idToken,
-        tokenExpiresAt: expirationTime,
-        sessionStatus: 'verified',
-      };
-
-      const capturedAttr = isSuperAdminEmail ? null : getCapturedReferralAttribution();
-      await saveUserProfileToFirestore({
-        uid: firebaseUser.uid,
-        email: firebaseUser.email,
-        role,
-        businessId: targetBizId,
-        displayName: firebaseUser.displayName || '',
-        ...(capturedAttr?.affiliateId ? { referredByAffiliateId: capturedAttr.affiliateId } : {}),
-        ...(capturedAttr?.code ? { referredByCode: capturedAttr.code } : {}),
-        ...(capturedAttr ? { referredAt: new Date().toISOString() } : {}),
-      });
-      void finalizeReferralAttribution({
-        uid: firebaseUser.uid,
-        email: firebaseUser.email,
-        name: firebaseUser.displayName || undefined,
-        businessId: targetBizId,
-        businessName: matchedBiz?.name,
-        planId: matchedBiz?.plan,
-        idToken,
-        isSuperAdminEmail,
-      });
-
-      // Commit state only after fresh teardown, server resolution, and profile sync succeed
-      isIdbHydratedRef.current = true;
-      setIsForeignOutboxDismissed(false);
-      setFirebaseUser(firebaseUser);
-      setFirebaseEmailVerifiedState(Boolean(firebaseUser.emailVerified));
-      setCurrentUser(authUser);
-      setActiveBusinessIdState(targetBizId);
-      localStorage.setItem(STORAGE_KEYS.ACTIVE_BIZ_ID, targetBizId);
-      setSessionEpoch((prev) => prev + 1);
-      setIsFirebaseAuthLoading(false);
-
-      soundFx.playSuccess();
-      if (customStoreName && isExistingAccount) {
-        showToast(
-          `Account already exists: This Google account is already registered to "${matchedBiz.name}". You have been logged into your shop.`,
-          'info'
-        );
-      } else if (isExistingAccount) {
-        showToast(
-          `Welcome back, ${authUser.name}! Logged into ${matchedBiz.name}`,
-          'success'
-        );
-      } else {
-        if (!isSuperAdminEmail) {
-          trackPlatformEvent('signup_complete', {
-            businessId: matchedBiz.id,
-            businessName: matchedBiz.name,
-            planId: matchedBiz.plan,
-            dedupeKey: `signup-${matchedBiz.id}`,
-            dedupeTtlMs: 3600_000,
-          });
+        if (!firebaseUser || !firebaseUser.email) {
+          throw new Error('No user data returned from Google Authentication.');
         }
-        showToast(
-          `Welcome to SokoPoS! Your shop "${matchedBiz.name}" has been created.`,
-          'success'
-        );
-      }
-      return true;
-    } catch (error: any) {
-      setIsFirebaseAuthLoading(false);
-      const errorCode = error?.code || '';
+        if (authTransitionEpochRef.current !== loginEpoch) {
+          return false;
+        }
 
-      // User closed or dismissed the popup window intentionally
-      if (errorCode === 'auth/popup-closed-by-user') {
-        console.info('Google sign-in popup closed by user.');
-        showToast('Sign-in cancelled. Click Continue with Google to try again.', 'info');
+        // Now reset any stale tenant/staff state without signing out the newly authorized Firebase session
+        await resetClientSessionStateRef.current({
+          signOutFirebase: false,
+          markLoggedOut: false,
+          preservePendingCheckout: !hadPriorUser,
+        });
+        localStorage.removeItem(STORAGE_KEYS.IS_LOGGED_OUT);
+        const postResetEpoch = authTransitionEpochRef.current;
+
+        const idToken = await firebaseUser.getIdToken().catch(() => '');
+        const tokenResult = await firebaseUser.getIdTokenResult().catch(() => null);
+        const expirationTime = tokenResult?.expirationTime
+          ? new Date(tokenResult.expirationTime).getTime()
+          : Date.now() + 3600 * 1000;
+
+        const normalizedEmail = firebaseUser.email.toLowerCase().trim();
+        const isSuperAdminEmail = normalizedEmail === SUPER_ADMIN_EMAIL.toLowerCase();
+
+        const { winner: matchedBiz, isExistingAccount } = await prioritizeAccountAndPurgeConflicts(
+          normalizedEmail,
+          firebaseUser.displayName || undefined,
+          customStoreName,
+          { ignoreCachedBusinesses: true, cachedBusinesses: cachedBusinessesSnapshot }
+        );
+        if (authTransitionEpochRef.current !== postResetEpoch) {
+          return false;
+        }
+
+        const targetBizId = isSuperAdminEmail ? 'biz-upfront' : matchedBiz.id;
+        const role: UserRole = isSuperAdminEmail
+          ? 'super_admin'
+          : matchedBiz
+          ? 'business_owner'
+          : 'manager';
+
+        const authUser: AuthUser = {
+          id: firebaseUser.uid,
+          firebaseUid: firebaseUser.uid,
+          email: firebaseUser.email,
+          name: firebaseUser.displayName || (isSuperAdminEmail ? 'Platform Support' : 'Google User'),
+          initials: (
+            firebaseUser.displayName || (isSuperAdminEmail ? 'PS' : firebaseUser.email.substring(0, 2))
+          )
+            .substring(0, 2)
+            .toUpperCase(),
+          avatarUrl: firebaseUser.photoURL || undefined,
+          authProvider: 'firebase',
+          role,
+          businessId: targetBizId,
+          businessName:
+            matchedBiz?.name || (isSuperAdminEmail ? 'Upfront Retail Solutions' : 'Business Account'),
+          createdAt: firebaseUser.metadata.creationTime || new Date().toISOString(),
+          idToken,
+          tokenExpiresAt: expirationTime,
+          sessionStatus: 'verified',
+        };
+
+        const capturedAttr = isSuperAdminEmail ? null : getCapturedReferralAttribution();
+        if (isOnlineRef.current) {
+          await withTimeout(
+            saveUserProfileToFirestore({
+              uid: firebaseUser.uid,
+              email: firebaseUser.email,
+              role,
+              businessId: targetBizId,
+              displayName: firebaseUser.displayName || '',
+              ...(capturedAttr?.affiliateId ? { referredByAffiliateId: capturedAttr.affiliateId } : {}),
+              ...(capturedAttr?.code ? { referredByCode: capturedAttr.code } : {}),
+              ...(capturedAttr ? { referredAt: new Date().toISOString() } : {}),
+            }),
+            3500,
+            false
+          );
+        }
+        void finalizeReferralAttribution({
+          uid: firebaseUser.uid,
+          email: firebaseUser.email,
+          name: firebaseUser.displayName || undefined,
+          businessId: targetBizId,
+          businessName: matchedBiz?.name,
+          planId: matchedBiz?.plan,
+          idToken,
+          isSuperAdminEmail,
+        });
+
+        isIdbHydratedRef.current = true;
+        setIsForeignOutboxDismissed(false);
+        setFirebaseUser(firebaseUser);
+        setFirebaseEmailVerifiedState(Boolean(firebaseUser.emailVerified));
+        setCurrentUser(authUser);
+        setActiveBusinessIdState(targetBizId);
+        localStorage.setItem(STORAGE_KEYS.ACTIVE_BIZ_ID, targetBizId);
+        setSessionEpoch((prev) => prev + 1);
+        setIsFirebaseAuthLoading(false);
+
+        soundFx.playSuccess();
+        if (customStoreName && isExistingAccount) {
+          showToast(
+            `Account already exists: This Google account is already registered to "${matchedBiz.name}". You have been logged into your shop.`,
+            'info'
+          );
+        } else if (isExistingAccount) {
+          showToast(
+            `Welcome back, ${authUser.name}! Logged into ${matchedBiz.name}`,
+            'success'
+          );
+        } else {
+          if (!isSuperAdminEmail) {
+            trackPlatformEvent('signup_complete', {
+              businessId: matchedBiz.id,
+              businessName: matchedBiz.name,
+              planId: matchedBiz.plan,
+              dedupeKey: `signup-${matchedBiz.id}`,
+              dedupeTtlMs: 3600_000,
+            });
+          }
+          showToast(
+            `Welcome to SokoPoS! Your shop "${matchedBiz.name}" has been created.`,
+            'success'
+          );
+        }
+        return true;
+      } catch (error: any) {
+        if (timeoutId) clearTimeout(timeoutId);
+        setIsFirebaseAuthLoading(false);
+        const errorCode = error?.code || '';
+
+        if (errorCode === 'auth/popup-closed-by-user') {
+          console.info('Google sign-in popup closed by user.');
+          showToast('Sign-in cancelled. Click Continue with Google to try again.', 'info');
+          return false;
+        }
+
+        soundFx.playError();
+        console.warn('Firebase Google popup sign-in notice:', error?.message || error);
+
+        if (errorCode === 'auth/unauthorized-domain') {
+          showToast(
+            'Preview Domain Restricted: This Cloud Run domain is not on Firebase Authorized Domains. Use Email & Password login.',
+            'info'
+          );
+        } else if (errorCode === 'auth/popup-blocked' || errorCode === 'auth/cancelled-popup-request') {
+          showToast(
+            'Popup was blocked by your browser. Please allow popups or sign in with Email & Password.',
+            'info'
+          );
+        } else {
+          showToast(
+            error?.message ? `Firebase OAuth Error: ${error.message}` : 'Google OAuth Sign-In failed.',
+            'error'
+          );
+        }
         return false;
+      } finally {
+        if (timeoutId) clearTimeout(timeoutId);
+        activeManualLoginRef.current = false;
       }
+    });
 
-      soundFx.playError();
-      console.warn('Firebase Google popup sign-in notice:', error?.message || error);
-
-      if (errorCode === 'auth/unauthorized-domain') {
-        showToast(
-          'Preview Domain Restricted: This Cloud Run domain is not on Firebase Authorized Domains. Use Direct Google Login below.',
-          'info'
-        );
-      } else if (errorCode === 'auth/popup-blocked' || errorCode === 'auth/cancelled-popup-request') {
-        showToast(
-          'Popup was blocked by your browser. Please allow popups or use Direct Google Sign-In below.',
-          'info'
-        );
-      } else {
-        showToast(
-          error?.message ? `Firebase OAuth Error: ${error.message}` : 'Google OAuth Sign-In failed.',
-          'error'
-        );
-      }
-      return false;
-    } finally {
-      activeManualLoginRef.current = false;
-    }
-  };
-
-  const loginWithFirebaseEmailPassword = async (
+  const loginWithFirebaseEmailPassword = (
     emailInput: string,
     passwordInput: string,
     isSignUpMode: boolean = false,
     customStoreName?: string
-  ): Promise<{ success: boolean; requiresVerification?: boolean; email?: string; error?: string }> => {
-    const email = emailInput.trim().toLowerCase();
-    const password = passwordInput.trim();
+  ): Promise<{ success: boolean; requiresVerification?: boolean; email?: string; error?: string }> =>
+    runSerializedAuthOp(async () => {
+      const email = emailInput.trim().toLowerCase();
+      const password = passwordInput.trim();
 
-    if (!email || !password) {
-      return { success: false, error: 'Please enter both an email address and a password.' };
-    }
-
-    if (password.length < 6) {
-      return { success: false, error: 'Password must be at least 6 characters long.' };
-    }
-
-    const hadPriorUser = Boolean(currentUserRef.current);
-    activeManualLoginRef.current = true;
-    setIsTerminalDbActivated(true);
-    try {
-      setIsFirebaseAuthLoading(true);
-      await resetClientSessionStateRef.current({
-        signOutFirebase: true,
-        markLoggedOut: false,
-        preservePendingCheckout: !hadPriorUser,
-      });
-      localStorage.removeItem(STORAGE_KEYS.IS_LOGGED_OUT);
-      const loginEpoch = authTransitionEpochRef.current;
-
-      let userCredential;
-      let isNewlyCreated = false;
-
-      if (isSignUpMode) {
-        try {
-          userCredential = await createUserWithEmailAndPassword(auth, email, password);
-          isNewlyCreated = true;
-        } catch (err: any) {
-          if (err?.code === 'auth/email-already-in-use') {
-            userCredential = await signInWithEmailAndPassword(auth, email, password);
-          } else {
-            throw err;
-          }
-        }
-      } else {
-        userCredential = await signInWithEmailAndPassword(auth, email, password);
+      if (!email || !password) {
+        return { success: false, error: 'Please enter both an email address and a password.' };
       }
 
-      const firebaseUser = userCredential.user;
-      if (!firebaseUser || !firebaseUser.email) {
-        throw new Error('No user account data returned from Firebase.');
+      if (password.length < 6) {
+        return { success: false, error: 'Password must be at least 6 characters long.' };
       }
 
-      const normalizedEmail = firebaseUser.email.toLowerCase().trim();
-      const isSuperAdminEmail = normalizedEmail === SUPER_ADMIN_EMAIL.toLowerCase();
+      const hadPriorUser = Boolean(currentUserRef.current);
+      const cachedBusinessesSnapshot = [...businesses];
+      const cachedProductsSnapshot = [...allProducts];
+      const cachedCategoriesSnapshot = [...allCategories];
+      const cachedLocationsSnapshot = [...allLocations];
+      const cachedUsersSnapshot = [...allSystemUsers];
+      const cachedCustomersSnapshot = [...allCustomers];
+      const cachedSuppliersSnapshot = [...allSuppliers];
+      const cachedTransactionsSnapshot = [...allTransactions];
+      const cachedShiftsSnapshot = [...allShifts];
 
-      // Enforce Email Verification Gate for Email/Password accounts (including super-admin unless canonical UID)
-      if (!firebaseUser.emailVerified && firebaseUser.uid !== SUPER_ADMIN_UID) {
-        if (customStoreName) {
-          sessionStorage.setItem('sokopos_pending_store_name', customStoreName);
-        }
-        const pendingAttr = isSuperAdminEmail ? null : getCapturedReferralAttribution();
-        if (pendingAttr) {
-          const unverifiedToken = await firebaseUser.getIdToken().catch(() => undefined);
-          void claimPendingReferral(
-            {
-              identifier: pendingAttr.identifier,
-              code: pendingAttr.code,
-              affiliateId: pendingAttr.affiliateId,
-              capturedAt: pendingAttr.capturedAt,
-            },
-            unverifiedToken
-          );
-        }
-        if (isNewlyCreated) {
+      activeManualLoginRef.current = true;
+      setIsTerminalDbActivated(true);
+      try {
+        setIsFirebaseAuthLoading(true);
+        const initialEpoch = authTransitionEpochRef.current;
+
+        let userCredential;
+        let isNewlyCreated = false;
+
+        if (isSignUpMode) {
           try {
-            await sendEmailVerification(firebaseUser);
-          } catch (verifyErr) {
-            console.warn('Initial sendEmailVerification notice:', verifyErr);
-          }
-        }
-        setPendingVerificationEmail(firebaseUser.email);
-        setIsFirebaseAuthLoading(false);
-        return {
-          success: false,
-          requiresVerification: true,
-          email: firebaseUser.email,
-        };
-      }
-
-      setPendingVerificationEmail(null);
-      if (sessionStorage.getItem('sokopos_pending_store_name')) {
-        sessionStorage.removeItem('sokopos_pending_store_name');
-      }
-
-      const { winner: matchedBiz, isExistingAccount } = await prioritizeAccountAndPurgeConflicts(
-        normalizedEmail,
-        firebaseUser.displayName || undefined,
-        customStoreName,
-        { ignoreCachedBusinesses: true }
-      );
-      if (authTransitionEpochRef.current !== loginEpoch) {
-        return { success: false, error: 'Authentication was superseded by a newer login request.' };
-      }
-
-      const targetBizId = isSuperAdminEmail ? 'biz-upfront' : matchedBiz.id;
-      const role: UserRole = isSuperAdminEmail
-        ? 'super_admin'
-        : matchedBiz
-        ? 'business_owner'
-        : 'manager';
-
-      const idToken = await firebaseUser.getIdToken().catch(() => '');
-      const tokenResult = await firebaseUser.getIdTokenResult().catch(() => null);
-      const expirationTime = tokenResult?.expirationTime
-        ? new Date(tokenResult.expirationTime).getTime()
-        : Date.now() + 3600 * 1000;
-
-      const authUser: AuthUser = {
-        id: firebaseUser.uid,
-        firebaseUid: firebaseUser.uid,
-        email: firebaseUser.email,
-        name: firebaseUser.displayName || (isSuperAdminEmail ? 'Platform Support' : firebaseUser.email.split('@')[0]),
-        initials: (firebaseUser.displayName || (isSuperAdminEmail ? 'PS' : firebaseUser.email.substring(0, 2))).substring(0, 2).toUpperCase(),
-        avatarUrl: firebaseUser.photoURL || undefined,
-        authProvider: 'firebase',
-        role,
-        businessId: targetBizId,
-        businessName: matchedBiz?.name || (isSuperAdminEmail ? 'Upfront Retail Solutions' : 'Business Account'),
-        createdAt: firebaseUser.metadata.creationTime || new Date().toISOString(),
-        idToken,
-        tokenExpiresAt: expirationTime,
-        sessionStatus: 'verified',
-      };
-
-      const capturedAttr = isSuperAdminEmail ? null : getCapturedReferralAttribution();
-      await saveUserProfileToFirestore({
-        uid: firebaseUser.uid,
-        email: firebaseUser.email,
-        role,
-        businessId: targetBizId,
-        displayName: firebaseUser.displayName || '',
-        ...(capturedAttr?.affiliateId ? { referredByAffiliateId: capturedAttr.affiliateId } : {}),
-        ...(capturedAttr?.code ? { referredByCode: capturedAttr.code } : {}),
-        ...(capturedAttr ? { referredAt: new Date().toISOString() } : {}),
-      });
-      void finalizeReferralAttribution({
-        uid: firebaseUser.uid,
-        email: firebaseUser.email,
-        name: firebaseUser.displayName || undefined,
-        businessId: targetBizId,
-        businessName: matchedBiz?.name,
-        planId: matchedBiz?.plan,
-        idToken,
-        isSuperAdminEmail,
-      });
-
-      isIdbHydratedRef.current = true;
-      setIsForeignOutboxDismissed(false);
-      setFirebaseUser(firebaseUser);
-      setFirebaseEmailVerifiedState(Boolean(firebaseUser.emailVerified));
-      setCurrentUser(authUser);
-      setActiveBusinessIdState(targetBizId);
-      localStorage.setItem(STORAGE_KEYS.ACTIVE_BIZ_ID, targetBizId);
-      setSessionEpoch((prev) => prev + 1);
-      setIsFirebaseAuthLoading(false);
-
-      // Store salted PBKDF2 offline password verifier after verified online authentication
-      void saveOfflineOwnerVerifier(normalizedEmail, password);
-
-      soundFx.playSuccess();
-      if (customStoreName && isExistingAccount) {
-        showToast(
-          `Account found: Logged into "${matchedBiz.name}".`,
-          'info'
-        );
-      } else if (isExistingAccount) {
-        showToast(
-          `Welcome back! Logged into ${matchedBiz.name}`,
-          'success'
-        );
-      } else {
-        if (!isSuperAdminEmail) {
-          trackPlatformEvent('signup_complete', {
-            businessId: matchedBiz.id,
-            businessName: matchedBiz.name,
-            planId: matchedBiz.plan,
-            dedupeKey: `signup-${matchedBiz.id}`,
-            dedupeTtlMs: 3600_000,
-          });
-        }
-        showToast(
-          `Welcome to SokoPoS! Shop "${matchedBiz.name}" is ready.`,
-          'success'
-        );
-      }
-
-      return { success: true };
-    } catch (err: any) {
-      setIsFirebaseAuthLoading(false);
-      console.warn('Email/Password Auth notice:', err);
-
-      let errorMessage = 'Authentication failed. Please check your email and password.';
-      if (err?.code === 'auth/wrong-password' || err?.code === 'auth/invalid-credential') {
-        errorMessage = 'Incorrect password or email. Please check your credentials and try again.';
-      } else if (err?.code === 'auth/user-not-found') {
-        errorMessage = 'No user account found. Create an account under "Add new shop" or check your email.';
-      } else if (err?.code === 'auth/invalid-email') {
-        errorMessage = 'Please enter a valid email address.';
-      } else if (err?.code === 'auth/weak-password') {
-        errorMessage = 'Password must be at least 6 characters long.';
-      } else if (err?.code === 'auth/email-already-in-use') {
-        errorMessage = 'An account with this email already exists. Please sign in with your password.';
-      } else if (err?.code === 'auth/too-many-requests') {
-        errorMessage = 'Too many failed attempts. Please wait a moment or reset your password.';
-      } else if (err?.message) {
-        errorMessage = err.message;
-      }
-
-      // Offline-only fallback verified against locally stored PBKDF2 owner digest
-      if (err?.code === 'auth/network-request-failed') {
-        const offlineVerified = await verifyOfflineOwnerPassword(email, password);
-        if (offlineVerified) {
-          const localOk = loginWithGoogle(email, email.split('@')[0], customStoreName);
-          if (localOk) {
-            soundFx.playSuccess();
-            return { success: true };
+            userCredential = await createUserWithEmailAndPassword(auth, email, password);
+            isNewlyCreated = true;
+          } catch (err: any) {
+            if (err?.code === 'auth/email-already-in-use') {
+              userCredential = await signInWithEmailAndPassword(auth, email, password);
+            } else {
+              throw err;
+            }
           }
         } else {
+          userCredential = await signInWithEmailAndPassword(auth, email, password);
+        }
+
+        const firebaseUser = userCredential.user;
+        if (!firebaseUser || !firebaseUser.email) {
+          throw new Error('No user account data returned from Firebase.');
+        }
+        if (authTransitionEpochRef.current !== initialEpoch) {
+          return { success: false, error: 'Authentication was superseded by a newer login request.' };
+        }
+
+        // Now clear stale tenant/staff state without signing out the newly verified Firebase user
+        await resetClientSessionStateRef.current({
+          signOutFirebase: false,
+          markLoggedOut: false,
+          preservePendingCheckout: !hadPriorUser,
+        });
+        localStorage.removeItem(STORAGE_KEYS.IS_LOGGED_OUT);
+        const loginEpoch = authTransitionEpochRef.current;
+
+        const normalizedEmail = firebaseUser.email.toLowerCase().trim();
+        const isSuperAdminEmail = normalizedEmail === SUPER_ADMIN_EMAIL.toLowerCase();
+
+        // Enforce Email Verification Gate for Email/Password accounts (including super-admin unless canonical UID)
+        if (!firebaseUser.emailVerified && firebaseUser.uid !== SUPER_ADMIN_UID) {
+          if (customStoreName) {
+            sessionStorage.setItem('sokopos_pending_store_name', customStoreName);
+          }
+          const pendingAttr = isSuperAdminEmail ? null : getCapturedReferralAttribution();
+          if (pendingAttr) {
+            const unverifiedToken = await firebaseUser.getIdToken().catch(() => undefined);
+            void claimPendingReferral(
+              {
+                identifier: pendingAttr.identifier,
+                code: pendingAttr.code,
+                affiliateId: pendingAttr.affiliateId,
+                capturedAt: pendingAttr.capturedAt,
+              },
+              unverifiedToken
+            );
+          }
+          if (isNewlyCreated) {
+            try {
+              await sendEmailVerification(firebaseUser);
+            } catch (verifyErr) {
+              console.warn('Initial sendEmailVerification notice:', verifyErr);
+            }
+          }
+          setPendingVerificationEmail(firebaseUser.email);
+          setIsFirebaseAuthLoading(false);
           return {
             success: false,
-            error:
-              'Offline login unavailable: connect to the internet once to verify your owner password on this terminal.',
+            requiresVerification: true,
+            email: firebaseUser.email,
           };
         }
-      }
 
-      return { success: false, error: errorMessage };
-    } finally {
-      activeManualLoginRef.current = false;
-    }
-  };
-
-  const loginWithFirebaseEmailOtp = async (
-    customToken: string
-  ): Promise<{ success: boolean; error?: string }> => {
-    const cleanToken = String(customToken || '').trim();
-    if (!cleanToken) {
-      return { success: false, error: 'Missing Firebase custom session token.' };
-    }
-
-    const hadPriorUser = Boolean(currentUserRef.current);
-    activeManualLoginRef.current = true;
-    setIsTerminalDbActivated(true);
-    try {
-      setIsFirebaseAuthLoading(true);
-      await resetClientSessionStateRef.current({
-        signOutFirebase: true,
-        markLoggedOut: false,
-        preservePendingCheckout: !hadPriorUser,
-      });
-      localStorage.removeItem(STORAGE_KEYS.IS_LOGGED_OUT);
-      const loginEpoch = authTransitionEpochRef.current;
-
-      const userCredential = await signInWithCustomToken(auth, cleanToken);
-      let firebaseUser = userCredential.user;
-      if (firebaseUser) {
-        await firebaseUser.reload().catch(() => {});
-        firebaseUser = auth.currentUser || firebaseUser;
-      }
-      if (!firebaseUser || !firebaseUser.email) {
-        throw new Error('No email profile returned from Firebase Custom Token session.');
-      }
-      if (authTransitionEpochRef.current !== loginEpoch) {
-        return { success: false, error: 'Authentication was superseded by a newer login request.' };
-      }
-
-      const normalizedEmail = firebaseUser.email.toLowerCase().trim();
-      const isSuperAdminEmail = normalizedEmail === SUPER_ADMIN_EMAIL.toLowerCase();
-
-      setPendingVerificationEmail(null);
-      if (sessionStorage.getItem('sokopos_pending_store_name')) {
-        sessionStorage.removeItem('sokopos_pending_store_name');
-      }
-
-      const { winner: matchedBiz, isExistingAccount } = await prioritizeAccountAndPurgeConflicts(
-        normalizedEmail,
-        firebaseUser.displayName || undefined,
-        undefined,
-        { ignoreCachedBusinesses: true }
-      );
-      if (authTransitionEpochRef.current !== loginEpoch) {
-        return { success: false, error: 'Authentication was superseded by a newer login request.' };
-      }
-
-      const targetBizId = isSuperAdminEmail ? 'biz-upfront' : matchedBiz.id;
-      const role: UserRole = isSuperAdminEmail
-        ? 'super_admin'
-        : matchedBiz
-        ? 'business_owner'
-        : 'manager';
-
-      const idToken = await firebaseUser.getIdToken(true).catch(() => '');
-      const tokenResult = await firebaseUser.getIdTokenResult().catch(() => null);
-      const expirationTime = tokenResult?.expirationTime
-        ? new Date(tokenResult.expirationTime).getTime()
-        : Date.now() + 3600 * 1000;
-
-      const authUser: AuthUser = {
-        id: firebaseUser.uid,
-        firebaseUid: firebaseUser.uid,
-        email: firebaseUser.email,
-        name:
-          firebaseUser.displayName ||
-          (isSuperAdminEmail ? 'Platform Support' : firebaseUser.email.split('@')[0]),
-        initials: (
-          firebaseUser.displayName || (isSuperAdminEmail ? 'PS' : firebaseUser.email.substring(0, 2))
-        )
-          .substring(0, 2)
-          .toUpperCase(),
-        avatarUrl: firebaseUser.photoURL || undefined,
-        authProvider: 'firebase',
-        role,
-        businessId: targetBizId,
-        businessName: matchedBiz?.name || (isSuperAdminEmail ? 'Upfront Retail Solutions' : 'Business Account'),
-        createdAt: firebaseUser.metadata.creationTime || new Date().toISOString(),
-        idToken,
-        tokenExpiresAt: expirationTime,
-        sessionStatus: 'verified',
-      };
-
-      const capturedAttr = isSuperAdminEmail ? null : getCapturedReferralAttribution();
-      await saveUserProfileToFirestore({
-        uid: firebaseUser.uid,
-        email: firebaseUser.email,
-        role,
-        businessId: targetBizId,
-        displayName: firebaseUser.displayName || '',
-        ...(capturedAttr?.affiliateId ? { referredByAffiliateId: capturedAttr.affiliateId } : {}),
-        ...(capturedAttr?.code ? { referredByCode: capturedAttr.code } : {}),
-        ...(capturedAttr ? { referredAt: new Date().toISOString() } : {}),
-      });
-      void finalizeReferralAttribution({
-        uid: firebaseUser.uid,
-        email: firebaseUser.email,
-        name: firebaseUser.displayName || undefined,
-        businessId: targetBizId,
-        businessName: matchedBiz?.name,
-        planId: matchedBiz?.plan,
-        idToken,
-        isSuperAdminEmail,
-      });
-
-      isIdbHydratedRef.current = true;
-      setIsForeignOutboxDismissed(false);
-      setFirebaseUser(firebaseUser);
-      setFirebaseEmailVerifiedState(Boolean(firebaseUser.emailVerified));
-      setCurrentUser(authUser);
-      setActiveBusinessIdState(targetBizId);
-      localStorage.setItem(STORAGE_KEYS.ACTIVE_BIZ_ID, targetBizId);
-      setSessionEpoch((prev) => prev + 1);
-      setIsFirebaseAuthLoading(false);
-
-      soundFx.playSuccess();
-      if (isExistingAccount) {
-        showToast(`Welcome back! Logged into ${matchedBiz.name}`, 'success');
-      } else {
-        if (!isSuperAdminEmail) {
-          trackPlatformEvent('signup_complete', {
-            businessId: matchedBiz.id,
-            businessName: matchedBiz.name,
-            planId: matchedBiz.plan,
-            dedupeKey: `signup-${matchedBiz.id}`,
-            dedupeTtlMs: 3600_000,
-          });
+        setPendingVerificationEmail(null);
+        if (sessionStorage.getItem('sokopos_pending_store_name')) {
+          sessionStorage.removeItem('sokopos_pending_store_name');
         }
-        showToast(`Welcome to SokoPoS! Shop "${matchedBiz.name}" is ready.`, 'success');
+
+        const { winner: matchedBiz, isExistingAccount } = await prioritizeAccountAndPurgeConflicts(
+          normalizedEmail,
+          firebaseUser.displayName || undefined,
+          customStoreName,
+          { ignoreCachedBusinesses: true, cachedBusinesses: cachedBusinessesSnapshot }
+        );
+        if (authTransitionEpochRef.current !== loginEpoch) {
+          return { success: false, error: 'Authentication was superseded by a newer login request.' };
+        }
+
+        const targetBizId = isSuperAdminEmail ? 'biz-upfront' : matchedBiz.id;
+        const role: UserRole = isSuperAdminEmail
+          ? 'super_admin'
+          : matchedBiz
+          ? 'business_owner'
+          : 'manager';
+
+        const idToken = await firebaseUser.getIdToken().catch(() => '');
+        const tokenResult = await firebaseUser.getIdTokenResult().catch(() => null);
+        const expirationTime = tokenResult?.expirationTime
+          ? new Date(tokenResult.expirationTime).getTime()
+          : Date.now() + 3600 * 1000;
+
+        const authUser: AuthUser = {
+          id: firebaseUser.uid,
+          firebaseUid: firebaseUser.uid,
+          email: firebaseUser.email,
+          name:
+            firebaseUser.displayName ||
+            (isSuperAdminEmail ? 'Platform Support' : firebaseUser.email.split('@')[0]),
+          initials: (
+            firebaseUser.displayName ||
+            (isSuperAdminEmail ? 'PS' : firebaseUser.email.substring(0, 2))
+          )
+            .substring(0, 2)
+            .toUpperCase(),
+          avatarUrl: firebaseUser.photoURL || undefined,
+          authProvider: 'firebase',
+          role,
+          businessId: targetBizId,
+          businessName:
+            matchedBiz?.name || (isSuperAdminEmail ? 'Upfront Retail Solutions' : 'Business Account'),
+          createdAt: firebaseUser.metadata.creationTime || new Date().toISOString(),
+          idToken,
+          tokenExpiresAt: expirationTime,
+          sessionStatus: 'verified',
+        };
+
+        const capturedAttr = isSuperAdminEmail ? null : getCapturedReferralAttribution();
+        if (isOnlineRef.current) {
+          await withTimeout(
+            saveUserProfileToFirestore({
+              uid: firebaseUser.uid,
+              email: firebaseUser.email,
+              role,
+              businessId: targetBizId,
+              displayName: firebaseUser.displayName || '',
+              ...(capturedAttr?.affiliateId ? { referredByAffiliateId: capturedAttr.affiliateId } : {}),
+              ...(capturedAttr?.code ? { referredByCode: capturedAttr.code } : {}),
+              ...(capturedAttr ? { referredAt: new Date().toISOString() } : {}),
+            }),
+            3500,
+            false
+          );
+        }
+        void finalizeReferralAttribution({
+          uid: firebaseUser.uid,
+          email: firebaseUser.email,
+          name: firebaseUser.displayName || undefined,
+          businessId: targetBizId,
+          businessName: matchedBiz?.name,
+          planId: matchedBiz?.plan,
+          idToken,
+          isSuperAdminEmail,
+        });
+
+        isIdbHydratedRef.current = true;
+        setIsForeignOutboxDismissed(false);
+        setFirebaseUser(firebaseUser);
+        setFirebaseEmailVerifiedState(Boolean(firebaseUser.emailVerified));
+        setCurrentUser(authUser);
+        setActiveBusinessIdState(targetBizId);
+        localStorage.setItem(STORAGE_KEYS.ACTIVE_BIZ_ID, targetBizId);
+        setSessionEpoch((prev) => prev + 1);
+        setIsFirebaseAuthLoading(false);
+
+        // Store salted PBKDF2 offline password verifier after verified online authentication
+        void saveOfflineOwnerVerifier(normalizedEmail, password);
+
+        soundFx.playSuccess();
+        if (customStoreName && isExistingAccount) {
+          showToast(`Account found: Logged into "${matchedBiz.name}".`, 'info');
+        } else if (isExistingAccount) {
+          showToast(`Welcome back! Logged into ${matchedBiz.name}`, 'success');
+        } else {
+          if (!isSuperAdminEmail) {
+            trackPlatformEvent('signup_complete', {
+              businessId: matchedBiz.id,
+              businessName: matchedBiz.name,
+              planId: matchedBiz.plan,
+              dedupeKey: `signup-${matchedBiz.id}`,
+              dedupeTtlMs: 3600_000,
+            });
+          }
+          showToast(`Welcome to SokoPoS! Shop "${matchedBiz.name}" is ready.`, 'success');
+        }
+
+        return { success: true };
+      } catch (err: any) {
+        setIsFirebaseAuthLoading(false);
+        console.warn('Email/Password Auth notice:', err);
+
+        let errorMessage = 'Authentication failed. Please check your email and password.';
+        if (err?.code === 'auth/wrong-password' || err?.code === 'auth/invalid-credential') {
+          errorMessage = 'Incorrect password or email. Please check your credentials and try again.';
+        } else if (err?.code === 'auth/user-not-found') {
+          errorMessage =
+            'No user account found. Create an account under "Add new shop" or check your email.';
+        } else if (err?.code === 'auth/invalid-email') {
+          errorMessage = 'Please enter a valid email address.';
+        } else if (err?.code === 'auth/weak-password') {
+          errorMessage = 'Password must be at least 6 characters long.';
+        } else if (err?.code === 'auth/email-already-in-use') {
+          errorMessage =
+            'An account with this email already exists. Please sign in with your password.';
+        } else if (err?.code === 'auth/too-many-requests') {
+          errorMessage =
+            'Too many failed attempts. Please wait a moment or reset your password.';
+        } else if (err?.message) {
+          errorMessage = err.message;
+        }
+
+        // Offline-only fallback verified against locally stored PBKDF2 owner digest without destroying cached shop data
+        if (err?.code === 'auth/network-request-failed' && !isSignUpMode) {
+          const offlineCheck = await verifyOfflineOwnerPassword(email, password);
+          if (offlineCheck.ok) {
+            const matchedOfflineBiz = cachedBusinessesSnapshot.find(
+              (b) => b.ownerEmail && b.ownerEmail.toLowerCase().trim() === email
+            );
+            const targetOfflineBizId =
+              email === SUPER_ADMIN_EMAIL.toLowerCase()
+                ? 'biz-upfront'
+                : matchedOfflineBiz?.id || getStableBusinessIdForEmail(email);
+
+            const localOk = loginWithGoogle(email, email.split('@')[0], customStoreName, {
+              cachedBusinesses: cachedBusinessesSnapshot,
+            });
+            if (localOk) {
+              // Restore tenant-scoped offline data from pre-login snapshot so shop inventory/transactions/shifts remain available offline
+              const scopedProd = cachedProductsSnapshot.filter((p) => p.businessId === targetOfflineBizId);
+              const scopedCat = cachedCategoriesSnapshot.filter((c) => c.businessId === targetOfflineBizId);
+              const scopedLoc = cachedLocationsSnapshot.filter((l) => l.businessId === targetOfflineBizId);
+              const scopedUsr = cachedUsersSnapshot.filter((u) => u.businessId === targetOfflineBizId);
+              const scopedCus = cachedCustomersSnapshot.filter((c) => c.businessId === targetOfflineBizId);
+              const scopedSup = cachedSuppliersSnapshot.filter((s) => s.businessId === targetOfflineBizId);
+              const scopedTxs = cachedTransactionsSnapshot.filter((t) => t.businessId === targetOfflineBizId);
+              const scopedShifts = cachedShiftsSnapshot.filter((s) => s.businessId === targetOfflineBizId);
+              if (scopedProd.length > 0) setAllProducts(scopedProd);
+              if (scopedCat.length > 0) setAllCategories(scopedCat);
+              if (scopedLoc.length > 0) setAllLocations(scopedLoc);
+              if (scopedUsr.length > 0) setAllSystemUsers(scopedUsr);
+              if (scopedCus.length > 0) setAllCustomers(scopedCus);
+              if (scopedSup.length > 0) setAllSuppliers(scopedSup);
+              if (scopedTxs.length > 0) setAllTransactions(scopedTxs);
+              if (scopedShifts.length > 0) setAllShifts(scopedShifts);
+
+              soundFx.playSuccess();
+              return { success: true };
+            }
+          } else {
+            return {
+              success: false,
+              error:
+                offlineCheck.error ||
+                'Offline login unavailable: connect to the internet once to verify your owner password on this terminal.',
+            };
+          }
+        }
+
+        return { success: false, error: errorMessage };
+      } finally {
+        activeManualLoginRef.current = false;
+      }
+    });
+
+  const loginWithFirebaseEmailOtp = (
+    customToken: string
+  ): Promise<{ success: boolean; error?: string }> =>
+    runSerializedAuthOp(async () => {
+      const cleanToken = String(customToken || '').trim();
+      if (!cleanToken) {
+        return { success: false, error: 'Missing Firebase custom session token.' };
       }
 
-      return { success: true };
-    } catch (err: any) {
-      setIsFirebaseAuthLoading(false);
-      console.warn('Passwordless Email OTP session error:', err);
-      let errorMessage = 'Failed to establish Firebase session from verified OTP.';
-      if (err?.code === 'auth/invalid-custom-token' || err?.code === 'auth/custom-token-mismatch') {
-        errorMessage = 'Session token mismatch or invalid signature. Please verify service account configuration.';
-      } else if (err?.message) {
-        errorMessage = err.message;
+      const hadPriorUser = Boolean(currentUserRef.current);
+      const cachedBusinessesSnapshot = [...businesses];
+      activeManualLoginRef.current = true;
+      setIsTerminalDbActivated(true);
+      try {
+        setIsFirebaseAuthLoading(true);
+        const initialEpoch = authTransitionEpochRef.current;
+
+        const userCredential = await signInWithCustomToken(auth, cleanToken);
+        let firebaseUser = userCredential.user;
+        if (firebaseUser) {
+          await firebaseUser.reload().catch(() => {});
+          firebaseUser = auth.currentUser || firebaseUser;
+        }
+        if (!firebaseUser || !firebaseUser.email) {
+          throw new Error('No email profile returned from Firebase Custom Token session.');
+        }
+        if (authTransitionEpochRef.current !== initialEpoch) {
+          return { success: false, error: 'Authentication was superseded by a newer login request.' };
+        }
+
+        await resetClientSessionStateRef.current({
+          signOutFirebase: false,
+          markLoggedOut: false,
+          preservePendingCheckout: !hadPriorUser,
+        });
+        localStorage.removeItem(STORAGE_KEYS.IS_LOGGED_OUT);
+        const loginEpoch = authTransitionEpochRef.current;
+
+        const normalizedEmail = firebaseUser.email.toLowerCase().trim();
+        const isSuperAdminEmail = normalizedEmail === SUPER_ADMIN_EMAIL.toLowerCase();
+
+        setPendingVerificationEmail(null);
+        if (sessionStorage.getItem('sokopos_pending_store_name')) {
+          sessionStorage.removeItem('sokopos_pending_store_name');
+        }
+
+        const { winner: matchedBiz, isExistingAccount } = await prioritizeAccountAndPurgeConflicts(
+          normalizedEmail,
+          firebaseUser.displayName || undefined,
+          undefined,
+          { ignoreCachedBusinesses: true, cachedBusinesses: cachedBusinessesSnapshot }
+        );
+        if (authTransitionEpochRef.current !== loginEpoch) {
+          return { success: false, error: 'Authentication was superseded by a newer login request.' };
+        }
+
+        const targetBizId = isSuperAdminEmail ? 'biz-upfront' : matchedBiz.id;
+        const role: UserRole = isSuperAdminEmail
+          ? 'super_admin'
+          : matchedBiz
+          ? 'business_owner'
+          : 'manager';
+
+        const idToken = isOnlineRef.current
+          ? await withTimeout(firebaseUser.getIdToken(true), 4000, '')
+          : await firebaseUser.getIdToken().catch(() => '');
+        const tokenResult = await firebaseUser.getIdTokenResult().catch(() => null);
+        const expirationTime = tokenResult?.expirationTime
+          ? new Date(tokenResult.expirationTime).getTime()
+          : Date.now() + 3600 * 1000;
+
+        const authUser: AuthUser = {
+          id: firebaseUser.uid,
+          firebaseUid: firebaseUser.uid,
+          email: firebaseUser.email,
+          name:
+            firebaseUser.displayName ||
+            (isSuperAdminEmail ? 'Platform Support' : firebaseUser.email.split('@')[0]),
+          initials: (
+            firebaseUser.displayName || (isSuperAdminEmail ? 'PS' : firebaseUser.email.substring(0, 2))
+          )
+            .substring(0, 2)
+            .toUpperCase(),
+          avatarUrl: firebaseUser.photoURL || undefined,
+          authProvider: 'firebase',
+          role,
+          businessId: targetBizId,
+          businessName:
+            matchedBiz?.name || (isSuperAdminEmail ? 'Upfront Retail Solutions' : 'Business Account'),
+          createdAt: firebaseUser.metadata.creationTime || new Date().toISOString(),
+          idToken,
+          tokenExpiresAt: expirationTime,
+          sessionStatus: 'verified',
+        };
+
+        const capturedAttr = isSuperAdminEmail ? null : getCapturedReferralAttribution();
+        if (isOnlineRef.current) {
+          await withTimeout(
+            saveUserProfileToFirestore({
+              uid: firebaseUser.uid,
+              email: firebaseUser.email,
+              role,
+              businessId: targetBizId,
+              displayName: firebaseUser.displayName || '',
+              ...(capturedAttr?.affiliateId ? { referredByAffiliateId: capturedAttr.affiliateId } : {}),
+              ...(capturedAttr?.code ? { referredByCode: capturedAttr.code } : {}),
+              ...(capturedAttr ? { referredAt: new Date().toISOString() } : {}),
+            }),
+            3500,
+            false
+          );
+        }
+        void finalizeReferralAttribution({
+          uid: firebaseUser.uid,
+          email: firebaseUser.email,
+          name: firebaseUser.displayName || undefined,
+          businessId: targetBizId,
+          businessName: matchedBiz?.name,
+          planId: matchedBiz?.plan,
+          idToken,
+          isSuperAdminEmail,
+        });
+
+        isIdbHydratedRef.current = true;
+        setIsForeignOutboxDismissed(false);
+        setFirebaseUser(firebaseUser);
+        setFirebaseEmailVerifiedState(Boolean(firebaseUser.emailVerified));
+        setCurrentUser(authUser);
+        setActiveBusinessIdState(targetBizId);
+        localStorage.setItem(STORAGE_KEYS.ACTIVE_BIZ_ID, targetBizId);
+        setSessionEpoch((prev) => prev + 1);
+        setIsFirebaseAuthLoading(false);
+
+        soundFx.playSuccess();
+        if (isExistingAccount) {
+          showToast(`Welcome back! Logged into ${matchedBiz.name}`, 'success');
+        } else {
+          if (!isSuperAdminEmail) {
+            trackPlatformEvent('signup_complete', {
+              businessId: matchedBiz.id,
+              businessName: matchedBiz.name,
+              planId: matchedBiz.plan,
+              dedupeKey: `signup-${matchedBiz.id}`,
+              dedupeTtlMs: 3600_000,
+            });
+          }
+          showToast(`Welcome to SokoPoS! Shop "${matchedBiz.name}" is ready.`, 'success');
+        }
+
+        return { success: true };
+      } catch (err: any) {
+        setIsFirebaseAuthLoading(false);
+        console.warn('Passwordless Email OTP session error:', err);
+        let errorMessage = 'Failed to establish Firebase session from verified OTP.';
+        if (err?.code === 'auth/invalid-custom-token' || err?.code === 'auth/custom-token-mismatch') {
+          errorMessage =
+            'Session token mismatch or invalid signature. Please verify service account configuration.';
+        } else if (err?.message) {
+          errorMessage = err.message;
+        }
+        return { success: false, error: errorMessage };
+      } finally {
+        activeManualLoginRef.current = false;
       }
-      return { success: false, error: errorMessage };
-    } finally {
-      activeManualLoginRef.current = false;
-    }
-  };
+    });
 
   const sendPasswordResetEmailAction = async (
     emailInput: string
@@ -12342,16 +12762,22 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       };
 
       const capturedAttr = isSuperAdminEmail ? null : getCapturedReferralAttribution();
-      await saveUserProfileToFirestore({
-        uid: refreshedUser.uid,
-        email: refreshedUser.email!,
-        role,
-        businessId: targetBizId,
-        displayName: refreshedUser.displayName || '',
-        ...(capturedAttr?.affiliateId ? { referredByAffiliateId: capturedAttr.affiliateId } : {}),
-        ...(capturedAttr?.code ? { referredByCode: capturedAttr.code } : {}),
-        ...(capturedAttr ? { referredAt: new Date().toISOString() } : {}),
-      });
+      if (isOnlineRef.current) {
+        await withTimeout(
+          saveUserProfileToFirestore({
+            uid: refreshedUser.uid,
+            email: refreshedUser.email!,
+            role,
+            businessId: targetBizId,
+            displayName: refreshedUser.displayName || '',
+            ...(capturedAttr?.affiliateId ? { referredByAffiliateId: capturedAttr.affiliateId } : {}),
+            ...(capturedAttr?.code ? { referredByCode: capturedAttr.code } : {}),
+            ...(capturedAttr ? { referredAt: new Date().toISOString() } : {}),
+          }),
+          3500,
+          false
+        );
+      }
       void finalizeReferralAttribution({
         uid: refreshedUser.uid,
         email: refreshedUser.email!,
@@ -12388,17 +12814,23 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     }
   };
 
-  const cancelEmailVerification = async (): Promise<void> => {
-    setPendingVerificationEmail(null);
-    sessionStorage.removeItem('sokopos_pending_store_name');
-    await resetClientSessionStateRef.current({
-      signOutFirebase: true,
-      markLoggedOut: true,
-      preservePendingCheckout: false,
+  const cancelEmailVerification = (): Promise<void> =>
+    runSerializedAuthOp(async () => {
+      setPendingVerificationEmail(null);
+      sessionStorage.removeItem('sokopos_pending_store_name');
+      await resetClientSessionStateRef.current({
+        signOutFirebase: true,
+        markLoggedOut: true,
+        preservePendingCheckout: false,
+      });
     });
-  };
 
-  const loginWithGoogle = (email: string, name?: string, newBusinessName?: string): boolean => {
+  const loginWithGoogle = (
+    email: string,
+    name?: string,
+    newBusinessName?: string,
+    options?: { cachedBusinesses?: Business[] }
+  ): boolean => {
     localStorage.removeItem(STORAGE_KEYS.IS_LOGGED_OUT);
     const normalizedEmail = email.trim().toLowerCase();
 
@@ -12420,14 +12852,20 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       setIsForeignOutboxDismissed(false);
       setCurrentUser(superAdminUser);
       setActiveBusinessIdState('biz-upfront');
+      localStorage.setItem(STORAGE_KEYS.ACTIVE_BIZ_ID, 'biz-upfront');
       setSessionEpoch((prev) => prev + 1);
       showToast('Authenticated as Platform Support', 'success');
       return true;
     }
 
+    const candidateBusinesses =
+      options?.cachedBusinesses && options.cachedBusinesses.length > 0
+        ? options.cachedBusinesses
+        : businesses;
+
     // Enforce uniqueness: prioritize account last logged into & delete conflicts at Firestore level
     const now = new Date().toISOString();
-    const emailMatches = businesses.filter(
+    const emailMatches = candidateBusinesses.filter(
       (b) => b.ownerEmail && b.ownerEmail.toLowerCase() === normalizedEmail
     );
 
@@ -12477,7 +12915,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     }
 
     // Check for tenant ID conflicts across other emails
-    const idConflicts = businesses.filter(
+    const idConflicts = candidateBusinesses.filter(
       (b) => b.id === matchedBiz.id && b.ownerEmail && b.ownerEmail.toLowerCase() !== normalizedEmail
     );
     if (idConflicts.length > 0) {
@@ -12492,7 +12930,8 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     const conflictIds = new Set(uniqueConflicts.map((c) => c.id));
 
     setBusinesses((prev) => {
-      const filtered = prev.filter(
+      const base = options?.cachedBusinesses && options.cachedBusinesses.length > 0 ? options.cachedBusinesses : prev;
+      const filtered = base.filter(
         (b) => !conflictIds.has(b.id) && b.ownerEmail.toLowerCase() !== normalizedEmail
       );
       const nextBizs = [...filtered, matchedBiz];
@@ -12501,7 +12940,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
 
     ensureTenantDefaults(matchedBiz);
 
-    if (auth.currentUser && (auth.currentUser.emailVerified || isCurrentUserSuperAdmin())) {
+    if (isOnlineRef.current && auth.currentUser && (auth.currentUser.emailVerified || isCurrentUserSuperAdmin())) {
       if (emailMatches.length > 0) {
         updateBusinessInFirestore(matchedBiz.id, { lastLoginAt: matchedBiz.lastLoginAt }).catch((e) =>
           console.warn('Sync matched biz lastLoginAt note:', e)
@@ -12534,6 +12973,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     setIsForeignOutboxDismissed(false);
     setCurrentUser(bizOwnerUser);
     setActiveBusinessIdState(matchedBiz.id);
+    localStorage.setItem(STORAGE_KEYS.ACTIVE_BIZ_ID, matchedBiz.id);
     setSessionEpoch((prev) => prev + 1);
     if (newBusinessName && emailMatches.length > 0) {
       showToast(
@@ -12546,142 +12986,168 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     return true;
   };
 
-  const loginWithCredentials = async (
+  const loginWithCredentials = (
     usernameOrId: string,
     pin: string,
     isDemo?: boolean
-  ): Promise<boolean> => {
-    const trimmedInput = usernameOrId.trim().toLowerCase();
-    const cleanCode = trimmedInput.replace(/^#/, '');
+  ): Promise<boolean> =>
+    runSerializedAuthOp(async () => {
+      setLastStaffLoginError(null);
+      const trimmedInput = usernameOrId.trim().toLowerCase();
+      const cleanCode = trimmedInput.replace(/^#/, '');
 
-    if (!trimmedInput) {
-      soundFx.playError();
-      showToast('Please enter your Staff Username or Staff ID.', 'error');
-      return false;
-    }
-
-    // Snapshot cached records before session teardown so offline staff PIN login remains resilient
-    const preResetUsers = [...allSystemUsers];
-    const preResetLocations = [...allLocations];
-    const preResetBusinesses = [...businesses];
-    const preResetProducts = [...allProducts];
-    const preResetCategories = [...allCategories];
-    const preResetCustomers = [...allCustomers];
-    const preResetSuppliers = [...allSuppliers];
-    const preResetTransactions = [...allTransactions];
-    const preResetShifts = [...allShifts];
-
-    activeManualLoginRef.current = true;
-    setIsTerminalDbActivated(true);
-    try {
-      await resetClientSessionStateRef.current({
-        preserveDemoIntent: Boolean(isDemo),
-        signOutFirebase: true,
-        markLoggedOut: false,
-        preservePendingCheckout: false,
-      });
-      localStorage.removeItem(STORAGE_KEYS.IS_LOGGED_OUT);
-
-      // Search candidates strictly by unique ID, Username, or Staff Code (#7000/7000)
-      const matchesIdentity = (u: Cashier) =>
-        u.id.toLowerCase() === trimmedInput ||
-        u.username?.trim().toLowerCase() === trimmedInput ||
-        u.code?.trim().toLowerCase() === trimmedInput ||
-        u.code?.trim().toLowerCase().replace(/^#/, '') === cleanCode;
-
-      let candidateUsers = isDemo
-        ? INITIAL_SYSTEM_USERS.filter(matchesIdentity)
-        : !isOnline
-        ? preResetUsers.filter(matchesIdentity)
-        : [];
-      let serverVerifiedLookup: Awaited<ReturnType<typeof verifyStaffPinViaServer>> | null = null;
-
-      // Online staff terminal: verify directly via server credential vault first
-      if (candidateUsers.length === 0 && isOnline) {
-        try {
-          const directVerify = await verifyStaffPinViaServer({
-            pin,
-            usernameOrCode: trimmedInput,
-          });
-          if (directVerify.isValid && directVerify.cashierId && directVerify.businessId) {
-            serverVerifiedLookup = directVerify;
-            const resolvedName = directVerify.name || usernameOrId;
-            const synthesizedUser: Cashier = {
-              id: directVerify.cashierId,
-              businessId: directVerify.businessId,
-              name: resolvedName,
-              initials:
-                resolvedName
-                  .split(' ')
-                  .map((p) => p[0])
-                  .join('')
-                  .substring(0, 2)
-                  .toUpperCase() || 'ST',
-              role: (directVerify.role as Cashier['role']) || 'cashier',
-              code: directVerify.code || usernameOrId,
-              username: directVerify.username || trimmedInput,
-              pin: PROTECTED_PIN_MASK,
-              assignedLocationId: directVerify.assignedLocationId || '',
-              avatarColor: 'bg-blue-600',
-              shiftStartedAt: new Date().toISOString(),
-            };
-            candidateUsers = [synthesizedUser];
-          } else if (
-            directVerify.error &&
-            (directVerify.error.includes('Access Blocked') ||
-              directVerify.error.includes('locked') ||
-              directVerify.error.includes('Invalid PIN'))
-          ) {
-            soundFx.playError();
-            showToast(directVerify.error, 'error');
-            return false;
-          } else if (candidateUsers.length === 0) {
-            candidateUsers = preResetUsers.filter(matchesIdentity);
-          }
-        } catch (err: any) {
-          if (err?.message?.includes('locked') || err?.message?.includes('Too many')) {
-            soundFx.playError();
-            showToast(err.message, 'error');
-            return false;
-          }
-          console.warn('Targeted remote cashiers check on login:', err);
-          candidateUsers = preResetUsers.filter(matchesIdentity);
-        }
-      }
-
-      if (candidateUsers.length === 0) {
+      if (!trimmedInput) {
+        const msg = 'Please enter your Staff Username or Staff ID.';
+        setLastStaffLoginError(msg);
         soundFx.playError();
-        showToast(`Staff ID or Username "${usernameOrId}" not found in system.`, 'error');
+        showToast(msg, 'error');
         return false;
       }
 
-      for (const matchedUser of candidateUsers) {
-        const isExplicitDemoUser = Boolean(isDemo) || matchedUser.businessId === 'biz-demo';
+      // Snapshot cached records BEFORE verifying so invalid attempts never destroy an existing session/cache
+      const preResetUsers = [...allSystemUsers];
+      const preResetLocations = [...allLocations];
+      const preResetBusinesses = [...businesses];
+      const preResetProducts = [...allProducts];
+      const preResetCategories = [...allCategories];
+      const preResetCustomers = [...allCustomers];
+      const preResetSuppliers = [...allSuppliers];
+      const preResetTransactions = [...allTransactions];
+      const preResetShifts = [...allShifts];
 
-        // Validate staff PIN strictly through protected /api/auth/verify-pin server route
-        let isValid = false;
-        let activeVerifyResult: VerifyPinResult | null =
-          serverVerifiedLookup && serverVerifiedLookup.cashierId === matchedUser.id
-            ? serverVerifiedLookup
-            : null;
-        let verifiedBusinessName = activeVerifyResult?.businessName;
-        let verifiedBusinessStatus = activeVerifyResult?.businessStatus;
-        try {
-          if (activeVerifyResult) {
-            isValid = activeVerifyResult.isValid;
-          } else {
-            const verifyRes = await verifyStaffPinViaServer({
+      activeManualLoginRef.current = true;
+      setIsTerminalDbActivated(true);
+      try {
+        // Search candidates strictly by unique ID, Username, or Staff Code (#7000/7000)
+        const matchesIdentity = (u: Cashier) =>
+          u.id.toLowerCase() === trimmedInput ||
+          u.username?.trim().toLowerCase() === trimmedInput ||
+          u.code?.trim().toLowerCase() === trimmedInput ||
+          u.code?.trim().toLowerCase().replace(/^#/, '') === cleanCode;
+
+        let candidateUsers = isDemo
+          ? INITIAL_SYSTEM_USERS.filter(matchesIdentity)
+          : !isOnline
+          ? preResetUsers.filter(matchesIdentity)
+          : [];
+        let serverVerifiedLookup: Awaited<ReturnType<typeof verifyStaffPinViaServer>> | null = null;
+
+        // Online staff terminal: verify directly via server credential vault first (without prior session wipe)
+        if (candidateUsers.length === 0 && isOnline) {
+          try {
+            const directVerify = await verifyStaffPinViaServer({
               pin,
-              cashierId: matchedUser.id,
-              businessId: matchedUser.businessId,
-              usernameOrCode: matchedUser.username || matchedUser.code,
-              fallbackHash: matchedUser.pin,
+              usernameOrCode: trimmedInput,
             });
-            activeVerifyResult = verifyRes;
-            verifiedBusinessName = verifiedBusinessName || verifyRes.businessName;
-            verifiedBusinessStatus = verifiedBusinessStatus || verifyRes.businessStatus;
+            if (directVerify.isValid && directVerify.cashierId && directVerify.businessId) {
+              serverVerifiedLookup = directVerify;
+              const resolvedName = directVerify.name || usernameOrId;
+              const synthesizedUser: Cashier = {
+                id: directVerify.cashierId,
+                businessId: directVerify.businessId,
+                name: resolvedName,
+                initials:
+                  resolvedName
+                    .split(' ')
+                    .map((p) => p[0])
+                    .join('')
+                    .substring(0, 2)
+                    .toUpperCase() || 'ST',
+                role: (directVerify.role as Cashier['role']) || 'cashier',
+                code: directVerify.code || usernameOrId,
+                username: directVerify.username || trimmedInput,
+                pin: PROTECTED_PIN_MASK,
+                assignedLocationId: directVerify.assignedLocationId || '',
+                avatarColor: 'bg-blue-600',
+                shiftStartedAt: new Date().toISOString(),
+              };
+              candidateUsers = [synthesizedUser];
+            } else if (
+              directVerify.error &&
+              (directVerify.error.includes('Access Blocked') ||
+                directVerify.error.includes('locked') ||
+                directVerify.error.includes('Invalid PIN') ||
+                directVerify.error.includes('Incorrect PIN'))
+            ) {
+              setLastStaffLoginError(directVerify.error);
+              soundFx.playError();
+              showToast(directVerify.error, 'error');
+              return false;
+            } else if (candidateUsers.length === 0) {
+              candidateUsers = preResetUsers.filter(matchesIdentity);
+            }
+          } catch (err: any) {
+            if (err?.message?.includes('locked') || err?.message?.includes('Too many')) {
+              setLastStaffLoginError(err.message);
+              soundFx.playError();
+              showToast(err.message, 'error');
+              return false;
+            }
+            console.warn('Targeted remote cashiers check on login:', err);
+            candidateUsers = preResetUsers.filter(matchesIdentity);
+          }
+        }
 
-            // Demo PIN bypass ONLY applies when explicitly in a demo flow or logging into a biz-demo account
+        if (candidateUsers.length === 0) {
+          const msg = `Staff ID or Username "${usernameOrId}" not found in system.`;
+          setLastStaffLoginError(msg);
+          soundFx.playError();
+          showToast(msg, 'error');
+          return false;
+        }
+
+        for (const matchedUser of candidateUsers) {
+          const isExplicitDemoUser = Boolean(isDemo) || matchedUser.businessId === 'biz-demo';
+
+          let isValid = false;
+          let activeVerifyResult: VerifyPinResult | null =
+            serverVerifiedLookup && serverVerifiedLookup.cashierId === matchedUser.id
+              ? serverVerifiedLookup
+              : null;
+          let verifiedBusinessName = activeVerifyResult?.businessName;
+          let verifiedBusinessStatus = activeVerifyResult?.businessStatus;
+          try {
+            if (activeVerifyResult) {
+              isValid = activeVerifyResult.isValid;
+            } else {
+              const verifyRes = await verifyStaffPinViaServer({
+                pin,
+                cashierId: matchedUser.id,
+                businessId: matchedUser.businessId,
+                usernameOrCode: matchedUser.username || matchedUser.code,
+                fallbackHash: matchedUser.pin,
+              });
+              activeVerifyResult = verifyRes;
+              verifiedBusinessName = verifiedBusinessName || verifyRes.businessName;
+              verifiedBusinessStatus = verifiedBusinessStatus || verifyRes.businessStatus;
+
+              const isDemoMatch =
+                isExplicitDemoUser &&
+                pin === '1234' &&
+                (matchedUser.businessId === 'biz-demo' ||
+                  matchedUser.code === '#7000' ||
+                  matchedUser.id === appointedDemoCashierId ||
+                  matchedUser.isAppointedDemo);
+
+              isValid = verifyRes.isValid || isDemoMatch;
+
+              if (!isValid && verifyRes.error) {
+                if (verifyRes.error.includes('Access Blocked') || verifyRes.error.includes('locked')) {
+                  setLastStaffLoginError(verifyRes.error);
+                  soundFx.playError();
+                  showToast(verifyRes.error, 'error');
+                  return false;
+                }
+              }
+            }
+          } catch (err: any) {
+            if (err?.message?.includes('locked') || err?.message?.includes('Too many')) {
+              setLastStaffLoginError(err.message);
+              soundFx.playError();
+              showToast(err.message, 'error');
+              return false;
+            }
+            console.warn('Server PIN verification fallback attempt:', err);
             const isDemoMatch =
               isExplicitDemoUser &&
               pin === '1234' &&
@@ -12689,292 +13155,330 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
                 matchedUser.code === '#7000' ||
                 matchedUser.id === appointedDemoCashierId ||
                 matchedUser.isAppointedDemo);
+            isValid = isDemoMatch || (await verifyPinOnServer(pin, matchedUser.pin));
+          }
 
-            isValid = verifyRes.isValid || isDemoMatch;
+          if (isValid) {
+            const isDemoSessionActive = Boolean(isDemo) || matchedUser.businessId === 'biz-demo';
+            const targetBizId = isDemoSessionActive ? 'biz-demo' : matchedUser.businessId;
 
-            if (!isValid && verifyRes.error) {
-              if (verifyRes.error.includes('Access Blocked') || verifyRes.error.includes('locked')) {
-                soundFx.playError();
-                showToast(verifyRes.error, 'error');
-                return false;
-              }
+            if (!targetBizId) {
+              const msg = 'Access Blocked: Staff member has no assigned business tenant.';
+              setLastStaffLoginError(msg);
+              soundFx.playError();
+              showToast(msg, 'error');
+              return false;
             }
-          }
-        } catch (err: any) {
-          if (err?.message?.includes('locked') || err?.message?.includes('Too many')) {
-            soundFx.playError();
-            showToast(err.message, 'error');
-            return false;
-          }
-          console.warn('Server PIN verification fallback attempt:', err);
-          const isDemoMatch =
-            isExplicitDemoUser &&
-            pin === '1234' &&
-            (matchedUser.businessId === 'biz-demo' ||
-              matchedUser.code === '#7000' ||
-              matchedUser.id === appointedDemoCashierId ||
-              matchedUser.isAppointedDemo);
-          isValid = isDemoMatch || (await verifyPinOnServer(pin, matchedUser.pin));
-        }
 
-        if (isValid) {
-          // Isolate demo sessions strictly to biz-demo; real staff members always land in their own businessId
-          const isDemoSessionActive = Boolean(isDemo) || matchedUser.businessId === 'biz-demo';
-          const targetBizId = isDemoSessionActive ? 'biz-demo' : matchedUser.businessId;
-
-          if (!targetBizId) {
-            soundFx.playError();
-            showToast('Access Blocked: Staff member has no assigned business tenant.', 'error');
-            return false;
-          }
-
-          let hydratedBiz: Business | undefined;
-          let hydratedLocations: Location[] = [];
-
-          // Restore only verified targetBizId records (never leak any other tenant's cached data)
-          if (isDemoSessionActive) {
-            hydratedBiz = INITIAL_BUSINESSES.find((b) => b.id === 'biz-demo');
-            hydratedLocations = INITIAL_LOCATIONS;
-            setBusinesses(INITIAL_BUSINESSES);
-            setAllProducts(INITIAL_PRODUCTS);
-            setAllCategories(INITIAL_CATEGORIES);
-            setAllLocations(INITIAL_LOCATIONS);
-            setAllSystemUsers(INITIAL_SYSTEM_USERS);
-            setAllCustomers(INITIAL_CUSTOMERS);
-            setAllSuppliers(INITIAL_SUPPLIERS);
-            setAllTransactions(INITIAL_TRANSACTIONS);
-            setAllShifts(INITIAL_SHIFTS);
-          } else {
             const cachedBiz = preResetBusinesses.find((b) => b.id === targetBizId);
             const serverBiz =
               activeVerifyResult?.business && activeVerifyResult.business.id === targetBizId
                 ? activeVerifyResult.business
                 : undefined;
-            const serverLocations = Array.isArray(activeVerifyResult?.locations)
-              ? activeVerifyResult.locations.filter((l) => l && l.businessId === targetBizId)
-              : [];
-            const cachedLocations = preResetLocations.filter((l) => l.businessId === targetBizId);
 
-            // Hydrate full operational catalog & branches from server on fresh/cleared terminal browsers
-            const bootstrapRes = activeVerifyResult?.staffToken
-              ? await fetchStaffTerminalBootstrap(activeVerifyResult.staffToken)
-              : null;
+            if ((cachedBiz && cachedBiz.status === 'suspended') || verifiedBusinessStatus === 'suspended' || serverBiz?.status === 'suspended') {
+              const msg = `Access Blocked: The business account "${cachedBiz?.name || serverBiz?.name || verifiedBusinessName || targetBizId}" is currently suspended. Please contact the business owner.`;
+              setLastStaffLoginError(msg);
+              soundFx.playError();
+              showToast(msg, 'error');
+              return false;
+            }
 
-            const resolvedServerBiz =
-              bootstrapRes?.success && bootstrapRes.business?.id === targetBizId
-                ? bootstrapRes.business
-                : serverBiz;
+            // Preserve any new staffToken granted during verification before tearing down old session state
+            const preservedStaffToken = activeVerifyResult?.staffToken || getStaffTerminalToken();
 
-            hydratedBiz =
-              resolvedServerBiz ||
-              cachedBiz ||
-              ({
-                id: targetBizId,
-                name: verifiedBusinessName || 'SokoPoS Terminal Store',
-                code: targetBizId.replace(/^biz-/, '').substring(0, 4).toUpperCase() || 'SHOP',
-                ownerEmail: '',
-                ownerName: 'Store Owner',
-                createdAt: matchedUser.shiftStartedAt || new Date().toISOString(),
-                plan: 'starter',
-                status: verifiedBusinessStatus === 'suspended' ? 'suspended' : 'active',
-                currency: 'KES',
-                taxNumber: '',
-              } as Business);
+            // Credential verified and tenant active: tear down prior session cleanly before hydrating verified target tenant
+            await resetClientSessionStateRef.current({
+              preserveDemoIntent: Boolean(isDemo),
+              signOutFirebase: true,
+              markLoggedOut: false,
+              preservePendingCheckout: false,
+            });
+            localStorage.removeItem(STORAGE_KEYS.IS_LOGGED_OUT);
+            if (preservedStaffToken) {
+              setStaffTerminalToken(preservedStaffToken);
+            }
 
-            hydratedLocations =
-              bootstrapRes?.success && bootstrapRes.locations && bootstrapRes.locations.length > 0
-                ? bootstrapRes.locations.filter((l) => l.businessId === targetBizId)
-                : serverLocations.length > 0
-                ? serverLocations
-                : cachedLocations;
+            let hydratedBiz: Business | undefined;
+            let hydratedLocations: Location[] = [];
 
-            setBusinesses([hydratedBiz]);
-            setAllLocations(hydratedLocations);
-
-            if (bootstrapRes?.success) {
-              const scopedCachedProducts = preResetProducts.filter((p) => p.businessId === targetBizId);
-              setAllProducts(
-                bootstrapRes.products && bootstrapRes.products.length > 0
-                  ? bootstrapRes.products.filter((p) => p.businessId === targetBizId)
-                  : scopedCachedProducts
-              );
-              const scopedCachedCats = preResetCategories.filter((c) => c.businessId === targetBizId);
-              setAllCategories(
-                bootstrapRes.categories && bootstrapRes.categories.length > 0
-                  ? bootstrapRes.categories.filter((c) => c.businessId === targetBizId)
-                  : scopedCachedCats
-              );
-              const scopedCachedCustomers = preResetCustomers.filter((c) => c.businessId === targetBizId);
-              setAllCustomers(
-                bootstrapRes.customers && bootstrapRes.customers.length > 0
-                  ? bootstrapRes.customers.filter((c) => c.businessId === targetBizId)
-                  : scopedCachedCustomers
-              );
-              const scopedCachedSuppliers = preResetSuppliers.filter((s) => s.businessId === targetBizId);
-              setAllSuppliers(
-                bootstrapRes.suppliers && bootstrapRes.suppliers.length > 0
-                  ? bootstrapRes.suppliers.filter((s) => s.businessId === targetBizId)
-                  : scopedCachedSuppliers
-              );
-              const scopedCachedTxs = preResetTransactions.filter((t) => t.businessId === targetBizId);
-              setAllTransactions(
-                bootstrapRes.transactions && bootstrapRes.transactions.length > 0
-                  ? bootstrapRes.transactions.filter((t) => t.businessId === targetBizId)
-                  : scopedCachedTxs
-              );
-              const bootstrapStaff = (bootstrapRes.cashiers || []).filter((u) => u.businessId === targetBizId);
-              const scopedCachedStaff = preResetUsers.filter((u) => u.businessId === targetBizId);
-              const mergedStaff = bootstrapStaff.length > 0 ? bootstrapStaff : scopedCachedStaff;
-              setAllSystemUsers(mergedStaff.some((u) => u.id === matchedUser.id) ? mergedStaff : [matchedUser, ...mergedStaff]);
+            if (isDemoSessionActive) {
+              hydratedBiz = INITIAL_BUSINESSES.find((b) => b.id === 'biz-demo');
+              hydratedLocations = INITIAL_LOCATIONS;
+              setBusinesses(INITIAL_BUSINESSES);
+              setAllProducts(INITIAL_PRODUCTS);
+              setAllCategories(INITIAL_CATEGORIES);
+              setAllLocations(INITIAL_LOCATIONS);
+              setAllSystemUsers(INITIAL_SYSTEM_USERS);
+              setAllCustomers(INITIAL_CUSTOMERS);
+              setAllSuppliers(INITIAL_SUPPLIERS);
+              setAllTransactions(INITIAL_TRANSACTIONS);
+              setAllShifts(INITIAL_SHIFTS);
             } else {
-              setAllProducts(preResetProducts.filter((p) => p.businessId === targetBizId));
-              setAllCategories(preResetCategories.filter((c) => c.businessId === targetBizId));
-              setAllCustomers(preResetCustomers.filter((c) => c.businessId === targetBizId));
-              setAllSuppliers(preResetSuppliers.filter((s) => s.businessId === targetBizId));
-              setAllTransactions(preResetTransactions.filter((t) => t.businessId === targetBizId));
-              const scopedStaff = preResetUsers.filter((u) => u.businessId === targetBizId);
-              setAllSystemUsers(scopedStaff.some((u) => u.id === matchedUser.id) ? scopedStaff : [matchedUser]);
-            }
-            setAllShifts(preResetShifts.filter((s) => s.businessId === targetBizId));
-          }
+              const serverLocations = Array.isArray(activeVerifyResult?.locations)
+                ? activeVerifyResult.locations.filter((l) => l && l.businessId === targetBizId)
+                : [];
+              const cachedLocations = preResetLocations.filter((l) => l.businessId === targetBizId);
 
-          // Resolve assigned location within targetBizId (never inherit a location from the previous business)
-          const targetBizLocations = (isDemoSessionActive ? INITIAL_LOCATIONS : hydratedLocations).filter(
-            (l) => l.businessId === targetBizId
-          );
-          const resolvedAssignedLocId = matchedUser.assignedLocationId || activeVerifyResult?.assignedLocationId || '';
-          const targetLocationId = isDemoSessionActive
-            ? 'loc-demo-01'
-            : resolvedAssignedLocId && targetBizLocations.some((l) => l.id === resolvedAssignedLocId)
-            ? resolvedAssignedLocId
-            : targetBizLocations[0]?.id || resolvedAssignedLocId;
+              const bootstrapRes = preservedStaffToken
+                ? await fetchStaffTerminalBootstrap(preservedStaffToken)
+                : null;
 
-          const biz = hydratedBiz;
+              const resolvedServerBiz =
+                bootstrapRes?.success && bootstrapRes.business?.id === targetBizId
+                  ? bootstrapRes.business
+                  : serverBiz;
 
-          // Strict Check: Check if business is active or suspended
-          if ((biz && biz.status === 'suspended') || verifiedBusinessStatus === 'suspended') {
-            soundFx.playError();
-            showToast(
-              `Access Blocked: The business account "${biz?.name || verifiedBusinessName || targetBizId}" is currently suspended. Please contact the business owner.`,
-              'error'
-            );
-            return false;
-          }
+              hydratedBiz =
+                resolvedServerBiz ||
+                cachedBiz ||
+                ({
+                  id: targetBizId,
+                  name: verifiedBusinessName || 'SokoPoS Terminal Store',
+                  code: targetBizId.replace(/^biz-/, '').substring(0, 4).toUpperCase() || 'SHOP',
+                  ownerEmail: '',
+                  ownerName: 'Store Owner',
+                  createdAt: matchedUser.shiftStartedAt || new Date().toISOString(),
+                  plan: 'starter',
+                  status: verifiedBusinessStatus === 'suspended' ? 'suspended' : 'active',
+                  currency: 'KES',
+                  taxNumber: '',
+                } as Business);
 
-          const resolvedBizName = isDemoSessionActive
-            ? 'SokoPoS Demo Mart (Sandbox)'
-            : biz?.name || verifiedBusinessName || 'SokoPoS Terminal Store';
-
-          // Exchange scoped staff custom token for live Firebase Firestore subscriptions when available
-          let staffFirebaseUid: string | undefined;
-          if (!isDemoSessionActive && activeVerifyResult?.firebaseCustomToken) {
-            try {
-              const staffCred = await signInWithCustomToken(auth, activeVerifyResult.firebaseCustomToken);
-              if (staffCred.user) {
-                staffFirebaseUid = staffCred.user.uid;
-                setFirebaseUser(staffCred.user);
-                setFirebaseEmailVerifiedState(false);
+              if (hydratedBiz.status === 'suspended') {
+                const msg = `Access Blocked: The business account "${hydratedBiz.name}" is currently suspended. Please contact the business owner.`;
+                setLastStaffLoginError(msg);
+                soundFx.playError();
+                showToast(msg, 'error');
+                return false;
               }
-            } catch (staffTokenErr) {
-              console.warn('Staff Firebase custom token sign-in skipped (using staff relay):', staffTokenErr);
+
+              hydratedLocations =
+                bootstrapRes?.success && bootstrapRes.locations && bootstrapRes.locations.length > 0
+                  ? bootstrapRes.locations.filter((l) => l.businessId === targetBizId)
+                  : serverLocations.length > 0
+                  ? serverLocations
+                  : cachedLocations;
+
+              setBusinesses([hydratedBiz]);
+              setAllLocations(hydratedLocations);
+
+              if (bootstrapRes?.success) {
+                const scopedCachedProducts = preResetProducts.filter((p) => p.businessId === targetBizId);
+                setAllProducts(
+                  bootstrapRes.products && bootstrapRes.products.length > 0
+                    ? bootstrapRes.products.filter((p) => p.businessId === targetBizId)
+                    : scopedCachedProducts
+                );
+                const scopedCachedCats = preResetCategories.filter((c) => c.businessId === targetBizId);
+                setAllCategories(
+                  bootstrapRes.categories && bootstrapRes.categories.length > 0
+                    ? bootstrapRes.categories.filter((c) => c.businessId === targetBizId)
+                    : scopedCachedCats
+                );
+                const scopedCachedCustomers = preResetCustomers.filter((c) => c.businessId === targetBizId);
+                setAllCustomers(
+                  bootstrapRes.customers && bootstrapRes.customers.length > 0
+                    ? bootstrapRes.customers.filter((c) => c.businessId === targetBizId)
+                    : scopedCachedCustomers
+                );
+                const scopedCachedSuppliers = preResetSuppliers.filter((s) => s.businessId === targetBizId);
+                setAllSuppliers(
+                  bootstrapRes.suppliers && bootstrapRes.suppliers.length > 0
+                    ? bootstrapRes.suppliers.filter((s) => s.businessId === targetBizId)
+                    : scopedCachedSuppliers
+                );
+                const scopedCachedTxs = preResetTransactions.filter((t) => t.businessId === targetBizId);
+                setAllTransactions(
+                  bootstrapRes.transactions && bootstrapRes.transactions.length > 0
+                    ? bootstrapRes.transactions.filter((t) => t.businessId === targetBizId)
+                    : scopedCachedTxs
+                );
+                const bootstrapStaff = (bootstrapRes.cashiers || []).filter((u) => u.businessId === targetBizId);
+                const scopedCachedStaff = preResetUsers.filter((u) => u.businessId === targetBizId);
+                const mergedStaff = bootstrapStaff.length > 0 ? bootstrapStaff : scopedCachedStaff;
+                setAllSystemUsers(mergedStaff.some((u) => u.id === matchedUser.id) ? mergedStaff : [matchedUser, ...mergedStaff]);
+              } else {
+                setAllProducts(preResetProducts.filter((p) => p.businessId === targetBizId));
+                setAllCategories(preResetCategories.filter((c) => c.businessId === targetBizId));
+                setAllCustomers(preResetCustomers.filter((c) => c.businessId === targetBizId));
+                setAllSuppliers(preResetSuppliers.filter((s) => s.businessId === targetBizId));
+                setAllTransactions(preResetTransactions.filter((t) => t.businessId === targetBizId));
+                const scopedStaff = preResetUsers.filter((u) => u.businessId === targetBizId);
+                setAllSystemUsers(scopedStaff.some((u) => u.id === matchedUser.id) ? scopedStaff : [matchedUser]);
+              }
+              setAllShifts(preResetShifts.filter((s) => s.businessId === targetBizId));
             }
+
+            const targetBizLocations = (isDemoSessionActive ? INITIAL_LOCATIONS : hydratedLocations).filter(
+              (l) => l.businessId === targetBizId
+            );
+            const resolvedAssignedLocId = matchedUser.assignedLocationId || activeVerifyResult?.assignedLocationId || '';
+            const targetLocationId = isDemoSessionActive
+              ? 'loc-demo-01'
+              : resolvedAssignedLocId && targetBizLocations.some((l) => l.id === resolvedAssignedLocId)
+              ? resolvedAssignedLocId
+              : targetBizLocations[0]?.id || resolvedAssignedLocId;
+
+            const biz = hydratedBiz;
+            const resolvedBizName = isDemoSessionActive
+              ? 'SokoPoS Demo Mart (Sandbox)'
+              : biz?.name || verifiedBusinessName || 'SokoPoS Terminal Store';
+
+            let staffFirebaseUid: string | undefined;
+            if (!isDemoSessionActive && activeVerifyResult?.firebaseCustomToken) {
+              try {
+                const staffCred = await signInWithCustomToken(auth, activeVerifyResult.firebaseCustomToken);
+                if (staffCred.user) {
+                  staffFirebaseUid = staffCred.user.uid;
+                  setFirebaseUser(staffCred.user);
+                  setFirebaseEmailVerifiedState(false);
+                }
+              } catch (staffTokenErr) {
+                console.warn('Staff Firebase custom token sign-in skipped (using staff relay):', staffTokenErr);
+              }
+            }
+
+            const authUser: AuthUser = {
+              id: matchedUser.id,
+              ...(staffFirebaseUid ? { firebaseUid: staffFirebaseUid } : {}),
+              email: `${matchedUser.username || matchedUser.code.replace(/^#/, '')}@${isDemoSessionActive ? 'demo' : biz?.code?.toLowerCase() || 'pos'}.internal`,
+              name: matchedUser.name,
+              initials: matchedUser.initials,
+              authProvider: 'credentials',
+              role: matchedUser.role as UserRole,
+              businessId: targetBizId,
+              businessName: resolvedBizName,
+              username: matchedUser.username,
+              pin: PROTECTED_PIN_MASK,
+              assignedLocationId: targetLocationId,
+              createdAt: matchedUser.shiftStartedAt,
+              isDemoSession: isDemoSessionActive,
+            };
+
+            isIdbHydratedRef.current = !isDemoSessionActive;
+            setIsForeignOutboxDismissed(false);
+            setCurrentUser(authUser);
+            setActiveBusinessIdState(targetBizId);
+            localStorage.setItem(STORAGE_KEYS.ACTIVE_BIZ_ID, targetBizId);
+
+            if (isDemoSessionActive) {
+              localStorage.setItem(STORAGE_KEYS.IS_DEMO_SESSION, 'true');
+              localStorage.removeItem('sokopos_demo_intent');
+            } else {
+              localStorage.removeItem(STORAGE_KEYS.IS_DEMO_SESSION);
+              localStorage.removeItem('sokopos_demo_intent');
+            }
+
+            setCurrentCashier(
+              targetLocationId && !matchedUser.assignedLocationId
+                ? { ...matchedUser, assignedLocationId: targetLocationId }
+                : matchedUser
+            );
+
+            if (targetLocationId) {
+              setCurrentLocationIdState(targetLocationId);
+              localStorage.setItem(STORAGE_KEYS.CURRENT_LOC, targetLocationId);
+            }
+
+            clearCart();
+            setActiveReceipt(null);
+            setActiveRefundReceipt(null);
+            setLastStaffLoginError(null);
+            setSessionEpoch((prev) => prev + 1);
+
+            soundFx.playSuccess();
+            showToast(
+              `Shift started for ${matchedUser.name} (${matchedUser.role}) at ${resolvedBizName}.`,
+              'success'
+            );
+            return true;
           }
-
-          // Strict Session Lockdown: Bound strictly to targetBizId and matchedUser.role with masked PIN
-          const authUser: AuthUser = {
-            id: matchedUser.id,
-            ...(staffFirebaseUid ? { firebaseUid: staffFirebaseUid } : {}),
-            email: `${matchedUser.username || matchedUser.code.replace(/^#/, '')}@${isDemoSessionActive ? 'demo' : biz?.code?.toLowerCase() || 'pos'}.internal`,
-            name: matchedUser.name,
-            initials: matchedUser.initials,
-            authProvider: 'credentials',
-            role: matchedUser.role as UserRole,
-            businessId: targetBizId,
-            businessName: resolvedBizName,
-            username: matchedUser.username,
-            pin: PROTECTED_PIN_MASK,
-            assignedLocationId: targetLocationId,
-            createdAt: matchedUser.shiftStartedAt,
-            isDemoSession: isDemoSessionActive,
-          };
-
-          // Pin active tenant state strictly to this business
-          isIdbHydratedRef.current = !isDemoSessionActive;
-          setIsForeignOutboxDismissed(false);
-          setCurrentUser(authUser);
-          setActiveBusinessIdState(targetBizId);
-          localStorage.setItem(STORAGE_KEYS.ACTIVE_BIZ_ID, targetBizId);
-
-          if (isDemoSessionActive) {
-            localStorage.setItem(STORAGE_KEYS.IS_DEMO_SESSION, 'true');
-            localStorage.removeItem('sokopos_demo_intent');
-          } else {
-            localStorage.removeItem(STORAGE_KEYS.IS_DEMO_SESSION);
-            localStorage.removeItem('sokopos_demo_intent');
-          }
-
-          setCurrentCashier(
-            targetLocationId && !matchedUser.assignedLocationId
-              ? { ...matchedUser, assignedLocationId: targetLocationId }
-              : matchedUser
-          );
-
-          if (targetLocationId) {
-            setCurrentLocationIdState(targetLocationId);
-            localStorage.setItem(STORAGE_KEYS.CURRENT_LOC, targetLocationId);
-          }
-
-          clearCart();
-          setActiveReceipt(null);
-          setActiveRefundReceipt(null);
-          setSessionEpoch((prev) => prev + 1);
-
-          soundFx.playSuccess();
-          showToast(
-            `Shift started for ${matchedUser.name} (${matchedUser.role}) at ${resolvedBizName}.`,
-            'success'
-          );
-          return true;
         }
-      }
 
-      soundFx.playError();
-      showToast('Incorrect 4-digit PIN for this staff account. Try again.', 'error');
-      return false;
-    } finally {
-      activeManualLoginRef.current = false;
-    }
-  };
+        const mismatchMsg = 'Incorrect 4-digit PIN for this staff account. Try again.';
+        setLastStaffLoginError(mismatchMsg);
+        soundFx.playError();
+        showToast(mismatchMsg, 'error');
+        return false;
+      } finally {
+        activeManualLoginRef.current = false;
+      }
+    });
 
   const logout = (): boolean => {
-    // 1. If an active shift session is open, safely close and preserve it with full attribution
+    if (isTearingDownSessionRef.current) {
+      return false;
+    }
+    isTearingDownSessionRef.current = true;
+    setIsAuthTransitioning(true);
+
+    let closedShift: ShiftSession | null = null;
+    let updatedShiftsSnapshot: ShiftSession[] = allShifts;
+
+    // 1. If an active shift session is open, safely close & compute totals before state reset
     if (activeShift && activeShift.status === 'open') {
-      const closedShift: ShiftSession = {
+      const shiftTxs = transactions.filter(
+        (t) =>
+          t.timestamp >= activeShift.openedAt &&
+          (!t.shiftId || t.shiftId === activeShift.id)
+      );
+      const cashSales = shiftTxs
+        .filter((t) => t.status === 'completed' && t.paymentMethod === 'cash')
+        .reduce((s, t) => s + t.total, 0);
+      const cashRefunds = shiftTxs
+        .filter((t) => (t.status === 'refunded' || t.status === 'partially_refunded') && t.paymentMethod === 'cash')
+        .reduce((s, t) => s + (t.totalRefunded || t.total), 0);
+      const mpesaSales = shiftTxs
+        .filter((t) => t.status === 'completed' && t.paymentMethod === 'mpesa')
+        .reduce((s, t) => s + t.total, 0);
+      const cardSales = shiftTxs
+        .filter((t) => t.status === 'completed' && t.paymentMethod === 'card')
+        .reduce((s, t) => s + t.total, 0);
+      const expectedCash = activeShift.openingFloat + cashSales - cashRefunds;
+
+      closedShift = {
         ...activeShift,
         status: 'closed',
         closedAt: new Date().toISOString(),
         closedByCashierId: currentCashier?.id || activeShift.cashierId,
         closedByCashierName: currentCashier?.name || activeShift.cashierName,
-        closingCountedCash:
-          activeShift.openingFloat + (activeShift.cashSales || 0) - (activeShift.cashRefunds || 0),
-        expectedCash:
-          activeShift.openingFloat + (activeShift.cashSales || 0) - (activeShift.cashRefunds || 0),
+        closingCountedCash: expectedCash,
+        expectedCash,
         cashVariance: 0,
+        cashSales,
+        cashRefunds,
+        mpesaSales,
+        cardSales,
+        totalSales: cashSales + mpesaSales + cardSales,
+        transactionCount: shiftTxs.length,
         closingNotes: 'Shift session closed automatically upon operator sign-out.',
       };
 
-      setAllShifts((prev) =>
-        prev.map((s) => (s.id === activeShift.id ? closedShift : s))
+      updatedShiftsSnapshot = allShifts.map((s) =>
+        s.id === activeShift.id ? closedShift! : s
       );
+      setAllShifts(updatedShiftsSnapshot);
     }
 
+    localStorage.setItem(STORAGE_KEYS.IS_LOGGED_OUT, 'true');
     localStorage.setItem(STORAGE_KEYS.SESSION_CLEAN_EXIT, 'true');
 
-    // 2. Run strict session teardown (signs out Firebase, resets tenant & UI state, clears local/IDB tenant caches while keeping sync_outbox)
-    void resetClientSessionStateRef.current({
-      signOutFirebase: true,
-      markLoggedOut: true,
-      preservePendingCheckout: false,
+    // 2. Preserve shift closure + OPFS/outbox entry first, then perform serialized listener/auth teardown
+    void runSerializedAuthOp(async () => {
+      if (closedShift) {
+        await preserveShiftBeforeTeardown(
+          closedShift,
+          updatedShiftsSnapshot,
+          'shift_closed_logout',
+          `Shift #${closedShift.shiftNumber} closed on sign-out by ${closedShift.closedByCashierName || closedShift.cashierName}. Total sales: ${closedShift.totalSales || 0}.`
+        );
+      }
+      await resetClientSessionStateRef.current({
+        signOutFirebase: true,
+        markLoggedOut: true,
+        preservePendingCheckout: false,
+      });
     });
 
     soundFx.playBeep(440, 0.15);
@@ -14464,7 +14968,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     }
 
     const bizId = activeBusinessId;
-    const unsub = subscribeToBusinessDocument(bizId, (remoteBiz) => {
+    const rawUnsub = subscribeToBusinessDocument(bizId, (remoteBiz) => {
       setBusinesses((prev) => {
         let changed = false;
         const next = prev.map((b) => {
@@ -14498,7 +15002,8 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         return changed ? next : prev;
       });
     });
-    return () => unsub();
+    const release = registerActiveListener(rawUnsub);
+    return () => release();
   }, [
     isOnline,
     isFirebaseAuthLoading,
@@ -14506,6 +15011,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     activeBusinessId,
     hasActiveTargetBusiness,
     isActiveTenantSubscriptionAuthorized,
+    registerActiveListener,
   ]);
 
   // Real-time Firestore listener on the active pending payment_records/{reference}
@@ -14523,7 +15029,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       return;
     }
 
-    const unsub = subscribeToPaymentRecord(pendingCheckoutRef, (record) => {
+    const rawUnsub = subscribeToPaymentRecord(pendingCheckoutRef, (record) => {
       setLivePaymentRecordSnapshot(record);
 
       if (record.status === 'success') {
@@ -14586,7 +15092,8 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       }
     });
 
-    return () => unsub();
+    const release = registerActiveListener(rawUnsub);
+    return () => release();
   }, [
     isOnline,
     isFirebaseAuthLoading,
@@ -14596,6 +15103,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     pendingCheckoutPlanId,
     isPendingPaymentAuthorized,
     showToast,
+    registerActiveListener,
   ]);
 
   const ensureBusinessSyncedForCheckout = useCallback(async (): Promise<{
@@ -14684,16 +15192,27 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       isIdbHydratedRef.current = false;
 
       try {
-        clearStaffTerminalToken();
-        if (options?.signOutFirebase !== false) {
+        // 1. Synchronously unsubscribe all active Firestore snapshot listeners BEFORE revoking Firebase credentials
+        activeListenersRef.current.forEach((unsub) => {
           try {
-            await firebaseSignOut(auth);
-          } catch (err) {
-            console.warn('Firebase signout during session reset:', err);
+            unsub();
+          } catch {
+            // ignore
           }
-        }
+        });
+        activeListenersRef.current.clear();
 
-        // Clear all in-memory fetch TTL & cursor refs
+        // 2. Clear auth identity, staff token, and pagination/search caches prior to Firebase sign-out
+        clearStaffTerminalToken();
+        setFirebaseUser(null);
+        setFirebaseEmailVerifiedState(false);
+        setPendingVerificationEmail(null);
+        setCurrentUser(null);
+        productsPageCursorRef.current = {};
+        searchedCloudTermsRef.current = {};
+        setHasMoreCloudProductsByBiz({});
+
+        // Clear all in-memory fetch TTL refs
         hasVerifiedConnectionRef.current = false;
         lastBusinessesFetchRef.current = 0;
         lastCategoriesFetchRef.current = {};
@@ -14704,11 +15223,16 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         healedTenantsRef.current.clear();
         notifiedPaymentRefsRef.current.clear();
 
-        // Reset auth & business identity state
-        setFirebaseUser(null);
-        setFirebaseEmailVerifiedState(false);
-        setPendingVerificationEmail(null);
-        setCurrentUser(null);
+        if (options?.signOutFirebase !== false) {
+          await Promise.resolve();
+          try {
+            await firebaseSignOut(auth);
+          } catch (err) {
+            console.warn('Firebase signout during session reset:', err);
+          }
+        }
+
+        // Reset business selection & defaults
         setActiveBusinessIdState(INITIAL_BUSINESSES[0].id);
         setBusinesses(INITIAL_BUSINESSES);
         setCurrentLocationIdState(INITIAL_LOCATIONS[0].id);
@@ -14852,6 +15376,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         currentUser,
         isFirebaseAuthLoading,
         isAuthTransitioning,
+        lastStaffLoginError,
         activateTerminalSession,
         sessionEpoch,
         foreignOutboxSummary,

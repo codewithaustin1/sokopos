@@ -5,7 +5,7 @@
 
 import { Suspense, useState, useEffect, useCallback, useRef } from 'react';
 import { MotionConfig, AnimatePresence, motion } from 'framer-motion';
-import { PosProvider, usePos } from './context/PosContext';
+import { PosProvider, usePos, STORAGE_KEYS } from './context/PosContext';
 import { SignInView } from './components/SignInView';
 import { Lock, AlertTriangle, RefreshCw, X } from 'lucide-react';
 import {
@@ -178,7 +178,10 @@ function PosAppContent() {
 
   const isExplicitlyLoggedOut =
     typeof window !== 'undefined' &&
-    localStorage.getItem('sokopos_is_logged_out_v2') === 'true';
+    localStorage.getItem(STORAGE_KEYS.IS_LOGGED_OUT) === 'true';
+  const intendedPrivatePathRef = useRef<string | null>(
+    !isPublicSeoPath(currentPath) && !isExplicitlyLoggedOut ? currentPath : null
+  );
   const isRestoringPrivateSession =
     !currentUser &&
     isFirebaseAuthLoading &&
@@ -187,6 +190,21 @@ function PosAppContent() {
 
   // When unauthenticated and Firebase auth finished checking, allow public SEO paths and redirect private /pos routes to '/'
   useEffect(() => {
+    if (isExplicitlyLoggedOut) {
+      intendedPrivatePathRef.current = null;
+    }
+    if (currentUser && intendedPrivatePathRef.current && currentPath === '/') {
+      const targetPath = intendedPrivatePathRef.current;
+      intendedPrivatePathRef.current = null;
+      if (typeof window !== 'undefined') {
+        window.history.replaceState(null, '', targetPath);
+      }
+      setCurrentPath(targetPath);
+      return;
+    }
+    if (currentUser && !isPublicSeoPath(currentPath)) {
+      intendedPrivatePathRef.current = null;
+    }
     if (!currentUser && !isPublicSeoPath(currentPath)) {
       if (isFirebaseAuthLoading && !isExplicitlyLoggedOut) {
         return;

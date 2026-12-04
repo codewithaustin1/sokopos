@@ -258,6 +258,15 @@ export async function handleApiRequest(request: Request, env: WorkerEnv = {}): P
       }
 
       if (hash) {
+        const caller = await verifyEdgeCaller(request, env);
+        if (!caller) {
+          return jsonResponse(
+            { valid: false, error: 'Authentication required to verify client-supplied PIN hash.' },
+            401,
+            request,
+            env
+          );
+        }
         const isBcrypt =
           typeof hash === 'string' &&
           (hash.startsWith('$2a$') || hash.startsWith('$2b$') || hash.startsWith('$2y$'));

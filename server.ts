@@ -2170,12 +2170,22 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
         });
       }
 
-      // 3. Fallback: Strictly Bcrypt hash verification (no plaintext bypass allowed)
+      // 3. Fallback: Strictly Bcrypt hash verification (requires authenticated session)
       if (
         hash &&
         typeof hash === 'string' &&
         (hash.startsWith('$2a$') || hash.startsWith('$2b$') || hash.startsWith('$2y$'))
       ) {
+        const staffCaller = verifyStaffTerminalToken(req.headers.authorization);
+        const bearerToken = extractBearerToken(req);
+        const firebaseCaller = !staffCaller && bearerToken ? await verifyFirebaseIdToken(bearerToken) : null;
+        if (!staffCaller && !firebaseCaller) {
+          return res.status(401).json({
+            valid: false,
+            error: 'Authentication required to verify client-supplied PIN hash.',
+          });
+        }
+
         const isValid = await bcrypt.compare(String(pin), hash).catch(() => false);
         if (!isValid) {
           return res.status(401).json({

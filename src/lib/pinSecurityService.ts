@@ -195,6 +195,16 @@ export async function saveStaffCredentialOnServer(params: {
   }
 }
 
+async function resolveCallerAuthToken(): Promise<string | undefined> {
+  try {
+    const idToken = await auth.currentUser?.getIdToken().catch(() => undefined);
+    if (idToken) return idToken;
+  } catch {
+    // ignore
+  }
+  return getStaffTerminalToken() || undefined;
+}
+
 /**
  * Handle staff PIN validation through the protected /api/auth/verify-pin server route.
  * Never requires client to possess or expose the underlying PIN hash.
@@ -212,17 +222,26 @@ export async function verifyStaffPinViaServer(params: {
   }
 
   try {
+    const bearerToken = await resolveCallerAuthToken();
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+    };
+    if (bearerToken) {
+      headers['Authorization'] = `Bearer ${bearerToken}`;
+    }
+
     const response = await fetch(resolveApiUrl('/api/auth/verify-pin'), {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-      },
+      headers,
       body: JSON.stringify({
         pin,
         cashierId,
         businessId,
         usernameOrCode,
-        hash: fallbackHash && !isProtectedPin(fallbackHash) ? fallbackHash : undefined,
+        hash:
+          bearerToken && fallbackHash && !isProtectedPin(fallbackHash)
+            ? fallbackHash
+            : undefined,
       }),
     });
 
@@ -306,11 +325,17 @@ export async function verifyManagerOverrideViaServer(params: {
   }
 
   try {
+    const bearerToken = await resolveCallerAuthToken();
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+    };
+    if (bearerToken) {
+      headers['Authorization'] = `Bearer ${bearerToken}`;
+    }
+
     const response = await fetch(resolveApiUrl('/api/auth/verify-pin'), {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-      },
+      headers,
       body: JSON.stringify({
         pin,
         businessId,
@@ -350,11 +375,20 @@ export async function verifyManagerOverrideViaServer(params: {
 }
 
 /**
- * Legacy cryptographic PIN verification (retains backward compatibility)
+ * Offline / local bcrypt verification against a previously held bcrypt hash.
  */
 export async function verifyPinOnServer(pin: string, storedHashOrPin: string): Promise<boolean> {
-  if (!pin || !storedHashOrPin) {
+  if (!pin || !storedHashOrPin || isProtectedPin(storedHashOrPin)) {
     return false;
+  }
+
+  if (isBcryptHash(storedHashOrPin)) {
+    try {
+      const { default: bcrypt } = await import('bcryptjs');
+      return bcrypt.compareSync(pin, storedHashOrPin);
+    } catch {
+      return false;
+    }
   }
 
   const result = await verifyStaffPinViaServer({

@@ -143,6 +143,7 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
     isAffiliateModalOpen,
     setIsAffiliateModalOpen,
     isAuthTransitioning,
+    lastStaffLoginError,
     activateTerminalSession,
   } = usePos();
 
@@ -319,6 +320,7 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
 
   const handleSendPasswordlessOtp = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isSendingLoginOtp || isAuthTransitioning) return;
     const email = ownerEmailInput.trim().toLowerCase();
     setEmailAuthError(null);
     setLoginOtpError(null);
@@ -363,7 +365,7 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
 
   const handleVerifyLoginOtp = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!pendingOtpEmail) return;
+    if (!pendingOtpEmail || isVerifyingLoginOtp || isAuthTransitioning) return;
     const cleanOtp = loginOtpCode.replace(/\D/g, '').trim();
     if (cleanOtp.length !== 6) {
       setLoginOtpError('Please enter the full 6-digit verification code sent to your email.');
@@ -410,7 +412,7 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
   };
 
   const handleResendLoginOtp = async () => {
-    if (!pendingOtpEmail || otpResendCooldownSec > 0) return;
+    if (!pendingOtpEmail || otpResendCooldownSec > 0 || isSendingLoginOtp || isAuthTransitioning) return;
     setIsSendingLoginOtp(true);
     setLoginOtpError(null);
     try {
@@ -462,6 +464,7 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
   }, []);
 
   const handleCheckVerification = async () => {
+    if (isCheckingVerification || isAuthTransitioning) return;
     setVerificationError(null);
     setVerificationFeedback(null);
     setIsCheckingVerification(true);
@@ -526,6 +529,7 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
   };
 
   const handleResendVerification = async () => {
+    if (isResendingVerification || isAuthTransitioning) return;
     setVerificationError(null);
     setVerificationFeedback(null);
     setIsResendingVerification(true);
@@ -544,6 +548,7 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
   };
 
   const handleCancelVerification = async () => {
+    if (isCheckingVerification || isResendingVerification || isAuthTransitioning) return;
     setVerificationError(null);
     setVerificationFeedback(null);
     sessionStorage.removeItem('sokopos_pending_partner_registration');
@@ -568,6 +573,7 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
 
   const handlePasswordResetSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isSendingResetEmail || isAuthTransitioning) return;
     const email = ownerEmailInput.trim().toLowerCase();
     setEmailAuthError(null);
     setResetOtpError(null);
@@ -609,6 +615,7 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
 
   const handleVerifyResetOtpSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isVerifyingResetOtp || isAuthTransitioning) return;
     const email = ownerEmailInput.trim().toLowerCase();
     const cleanOtp = resetOtpCode.replace(/\D/g, '').trim();
     if (!email) {
@@ -650,7 +657,7 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
 
   const handleResendResetOtp = async () => {
     const email = ownerEmailInput.trim().toLowerCase();
-    if (!email || resetOtpResendCooldownSec > 0) return;
+    if (!email || resetOtpResendCooldownSec > 0 || isSendingResetEmail || isAuthTransitioning) return;
     setIsSendingResetEmail(true);
     setResetOtpError(null);
     try {
@@ -679,6 +686,7 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
 
   const handleConfirmNewPasswordSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isConfirmingPasswordReset || isAuthTransitioning) return;
     const email = ownerEmailInput.trim().toLowerCase();
     setEmailAuthError(null);
 
@@ -735,6 +743,7 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
   };
 
   const handleFallbackPasswordResetLink = async () => {
+    if (isSendingResetEmail || isAuthTransitioning) return;
     const email = ownerEmailInput.trim();
     setEmailAuthError(null);
     setResetEmailSuccessMessage(null);
@@ -1082,6 +1091,7 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
     if (!isAuthModalOpen || activeTab !== 'staff') return;
 
     const handleKeyDown = (e: KeyboardEvent) => {
+      if (isSubmittingTerminal || isAuthTransitioning) return;
       if (
         document.activeElement?.tagName === 'INPUT' &&
         (document.activeElement as HTMLInputElement).type !== 'password'
@@ -1123,9 +1133,10 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
 
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [isAuthModalOpen, activeTab, enteredPin, staffCredentialInput, matchedStaff, isDemoModeActive]);
+  }, [isAuthModalOpen, activeTab, enteredPin, staffCredentialInput, matchedStaff, isDemoModeActive, isSubmittingTerminal, isAuthTransitioning]);
 
   const handleKeypadPress = (val: string) => {
+    if (isSubmittingTerminal || isAuthTransitioning) return;
     soundFx.playBeep(640, 0.04);
     setPinError(null);
     if (val === 'Clear') {
@@ -1149,6 +1160,7 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
   };
 
   const handleFillDemoPin = () => {
+    if (isSubmittingTerminal || isAuthTransitioning) return;
     soundFx.playBeep(640, 0.04);
     setEnteredPin('1234');
     setPinError(null);
@@ -1161,7 +1173,7 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
 
   const submitStaffLogin = async (pinOverride?: string) => {
     const pin = pinOverride || enteredPin;
-    if (isSubmittingTerminal) return;
+    if (isSubmittingTerminal || isAuthTransitioning) return;
     const credential = staffCredentialInput.trim();
     if (!credential) {
       setPinError('Enter your Staff ID or username first');
@@ -1195,7 +1207,6 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
         setIsAuthModalOpen(false);
         onLoginSuccess?.();
       } else {
-        setPinError('That 4-digit PIN did not match. Please try again.');
         setEnteredPin('');
         soundFx.playError();
       }
@@ -1210,6 +1221,7 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
 
   const handleEmailFormSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isAuthenticatingEmail || isAuthTransitioning) return;
     const email = ownerEmailInput.trim();
     const password = ownerPasswordInput.trim();
     setEmailAuthError(null);
@@ -1258,6 +1270,7 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
 
   const handleRegisterFormSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isAuthenticatingEmail || isAuthTransitioning) return;
     const storeName = shopNameInput.trim();
     const ownerEmail = shopEmailInput.trim();
     const password = shopPasswordInput.trim();
@@ -1316,6 +1329,7 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
 
   const handlePartnerFormSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isAuthenticatingPartner || isAuthTransitioning) return;
     setPartnerAuthError(null);
     const email = partnerEmailInput.trim().toLowerCase();
     const password = partnerPasswordInput.trim();
@@ -2903,7 +2917,7 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
                     <button
                       type="button"
                       onClick={handleResendLoginOtp}
-                      disabled={isSendingLoginOtp || otpResendCooldownSec > 0}
+                      disabled={isAuthTransitioning || isSendingLoginOtp || otpResendCooldownSec > 0}
                       className="text-xs font-bold text-[#28a745] hover:underline cursor-pointer disabled:text-slate-400 disabled:no-underline disabled:cursor-not-allowed font-mono tabular-nums"
                     >
                       {isSendingLoginOtp
@@ -2976,7 +2990,7 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
                   <button
                     type="button"
                     onClick={handleCheckVerification}
-                    disabled={isCheckingVerification}
+                    disabled={isAuthTransitioning || isCheckingVerification}
                     className="w-full h-11 bg-[#28a745] hover:bg-[#218838] active:scale-[0.99] disabled:opacity-60 text-white font-semibold text-sm rounded-[10px] transition-all cursor-pointer shadow-xs flex items-center justify-center gap-2 whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#28a745] focus-visible:ring-offset-2"
                   >
                     {isCheckingVerification ? (
@@ -2992,7 +3006,7 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
                   <button
                     type="button"
                     onClick={handleResendVerification}
-                    disabled={isResendingVerification}
+                    disabled={isAuthTransitioning || isResendingVerification}
                     className="w-full h-11 bg-white hover:bg-[#F8FAFC] disabled:opacity-60 text-[#0F172A] font-semibold text-xs rounded-[10px] border border-[#CBD5E1] transition-all cursor-pointer flex items-center justify-center gap-2 whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#28a745] focus-visible:ring-offset-2"
                   >
                     {isResendingVerification ? (
@@ -3008,8 +3022,9 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
                   <div className="pt-1 text-center">
                     <button
                       type="button"
+                      disabled={isAuthTransitioning || isCheckingVerification || isResendingVerification}
                       onClick={handleCancelVerification}
-                      className="text-xs font-bold text-[#556375] hover:text-[#0e1a2b] hover:underline cursor-pointer"
+                      className="text-xs font-bold text-[#556375] hover:text-[#0e1a2b] hover:underline disabled:opacity-50 cursor-pointer"
                     >
                       Use a different email
                     </button>
@@ -3187,7 +3202,7 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
 
                           <button
                             type="submit"
-                            disabled={isSendingResetEmail}
+                            disabled={isAuthTransitioning || isSendingResetEmail}
                             className="w-full h-11 bg-[#28a745] hover:bg-[#218838] active:scale-[0.99] disabled:opacity-60 text-white font-semibold text-sm rounded-[10px] transition-all cursor-pointer shadow-xs flex items-center justify-center gap-2 whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#28a745] focus-visible:ring-offset-2"
                           >
                             {isSendingResetEmail ? (
@@ -3226,7 +3241,7 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
                             {(!otpCapabilities || otpCapabilities.passwordResetOtpConfigured) && (
                               <button
                                 type="button"
-                                disabled={isSendingResetEmail}
+                                disabled={isAuthTransitioning || isSendingResetEmail}
                                 onClick={handleFallbackPasswordResetLink}
                                 className="text-xs font-semibold text-[#556375] hover:text-[#0e1a2b] hover:underline cursor-pointer disabled:opacity-50"
                               >
@@ -3302,7 +3317,7 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
 
                           <button
                             type="submit"
-                            disabled={isVerifyingResetOtp || resetOtpCode.length !== 6 || resetOtpExpirySeconds <= 0}
+                            disabled={isAuthTransitioning || isVerifyingResetOtp || resetOtpCode.length !== 6 || resetOtpExpirySeconds <= 0}
                             className="w-full h-11 bg-[#28a745] hover:bg-[#218838] active:scale-[0.99] disabled:opacity-60 text-white font-semibold text-sm rounded-[10px] transition-all cursor-pointer shadow-xs flex items-center justify-center gap-2 whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#28a745] focus-visible:ring-offset-2"
                           >
                             {isVerifyingResetOtp ? (
@@ -3322,7 +3337,7 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
                             <button
                               type="button"
                               onClick={handleResendResetOtp}
-                              disabled={isSendingResetEmail || resetOtpResendCooldownSec > 0}
+                              disabled={isAuthTransitioning || isSendingResetEmail || resetOtpResendCooldownSec > 0}
                               className="text-xs font-semibold text-[#28a745] hover:underline cursor-pointer disabled:text-slate-400 disabled:no-underline disabled:cursor-not-allowed font-mono tabular-nums"
                             >
                               {isSendingResetEmail
@@ -3439,7 +3454,7 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
 
                           <button
                             type="submit"
-                            disabled={isConfirmingPasswordReset || resetNewPassword.length < 8 || resetConfirmPassword.length < 8}
+                            disabled={isAuthTransitioning || isConfirmingPasswordReset || resetNewPassword.length < 8 || resetConfirmPassword.length < 8}
                             className="w-full h-11 bg-[#28a745] hover:bg-[#218838] active:scale-[0.99] disabled:opacity-60 text-white font-semibold text-sm rounded-[10px] transition-all cursor-pointer shadow-xs flex items-center justify-center gap-2 whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#28a745] focus-visible:ring-offset-2"
                           >
                             {isConfirmingPasswordReset ? (
@@ -3701,13 +3716,13 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
 
                         <button
                           type="submit"
-                          disabled={isSendingLoginOtp}
+                          disabled={isAuthTransitioning || isSendingLoginOtp}
                           className="w-full h-11 bg-[#28a745] hover:bg-[#218838] active:scale-[0.99] disabled:opacity-60 text-white font-semibold text-sm rounded-[10px] transition-all cursor-pointer shadow-xs flex items-center justify-center gap-2 whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#28a745] focus-visible:ring-offset-2"
                         >
-                          {isSendingLoginOtp ? (
+                          {isAuthTransitioning || isSendingLoginOtp ? (
                             <>
                               <Loader2 className="w-4 h-4 animate-spin" />
-                              <span>Sending code...</span>
+                              <span>{isAuthTransitioning ? 'Clearing previous session...' : 'Sending code...'}</span>
                             </>
                           ) : (
                             <>
@@ -4172,7 +4187,7 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
 
                   {/* PIN error alert */}
                   <div className="min-h-[20px] text-center text-xs text-[#B91C1C] font-semibold" id="perr" role="alert">
-                    {pinError}
+                    {pinError || lastStaffLoginError}
                   </div>
                 </div>
 
@@ -4182,7 +4197,8 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
                     <button
                       key={k}
                       type="button"
-                      className="h-12 sm:h-13 rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] hover:bg-[#F1F5F9] active:bg-[#28a745] active:text-white text-[#0F172A] font-bold text-lg sm:text-xl transition-all cursor-pointer flex items-center justify-center select-none font-mono tabular-nums focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#28a745]"
+                      disabled={isSubmittingTerminal || isAuthTransitioning}
+                      className="h-12 sm:h-13 rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] hover:bg-[#F1F5F9] active:bg-[#28a745] active:text-white disabled:opacity-50 disabled:cursor-not-allowed text-[#0F172A] font-bold text-lg sm:text-xl transition-all cursor-pointer flex items-center justify-center select-none font-mono tabular-nums focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#28a745]"
                       onClick={() => handleKeypadPress(k)}
                     >
                       {k === '⌫' ? (
@@ -4201,7 +4217,8 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
                   {isDemoModeActive ? (
                     <button
                       type="button"
-                      className="text-[#28a745] hover:underline font-bold cursor-pointer font-mono tabular-nums"
+                      disabled={isSubmittingTerminal || isAuthTransitioning}
+                      className="text-[#28a745] hover:underline font-bold cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed font-mono tabular-nums"
                       id="fillPin"
                       onClick={handleFillDemoPin}
                     >
