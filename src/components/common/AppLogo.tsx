@@ -1,5 +1,7 @@
 import React from 'react';
 import { usePos } from '../../context/PosContext';
+import { BUNDLED_STATIC_LOGO_PATH } from '../../lib/r2StorageService';
+import { useCachedBrandingAsset } from '../../hooks/useCachedBrandingAsset';
 
 export interface AppLogoProps {
   theme?: 'dark' | 'light';
@@ -17,11 +19,12 @@ export const AppLogo: React.FC<AppLogoProps> = ({
   onClick,
 }) => {
   const { platformLogo } = usePos();
-  const [hasImageError, setHasImageError] = React.useState(false);
+  const resolvedLogo = useCachedBrandingAsset(platformLogo, BUNDLED_STATIC_LOGO_PATH);
+  const [staticFallbackFailed, setStaticFallbackFailed] = React.useState(false);
 
   React.useEffect(() => {
-    setHasImageError(false);
-  }, [platformLogo]);
+    setStaticFallbackFailed(false);
+  }, [resolvedLogo.src]);
 
   const iconSizes = {
     sm: 'w-7 h-7 text-xs rounded-lg',
@@ -42,19 +45,27 @@ export const AppLogo: React.FC<AppLogoProps> = ({
   };
 
   const textColor = theme === 'dark' ? 'text-white' : 'text-slate-900';
+  const isCustomActive = resolvedLogo.hasCustomUrl && resolvedLogo.source !== 'static';
 
   return (
     <div
       onClick={onClick}
       className={`flex items-center gap-2.5 sm:gap-3 select-none ${onClick ? 'cursor-pointer' : ''} ${className}`}
     >
-      {platformLogo && !hasImageError ? (
+      {isCustomActive ? (
         <img
-          src={platformLogo}
+          src={resolvedLogo.src}
           alt="SokoPoS Platform Logo"
           referrerPolicy="no-referrer"
-          onError={() => setHasImageError(true)}
+          onError={resolvedLogo.handleImageError}
           className={`${imgSizes[size]} object-contain drop-shadow-sm`}
+        />
+      ) : !staticFallbackFailed ? (
+        <img
+          src={BUNDLED_STATIC_LOGO_PATH}
+          alt="SokoPoS Logo"
+          onError={() => setStaticFallbackFailed(true)}
+          className={`${iconSizes[size]} object-contain shadow-md shadow-blue-500/20 shrink-0`}
         />
       ) : (
         <div

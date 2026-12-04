@@ -676,9 +676,9 @@ html.dark .bg-black\/60 {
   background: #94a3b8;
 }
 
-/* Dedicated Vertical Scroller for Inventory page */
+/* Dedicated Right-Side Vertical Scroller for Inventory tab */
 .inventory-vertical-scroller {
-  overflow-y: auto !important;
+  overflow-y: scroll !important;
   overflow-x: hidden;
   scrollbar-width: thin;
   scrollbar-color: #94a3b8 #f1f5f9;
@@ -687,7 +687,7 @@ html.dark .bg-black\/60 {
 }
 
 .inventory-vertical-scroller::-webkit-scrollbar {
-  width: 8px;
+  width: 10px;
   display: block;
 }
 
@@ -699,7 +699,7 @@ html.dark .bg-black\/60 {
 .inventory-vertical-scroller::-webkit-scrollbar-thumb {
   background: #94a3b8;
   border-radius: 9999px;
-  border: 1.5px solid #f1f5f9;
+  border: 2px solid #f1f5f9;
 }
 
 .inventory-vertical-scroller::-webkit-scrollbar-thumb:hover {

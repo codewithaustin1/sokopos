@@ -237,30 +237,34 @@ export async function saveCollectionRecords<T>(
 }
 
 /**
- * Persists a large asset (Base64 branding image / icon) in `kv_large`.
+ * Persists a slim CDN branding URL reference in `kv_large`. Legacy Base64 `data:` blobs are rejected.
  */
 export async function saveLargeKvAsset(
   key: string,
   value: string | null,
   name?: string | null
 ): Promise<void> {
+  const sanitizedValue =
+    value && typeof value === 'string' && value.trim().toLowerCase().startsWith('data:')
+      ? null
+      : value;
   if (!isIndexedDbAvailable()) {
-    if (value === null) {
+    if (sanitizedValue === null) {
       memoryFallbackStore.delete(`kv:${key}`);
     } else {
-      memoryFallbackStore.set(`kv:${key}`, { key, value, name: name || null });
+      memoryFallbackStore.set(`kv:${key}`, { key, value: sanitizedValue, name: name || null });
     }
     return;
   }
   const db = await openTerminalDb();
   const tx = db.transaction('kv_large', 'readwrite');
   const store = tx.objectStore('kv_large');
-  if (value === null || value === '') {
+  if (sanitizedValue === null || sanitizedValue === '') {
     store.delete(key);
   } else {
     store.put({
       key,
-      value,
+      value: sanitizedValue,
       name: name || null,
       updatedAt: new Date().toISOString(),
     });
@@ -269,15 +273,30 @@ export async function saveLargeKvAsset(
 }
 
 export async function clearAllLargeBrandingKv(): Promise<void> {
+  const isPlatformBrandingKey = (k: string) =>
+    k === 'login_bg_graphic' ||
+    k === 'platform_logo' ||
+    k === 'platform_favicon' ||
+    k.startsWith('industry_img_');
+
   if (!isIndexedDbAvailable()) {
     for (const k of Array.from(memoryFallbackStore.keys())) {
-      if (k.startsWith('kv:')) memoryFallbackStore.delete(k);
+      if (k.startsWith('kv:')) {
+        const rawKey = k.slice(3);
+        if (isPlatformBrandingKey(rawKey)) memoryFallbackStore.delete(k);
+      }
     }
     return;
   }
   const db = await openTerminalDb();
   const tx = db.transaction('kv_large', 'readwrite');
-  tx.objectStore('kv_large').clear();
+  const store = tx.objectStore('kv_large');
+  const keys = (await reqToPromise(store.getAllKeys())) as string[];
+  for (const key of keys) {
+    if (typeof key === 'string' && isPlatformBrandingKey(key)) {
+      store.delete(key);
+    }
+  }
   await txDonePromise(tx);
 }
 
@@ -639,26 +658,39 @@ async function performSilentLegacyMigration(db: IDBDatabase): Promise<LegacyMigr
   putCollection('bi_saved_views', legacyBiViews);
 
   const kvStore = tx.objectStore('kv_large');
+  const isHttpsBrandingUrl = (v: string | null): v is string =>
+    Boolean(v && v.trim().startsWith('https://'));
+
   if (loginBg) {
     migratedKeys.push(LEGACY_KEYS.LOGIN_BG_GRAPHIC);
-    kvStore.put({ key: 'login_bg_graphic', value: loginBg, name: loginBgName || null });
+    if (isHttpsBrandingUrl(loginBg)) {
+      kvStore.put({ key: 'login_bg_graphic', value: loginBg.trim(), name: loginBgName || null });
+    }
   }
   if (platformLogo) {
-    migratedKeys.push(LEGACY_KEYS.PLATFORM_LOGO);
-    kvStore.put({ key: 'platform_logo', value: platformLogo, name: platformLogoName || null });
+    if (isHttpsBrandingUrl(platformLogo)) {
+      // Preserve sokopos_platform_logo_v1 in localStorage for index.html instant splash logo
+      kvStore.put({ key: 'platform_logo', value: platformLogo.trim(), name: platformLogoName || null });
+    } else {
+      // Reclaim legacy Base64 data: URI
+      migratedKeys.push(LEGACY_KEYS.PLATFORM_LOGO);
+    }
   }
   if (platformFavicon) {
     migratedKeys.push(LEGACY_KEYS.PLATFORM_FAVICON);
-    kvStore.put({ key: 'platform_favicon', value: platformFavicon, name: platformFaviconName || null });
+    if (isHttpsBrandingUrl(platformFavicon)) {
+      kvStore.put({ key: 'platform_favicon', value: platformFavicon.trim(), name: platformFaviconName || null });
+    }
   }
   for (const id of INDUSTRY_IDS) {
     const imgKey = `sokopos_industry_img_${id}_v1`;
-    const nameKey = `sokopos_industry_img_name_${id}_v1`;
     const url = ls.getItem(imgKey);
-    const name = ls.getItem(nameKey);
+    const name = ls.getItem(`sokopos_industry_img_name_${id}_v1`);
     if (url) {
       migratedKeys.push(imgKey);
-      kvStore.put({ key: `industry_img_${id}`, value: url, name: name || null });
+      if (isHttpsBrandingUrl(url)) {
+        kvStore.put({ key: `industry_img_${id}`, value: url.trim(), name: name || null });
+      }
     }
   }
 
@@ -781,25 +813,46 @@ export async function hydrateTerminalDatabase(): Promise<HydratedTerminalDataset
     }
   });
 
-  const branding: LargeBrandingAssetMap = { industryImages: {} };
+  const branding: LargeBrandingAssetMap = { industryImages: {}, tenantLogos: {} };
+  const legacyKvKeysToDelete: string[] = [];
   (kvRows as Array<{ key: string; value: string; name?: string | null }>).forEach((row) => {
-    if (!row?.key) return;
+    if (!row?.key || typeof row.value !== 'string') return;
+    const trimmedVal = row.value.trim();
+    if (!trimmedVal || !trimmedVal.startsWith('https://')) {
+      legacyKvKeysToDelete.push(row.key);
+      return;
+    }
     if (row.key === 'login_bg_graphic') {
-      branding.loginBgGraphic = row.value;
+      branding.loginBgGraphic = trimmedVal;
       branding.loginBgGraphicName = row.name || null;
     } else if (row.key === 'platform_logo') {
-      branding.platformLogo = row.value;
+      branding.platformLogo = trimmedVal;
       branding.platformLogoName = row.name || null;
     } else if (row.key === 'platform_favicon') {
-      branding.platformFavicon = row.value;
+      branding.platformFavicon = trimmedVal;
       branding.platformFaviconName = row.name || null;
     } else if (row.key.startsWith('industry_img_')) {
       const id = row.key.replace('industry_img_', '') as IndustrySolutionId;
       if (branding.industryImages) {
-        branding.industryImages[id] = { url: row.value, name: row.name || undefined };
+        branding.industryImages[id] = { url: trimmedVal, name: row.name || undefined };
+      }
+    } else if (row.key.startsWith('tenant_logo_')) {
+      const bizId = row.key.replace('tenant_logo_', '');
+      if (bizId && branding.tenantLogos) {
+        branding.tenantLogos[bizId] = { url: trimmedVal, name: row.name || null };
       }
     }
   });
+
+  if (legacyKvKeysToDelete.length > 0) {
+    try {
+      const cleanTx = db.transaction('kv_large', 'readwrite');
+      const kvStore = cleanTx.objectStore('kv_large');
+      legacyKvKeysToDelete.forEach((k) => kvStore.delete(k));
+    } catch {
+      // non-blocking cleanup of legacy data URIs
+    }
+  }
 
   const metaMap = new Map<string, any>();
   (metaRows as Array<{ key: string; value: any }>).forEach((m) => {

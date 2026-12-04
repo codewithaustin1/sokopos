@@ -56,6 +56,8 @@ import {
   FlipTableBody,
   FlipTableRow,
 } from './common/MotionPrimitives';
+import { ProductThumbnail } from './common/ProductThumbnail';
+import { warmCatalogProductPhotoBatch } from '../lib/r2StorageService';
 
 type SortField = 'name' | 'sku' | 'buyingPrice' | 'sellingPrice' | 'margin' | 'stock';
 type SortDirection = 'asc' | 'desc';
@@ -64,6 +66,7 @@ export const InventoryView: React.FC = () => {
   const {
     products,
     categories,
+    categoryList,
     suppliers,
     locations,
     currentLocation,
@@ -303,6 +306,23 @@ export const InventoryView: React.FC = () => {
     [filteredProducts, pageStartIndex]
   );
 
+  const categoryColorMap = useMemo(() => {
+    const map = new Map<string, string | null>();
+    categoryList.forEach((cat) => {
+      if (cat?.name) {
+        map.set(cat.name.trim().toLowerCase(), cat.color || null);
+      }
+    });
+    return map;
+  }, [categoryList]);
+
+  useEffect(() => {
+    const urls = paginatedProducts.map((p) => p.imageUrl);
+    if (urls.some(Boolean)) {
+      void warmCatalogProductPhotoBatch(urls);
+    }
+  }, [paginatedProducts]);
+
   const pageNumbers = useMemo(() => {
     const items: Array<number | 'ellipsis-left' | 'ellipsis-right'> = [];
     if (totalPages <= 7) {
@@ -523,7 +543,8 @@ export const InventoryView: React.FC = () => {
 
   return (
     <div
-      className="flex-1 flex flex-col bg-slate-100 overflow-y-auto md:overflow-hidden overflow-x-hidden min-h-0 relative inventory-vertical-scroller"
+      onScroll={handleProductsScroll}
+      className="flex-1 h-full flex flex-col bg-slate-100 overflow-y-scroll overflow-x-hidden min-h-0 relative inventory-vertical-scroller"
       id="inventory-scroll-container"
     >
       {/* Top Bar: Single-line Title + Unboxed Count Metadata · Icon Refresh · Tools Menu · 1 Primary CTA */}
@@ -715,7 +736,7 @@ export const InventoryView: React.FC = () => {
       </div>
 
       {/* Main Content */}
-      <div className="flex-1 flex flex-col gap-3 p-3 sm:p-5 pb-24 md:pb-5 min-h-0 md:overflow-hidden">
+      <div className="flex-1 flex flex-col gap-3 p-3 sm:p-5 pb-24 md:pb-8">
         {/* Low Stock Callout */}
         {lowStockItems.length > 0 && (
           <div className="bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-900/70 rounded-xl px-4 py-2.5 flex items-center justify-between gap-3 shrink-0">
@@ -994,26 +1015,37 @@ export const InventoryView: React.FC = () => {
                         type="checkbox"
                         checked={selectedProductIds.has(p.id)}
                         onChange={() => toggleSelectProduct(p.id)}
-                        className="mt-0.5 rounded text-blue-600 focus:ring-blue-500 h-4 w-4 shrink-0 cursor-pointer"
+                        className="mt-1 rounded text-blue-600 focus:ring-blue-500 h-4 w-4 shrink-0 cursor-pointer"
                       />
                       <button
                         type="button"
                         onClick={() => setInspectedProductId(p.id)}
-                        className="min-w-0 text-left cursor-pointer"
+                        className="flex items-start gap-2.5 min-w-0 text-left cursor-pointer flex-1"
                       >
-                        <h4 className="text-xs font-bold text-slate-900 leading-snug">
-                          {p.name}
-                        </h4>
-                        <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-slate-500 mt-0.5">
-                          <span className="font-mono tabular-nums">{p.sku}</span>
-                          <span>·</span>
-                          <span>{p.category}</span>
-                          {p.supplierName && (
-                            <>
-                              <span>·</span>
-                              <span className="text-slate-600">{p.supplierName}</span>
-                            </>
+                        <ProductThumbnail
+                          name={p.name}
+                          category={p.category}
+                          categoryColor={categoryColorMap.get(
+                            String(p.category || '').trim().toLowerCase()
                           )}
+                          imageUrl={p.imageUrl}
+                          size="md"
+                        />
+                        <div className="min-w-0 flex-1">
+                          <h4 className="text-xs font-bold text-slate-900 leading-snug line-clamp-2">
+                            {p.name}
+                          </h4>
+                          <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-slate-500 mt-0.5">
+                            <span className="font-mono tabular-nums">{p.sku}</span>
+                            <span>·</span>
+                            <span>{p.category}</span>
+                            {p.supplierName && (
+                              <>
+                                <span>·</span>
+                                <span className="text-slate-600">{p.supplierName}</span>
+                              </>
+                            )}
+                          </div>
                         </div>
                       </button>
                     </div>
@@ -1172,12 +1204,12 @@ export const InventoryView: React.FC = () => {
           )}
         </div>
 
-        {/* Desktop View: Sortable Product Grid with Right-Side Vertical Scroller (md and up) */}
-        <div className="hidden md:flex md:flex-col flex-1 min-h-0 bg-white rounded-xl border border-slate-200 overflow-hidden">
+        {/* Desktop View: Sortable Product Grid with Right-Side Tab Vertical Scroller (md and up) */}
+        <div className="hidden md:flex md:flex-col bg-white rounded-xl border border-slate-200 overflow-hidden">
           <div
             ref={productsTableScrollRef}
             onScroll={handleProductsScroll}
-            className="flex-1 min-h-0 products-view-scroller"
+            className="overflow-x-auto"
           >
             <table
               className={`w-full text-left border-collapse ${
@@ -1368,14 +1400,25 @@ export const InventoryView: React.FC = () => {
                           <button
                             type="button"
                             onClick={() => setInspectedProductId(p.id)}
-                            className="text-left group/name cursor-pointer block max-w-[200px] xl:max-w-[250px]"
+                            className="text-left group/name cursor-pointer flex items-center gap-2.5 max-w-[230px] xl:max-w-[280px]"
                           >
-                            <div className="font-semibold text-slate-900 group-hover/name:text-blue-600 transition truncate">
-                              {p.name}
-                            </div>
-                            <div className="flex items-center gap-1 text-[11px] font-mono tabular-nums text-slate-400">
-                              <Barcode className="w-3 h-3 shrink-0" />
-                              <span>{p.barcode}</span>
+                            <ProductThumbnail
+                              name={p.name}
+                              category={p.category}
+                              categoryColor={categoryColorMap.get(
+                                String(p.category || '').trim().toLowerCase()
+                              )}
+                              imageUrl={p.imageUrl}
+                              size="xs"
+                            />
+                            <div className="min-w-0 flex-1">
+                              <div className="font-semibold text-slate-900 group-hover/name:text-blue-600 transition truncate">
+                                {p.name}
+                              </div>
+                              <div className="flex items-center gap-1 text-[11px] font-mono tabular-nums text-slate-400">
+                                <Barcode className="w-3 h-3 shrink-0" />
+                                <span className="truncate">{p.barcode}</span>
+                              </div>
                             </div>
                           </button>
                         </td>

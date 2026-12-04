@@ -15,6 +15,8 @@ import {
   Wifi,
   WifiOff,
   ShoppingBag,
+  Undo2,
+  Redo2,
 } from 'lucide-react';
 import { AnimatePresence, motion } from 'framer-motion';
 import { usePos } from '../context/PosContext';
@@ -77,6 +79,7 @@ export const Header: React.FC<HeaderProps> = ({
   const [isUtilitiesExpanded, setIsUtilitiesExpanded] = useState(false);
   const [isScannerDiagOpen, setIsScannerDiagOpen] = useState(false);
   const [isExitSellingModalOpen, setIsExitSellingModalOpen] = useState(false);
+  const [undoIconError, setUndoIconError] = useState(false);
 
   const handleOpenScanner = () => {
     setIsUserMenuOpen(false);
@@ -280,11 +283,16 @@ export const Header: React.FC<HeaderProps> = ({
             title={canUndoCart ? 'Undo last cart action (Ctrl+Z)' : 'Nothing to undo'}
             className="inline-flex items-center gap-1.5 px-2.5 min-h-[36px] rounded-md text-xs font-semibold text-slate-700 dark:text-slate-200 hover:text-slate-900 dark:hover:text-white hover:bg-white dark:hover:bg-slate-900 active:scale-[0.97] transition-all duration-150 cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-transparent focus-visible:outline-2 focus-visible:outline-blue-600"
           >
-            <img
-              src="/assets/aistudio/undo_00256355.png"
-              alt="Undo"
-              className="w-3.5 h-3.5 object-contain shrink-0 dark:invert"
-            />
+            {undoIconError ? (
+              <Undo2 className="w-3.5 h-3.5 shrink-0" />
+            ) : (
+              <img
+                src="/assets/aistudio/undo_00256355.png"
+                alt="Undo"
+                onError={() => setUndoIconError(true)}
+                className="w-3.5 h-3.5 object-contain shrink-0 dark:invert"
+              />
+            )}
             <span className="hidden md:inline">Undo</span>
           </button>
 
@@ -299,11 +307,16 @@ export const Header: React.FC<HeaderProps> = ({
             title={canRedoCart ? 'Redo cart action (Ctrl+Y)' : 'Nothing to redo'}
             className="inline-flex items-center gap-1.5 px-2.5 min-h-[36px] rounded-md text-xs font-semibold text-slate-700 dark:text-slate-200 hover:text-slate-900 dark:hover:text-white hover:bg-white dark:hover:bg-slate-900 active:scale-[0.97] transition-all duration-150 cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-transparent focus-visible:outline-2 focus-visible:outline-blue-600"
           >
-            <img
-              src="/assets/aistudio/undo_00256355.png"
-              alt="Redo"
-              className="w-3.5 h-3.5 object-contain shrink-0 -scale-x-100 dark:invert"
-            />
+            {undoIconError ? (
+              <Redo2 className="w-3.5 h-3.5 shrink-0" />
+            ) : (
+              <img
+                src="/assets/aistudio/undo_00256355.png"
+                alt="Redo"
+                onError={() => setUndoIconError(true)}
+                className="w-3.5 h-3.5 object-contain shrink-0 -scale-x-100 dark:invert"
+              />
+            )}
             <span className="hidden md:inline">Redo</span>
           </button>
         </div>

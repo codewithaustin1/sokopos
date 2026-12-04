@@ -46,6 +46,37 @@ import {
   AnalyticsSavedView,
 } from '../types/reporting';
 import { normalizePricingTiersArray } from '../types/pricing';
+import {
+  extractR2KeyFromUrl,
+  isCdnHttpsUrl,
+  isLegacyDataUri,
+  sanitizeBrandingUrlForRead,
+  syncCachedBrandingFromPlatformSettings,
+} from './r2StorageService';
+
+function sanitizeBusinessBrandingForFirestore(
+  branding?: Business['brandingSettings'] | null
+): Business['brandingSettings'] | undefined {
+  if (branding === undefined) return undefined;
+  if (branding === null) return null as any;
+  const cleanUrl = sanitizeBrandingUrlForRead(branding.logoUrl);
+  const cleanKey =
+    cleanUrl && typeof branding.r2ObjectKey === 'string' && !branding.r2ObjectKey.includes('..')
+      ? branding.r2ObjectKey.trim()
+      : cleanUrl
+      ? extractR2KeyFromUrl(cleanUrl)
+      : null;
+  return {
+    logoUrl: cleanUrl,
+    r2ObjectKey: cleanKey,
+    ...(branding.logoFileName ? { logoFileName: String(branding.logoFileName).slice(0, 160) } : {}),
+    ...(branding.aspectRatio ? { aspectRatio: String(branding.aspectRatio).slice(0, 32) } : {}),
+    ...(typeof branding.width === 'number' && branding.width > 0 ? { width: branding.width } : {}),
+    ...(typeof branding.height === 'number' && branding.height > 0 ? { height: branding.height } : {}),
+    ...(branding.updatedAt ? { updatedAt: String(branding.updatedAt).slice(0, 64) } : {}),
+    ...(branding.updatedBy ? { updatedBy: String(branding.updatedBy).slice(0, 160) } : {}),
+  };
+}
 
 export enum OperationType {
   CREATE = 'create',
@@ -352,6 +383,9 @@ export async function saveBusinessToFirestore(biz: Business): Promise<void> {
   const normalizedBiz: Business = {
     ...biz,
     ownerEmail: (biz.ownerEmail || '').trim().toLowerCase(),
+    ...(biz.brandingSettings !== undefined
+      ? { brandingSettings: sanitizeBusinessBrandingForFirestore(biz.brandingSettings) }
+      : {}),
   };
   try {
     await setDoc(doc(db, 'businesses', biz.id), sanitizeForFirestore(normalizedBiz));
@@ -366,16 +400,16 @@ export async function updateBusinessInFirestore(
 ): Promise<void> {
   if (!db || !auth.currentUser || isDemoBusinessId(businessId)) return;
   const path = `businesses/${businessId}`;
+  const rawUpdates: Partial<Business> = {
+    ...updates,
+    ...(typeof updates.ownerEmail === 'string' ? { ownerEmail: updates.ownerEmail.trim().toLowerCase() } : {}),
+    ...(updates.brandingSettings !== undefined
+      ? { brandingSettings: sanitizeBusinessBrandingForFirestore(updates.brandingSettings) }
+      : {}),
+  };
   const sanitizedUpdates = isCurrentUserSuperAdmin()
-    ? {
-        ...updates,
-        ...(typeof updates.ownerEmail === 'string' ? { ownerEmail: updates.ownerEmail.trim().toLowerCase() } : {}),
-      }
-    : stripProtectedBusinessFields(
-        typeof updates.ownerEmail === 'string'
-          ? { ...updates, ownerEmail: updates.ownerEmail.trim().toLowerCase() }
-          : updates
-      );
+    ? rawUpdates
+    : stripProtectedBusinessFields(rawUpdates);
   const cleaned = sanitizeForFirestore(sanitizedUpdates);
   if (!cleaned || Object.keys(cleaned).length === 0) return;
   try {
@@ -467,6 +501,9 @@ export async function ensureBusinessDocInFirestore(
 
     const createPayload = sanitizeForFirestore({
       ...safeProfile,
+      ...(safeProfile.brandingSettings !== undefined
+        ? { brandingSettings: sanitizeBusinessBrandingForFirestore(safeProfile.brandingSettings) }
+        : {}),
       ...normalizedReferralFields,
       id: biz.id,
       ownerEmail: normalizedOwnerEmail,
@@ -1992,6 +2029,7 @@ export async function seedInitialTenantDataToFirestore(params: {
 // -------------------------------------------------------------
 // Platform Global Settings & Per-Slot Branding (Super Admin, 24h TTL Cache)
 // -------------------------------------------------------------
+
 const PLATFORM_SETTINGS_CACHE_KEY = 'sokopos_platform_settings_cache_v2';
 const PLATFORM_SETTINGS_TTL_MS = 24 * 60 * 60 * 1000;
 let inFlightPlatformSettingsPromise: Promise<PlatformSettings | null> | null = null;
@@ -2016,13 +2054,52 @@ const ALL_BRANDING_SLOTS: BrandingSlotId[] = [
   'industry_pharmacies',
 ];
 
-async function getBrandingSlotDoc(slotId: BrandingSlotId): Promise<BrandingSlotAsset | null> {
-  if (!db) return null;
+type BrandingDocReadResult<T> =
+  | { status: 'exists'; data: T }
+  | { status: 'missing' }
+  | { status: 'error'; error: unknown };
+
+function readStalePlatformSettingsCache(): PlatformSettings | null {
+  if (typeof window === 'undefined') return null;
   try {
-    const snap = await getDoc(doc(db, 'platform_settings', BRANDING_SLOT_DOC_MAP[slotId]));
-    return snap.exists() ? (snap.data() as BrandingSlotAsset) : null;
+    const raw = localStorage.getItem(PLATFORM_SETTINGS_CACHE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as { data?: PlatformSettings | null };
+    return parsed?.data || null;
   } catch {
     return null;
+  }
+}
+
+async function getBrandingSlotDoc(
+  slotId: BrandingSlotId
+): Promise<BrandingDocReadResult<BrandingSlotAsset>> {
+  if (!db) return { status: 'error', error: new Error('Firestore not initialized') };
+  try {
+    const snap = await getDoc(doc(db, 'platform_settings', BRANDING_SLOT_DOC_MAP[slotId]));
+    return snap.exists()
+      ? { status: 'exists', data: snap.data() as BrandingSlotAsset }
+      : { status: 'missing' };
+  } catch (error) {
+    if (isFirestoreQuotaError(error)) {
+      markFirestoreQuotaExceeded();
+    }
+    return { status: 'error', error };
+  }
+}
+
+async function getGlobalPlatformDoc(): Promise<BrandingDocReadResult<PlatformSettings>> {
+  if (!db) return { status: 'error', error: new Error('Firestore not initialized') };
+  try {
+    const snap = await getDoc(doc(db, 'platform_settings', 'global'));
+    return snap.exists()
+      ? { status: 'exists', data: snap.data() as PlatformSettings }
+      : { status: 'missing' };
+  } catch (error) {
+    if (isFirestoreQuotaError(error)) {
+      markFirestoreQuotaExceeded();
+    }
+    return { status: 'error', error };
   }
 }
 
@@ -2041,31 +2118,92 @@ export async function getPlatformSettingsFromFirestore(forceRefresh = false): Pr
     }
   }
 
-  if (!db || isFirestoreQuotaCooldownActive()) return null;
+  if (!db) return forceRefresh ? null : readStalePlatformSettingsCache();
+  if (isFirestoreQuotaCooldownActive()) {
+    return forceRefresh ? null : readStalePlatformSettingsCache();
+  }
   if (!forceRefresh && inFlightPlatformSettingsPromise) {
     return inFlightPlatformSettingsPromise;
   }
 
   const fetchPromise = (async (): Promise<PlatformSettings | null> => {
     try {
-      const [globalSnap, ...slotDocs] = await Promise.all([
-        getDoc(doc(db, 'platform_settings', 'global')).catch(() => null),
+      const [globalRes, ...slotResults] = await Promise.all([
+        getGlobalPlatformDoc(),
         ...ALL_BRANDING_SLOTS.map((slotId) => getBrandingSlotDoc(slotId)),
       ]);
 
-      const globalData = globalSnap && globalSnap.exists() ? (globalSnap.data() as PlatformSettings) : null;
-      const slotMap = new Map<BrandingSlotId, BrandingSlotAsset>();
+      const anyReadError =
+        globalRes.status === 'error' || slotResults.some((res) => res.status === 'error');
+      const globalData = globalRes.status === 'exists' ? globalRes.data : null;
+
+      const slotResultMap = new Map<BrandingSlotId, BrandingDocReadResult<BrandingSlotAsset>>();
+      let existsCount = globalData ? 1 : 0;
       ALL_BRANDING_SLOTS.forEach((slotId, index) => {
-        const docData = slotDocs[index];
-        if (docData) slotMap.set(slotId, docData);
+        const res = slotResults[index];
+        slotResultMap.set(slotId, res);
+        if (res.status === 'exists') existsCount++;
       });
 
-      const hasAnyDoc = Boolean(globalData || slotMap.size > 0);
-      if (!hasAnyDoc) return null;
+      if (existsCount === 0) {
+        if (anyReadError) {
+          return forceRefresh ? null : readStalePlatformSettingsCache();
+        }
+        return null;
+      }
 
-      const logoSlot = slotMap.get('logo');
-      const faviconSlot = slotMap.get('favicon');
-      const heroSlot = slotMap.get('hero');
+      const resolveSlotFields = (
+        slotId: BrandingSlotId,
+        legacyUrl?: string | null,
+        legacyName?: string | null,
+        legacyKey?: string | null
+      ): { provided: boolean; url: string | null; name: string; r2ObjectKey: string | null } => {
+        const slotRes = slotResultMap.get(slotId);
+        if (slotRes?.status === 'exists') {
+          const cleanUrl = sanitizeBrandingUrlForRead(slotRes.data.assetUrl);
+          return {
+            provided: true,
+            url: cleanUrl,
+            name: cleanUrl ? slotRes.data.assetName || '' : '',
+            r2ObjectKey: cleanUrl
+              ? (slotRes.data.r2ObjectKey ?? extractR2KeyFromUrl(cleanUrl))
+              : null,
+          };
+        }
+        // Never fall back to globalData's nulled legacy fields when the per-slot doc errored (e.g. 429 quota)
+        if (slotRes?.status === 'error') {
+          return { provided: false, url: null, name: '', r2ObjectKey: null };
+        }
+        if (globalRes.status === 'exists' && legacyUrl !== undefined) {
+          const cleanUrl = sanitizeBrandingUrlForRead(legacyUrl);
+          return {
+            provided: true,
+            url: cleanUrl,
+            name: cleanUrl ? legacyName || '' : '',
+            r2ObjectKey: cleanUrl ? (legacyKey ?? extractR2KeyFromUrl(cleanUrl)) : null,
+          };
+        }
+        return { provided: false, url: null, name: '', r2ObjectKey: null };
+      };
+
+      const logoResolved = resolveSlotFields(
+        'logo',
+        globalData?.platformLogo,
+        globalData?.platformLogoName,
+        globalData?.platformLogoR2Key
+      );
+      const faviconResolved = resolveSlotFields(
+        'favicon',
+        globalData?.platformFavicon,
+        globalData?.platformFaviconName,
+        globalData?.platformFaviconR2Key
+      );
+      const heroResolved = resolveSlotFields(
+        'hero',
+        globalData?.loginBgGraphic,
+        globalData?.loginBgGraphicName,
+        globalData?.loginBgGraphicR2Key
+      );
 
       const industryEntries: Array<[IndustrySolutionId, BrandingSlotId]> = [
         ['retail', 'industry_retail'],
@@ -2074,31 +2212,72 @@ export async function getPlatformSettingsFromFirestore(forceRefresh = false): Pr
         ['pharmacies', 'industry_pharmacies'],
       ];
 
-      const industryImages: Partial<Record<IndustrySolutionId, { url: string | null; name?: string }>> = {};
+      const industryImages: Partial<
+        Record<IndustrySolutionId, { url: string | null; name?: string; r2ObjectKey?: string | null }>
+      > = {};
       for (const [indId, slotId] of industryEntries) {
-        const slot = slotMap.get(slotId);
-        if (slot !== undefined) {
+        const slotRes = slotResultMap.get(slotId);
+        if (slotRes?.status === 'exists') {
+          const cleanUrl = sanitizeBrandingUrlForRead(slotRes.data.assetUrl);
           industryImages[indId] = {
-            url: slot.assetUrl ?? null,
-            name: slot.assetName || undefined,
+            url: cleanUrl,
+            name: cleanUrl ? slotRes.data.assetName || undefined : undefined,
+            r2ObjectKey: cleanUrl
+              ? (slotRes.data.r2ObjectKey ?? extractR2KeyFromUrl(cleanUrl))
+              : null,
           };
-        } else if (globalData?.industryImages?.[indId]) {
-          industryImages[indId] = globalData.industryImages[indId];
+        } else if (slotRes?.status !== 'error' && globalData?.industryImages?.[indId]) {
+          const legacyEntry = globalData.industryImages[indId];
+          const cleanUrl = sanitizeBrandingUrlForRead(legacyEntry?.url);
+          industryImages[indId] = {
+            url: cleanUrl,
+            name: cleanUrl ? legacyEntry?.name : undefined,
+            r2ObjectKey: cleanUrl
+              ? (legacyEntry?.r2ObjectKey ?? extractR2KeyFromUrl(cleanUrl))
+              : null,
+          };
         }
       }
 
       const merged: PlatformSettings = {
         ...(globalData || {}),
-        platformLogo: logoSlot !== undefined ? (logoSlot.assetUrl ?? null) : (globalData?.platformLogo ?? undefined),
-        platformLogoName: logoSlot !== undefined ? (logoSlot.assetName || '') : (globalData?.platformLogoName ?? undefined),
-        platformFavicon: faviconSlot !== undefined ? (faviconSlot.assetUrl ?? null) : (globalData?.platformFavicon ?? undefined),
-        platformFaviconName: faviconSlot !== undefined ? (faviconSlot.assetName || '') : (globalData?.platformFaviconName ?? undefined),
-        loginBgGraphic: heroSlot !== undefined ? (heroSlot.assetUrl ?? null) : (globalData?.loginBgGraphic ?? undefined),
-        loginBgGraphicName: heroSlot !== undefined ? (heroSlot.assetName || '') : (globalData?.loginBgGraphicName ?? undefined),
         industryImages,
       };
 
-      if (typeof window !== 'undefined') {
+      // Remove nulled legacy fields if their authoritative branding slot read errored
+      if (!logoResolved.provided) {
+        delete merged.platformLogo;
+        delete merged.platformLogoName;
+        delete merged.platformLogoR2Key;
+      } else {
+        merged.platformLogo = logoResolved.url;
+        merged.platformLogoName = logoResolved.name;
+        merged.platformLogoR2Key = logoResolved.r2ObjectKey;
+      }
+
+      if (!faviconResolved.provided) {
+        delete merged.platformFavicon;
+        delete merged.platformFaviconName;
+        delete merged.platformFaviconR2Key;
+      } else {
+        merged.platformFavicon = faviconResolved.url;
+        merged.platformFaviconName = faviconResolved.name;
+        merged.platformFaviconR2Key = faviconResolved.r2ObjectKey;
+      }
+
+      if (!heroResolved.provided) {
+        delete merged.loginBgGraphic;
+        delete merged.loginBgGraphicName;
+        delete merged.loginBgGraphicR2Key;
+      } else {
+        merged.loginBgGraphic = heroResolved.url;
+        merged.loginBgGraphicName = heroResolved.name;
+        merged.loginBgGraphicR2Key = heroResolved.r2ObjectKey;
+      }
+
+      syncCachedBrandingFromPlatformSettings(merged);
+
+      if (typeof window !== 'undefined' && !anyReadError) {
         try {
           localStorage.setItem(
             PLATFORM_SETTINGS_CACHE_KEY,
@@ -2112,10 +2291,10 @@ export async function getPlatformSettingsFromFirestore(forceRefresh = false): Pr
     } catch (error) {
       if (isFirestoreQuotaError(error)) {
         markFirestoreQuotaExceeded();
-        return null;
+        return forceRefresh ? null : readStalePlatformSettingsCache();
       }
       console.warn('Failed to load platform settings from Firestore:', error);
-      return null;
+      return forceRefresh ? null : readStalePlatformSettingsCache();
     } finally {
       inFlightPlatformSettingsPromise = null;
     }
@@ -2137,21 +2316,42 @@ export async function saveBrandingSlotToFirestore(
     return { ok: false, error: 'Sign in with a verified Platform Support Google account to sync branding to cloud.' };
   }
 
+  const rawUrl = slotAsset.assetUrl;
+  if (rawUrl !== null && rawUrl !== undefined && rawUrl !== '') {
+    if (isLegacyDataUri(rawUrl)) {
+      return {
+        ok: false,
+        error: 'Base64 data URLs cannot be stored in Firestore. Upload the asset to Cloudflare R2 CDN first.',
+      };
+    }
+    if (!isCdnHttpsUrl(rawUrl)) {
+      return {
+        ok: false,
+        error: 'Only verified https:// CDN URLs (<= 2,048 chars) may be stored in Firestore.',
+      };
+    }
+  }
+
   const docId = BRANDING_SLOT_DOC_MAP[slotAsset.slotId];
   const nowIso = slotAsset.updatedAt || new Date().toISOString();
+  const normalizedUrl = rawUrl ? rawUrl.trim() : null;
+  const resolvedR2Key = normalizedUrl
+    ? (slotAsset.r2ObjectKey ?? extractR2KeyFromUrl(normalizedUrl))
+    : null;
 
   try {
     await setDoc(
       doc(db, 'platform_settings', docId),
       sanitizeForFirestore({
         slotId: slotAsset.slotId,
-        assetUrl: slotAsset.assetUrl ?? null,
-        assetName: slotAsset.assetName || '',
-        width: slotAsset.width,
-        height: slotAsset.height,
-        format: slotAsset.format,
+        assetUrl: normalizedUrl,
+        r2ObjectKey: resolvedR2Key,
+        assetName: normalizedUrl ? (slotAsset.assetName || '').slice(0, 160) : '',
+        width: normalizedUrl ? slotAsset.width : null,
+        height: normalizedUrl ? slotAsset.height : null,
+        format: normalizedUrl ? (slotAsset.format || '').slice(0, 32) : null,
         updatedAt: nowIso,
-        updatedBy: slotAsset.updatedBy || auth.currentUser.email || 'super_admin',
+        updatedBy: (slotAsset.updatedBy || auth.currentUser.email || 'super_admin').slice(0, 160),
       }),
       { merge: true }
     );
@@ -2160,17 +2360,20 @@ export async function saveBrandingSlotToFirestore(
     if (slotAsset.slotId === 'logo' || slotAsset.slotId === 'favicon' || slotAsset.slotId === 'hero') {
       const legacyClear: Partial<PlatformSettings> = {
         updatedAt: nowIso,
-        updatedBy: slotAsset.updatedBy || auth.currentUser.email || 'super_admin',
+        updatedBy: (slotAsset.updatedBy || auth.currentUser.email || 'super_admin').slice(0, 160),
       };
       if (slotAsset.slotId === 'logo') {
         legacyClear.platformLogo = null;
         legacyClear.platformLogoName = '';
+        legacyClear.platformLogoR2Key = null;
       } else if (slotAsset.slotId === 'favicon') {
         legacyClear.platformFavicon = null;
         legacyClear.platformFaviconName = '';
+        legacyClear.platformFaviconR2Key = null;
       } else if (slotAsset.slotId === 'hero') {
         legacyClear.loginBgGraphic = null;
         legacyClear.loginBgGraphicName = '';
+        legacyClear.loginBgGraphicR2Key = null;
       }
       await setDoc(doc(db, 'platform_settings', 'global'), sanitizeForFirestore(legacyClear), { merge: true }).catch(() => undefined);
     }
@@ -2185,7 +2388,7 @@ export async function saveBrandingSlotToFirestore(
     return { ok: true };
   } catch (error: any) {
     logFirestoreErrorInfo(error, OperationType.WRITE, `platform_settings/${docId}`);
-    const message = error?.message || 'Failed to persist branding slot asset to Firestore.';
+    const message = error?.message || 'Failed to persist branding slot URL to Firestore.';
     return { ok: false, error: message };
   }
 }
@@ -2201,7 +2404,7 @@ export async function clearAllBrandingSlotsInFirestore(
   }
 
   const nowIso = new Date().toISOString();
-  const actor = updatedBy || auth.currentUser.email || 'super_admin';
+  const actor = (updatedBy || auth.currentUser.email || 'super_admin').slice(0, 160);
 
   try {
     const batch = writeBatch(db);
@@ -2210,10 +2413,13 @@ export async function clearAllBrandingSlotsInFirestore(
       sanitizeForFirestore({
         loginBgGraphic: null,
         loginBgGraphicName: '',
+        loginBgGraphicR2Key: null,
         platformLogo: null,
         platformLogoName: '',
+        platformLogoR2Key: null,
         platformFavicon: null,
         platformFaviconName: '',
+        platformFaviconR2Key: null,
         updatedAt: nowIso,
         updatedBy: actor,
       }),
@@ -2226,7 +2432,11 @@ export async function clearAllBrandingSlotsInFirestore(
         sanitizeForFirestore({
           slotId,
           assetUrl: null,
+          r2ObjectKey: null,
           assetName: '',
+          width: null,
+          height: null,
+          format: null,
           updatedAt: nowIso,
           updatedBy: actor,
         }),

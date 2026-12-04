@@ -16,9 +16,11 @@ import {
   Moon,
   RefreshCw,
   RotateCcw,
+  ShieldCheck,
   Sun,
   Trash2,
   UploadCloud,
+  Wrench,
   X,
   Store,
 } from 'lucide-react';
@@ -30,12 +32,21 @@ import { RETAIL_INDUSTRIES } from '../landing/SolutionsGallery';
 import {
   BRANDING_SLOT_SPECS,
   detectImageFormatLabel,
-  estimateAssetSizeKb,
   inspectImageAsset,
   InspectedImageAsset,
-  optimizeBrandingSlotFile,
+  optimizeBrandingSlotToBlob,
+  presetAssetUrlToBlob,
   validateBrandingAssetUrl,
 } from '../../utils/imageOptimizer';
+import {
+  BUNDLED_STATIC_FAVICON_PATH,
+  BUNDLED_STATIC_LOGO_PATH,
+  BrandingSlotHealthStatus,
+  isBrandingUrlCachedOffline,
+  isCdnHttpsUrl,
+} from '../../lib/r2StorageService';
+import { isFirestoreQuotaCooldownActive } from '../../lib/firestoreService';
+import { useCachedBrandingAsset } from '../../hooks/useCachedBrandingAsset';
 import bgModernHypermarket from '../../assets/images/bg_modern_hypermarket_1794745035042.jpg';
 import bgEveningMarket from '../../assets/images/bg_evening_market_1794745035836.jpg';
 import bgMinimalBoutique from '../../assets/images/bg_minimal_boutique_1794745035140.jpg';
@@ -176,12 +187,12 @@ function getAssetReadinessChecks(
   assetUrl: string | null,
   metrics: InspectedImageAsset | null,
   previewLoadError: boolean,
-  assetSizeKb: number
+  cachedOffline: boolean
 ): ReadinessCheck[] {
   if (!assetUrl) {
     return [
-      { label: 'Active Asset', passed: true, detail: 'Using built-in SokoPoS default' },
-      { label: 'Renderable', passed: true, detail: 'Verified SVG fallback' },
+      { label: 'Active Asset', passed: true, detail: 'Bundled static fallback active' },
+      { label: 'CDN Hosting & Cache', passed: true, detail: 'Available offline via app bundle' },
     ];
   }
 
@@ -203,14 +214,18 @@ function getAssetReadinessChecks(
     }
   }
 
-  const payloadOk = assetSizeKb === 0 || assetSizeKb <= 900;
-  const payloadDetail = assetSizeKb > 0 ? `${assetSizeKb} KB / 900 KB limit` : 'Asset URL reference';
+  const isHttps = isCdnHttpsUrl(assetUrl);
+  const cdnDetail = !isHttps
+    ? 'Invalid non-HTTPS asset'
+    : cachedOffline
+    ? 'CDN URL · Offline cached'
+    : 'CDN URL · Firestore slim record';
 
   return [
     {
       label: `Format (${format})`,
       passed: renderOk,
-      detail: renderOk ? 'Decoded & verified' : 'Failed to decode image',
+      detail: renderOk ? 'Decoded & verified' : 'Failed (falling back to static asset)',
     },
     {
       label: 'Dimensions & Fit',
@@ -218,9 +233,9 @@ function getAssetReadinessChecks(
       detail: ratioDetail,
     },
     {
-      label: 'Cloud Sync Budget',
-      passed: payloadOk,
-      detail: payloadDetail,
+      label: 'CDN Hosting & Cache',
+      passed: isHttps,
+      detail: cdnDetail,
     },
   ];
 }
@@ -242,10 +257,20 @@ export const SuperAdminBrandingTab: React.FC = () => {
     industryImages,
     setIndustryImage,
     removeIndustryImage,
+    brandingUploadProgress,
+    uploadBrandingSlotFile,
     refreshPlatformSettings,
     resetAllPlatformBranding,
+    r2StorageHealth,
+    brandingDiagnostics,
+    isCheckingBrandingHealth,
+    verifyAndRepairBrandingLinks,
     isRealGoogleAccount,
   } = usePos();
+
+  const resolvedLogoPreview = useCachedBrandingAsset(platformLogo, BUNDLED_STATIC_LOGO_PATH);
+  const resolvedFaviconPreview = useCachedBrandingAsset(platformFavicon, BUNDLED_STATIC_FAVICON_PATH);
+  const resolvedHeroPreview = useCachedBrandingAsset(loginBgGraphic, heroKenyanPos);
 
   const [subTab, setSubTab] = useState<BrandingAssetTab>('logo');
   const [previewSurface, setPreviewSurface] = useState<'light' | 'dark'>('light');
@@ -253,6 +278,8 @@ export const SuperAdminBrandingTab: React.FC = () => {
   const [isResettingAll, setIsResettingAll] = useState(false);
   const [confirmResetAll, setConfirmResetAll] = useState(false);
   const [isSyncingCloud, setIsSyncingCloud] = useState(false);
+  const [showDiagnosticsPanel, setShowDiagnosticsPanel] = useState(false);
+  const [diagnosticSummary, setDiagnosticSummary] = useState<string | null>(null);
 
   // Per-tab upload & URL states
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -264,6 +291,7 @@ export const SuperAdminBrandingTab: React.FC = () => {
   const [assetError, setAssetError] = useState<string | null>(null);
   const [previewLoadError, setPreviewLoadError] = useState(false);
   const [activeMetrics, setActiveMetrics] = useState<InspectedImageAsset | null>(null);
+  const [activeCachedOffline, setActiveCachedOffline] = useState(false);
 
   // Per-industry card upload, drag-drop, URL & dimension metrics state
   const industryFileInputRefs = useRef<Partial<Record<IndustrySolutionId, HTMLInputElement | null>>>({});
@@ -300,14 +328,19 @@ export const SuperAdminBrandingTab: React.FC = () => {
     setConfirmResetAll(false);
   }, [subTab]);
 
-  // Inspect active asset dimensions & integrity whenever the active asset changes
+  // Inspect active asset dimensions, integrity, and Cache API status whenever the active asset changes
   useEffect(() => {
     let cancelled = false;
     if (!currentAssetUrl) {
       setActiveMetrics(null);
       setPreviewLoadError(false);
+      setActiveCachedOffline(false);
       return;
     }
+
+    isBrandingUrlCachedOffline(currentAssetUrl).then((cached) => {
+      if (!cancelled) setActiveCachedOffline(cached);
+    });
 
     inspectImageAsset(currentAssetUrl).then((res) => {
       if (cancelled) return;
@@ -400,6 +433,31 @@ export const SuperAdminBrandingTab: React.FC = () => {
     }
   };
 
+  const handleVerifyAndRepair = async (openPanel = true) => {
+    if (openPanel) setShowDiagnosticsPanel(true);
+    setAssetError(null);
+    const summary = await verifyAndRepairBrandingLinks();
+    if (summary.r2Unconfigured) {
+      setDiagnosticSummary(
+        'Cloudflare R2 credentials are not configured yet on the server. Add R2_ACCOUNT_ID, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, R2_BUCKET_NAME, and R2_PUBLIC_BASE_URL to enable uploads.'
+      );
+    } else if (summary.repairedCount > 0 && summary.brokenCount === 0) {
+      setDiagnosticSummary(
+        `Reconnected ${summary.repairedCount} Cloudflare R2-to-Firestore branding link${summary.repairedCount === 1 ? '' : 's'}.`
+      );
+    } else if (summary.brokenCount > 0) {
+      setDiagnosticSummary(
+        `Found ${summary.brokenCount} unreachable or expired branding asset${summary.brokenCount === 1 ? '' : 's'}. Re-upload or revert affected slots below.`
+      );
+    } else {
+      setDiagnosticSummary('All configured CDN branding links verified cleanly.');
+    }
+  };
+
+  useEffect(() => {
+    void verifyAndRepairBrandingLinks();
+  }, [verifyAndRepairBrandingLinks]);
+
   const handleProcessFile = async (file: File) => {
     const slotId: BrandingSlotId =
       subTab === 'logo' ? 'logo' : subTab === 'favicon' ? 'favicon' : 'hero';
@@ -407,14 +465,33 @@ export const SuperAdminBrandingTab: React.FC = () => {
     setAssetError(null);
     setIsProcessingFile(true);
     try {
-      const { dataUrl, metrics } = await optimizeBrandingSlotFile(slotId, file);
-      await applyAssetForTab(dataUrl, file.name, {
+      const { blob, contentType, metrics } = await optimizeBrandingSlotToBlob(slotId, file);
+      await uploadBrandingSlotFile(slotId, blob, file.name, contentType, {
         width: metrics.width,
         height: metrics.height,
         format: metrics.format,
       });
     } catch (err: any) {
-      setAssetError(err?.message || 'Failed to process image file.');
+      setAssetError(err?.message || 'Failed to upload branding asset to CDN.');
+    } finally {
+      setIsProcessingFile(false);
+    }
+  };
+
+  const applyPresetAsset = async (preset: { id: string; name: string; url: string }) => {
+    const slotId: BrandingSlotId =
+      subTab === 'logo' ? 'logo' : subTab === 'favicon' ? 'favicon' : 'hero';
+    setAssetError(null);
+    setIsProcessingFile(true);
+    try {
+      const { blob, contentType, metrics } = await presetAssetUrlToBlob(preset.url, preset.id);
+      await uploadBrandingSlotFile(slotId, blob, preset.name, contentType, {
+        width: metrics.width,
+        height: metrics.height,
+        format: metrics.format,
+      });
+    } catch (err: any) {
+      setAssetError(err?.message || 'Failed to upload curated preset to CDN.');
     } finally {
       setIsProcessingFile(false);
     }
@@ -425,8 +502,8 @@ export const SuperAdminBrandingTab: React.FC = () => {
     setIndustryErrors((prev) => ({ ...prev, [industryId]: null }));
     setIndustryProcessingId(industryId);
     try {
-      const { dataUrl, metrics } = await optimizeBrandingSlotFile(slotId, file);
-      await setIndustryImage(industryId, dataUrl, file.name, {
+      const { blob, contentType, metrics } = await optimizeBrandingSlotToBlob(slotId, file);
+      await uploadBrandingSlotFile(slotId, blob, file.name, contentType, {
         width: metrics.width,
         height: metrics.height,
         format: metrics.format,
@@ -434,7 +511,7 @@ export const SuperAdminBrandingTab: React.FC = () => {
     } catch (err: any) {
       setIndustryErrors((prev) => ({
         ...prev,
-        [industryId]: err?.message || 'Failed to process industry photo.',
+        [industryId]: err?.message || 'Failed to upload industry photo to CDN.',
       }));
     } finally {
       setIndustryProcessingId(null);
@@ -528,7 +605,6 @@ export const SuperAdminBrandingTab: React.FC = () => {
   );
   const activeCount =
     [platformLogo, platformFavicon, loginBgGraphic].filter(Boolean).length + customIndustryCount;
-  const assetSizeKb = currentAssetUrl ? estimateAssetSizeKb(currentAssetUrl) : 0;
   const assetFormat = currentAssetUrl
     ? activeMetrics?.format || detectImageFormatLabel(currentAssetUrl, currentAssetName)
     : 'SVG';
@@ -537,7 +613,7 @@ export const SuperAdminBrandingTab: React.FC = () => {
     currentAssetUrl,
     activeMetrics,
     previewLoadError,
-    assetSizeKb
+    activeCachedOffline
   );
 
   const inlineUrlValidation = urlInput.trim() ? validateBrandingAssetUrl(urlInput) : null;
@@ -623,6 +699,20 @@ export const SuperAdminBrandingTab: React.FC = () => {
         }
         actions={
           <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => void handleVerifyAndRepair(true)}
+              disabled={isCheckingBrandingHealth}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium text-blue-700 dark:text-blue-300 bg-blue-50/80 dark:bg-blue-950/40 hover:bg-blue-100 dark:hover:bg-blue-900/50 border border-blue-200 dark:border-blue-800/70 transition cursor-pointer disabled:opacity-50 whitespace-nowrap shrink-0"
+            >
+              {isCheckingBrandingHealth ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <Wrench className="w-3.5 h-3.5" />
+              )}
+              <span>{isCheckingBrandingHealth ? 'Checking Storage...' : 'Verify & Repair Links'}</span>
+            </button>
+
             <button
               type="button"
               onClick={handleCloudSync}
@@ -759,6 +849,132 @@ export const SuperAdminBrandingTab: React.FC = () => {
         </div>
       )}
 
+      {/* Cloudflare R2 & Database Link Diagnostics */}
+      {(showDiagnosticsPanel ||
+        r2StorageHealth?.status === 'r2_unconfigured' ||
+        Object.values(brandingDiagnostics).some(
+          (d) =>
+            d &&
+            (d.status === 'broken_url' ||
+              d.status === 'expired_signed_url' ||
+              d.status === 'cors_missing' ||
+              d.status === 'r2_unconfigured')
+        )) && (
+        <div
+          className={`rounded-xl border p-4 space-y-3 text-xs ${
+            r2StorageHealth?.status === 'r2_unconfigured' ||
+            Object.values(brandingDiagnostics).some(
+              (d) => d && (d.status === 'broken_url' || d.status === 'expired_signed_url')
+            )
+              ? 'bg-amber-50/70 dark:bg-amber-950/25 border-amber-200 dark:border-amber-800/60'
+              : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-800'
+          }`}
+        >
+          <div className="flex flex-wrap items-start justify-between gap-2">
+            <div className="flex items-start gap-2.5">
+              <ShieldCheck
+                className={`w-4 h-4 shrink-0 mt-0.5 ${
+                  r2StorageHealth?.ok
+                    ? 'text-emerald-600 dark:text-emerald-400'
+                    : 'text-amber-600 dark:text-amber-400'
+                }`}
+              />
+              <div className="space-y-0.5">
+                <div className="font-semibold text-slate-900 dark:text-slate-100">
+                  Cloudflare R2 &amp; Database Link Health
+                </div>
+                <p className="text-slate-600 dark:text-slate-300 leading-relaxed">
+                  {diagnosticSummary || r2StorageHealth?.detail || 'Checking Cloudflare R2 storage connectivity...'}
+                </p>
+                {r2StorageHealth?.status === 'r2_unconfigured' && (
+                  <p className="text-[11px] font-mono text-amber-800 dark:text-amber-300 pt-1">
+                    Setup needed: Set R2_ACCOUNT_ID, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, R2_BUCKET_NAME, and R2_PUBLIC_BASE_URL in server secrets, plus GET/HEAD CORS on the R2 bucket.
+                  </p>
+                )}
+                {isFirestoreQuotaCooldownActive() && (
+                  <p className="text-[11px] text-amber-800 dark:text-amber-300 pt-0.5">
+                    Firestore daily read quota is currently exhausted; cached local CDN URLs remain active.
+                  </p>
+                )}
+              </div>
+            </div>
+            {showDiagnosticsPanel && (
+              <button
+                type="button"
+                onClick={() => setShowDiagnosticsPanel(false)}
+                className="text-[11px] text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200 font-medium cursor-pointer"
+              >
+                Hide
+              </button>
+            )}
+          </div>
+
+          {Object.keys(brandingDiagnostics).length > 0 && (
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2 pt-1">
+              {(
+                [
+                  ['logo', 'Brand Logo'],
+                  ['favicon', 'Favicon'],
+                  ['hero', 'Hero Visual'],
+                  ['industry_retail', 'Retail Card'],
+                  ['industry_bars', 'Bars Card'],
+                  ['industry_supermarkets', 'Supermarkets'],
+                  ['industry_pharmacies', 'Pharmacies'],
+                ] as Array<[BrandingSlotId, string]>
+              ).map(([slotId, label]) => {
+                const diag = brandingDiagnostics[slotId];
+                if (!diag) return null;
+                const badgeMap: Record<BrandingSlotHealthStatus, { text: string; cls: string }> = {
+                  healthy: {
+                    text: 'Healthy',
+                    cls: 'text-emerald-700 dark:text-emerald-400',
+                  },
+                  repaired: {
+                    text: 'Repaired',
+                    cls: 'text-blue-700 dark:text-blue-400',
+                  },
+                  static_default: {
+                    text: 'Static Fallback',
+                    cls: 'text-slate-500 dark:text-slate-400',
+                  },
+                  cors_missing: {
+                    text: 'CORS Missing',
+                    cls: 'text-amber-700 dark:text-amber-400',
+                  },
+                  expired_signed_url: {
+                    text: 'Expired URL',
+                    cls: 'text-rose-700 dark:text-rose-400',
+                  },
+                  broken_url: {
+                    text: 'Broken URL',
+                    cls: 'text-rose-700 dark:text-rose-400',
+                  },
+                  r2_unconfigured: {
+                    text: 'R2 Unconfigured',
+                    cls: 'text-rose-700 dark:text-rose-400',
+                  },
+                };
+                const badge = badgeMap[diag.status];
+                return (
+                  <div
+                    key={slotId}
+                    title={diag.detail}
+                    className="rounded-lg border border-slate-200/80 dark:border-slate-800 bg-white/80 dark:bg-slate-950/60 px-2.5 py-2 flex items-center justify-between gap-2"
+                  >
+                    <span className="font-medium text-slate-700 dark:text-slate-300 truncate">
+                      {label}
+                    </span>
+                    <span className={`font-semibold text-[11px] whitespace-nowrap ${badge.cls}`}>
+                      {badge.text}
+                    </span>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
+
       {/* Industry Solutions 4-Card Upload Studio */}
       {subTab === 'industries' ? (
         <div className="space-y-4">
@@ -787,7 +1003,6 @@ export const SuperAdminBrandingTab: React.FC = () => {
               const isCardProcessing = industryProcessingId === industry.id;
               const cardError = industryErrors[industry.id];
               const cardMetrics = industryMetrics[industry.id];
-              const sizeKb = isCustom && customEntry?.url ? estimateAssetSizeKb(customEntry.url) : 0;
               const urlVal = industryUrlValues[industry.id] || '';
               const inlineIndUrlCheck = urlVal.trim() ? validateBrandingAssetUrl(urlVal) : null;
               const isPortraitWarning =
@@ -877,6 +1092,11 @@ export const SuperAdminBrandingTab: React.FC = () => {
                       src={activeUrl}
                       alt={industry.imageAlt}
                       referrerPolicy="no-referrer"
+                      onError={(e) => {
+                        if (e.currentTarget.src !== industry.image) {
+                          e.currentTarget.src = industry.image;
+                        }
+                      }}
                       className="w-full h-full object-cover transition-transform duration-300 group-hover:scale-[1.02]"
                     />
                     <div
@@ -890,7 +1110,9 @@ export const SuperAdminBrandingTab: React.FC = () => {
                         <>
                           <Loader2 className="w-6 h-6 text-white animate-spin mb-1.5" />
                           <span className="text-xs font-semibold text-white">
-                            Optimizing for {spec.recommendedDimensions}...
+                            {brandingUploadProgress?.slotId === slotId
+                              ? `${brandingUploadProgress.stage} ${brandingUploadProgress.percent}%`
+                              : `Optimizing for ${spec.recommendedDimensions}...`}
                           </span>
                         </>
                       ) : (
@@ -916,7 +1138,7 @@ export const SuperAdminBrandingTab: React.FC = () => {
                         </span>
                         {isCustom && cardMetrics?.valid && (
                           <span>
-                            {cardMetrics.width} × {cardMetrics.height} px · {sizeKb > 0 ? `${sizeKb} KB` : 'URL'}
+                            {cardMetrics.width} × {cardMetrics.height} px · CDN URL
                           </span>
                         )}
                       </div>
@@ -1085,8 +1307,18 @@ export const SuperAdminBrandingTab: React.FC = () => {
                 <>
                   <Loader2 className="w-6 h-6 animate-spin text-blue-600 dark:text-blue-400" />
                   <p className="text-xs font-semibold text-slate-800 dark:text-slate-200">
-                    Validating &amp; optimizing asset...
+                    {brandingUploadProgress
+                      ? `${brandingUploadProgress.stage} ${brandingUploadProgress.percent}%`
+                      : 'Validating & optimizing asset for CDN...'}
                   </p>
+                  {brandingUploadProgress && (
+                    <div className="w-48 h-1.5 bg-slate-200 dark:bg-slate-800 rounded-full overflow-hidden">
+                      <div
+                        className="h-full bg-blue-600 transition-all duration-150"
+                        style={{ width: `${brandingUploadProgress.percent}%` }}
+                      />
+                    </div>
+                  )}
                 </>
               ) : (
                 <>
@@ -1152,76 +1384,114 @@ export const SuperAdminBrandingTab: React.FC = () => {
           </div>
 
           {/* Card 2: Active Asset Status */}
-          {currentAssetUrl ? (
-            <div
-              className={`rounded-xl p-4 border flex items-center justify-between gap-4 ${
-                previewLoadError
-                  ? 'bg-rose-50/70 dark:bg-rose-950/30 border-rose-200 dark:border-rose-800/60'
-                  : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-800'
-              }`}
-            >
-              <div className="flex items-center gap-3 min-w-0">
-                <div className="w-16 h-11 rounded-lg overflow-hidden border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 shrink-0 p-1 flex items-center justify-center">
-                  {previewLoadError ? (
-                    <AlertCircle className="w-4 h-4 text-rose-500" />
-                  ) : (
-                    <img
-                      src={currentAssetUrl}
-                      alt={currentAssetName}
-                      referrerPolicy="no-referrer"
-                      onError={() => setPreviewLoadError(true)}
-                      className={
-                        subTab === 'login-bg'
-                          ? 'w-full h-full object-cover rounded-sm'
-                          : 'max-h-full max-w-full object-contain'
-                      }
-                    />
-                  )}
-                </div>
+          {currentAssetUrl ? (() => {
+            const matchedPreset =
+              subTab === 'logo'
+                ? LOGO_PRESETS.find((p) => p.name === currentAssetName)
+                : subTab === 'favicon'
+                ? FAVICON_PRESETS.find((p) => p.name === currentAssetName)
+                : LOGIN_BG_PRESETS.find((p) => p.name === currentAssetName);
+            const activeSlotId: BrandingSlotId =
+              subTab === 'logo' ? 'logo' : subTab === 'favicon' ? 'favicon' : 'hero';
+            const slotDiag = brandingDiagnostics[activeSlotId];
+            const needsRecovery =
+              previewLoadError ||
+              slotDiag?.status === 'broken_url' ||
+              slotDiag?.status === 'expired_signed_url';
 
-                <div className="min-w-0">
-                  <div className="text-xs font-semibold text-slate-900 dark:text-slate-100 truncate">
-                    {currentAssetName}
-                  </div>
-                  <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-slate-500 dark:text-slate-400 font-mono tabular-nums mt-0.5">
+            return (
+              <div
+                className={`rounded-xl p-4 border flex flex-wrap items-center justify-between gap-3 ${
+                  needsRecovery
+                    ? 'bg-rose-50/70 dark:bg-rose-950/30 border-rose-200 dark:border-rose-800/60'
+                    : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-800'
+                }`}
+              >
+                <div className="flex items-center gap-3 min-w-0">
+                  <div className="w-16 h-11 rounded-lg overflow-hidden border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 shrink-0 p-1 flex items-center justify-center">
                     {previewLoadError ? (
-                      <span className="text-rose-600 dark:text-rose-400 font-sans font-medium">
-                        Preview unreachable — revert or upload a new asset
-                      </span>
+                      <AlertCircle className="w-4 h-4 text-rose-500" />
                     ) : (
-                      <>
-                        <span className="text-emerald-600 dark:text-emerald-400 font-sans font-medium">
-                          Active
-                        </span>
-                        <span aria-hidden="true">·</span>
-                        <span>{assetFormat}</span>
-                        {activeMetrics?.valid && (
-                          <>
-                            <span aria-hidden="true">·</span>
-                            <span>
-                              {activeMetrics.width} × {activeMetrics.height} px
-                            </span>
-                          </>
-                        )}
-                        <span aria-hidden="true">·</span>
-                        <span>{assetSizeKb > 0 ? `${assetSizeKb} KB` : 'Static / URL'}</span>
-                      </>
+                      <img
+                        src={
+                          subTab === 'logo'
+                            ? resolvedLogoPreview.src
+                            : subTab === 'favicon'
+                            ? resolvedFaviconPreview.src
+                            : resolvedHeroPreview.src
+                        }
+                        alt={currentAssetName}
+                        referrerPolicy="no-referrer"
+                        onError={() => setPreviewLoadError(true)}
+                        className={
+                          subTab === 'login-bg'
+                            ? 'w-full h-full object-cover rounded-sm'
+                            : 'max-h-full max-w-full object-contain'
+                        }
+                      />
                     )}
                   </div>
+
+                  <div className="min-w-0">
+                    <div className="text-xs font-semibold text-slate-900 dark:text-slate-100 truncate">
+                      {currentAssetName}
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-slate-500 dark:text-slate-400 font-mono tabular-nums mt-0.5">
+                      {needsRecovery ? (
+                        <span className="text-rose-600 dark:text-rose-400 font-sans font-medium">
+                          {slotDiag?.status === 'expired_signed_url'
+                            ? 'Signed URL expired — re-upload or click Verify & Repair'
+                            : 'CDN link unreachable — re-upload or revert to static fallback'}
+                        </span>
+                      ) : (
+                        <>
+                          <span className="text-emerald-600 dark:text-emerald-400 font-sans font-medium">
+                            Active
+                          </span>
+                          <span aria-hidden="true">·</span>
+                          <span>{assetFormat}</span>
+                          {activeMetrics?.valid && (
+                            <>
+                              <span aria-hidden="true">·</span>
+                              <span>
+                                {activeMetrics.width} × {activeMetrics.height} px
+                              </span>
+                            </>
+                          )}
+                          <span aria-hidden="true">·</span>
+                          <span>{activeCachedOffline ? 'CDN + Offline Cache' : 'CDN URL'}</span>
+                        </>
+                      )}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-2 shrink-0">
+                  {needsRecovery && matchedPreset && r2StorageHealth?.ok && (
+                    <button
+                      type="button"
+                      disabled={isProcessingFile}
+                      onClick={() => void applyPresetAsset(matchedPreset)}
+                      className="px-3 py-1.5 rounded-lg text-xs font-medium text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-50 transition inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                    >
+                      <UploadCloud className="w-3.5 h-3.5" />
+                      <span>Re-upload Preset</span>
+                    </button>
+                  )}
+
+                  <button
+                    id={subTab === 'login-bg' ? 'remove-login-bg-card-btn' : undefined}
+                    type="button"
+                    onClick={revertAssetForTab}
+                    className="px-3 py-1.5 rounded-lg text-xs font-medium text-rose-700 dark:text-rose-400 bg-white dark:bg-slate-900 hover:bg-rose-50 dark:hover:bg-rose-950/40 border border-rose-200 dark:border-rose-800/60 transition inline-flex items-center gap-1.5 cursor-pointer shrink-0 whitespace-nowrap"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    <span>Revert</span>
+                  </button>
                 </div>
               </div>
-
-              <button
-                id={subTab === 'login-bg' ? 'remove-login-bg-card-btn' : undefined}
-                type="button"
-                onClick={revertAssetForTab}
-                className="px-3 py-1.5 rounded-lg text-xs font-medium text-rose-700 dark:text-rose-400 bg-white dark:bg-slate-900 hover:bg-rose-50 dark:hover:bg-rose-950/40 border border-rose-200 dark:border-rose-800/60 transition inline-flex items-center gap-1.5 cursor-pointer shrink-0 whitespace-nowrap"
-              >
-                <Trash2 className="w-3.5 h-3.5" />
-                <span>Revert</span>
-              </button>
-            </div>
-          ) : (
+            );
+          })() : (
             <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 flex items-center gap-2.5 text-xs text-slate-600 dark:text-slate-400">
               <CheckCircle2 className="w-4 h-4 text-slate-400 dark:text-slate-500 shrink-0" />
               <span>
@@ -1248,13 +1518,14 @@ export const SuperAdminBrandingTab: React.FC = () => {
             {subTab === 'logo' && (
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 {LOGO_PRESETS.map((preset) => {
-                  const isSelected = platformLogo === preset.url;
+                  const isSelected = platformLogoName === preset.name;
                   return (
                     <button
                       key={preset.id}
                       type="button"
-                      onClick={() => applyAssetForTab(preset.url, preset.name)}
-                      className={`group rounded-lg border text-left transition cursor-pointer p-3 flex flex-col justify-between gap-2.5 ${
+                      disabled={isProcessingFile}
+                      onClick={() => applyPresetAsset(preset)}
+                      className={`group rounded-lg border text-left transition cursor-pointer p-3 flex flex-col justify-between gap-2.5 disabled:opacity-60 ${
                         isSelected
                           ? 'border-blue-600 ring-1 ring-blue-600/30 bg-blue-50/50 dark:bg-blue-950/30'
                           : 'border-slate-200 dark:border-slate-800 hover:border-slate-300 dark:hover:border-slate-700 bg-white dark:bg-slate-950/40'
@@ -1288,13 +1559,14 @@ export const SuperAdminBrandingTab: React.FC = () => {
             {subTab === 'favicon' && (
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
                 {FAVICON_PRESETS.map((preset) => {
-                  const isSelected = platformFavicon === preset.url;
+                  const isSelected = platformFaviconName === preset.name;
                   return (
                     <button
                       key={preset.id}
                       type="button"
-                      onClick={() => applyAssetForTab(preset.url, preset.name)}
-                      className={`group rounded-lg border text-center transition cursor-pointer p-3 flex flex-col items-center gap-2 ${
+                      disabled={isProcessingFile}
+                      onClick={() => applyPresetAsset(preset)}
+                      className={`group rounded-lg border text-center transition cursor-pointer p-3 flex flex-col items-center gap-2 disabled:opacity-60 ${
                         isSelected
                           ? 'border-blue-600 ring-1 ring-blue-600/30 bg-blue-50/50 dark:bg-blue-950/30'
                           : 'border-slate-200 dark:border-slate-800 hover:border-slate-300 dark:hover:border-slate-700 bg-white dark:bg-slate-950/40'
@@ -1325,13 +1597,14 @@ export const SuperAdminBrandingTab: React.FC = () => {
             {subTab === 'login-bg' && (
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 {LOGIN_BG_PRESETS.map((preset) => {
-                  const isSelected = loginBgGraphic === preset.url;
+                  const isSelected = loginBgGraphicName === preset.name;
                   return (
                     <button
                       key={preset.id}
                       type="button"
-                      onClick={() => applyAssetForTab(preset.url, preset.name)}
-                      className={`group rounded-lg border text-left transition cursor-pointer p-2.5 flex items-center gap-3 ${
+                      disabled={isProcessingFile}
+                      onClick={() => applyPresetAsset(preset)}
+                      className={`group rounded-lg border text-left transition cursor-pointer p-2.5 flex items-center gap-3 disabled:opacity-60 ${
                         isSelected
                           ? 'border-blue-600 ring-1 ring-blue-600/30 bg-blue-50/50 dark:bg-blue-950/30'
                           : 'border-slate-200 dark:border-slate-800 hover:border-slate-300 dark:hover:border-slate-700 bg-white dark:bg-slate-950/40'
@@ -1538,10 +1811,13 @@ export const SuperAdminBrandingTab: React.FC = () => {
                       {platformLogo && !previewLoadError ? (
                         <>
                           <img
-                            src={platformLogo}
+                            src={resolvedLogoPreview.src}
                             alt="Logo blueprint fit"
                             referrerPolicy="no-referrer"
-                            onError={() => setPreviewLoadError(true)}
+                            onError={() => {
+                              resolvedLogoPreview.handleImageError();
+                              setPreviewLoadError(true);
+                            }}
                             className="max-h-14 max-w-[240px] object-contain"
                           />
                           <div className="absolute inset-0 bg-slate-950/60 opacity-0 group-hover:opacity-100 group-focus-visible:opacity-100 transition-opacity flex items-center justify-center gap-1.5 text-white text-xs font-medium">
@@ -1601,10 +1877,13 @@ export const SuperAdminBrandingTab: React.FC = () => {
                           }`}
                         >
                           <img
-                            src={!previewLoadError && platformFavicon ? platformFavicon : DEFAULT_FAVICON_SVG}
+                            src={!previewLoadError ? resolvedFaviconPreview.src : BUNDLED_STATIC_FAVICON_PATH}
                             alt="Tab Favicon"
                             referrerPolicy="no-referrer"
-                            onError={() => setPreviewLoadError(true)}
+                            onError={() => {
+                              resolvedFaviconPreview.handleImageError();
+                              setPreviewLoadError(true);
+                            }}
                             className="w-4 h-4 rounded-xs object-contain shrink-0"
                           />
                           <span className="truncate text-[11px] font-semibold">SokoPoS Point of Sale</span>
@@ -1675,9 +1954,10 @@ export const SuperAdminBrandingTab: React.FC = () => {
                           }`}
                         >
                           <img
-                            src={!previewLoadError && platformFavicon ? platformFavicon : DEFAULT_FAVICON_SVG}
+                            src={!previewLoadError ? resolvedFaviconPreview.src : BUNDLED_STATIC_FAVICON_PATH}
                             alt="Shortcut Tile"
                             referrerPolicy="no-referrer"
+                            onError={resolvedFaviconPreview.handleImageError}
                             className="w-9 h-9 object-contain"
                           />
                         </div>
@@ -1750,10 +2030,13 @@ export const SuperAdminBrandingTab: React.FC = () => {
                       }`}
                     >
                       <img
-                        src={loginBgGraphic || heroKenyanPos}
+                        src={resolvedHeroPreview.src}
                         alt="Landing Hero Showcase Simulation"
                         referrerPolicy="no-referrer"
-                        onError={() => setPreviewLoadError(true)}
+                        onError={() => {
+                          resolvedHeroPreview.handleImageError();
+                          setPreviewLoadError(true);
+                        }}
                         className="w-full h-full object-cover transition-transform duration-300 group-hover:scale-[1.02]"
                       />
                       <div

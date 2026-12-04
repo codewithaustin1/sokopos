@@ -62,6 +62,9 @@ export interface BusinessHardwareSettings {
 }
 
 export interface BusinessBrandingSettings {
+  logoUrl?: string | null;
+  r2ObjectKey?: string | null;
+  /** @deprecated Legacy pre-R2 field; read-only fallback for unmigrated tenants, never persisted on new writes. */
   logoBase64?: string | null;
   logoFileName?: string;
   aspectRatio?: string;
@@ -85,6 +88,7 @@ export type BrandingSlotId =
 export interface BrandingSlotAsset {
   slotId: BrandingSlotId;
   assetUrl: string | null;
+  r2ObjectKey?: string | null;
   assetName?: string;
   width?: number;
   height?: number;
@@ -97,11 +101,14 @@ export interface PlatformSettings {
   id?: string;
   loginBgGraphic?: string | null;
   loginBgGraphicName?: string;
+  loginBgGraphicR2Key?: string | null;
   platformLogo?: string | null;
   platformLogoName?: string;
+  platformLogoR2Key?: string | null;
   platformFavicon?: string | null;
   platformFaviconName?: string;
-  industryImages?: Partial<Record<IndustrySolutionId, { url: string | null; name?: string }>>;
+  platformFaviconR2Key?: string | null;
+  industryImages?: Partial<Record<IndustrySolutionId, { url: string | null; name?: string; r2ObjectKey?: string | null }>>;
   tiers?: PricingTier[];
   updatedAt?: string;
   updatedBy?: string;
@@ -381,6 +388,9 @@ export interface Product {
   digitaxSyncedAt?: string;
   digitaxSyncedEnv?: 'sandbox' | 'production';
   digitaxSyncedBranchId?: string;
+  imageUrl?: string | null;
+  imageR2Key?: string | null;
+  imageUpdatedAt?: string | null;
   updatedAt?: string;
   isDeleted?: boolean;
   isPendingCloudSync?: boolean;

@@ -50,7 +50,9 @@ import {
 } from 'lucide-react';
 import { usePos } from '../context/PosContext';
 import { Location, BusinessSecuritySettings } from '../types';
-import { resizeImageToStandardAspectRatio, estimateAssetSizeKb } from '../utils/imageOptimizer';
+import { resizeImageToStandardAspectRatio } from '../utils/imageOptimizer';
+import { BUNDLED_STATIC_LOGO_PATH, readCachedTenantLogo } from '../lib/r2StorageService';
+import { useCachedBrandingAsset } from '../hooks/useCachedBrandingAsset';
 import { RETAIL_THEMES } from '../data/retailThemes';
 import { SUPER_ADMIN_EMAIL, isSuperAdminEmail } from '../data/initialData';
 import { ResetStoreModal } from './ResetStoreModal';
@@ -216,6 +218,7 @@ export const BusinessProfileSettingsModal: React.FC<BusinessProfileSettingsViewP
     setActiveBusinessId,
     updateBusinessProfile,
     saveBusinessBrandingLogo,
+    uploadBusinessBrandingLogoBlob,
     locations,
     currentLocation,
     setCurrentLocationId,
@@ -296,10 +299,22 @@ export const BusinessProfileSettingsModal: React.FC<BusinessProfileSettingsViewP
     verifiedAt?: string;
   } | null>(null);
 
-  // Store Branding Logo Upload State
+  // Store Branding Logo Upload State & Cached R2 Delivery
   const brandLogoInputRef = React.useRef<HTMLInputElement>(null);
   const [isUploadingBrandLogo, setIsUploadingBrandLogo] = useState(false);
   const [brandLogoError, setBrandLogoError] = useState<string | null>(null);
+
+  const cachedTenantLogo =
+    !isDemoSession && activeBusinessId && activeBusinessId !== 'biz-demo'
+      ? readCachedTenantLogo(activeBusinessId)
+      : null;
+  const brandLogoSource =
+    currentBusiness?.brandingSettings?.logoUrl ||
+    cachedTenantLogo?.url ||
+    currentBusiness?.brandingSettings?.logoBase64 ||
+    null;
+  const hasConfiguredBrandLogo = Boolean(brandLogoSource);
+  const resolvedBrandLogo = useCachedBrandingAsset(brandLogoSource, BUNDLED_STATIC_LOGO_PATH);
 
   // Branch Management State
   const [isAddingBranch, setIsAddingBranch] = useState(false);
@@ -487,11 +502,18 @@ export const BusinessProfileSettingsModal: React.FC<BusinessProfileSettingsViewP
     }
   };
 
-  // Pick image from device, resize to standardized 4:1 aspect ratio via canvas, and store base64 in Firestore business settings
+  // Pick image from device, resize to standardized 4:1 aspect ratio via canvas, upload binary to Cloudflare R2, and store CDN URL + object key in Firestore
   const handleImageUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file) return;
+
+    if (isDemoSession || currentBusiness?.id === 'biz-demo') {
+      const msg = 'Demo stores cannot upload custom logos to Cloudflare R2. Sign in with a merchant account.';
+      setBrandLogoError(msg);
+      showToast(msg, 'warning');
+      return;
+    }
 
     setBrandLogoError(null);
     setIsUploadingBrandLogo(true);
@@ -504,22 +526,21 @@ export const BusinessProfileSettingsModal: React.FC<BusinessProfileSettingsViewP
         quality: 0.92,
       });
 
-      await saveBusinessBrandingLogo({
-        logoBase64: resized.base64DataUrl,
-        logoFileName: file.name,
-        aspectRatio: resized.aspectRatioLabel,
+      await uploadBusinessBrandingLogoBlob({
+        blob: resized.blob,
+        fileName: file.name,
+        contentType: resized.contentType,
         width: resized.width,
         height: resized.height,
-        updatedAt: new Date().toISOString(),
-        updatedBy: currentUser?.email || currentBusiness?.ownerEmail,
+        aspectRatio: resized.aspectRatioLabel,
       });
 
       showToast(
-        `Store logo standardized to ${resized.width}×${resized.height} (${resized.aspectRatioLabel}) and saved`,
+        `Store logo standardized to ${resized.width}×${resized.height} (${resized.aspectRatioLabel}) and uploaded to Cloudflare R2 CDN`,
         'success'
       );
     } catch (err: any) {
-      const msg = err?.message || 'Failed to process and save the selected logo image.';
+      const msg = err?.message || 'Failed to upload the selected logo image to Cloudflare R2.';
       setBrandLogoError(msg);
       showToast(msg, 'error');
     } finally {
@@ -1300,13 +1321,15 @@ export const BusinessProfileSettingsModal: React.FC<BusinessProfileSettingsViewP
                     {isUploadingBrandLogo ? (
                       <div className="flex items-center gap-2 text-xs font-medium text-blue-600 dark:text-blue-400">
                         <Loader2 className="w-4 h-4 animate-spin" />
-                        <span>Resizing to 4:1 &amp; saving...</span>
+                        <span>Resizing to 4:1 &amp; uploading to R2...</span>
                       </div>
-                    ) : currentBusiness?.brandingSettings?.logoBase64 ? (
+                    ) : hasConfiguredBrandLogo ? (
                       <>
                         <img
-                          src={currentBusiness.brandingSettings.logoBase64}
-                          alt={`${currentBusiness.name} Logo`}
+                          src={resolvedBrandLogo.src}
+                          alt={`${currentBusiness?.name || 'Business'} Logo`}
+                          referrerPolicy="no-referrer"
+                          onError={resolvedBrandLogo.handleImageError}
                           className="max-h-full max-w-full object-contain"
                         />
                         <div className="absolute inset-0 bg-slate-950/55 opacity-0 group-hover:opacity-100 group-focus-visible:opacity-100 transition-opacity flex items-center justify-center gap-1.5 text-white text-xs font-medium">
@@ -1330,17 +1353,33 @@ export const BusinessProfileSettingsModal: React.FC<BusinessProfileSettingsViewP
                   <div className="md:col-span-5 flex flex-col justify-between gap-3">
                     <div className="text-xs space-y-1">
                       <div className="font-semibold text-slate-900 dark:text-slate-100 truncate">
-                        {currentBusiness?.brandingSettings?.logoBase64
-                          ? currentBusiness.brandingSettings.logoFileName || 'Custom Business Logo'
+                        {hasConfiguredBrandLogo
+                          ? currentBusiness?.brandingSettings?.logoFileName ||
+                            cachedTenantLogo?.logoFileName ||
+                            'Custom Business Logo'
                           : 'No custom logo uploaded'}
                       </div>
                       <div className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
-                        {currentBusiness?.brandingSettings?.logoBase64
-                          ? `${currentBusiness.brandingSettings.width || 400} × ${
-                              currentBusiness.brandingSettings.height || 100
-                            } px · ${currentBusiness.brandingSettings.aspectRatio || '4:1'} · ${estimateAssetSizeKb(
-                              currentBusiness.brandingSettings.logoBase64
-                            )} KB`
+                        {hasConfiguredBrandLogo
+                          ? `${
+                              currentBusiness?.brandingSettings?.width ||
+                              cachedTenantLogo?.width ||
+                              400
+                            } × ${
+                              currentBusiness?.brandingSettings?.height ||
+                              cachedTenantLogo?.height ||
+                              100
+                            } px · ${
+                              currentBusiness?.brandingSettings?.aspectRatio ||
+                              cachedTenantLogo?.aspectRatio ||
+                              '4:1'
+                            } · ${
+                              resolvedBrandLogo.source === 'static'
+                                ? 'Static Fallback'
+                                : resolvedBrandLogo.cachedOffline
+                                ? 'R2 CDN + Offline Cache'
+                                : 'Cloudflare R2 CDN'
+                            }`
                           : 'Displayed on printed customer receipts'}
                       </div>
                     </div>
@@ -1355,11 +1394,11 @@ export const BusinessProfileSettingsModal: React.FC<BusinessProfileSettingsViewP
                       >
                         <UploadCloud className="w-3.5 h-3.5" />
                         <span>
-                          {currentBusiness?.brandingSettings?.logoBase64 ? 'Replace Logo' : 'Upload Logo'}
+                          {hasConfiguredBrandLogo ? 'Replace Logo' : 'Upload Logo'}
                         </span>
                       </button>
 
-                      {currentBusiness?.brandingSettings?.logoBase64 && (
+                      {hasConfiguredBrandLogo && (
                         <button
                           id="btn-remove-business-logo"
                           type="button"
@@ -2984,11 +3023,13 @@ export const BusinessProfileSettingsModal: React.FC<BusinessProfileSettingsViewP
                         )}
 
                         <div className="text-center space-y-1 pb-2 border-b border-dashed border-slate-300">
-                          {currentBusiness?.brandingSettings?.logoBase64 && (
+                          {hasConfiguredBrandLogo && (
                             <div className="flex justify-center pb-1">
                               <img
-                                src={currentBusiness.brandingSettings.logoBase64}
+                                src={resolvedBrandLogo.src}
                                 alt="Logo"
+                                referrerPolicy="no-referrer"
+                                onError={resolvedBrandLogo.handleImageError}
                                 className="h-7 max-w-[120px] object-contain"
                               />
                             </div>

@@ -123,10 +123,134 @@ service cloud.firestore {
       allow write: if false;
     }
 
-    // Platform Settings & Login Branding
+    // Platform Settings & CDN Branding (URL-only metadata; Base64 blobs rejected)
+    function isValidBrandingUrlOrEmpty(val) {
+      return val == null ||
+             val == '' ||
+             (val is string && val.size() <= 2048 && val.matches('^https://.+'));
+    }
+
+    function isValidPlatformR2KeyOrEmpty(val) {
+      return val == null ||
+             val == '' ||
+             (
+               val is string &&
+               val.size() <= 512 &&
+               !val.matches('.*\\.\\..*') &&
+               val.matches('^platform/(logo|favicon|hero|industry_retail|industry_bars|industry_supermarkets|industry_pharmacies)/[a-zA-Z0-9_.\\-]+$')
+             );
+    }
+
+    function isValidTenantR2KeyOrEmpty(val, bizId) {
+      return val == null ||
+             val == '' ||
+             (
+               val is string &&
+               bizId is string &&
+               val.size() <= 512 &&
+               !val.matches('.*\\.\\..*') &&
+               val.split('/').size() == 3 &&
+               val.split('/')[0] == bizId &&
+               val.split('/')[1] == 'branding' &&
+               val.matches('^[a-zA-Z0-9_.\\-]+/branding/[a-zA-Z0-9_.\\-]+$')
+             );
+    }
+
+    function isValidBrandingDimension(val) {
+      return val == null || (val is number && val > 0 && val <= 8192);
+    }
+
+    function isValidBusinessBrandingSettings(data, bizId) {
+      return !('brandingSettings' in data) ||
+             data.brandingSettings == null ||
+             (
+               data.brandingSettings is map &&
+               !('logoBase64' in data.brandingSettings) &&
+               data.brandingSettings.keys().hasOnly([
+                 'logoUrl',
+                 'r2ObjectKey',
+                 'logoFileName',
+                 'aspectRatio',
+                 'width',
+                 'height',
+                 'updatedAt',
+                 'updatedBy'
+               ]) &&
+               (!('logoUrl' in data.brandingSettings) || isValidBrandingUrlOrEmpty(data.brandingSettings.logoUrl)) &&
+               (!('r2ObjectKey' in data.brandingSettings) || isValidTenantR2KeyOrEmpty(data.brandingSettings.r2ObjectKey, bizId)) &&
+               (!('logoFileName' in data.brandingSettings) || data.brandingSettings.logoFileName == null || (data.brandingSettings.logoFileName is string && data.brandingSettings.logoFileName.size() <= 160)) &&
+               (!('aspectRatio' in data.brandingSettings) || data.brandingSettings.aspectRatio == null || (data.brandingSettings.aspectRatio is string && data.brandingSettings.aspectRatio.size() <= 32)) &&
+               (!('width' in data.brandingSettings) || isValidBrandingDimension(data.brandingSettings.width)) &&
+               (!('height' in data.brandingSettings) || isValidBrandingDimension(data.brandingSettings.height)) &&
+               (!('updatedAt' in data.brandingSettings) || data.brandingSettings.updatedAt == null || (data.brandingSettings.updatedAt is string && data.brandingSettings.updatedAt.size() <= 64)) &&
+               (!('updatedBy' in data.brandingSettings) || data.brandingSettings.updatedBy == null || (data.brandingSettings.updatedBy is string && data.brandingSettings.updatedBy.size() <= 160))
+             );
+    }
+
+    function isValidPlatformSettings(data, settingId) {
+      return (!('updatedAt' in data) || (data.updatedAt is string && data.updatedAt.size() <= 64)) &&
+             (!('updatedBy' in data) || data.updatedBy == null || (data.updatedBy is string && data.updatedBy.size() <= 160)) &&
+             (
+               (
+                 settingId == 'pricing_tiers' &&
+                 data.keys().hasAll(['id', 'tiers', 'updatedAt']) &&
+                 data.keys().hasOnly(['id', 'tiers', 'updatedAt', 'updatedBy']) &&
+                 data.id == 'pricing_tiers' &&
+                 data.tiers is list &&
+                 data.tiers.size() <= 12
+               ) ||
+               (
+                 settingId != 'pricing_tiers' &&
+                 data.keys().hasOnly([
+                   'id',
+                   'slotId',
+                   'assetUrl',
+                   'r2ObjectKey',
+                   'assetName',
+                   'width',
+                   'height',
+                   'format',
+                   'loginBgGraphic',
+                   'loginBgGraphicName',
+                   'loginBgGraphicR2Key',
+                   'platformLogo',
+                   'platformLogoName',
+                   'platformLogoR2Key',
+                   'platformFavicon',
+                   'platformFaviconName',
+                   'platformFaviconR2Key',
+                   'industryImages',
+                   'updatedAt',
+                   'updatedBy'
+                 ]) &&
+                 (!('id' in data) || data.id == null || (data.id is string && data.id.size() <= 128)) &&
+                 (!('slotId' in data) || data.slotId in ['logo', 'favicon', 'hero', 'industry_retail', 'industry_bars', 'industry_supermarkets', 'industry_pharmacies']) &&
+                 (!('assetUrl' in data) || isValidBrandingUrlOrEmpty(data.assetUrl)) &&
+                 (!('r2ObjectKey' in data) || isValidPlatformR2KeyOrEmpty(data.r2ObjectKey)) &&
+                 (!('assetName' in data) || data.assetName == null || (data.assetName is string && data.assetName.size() <= 160)) &&
+                 (!('width' in data) || isValidBrandingDimension(data.width)) &&
+                 (!('height' in data) || isValidBrandingDimension(data.height)) &&
+                 (!('format' in data) || data.format == null || (data.format is string && data.format.size() <= 32)) &&
+                 (!('loginBgGraphic' in data) || isValidBrandingUrlOrEmpty(data.loginBgGraphic)) &&
+                 (!('loginBgGraphicName' in data) || data.loginBgGraphicName == null || (data.loginBgGraphicName is string && data.loginBgGraphicName.size() <= 160)) &&
+                 (!('loginBgGraphicR2Key' in data) || isValidPlatformR2KeyOrEmpty(data.loginBgGraphicR2Key)) &&
+                 (!('platformLogo' in data) || isValidBrandingUrlOrEmpty(data.platformLogo)) &&
+                 (!('platformLogoName' in data) || data.platformLogoName == null || (data.platformLogoName is string && data.platformLogoName.size() <= 160)) &&
+                 (!('platformLogoR2Key' in data) || isValidPlatformR2KeyOrEmpty(data.platformLogoR2Key)) &&
+                 (!('platformFavicon' in data) || isValidBrandingUrlOrEmpty(data.platformFavicon)) &&
+                 (!('platformFaviconName' in data) || data.platformFaviconName == null || (data.platformFaviconName is string && data.platformFaviconName.size() <= 160)) &&
+                 (!('platformFaviconR2Key' in data) || isValidPlatformR2KeyOrEmpty(data.platformFaviconR2Key)) &&
+                 (!('industryImages' in data) || data.industryImages == null || data.industryImages is map)
+               )
+             );
+    }
+
     match /platform_settings/{settingId} {
       allow read: if isValidId(settingId);
-      allow write: if isSuperAdmin() && isValidId(settingId);
+      allow create, update: if isSuperAdmin() &&
+        isValidId(settingId) &&
+        isValidPlatformSettings(request.resource.data, settingId);
+      allow delete: if isSuperAdmin() && isValidId(settingId);
     }
 
     function isAllowedUserRoleAssignment(bizId, targetRole) {
@@ -344,7 +468,7 @@ service cloud.firestore {
       );
       allow create: if isEmailVerified() && isValidId(businessId) && (
         !('legalConsent' in request.resource.data) || isValidLegalConsent(request.resource.data.legalConsent)
-      ) && isValidBusinessTaxFields(request.resource.data) && isValidReferralFields(request.resource.data) && (
+      ) && isValidBusinessTaxFields(request.resource.data) && isValidBusinessBrandingSettings(request.resource.data, businessId) && isValidReferralFields(request.resource.data) && (
         isSuperAdmin() ||
         (
           businessId != 'biz-demo' &&
@@ -364,6 +488,9 @@ service cloud.firestore {
       ) && (
         !request.resource.data.diff(resource.data).affectedKeys().hasAny(['taxNumber', 'taxSettings']) ||
         isValidBusinessTaxFields(request.resource.data)
+      ) && (
+        !request.resource.data.diff(resource.data).affectedKeys().hasAny(['brandingSettings']) ||
+        isValidBusinessBrandingSettings(request.resource.data, businessId)
       ) && isValidReferralFields(request.resource.data) && (
         isSuperAdmin() ||
         (
@@ -399,6 +526,28 @@ service cloud.firestore {
       );
     }
 
+    function isValidProductR2KeyOrEmpty(val, bizId) {
+      return val == null ||
+             val == '' ||
+             (
+               val is string &&
+               bizId is string &&
+               val.size() <= 512 &&
+               !val.matches('.*\\.\\..*') &&
+               val.split('/').size() == 3 &&
+               val.split('/')[0] == bizId &&
+               val.split('/')[1] == 'products' &&
+               val.matches('^[a-zA-Z0-9_\\-]+/products/[a-zA-Z0-9_.\\-]+$')
+             );
+    }
+
+    function isValidProductImages(data, bizId) {
+      return !('imageBase64' in data) &&
+             (!('imageUrl' in data) || isValidBrandingUrlOrEmpty(data.imageUrl)) &&
+             (!('imageR2Key' in data) || isValidProductR2KeyOrEmpty(data.imageR2Key, bizId)) &&
+             (!('imageUpdatedAt' in data) || data.imageUpdatedAt == null || (data.imageUpdatedAt is string && data.imageUpdatedAt.size() <= 64));
+    }
+
     // Products Collection (Tenant catalog items - strictly scoped by businessId)
     match /products/{productId} {
       allow get: if isSignedIn() && isValidId(productId) && (
@@ -406,17 +555,26 @@ service cloud.firestore {
         (resource != null && resource.data.businessId is string && hasTenantAccess(resource.data.businessId))
       );
       allow list: if hasTenantListAccess(resource.data.businessId);
-      allow create: if isValidId(productId) && (
-        isSuperAdmin() ||
-        (request.resource.data.businessId is string && request.resource.data.businessId.size() > 0 && request.resource.data.businessId != 'biz-demo' && hasTenantAccess(request.resource.data.businessId))
-      );
+      allow create: if isValidId(productId) &&
+        request.resource.data.businessId is string &&
+        request.resource.data.businessId.size() > 0 &&
+        request.resource.data.businessId.size() <= 128 &&
+        isValidProductImages(request.resource.data, request.resource.data.businessId) && (
+          isSuperAdmin() ||
+          (request.resource.data.businessId != 'biz-demo' && hasTenantAccess(request.resource.data.businessId))
+        );
       allow update: if isValidId(productId) && (
-        isSuperAdmin() ||
+        (
+          isSuperAdmin() &&
+          request.resource.data.businessId is string &&
+          isValidProductImages(request.resource.data, request.resource.data.businessId)
+        ) ||
         (
           resource != null &&
           resource.data.businessId is string &&
           hasTenantAccess(resource.data.businessId) &&
-          request.resource.data.businessId == resource.data.businessId
+          request.resource.data.businessId == resource.data.businessId &&
+          isValidProductImages(request.resource.data, resource.data.businessId)
         )
       );
       allow delete: if isValidId(productId) && (

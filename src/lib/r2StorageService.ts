@@ -1,0 +1,1450 @@
+/**
+ * Cloudflare R2 CDN upload/cleanup, URL health & expiration validation,
+ * R2 -> Firestore link consistency checks, and resilient browser caching
+ * (localStorage + IndexedDB kv_large + Browser Cache API) with bundled static fallbacks.
+ */
+
+import { auth } from './firebase';
+import { resolveApiUrl } from './apiConfig';
+import { saveLargeKvAsset } from './localTerminalDb';
+import { BrandingSlotId, IndustrySolutionId, PlatformSettings } from '../types';
+
+export const BRANDING_CACHE_API_NAME = 'sokopos-branding-cdn-v1';
+export const PRODUCT_PHOTOS_CACHE_API_NAME = 'sokopos-product-photos-v1';
+export const BRANDING_URL_MAP_STORAGE_KEY = 'sokopos_branding_cdn_urls_v1';
+export const TENANT_BRANDING_URL_MAP_STORAGE_KEY = 'sokopos_tenant_branding_cdn_urls_v1';
+export const BOOT_LOGO_STORAGE_KEY = 'sokopos_platform_logo_v1';
+
+export const BUNDLED_STATIC_LOGO_PATH = '/sokopos-logo.svg';
+export const BUNDLED_STATIC_FAVICON_PATH = '/icon.svg';
+
+const PLATFORM_R2_KEY_REGEX =
+  /^platform\/(logo|favicon|hero|industry_retail|industry_bars|industry_supermarkets|industry_pharmacies)\/[a-zA-Z0-9_.-]+$/;
+const TENANT_R2_KEY_REGEX = /^[a-zA-Z0-9_-]{1,128}\/branding\/[a-zA-Z0-9_.-]+$/;
+const PRODUCT_R2_KEY_REGEX = /^[a-zA-Z0-9_-]{1,128}\/products\/[a-zA-Z0-9_.-]+$/;
+
+export interface CachedBrandingSlotRecord {
+  url: string;
+  name?: string;
+  r2ObjectKey?: string | null;
+  updatedAt?: string;
+  cachedAt: number;
+}
+
+export type CachedBrandingUrlMap = Partial<Record<BrandingSlotId, CachedBrandingSlotRecord>>;
+
+export interface CachedTenantLogoRecord {
+  url: string;
+  r2ObjectKey?: string | null;
+  logoFileName?: string;
+  width?: number;
+  height?: number;
+  aspectRatio?: string;
+  updatedAt?: string;
+  cachedAt: number;
+}
+
+export interface ResolvedBrandingAsset {
+  src: string;
+  source: 'cache' | 'cdn' | 'static' | 'legacy_inline';
+  cachedOffline: boolean;
+}
+
+export type BrandingSlotHealthStatus =
+  | 'healthy'
+  | 'cors_missing'
+  | 'expired_signed_url'
+  | 'broken_url'
+  | 'r2_unconfigured'
+  | 'repaired'
+  | 'static_default';
+
+export interface R2StorageHealthResult {
+  ok: boolean;
+  status: 'ready' | 'r2_unconfigured' | 'offline' | 'error';
+  publicBaseUrl: string | null;
+  missingVars: string[];
+  detail: string;
+  objects?: Record<
+    string,
+    {
+      exists: boolean;
+      objectKey: string;
+      publicUrl: string | null;
+      contentType?: string;
+      contentLength?: number;
+      error?: string;
+    }
+  >;
+}
+
+export interface BrandingSlotDiagnosticResult {
+  slotId: BrandingSlotId;
+  status: BrandingSlotHealthStatus;
+  url: string | null;
+  r2ObjectKey: string | null;
+  repaired: boolean;
+  cachedOffline: boolean;
+  detail: string;
+}
+
+const sessionObjectUrlMap = new Map<string, string>();
+const inFlightResolutionMap = new Map<string, Promise<ResolvedBrandingAsset>>();
+
+export function isCdnHttpsUrl(val?: string | null): val is string {
+  if (typeof val !== 'string') return false;
+  const trimmed = val.trim();
+  if (!trimmed || trimmed.length > 2048) return false;
+  if (!trimmed.startsWith('https://')) return false;
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
+export function isLegacyDataUri(val?: string | null): boolean {
+  return typeof val === 'string' && val.trim().toLowerCase().startsWith('data:');
+}
+
+export function sanitizeBrandingUrlForRead(val?: string | null): string | null {
+  if (!val || typeof val !== 'string') return null;
+  const trimmed = val.trim();
+  if (!trimmed || isLegacyDataUri(trimmed)) return null;
+  if (isCdnHttpsUrl(trimmed)) return trimmed;
+  return null;
+}
+
+export function isValidPlatformR2Key(val?: string | null): val is string {
+  return typeof val === 'string' && !val.includes('..') && PLATFORM_R2_KEY_REGEX.test(val.trim());
+}
+
+export function isValidTenantR2Key(val?: string | null, businessId?: string): val is string {
+  if (typeof val !== 'string') return false;
+  const trimmed = val.trim();
+  if (!trimmed || trimmed.includes('..') || !TENANT_R2_KEY_REGEX.test(trimmed)) return false;
+  if (businessId) {
+    return trimmed.startsWith(`${businessId.trim()}/branding/`);
+  }
+  return true;
+}
+
+export function isValidProductR2Key(val?: string | null, businessId?: string): val is string {
+  if (typeof val !== 'string') return false;
+  const trimmed = val.trim();
+  if (!trimmed || trimmed.includes('..') || !PRODUCT_R2_KEY_REGEX.test(trimmed)) return false;
+  if (businessId) {
+    return trimmed.startsWith(`${businessId.trim()}/products/`);
+  }
+  return true;
+}
+
+/**
+ * Detects expired AWS S3 / R2 or GCS pre-signed URLs before attempting fetch.
+ */
+export function isExpiredSignedUrl(rawUrl?: string | null): boolean {
+  if (!isCdnHttpsUrl(rawUrl)) return false;
+  try {
+    const parsed = new URL(rawUrl);
+    const params = parsed.searchParams;
+
+    const googDate = params.get('X-Goog-Date');
+    const googExpires = params.get('X-Goog-Expires');
+    if (googDate && googExpires) {
+      const m = googDate.match(/^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z$/i);
+      const ttlSec = Number(googExpires);
+      if (m && Number.isFinite(ttlSec)) {
+        const startMs = Date.UTC(
+          Number(m[1]),
+          Number(m[2]) - 1,
+          Number(m[3]),
+          Number(m[4]),
+          Number(m[5]),
+          Number(m[6])
+        );
+        if (startMs + ttlSec * 1000 <= Date.now()) {
+          return true;
+        }
+      }
+    }
+
+    const amzDate = params.get('X-Amz-Date');
+    const amzExpires = params.get('X-Amz-Expires');
+    if (amzDate && amzExpires) {
+      const m = amzDate.match(/^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z$/i);
+      const ttlSec = Number(amzExpires);
+      if (m && Number.isFinite(ttlSec)) {
+        const startMs = Date.UTC(
+          Number(m[1]),
+          Number(m[2]) - 1,
+          Number(m[3]),
+          Number(m[4]),
+          Number(m[5]),
+          Number(m[6])
+        );
+        if (startMs + ttlSec * 1000 <= Date.now()) {
+          return true;
+        }
+      }
+    }
+
+    const unixExpires = params.get('Expires');
+    if (unixExpires && /^\d+$/.test(unixExpires)) {
+      const expMs = Number(unixExpires) * 1000;
+      if (expMs > 0 && expMs <= Date.now()) {
+        return true;
+      }
+    }
+  } catch {
+    return false;
+  }
+  return false;
+}
+
+/**
+ * Extracts canonical Cloudflare R2 object key (e.g. "platform/logo/179...-logo.png" or "{bizId}/branding/...")
+ * from a public CDN URL when present.
+ */
+export function extractR2KeyFromUrl(rawUrl?: string | null): string | null {
+  if (!isCdnHttpsUrl(rawUrl)) return null;
+  try {
+    const parsed = new URL(rawUrl);
+    const path = decodeURIComponent(parsed.pathname.replace(/^\/+/, ''));
+    if (!path || path.includes('..')) return null;
+
+    if (PLATFORM_R2_KEY_REGEX.test(path)) {
+      return path;
+    }
+    if (TENANT_R2_KEY_REGEX.test(path)) {
+      return path;
+    }
+    if (PRODUCT_R2_KEY_REGEX.test(path)) {
+      return path;
+    }
+
+    // Handle path-style URLs like https://<acct>.r2.cloudflarestorage.com/<bucket>/<key>
+    const parts = path.split('/');
+    if (parts.length >= 4) {
+      const withoutBucket = parts.slice(1).join('/');
+      if (
+        PLATFORM_R2_KEY_REGEX.test(withoutBucket) ||
+        TENANT_R2_KEY_REGEX.test(withoutBucket) ||
+        PRODUCT_R2_KEY_REGEX.test(withoutBucket)
+      ) {
+        return withoutBucket;
+      }
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+export function industryIdToSlotId(industryId: IndustrySolutionId): BrandingSlotId {
+  const map: Record<IndustrySolutionId, BrandingSlotId> = {
+    retail: 'industry_retail',
+    bars: 'industry_bars',
+    supermarkets: 'industry_supermarkets',
+    pharmacies: 'industry_pharmacies',
+  };
+  return map[industryId];
+}
+
+function getExtensionFromContentType(contentType: string, fallbackName?: string): string {
+  const ct = (contentType || '').toLowerCase();
+  if (ct.includes('svg')) return 'svg';
+  if (ct.includes('webp')) return 'webp';
+  if (ct.includes('png')) return 'png';
+  if (ct.includes('jpeg') || ct.includes('jpg')) return 'jpg';
+  if (ct.includes('icon') || ct.includes('ico')) return 'ico';
+  const extMatch = (fallbackName || '').toLowerCase().match(/\.([a-z0-9]+)$/);
+  if (extMatch && ['svg', 'webp', 'png', 'jpg', 'jpeg', 'ico'].includes(extMatch[1])) {
+    return extMatch[1] === 'jpeg' ? 'jpg' : extMatch[1];
+  }
+  return 'png';
+}
+
+export function readCachedBrandingUrlMap(): CachedBrandingUrlMap {
+  if (typeof window === 'undefined' || !window.localStorage) return {};
+  try {
+    const raw = window.localStorage.getItem(BRANDING_URL_MAP_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Record<string, any>;
+    if (!parsed || typeof parsed !== 'object') return {};
+
+    const clean: CachedBrandingUrlMap = {};
+    let mutated = false;
+    (Object.keys(parsed) as BrandingSlotId[]).forEach((slotId) => {
+      const entry = parsed[slotId];
+      if (entry && isCdnHttpsUrl(entry.url) && !isExpiredSignedUrl(entry.url)) {
+        const keyCandidate =
+          typeof entry.r2ObjectKey === 'string' && isValidPlatformR2Key(entry.r2ObjectKey)
+            ? entry.r2ObjectKey
+            : extractR2KeyFromUrl(entry.url);
+        clean[slotId] = {
+          url: entry.url,
+          name: typeof entry.name === 'string' ? entry.name : undefined,
+          r2ObjectKey: keyCandidate,
+          updatedAt: typeof entry.updatedAt === 'string' ? entry.updatedAt : undefined,
+          cachedAt: typeof entry.cachedAt === 'number' ? entry.cachedAt : Date.now(),
+        };
+      } else if (entry !== undefined) {
+        mutated = true;
+      }
+    });
+
+    if (mutated) {
+      window.localStorage.setItem(BRANDING_URL_MAP_STORAGE_KEY, JSON.stringify(clean));
+    }
+    return clean;
+  } catch {
+    return {};
+  }
+}
+
+export function writeCachedBrandingSlot(
+  slotId: BrandingSlotId,
+  entry: Omit<CachedBrandingSlotRecord, 'cachedAt'> | null
+): void {
+  if (typeof window === 'undefined' || !window.localStorage) return;
+  try {
+    const current = readCachedBrandingUrlMap();
+    if (entry && isCdnHttpsUrl(entry.url) && !isExpiredSignedUrl(entry.url)) {
+      current[slotId] = {
+        url: entry.url,
+        name: entry.name,
+        r2ObjectKey: entry.r2ObjectKey ?? extractR2KeyFromUrl(entry.url),
+        updatedAt: entry.updatedAt,
+        cachedAt: Date.now(),
+      };
+      if (slotId === 'logo') {
+        window.localStorage.setItem(BOOT_LOGO_STORAGE_KEY, entry.url);
+      }
+    } else {
+      delete current[slotId];
+      if (slotId === 'logo') {
+        window.localStorage.removeItem(BOOT_LOGO_STORAGE_KEY);
+      }
+    }
+    window.localStorage.setItem(BRANDING_URL_MAP_STORAGE_KEY, JSON.stringify(current));
+  } catch {
+    // ignore localStorage quota/restriction errors
+  }
+}
+
+export function readCachedTenantLogoMap(): Record<string, CachedTenantLogoRecord> {
+  if (typeof window === 'undefined' || !window.localStorage) return {};
+  try {
+    const raw = window.localStorage.getItem(TENANT_BRANDING_URL_MAP_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Record<string, any>;
+    if (!parsed || typeof parsed !== 'object') return {};
+
+    const clean: Record<string, CachedTenantLogoRecord> = {};
+    let mutated = false;
+    Object.keys(parsed).forEach((bizId) => {
+      const entry = parsed[bizId];
+      if (entry && isCdnHttpsUrl(entry.url) && !isExpiredSignedUrl(entry.url)) {
+        clean[bizId] = {
+          url: entry.url,
+          r2ObjectKey:
+            typeof entry.r2ObjectKey === 'string' && isValidTenantR2Key(entry.r2ObjectKey, bizId)
+              ? entry.r2ObjectKey
+              : extractR2KeyFromUrl(entry.url),
+          logoFileName: typeof entry.logoFileName === 'string' ? entry.logoFileName : undefined,
+          width: typeof entry.width === 'number' ? entry.width : undefined,
+          height: typeof entry.height === 'number' ? entry.height : undefined,
+          aspectRatio: typeof entry.aspectRatio === 'string' ? entry.aspectRatio : undefined,
+          updatedAt: typeof entry.updatedAt === 'string' ? entry.updatedAt : undefined,
+          cachedAt: typeof entry.cachedAt === 'number' ? entry.cachedAt : Date.now(),
+        };
+      } else if (entry !== undefined) {
+        mutated = true;
+      }
+    });
+
+    if (mutated) {
+      window.localStorage.setItem(TENANT_BRANDING_URL_MAP_STORAGE_KEY, JSON.stringify(clean));
+    }
+    return clean;
+  } catch {
+    return {};
+  }
+}
+
+export function readCachedTenantLogo(businessId?: string | null): CachedTenantLogoRecord | null {
+  if (!businessId) return null;
+  const map = readCachedTenantLogoMap();
+  return map[businessId] || null;
+}
+
+export function writeCachedTenantLogo(
+  businessId: string,
+  entry: Omit<CachedTenantLogoRecord, 'cachedAt'> | null
+): void {
+  if (!businessId || businessId === 'biz-demo') return;
+
+  if (typeof window !== 'undefined' && window.localStorage) {
+    try {
+      const current = readCachedTenantLogoMap();
+      if (entry && isCdnHttpsUrl(entry.url) && !isExpiredSignedUrl(entry.url)) {
+        current[businessId] = {
+          url: entry.url,
+          r2ObjectKey: entry.r2ObjectKey ?? extractR2KeyFromUrl(entry.url),
+          logoFileName: entry.logoFileName,
+          width: entry.width,
+          height: entry.height,
+          aspectRatio: entry.aspectRatio,
+          updatedAt: entry.updatedAt,
+          cachedAt: Date.now(),
+        };
+      } else {
+        delete current[businessId];
+      }
+      window.localStorage.setItem(TENANT_BRANDING_URL_MAP_STORAGE_KEY, JSON.stringify(current));
+    } catch {
+      // ignore localStorage errors
+    }
+  }
+
+  // Mirror slim CDN URL to IndexedDB kv_large for offline persistence
+  const kvKey = `tenant_logo_${businessId}`;
+  if (entry && isCdnHttpsUrl(entry.url)) {
+    void saveLargeKvAsset(kvKey, entry.url, entry.logoFileName || null).catch(() => {});
+    void warmBrandingAssetCache(entry.url).catch(() => {});
+  } else {
+    void saveLargeKvAsset(kvKey, null).catch(() => {});
+  }
+}
+
+export function syncCachedBrandingFromPlatformSettings(settings: PlatformSettings): void {
+  if (typeof window === 'undefined') return;
+  if (settings.platformLogo !== undefined) {
+    const url = sanitizeBrandingUrlForRead(settings.platformLogo);
+    writeCachedBrandingSlot(
+      'logo',
+      url
+        ? {
+            url,
+            name: settings.platformLogoName,
+            r2ObjectKey: settings.platformLogoR2Key ?? extractR2KeyFromUrl(url),
+            updatedAt: settings.updatedAt,
+          }
+        : null
+    );
+    if (url) void warmBrandingAssetCache(url);
+  }
+
+  if (settings.platformFavicon !== undefined) {
+    const url = sanitizeBrandingUrlForRead(settings.platformFavicon);
+    writeCachedBrandingSlot(
+      'favicon',
+      url
+        ? {
+            url,
+            name: settings.platformFaviconName,
+            r2ObjectKey: settings.platformFaviconR2Key ?? extractR2KeyFromUrl(url),
+            updatedAt: settings.updatedAt,
+          }
+        : null
+    );
+    if (url) void warmBrandingAssetCache(url);
+  }
+
+  if (settings.loginBgGraphic !== undefined) {
+    const url = sanitizeBrandingUrlForRead(settings.loginBgGraphic);
+    writeCachedBrandingSlot(
+      'hero',
+      url
+        ? {
+            url,
+            name: settings.loginBgGraphicName,
+            r2ObjectKey: settings.loginBgGraphicR2Key ?? extractR2KeyFromUrl(url),
+            updatedAt: settings.updatedAt,
+          }
+        : null
+    );
+    if (url) void warmBrandingAssetCache(url);
+  }
+
+  if (settings.industryImages) {
+    const ids: IndustrySolutionId[] = ['retail', 'bars', 'supermarkets', 'pharmacies'];
+    ids.forEach((indId) => {
+      const entry = settings.industryImages?.[indId];
+      if (entry === undefined) return;
+      const slotId = industryIdToSlotId(indId);
+      const url = sanitizeBrandingUrlForRead(entry?.url);
+      writeCachedBrandingSlot(
+        slotId,
+        url
+          ? {
+              url,
+              name: entry?.name,
+              r2ObjectKey: entry?.r2ObjectKey ?? extractR2KeyFromUrl(url),
+              updatedAt: settings.updatedAt,
+            }
+          : null
+      );
+      if (url) void warmBrandingAssetCache(url);
+    });
+  }
+}
+
+async function getAuthBearerToken(): Promise<string> {
+  if (!auth.currentUser) {
+    throw new Error('Authentication required. Please sign in with a verified Google or email account.');
+  }
+  return auth.currentUser.getIdToken();
+}
+
+async function uploadBlobToR2Api(params: {
+  scope: 'platform' | 'tenant' | 'product';
+  slotId?: BrandingSlotId;
+  businessId?: string;
+  productId?: string;
+  blob: Blob;
+  fileName: string;
+  contentType?: string;
+  previousObjectKey?: string | null;
+  onProgress?: (pct: number) => void;
+}): Promise<{ publicUrl: string; objectKey: string; contentType: string; bytes: number }> {
+  const token = await getAuthBearerToken();
+  const contentType = params.contentType || params.blob.type || 'image/webp';
+  const ext = getExtensionFromContentType(contentType, params.fileName);
+  const safeFileName = (params.fileName || `asset.${ext}`).slice(0, 140);
+
+  const formData = new FormData();
+  formData.append('scope', params.scope);
+  if (params.slotId) formData.append('slotId', params.slotId);
+  if (params.businessId) formData.append('businessId', params.businessId);
+  if (params.productId) formData.append('productId', params.productId);
+  if (params.previousObjectKey) formData.append('previousObjectKey', params.previousObjectKey);
+  formData.append('file', params.blob, safeFileName);
+
+  const endpoint = resolveApiUrl('/api/storage/upload');
+
+  const responseJson = await new Promise<any>((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', endpoint, true);
+    xhr.setRequestHeader('Authorization', `Bearer ${token}`);
+    xhr.setRequestHeader('Accept', 'application/json');
+
+    xhr.upload.onprogress = (evt) => {
+      if (params.onProgress && evt.lengthComputable && evt.total > 0) {
+        const pct = Math.min(95, Math.max(5, Math.round((evt.loaded / evt.total) * 95)));
+        params.onProgress(pct);
+      }
+    };
+
+    xhr.onload = () => {
+      const rawText = xhr.responseText || '';
+      const respContentType = (xhr.getResponseHeader('content-type') || '').toLowerCase();
+      let parsed: any = null;
+      try {
+        parsed = JSON.parse(rawText || '{}');
+      } catch {
+        parsed = null;
+      }
+      if (xhr.status >= 200 && xhr.status < 300 && parsed?.ok && parsed?.publicUrl && parsed?.objectKey) {
+        params.onProgress?.(100);
+        resolve(parsed);
+        return;
+      }
+      const looksLikeHtml =
+        respContentType.includes('text/html') || /^\s*</.test(rawText);
+      const errMsg =
+        parsed?.error ||
+        (looksLikeHtml
+          ? `Upload endpoint returned HTML instead of JSON (HTTP ${xhr.status}). Ensure the Express backend is updated/restarted, click "Apply changes" in Secrets, and reload the app.`
+          : xhr.status === 503
+          ? 'Cloudflare R2 storage is not configured on the server yet.'
+          : xhr.status === 413
+          ? 'Uploaded image exceeds the 5 MB server limit.'
+          : `R2 upload failed (HTTP ${xhr.status}).`);
+      reject(new Error(errMsg));
+    };
+
+    xhr.onerror = () => {
+      reject(new Error('Network error communicating with SokoPoS R2 upload endpoint.'));
+    };
+
+    xhr.send(formData);
+  });
+
+  if (params.scope === 'product') {
+    await warmProductPhotoCache(responseJson.publicUrl, params.blob).catch(() => {});
+  } else {
+    await warmBrandingAssetCache(responseJson.publicUrl, params.blob).catch(() => {});
+  }
+
+  return {
+    publicUrl: responseJson.publicUrl,
+    objectKey: responseJson.objectKey,
+    contentType: responseJson.contentType || contentType,
+    bytes: Number(responseJson.bytes || params.blob.size),
+  };
+}
+
+export async function uploadPlatformSlotToR2(params: {
+  slotId: BrandingSlotId;
+  blob: Blob;
+  fileName: string;
+  contentType?: string;
+  previousObjectKey?: string | null;
+  onProgress?: (pct: number) => void;
+}): Promise<{ publicUrl: string; objectKey: string; contentType: string; bytes: number }> {
+  return uploadBlobToR2Api({
+    scope: 'platform',
+    slotId: params.slotId,
+    blob: params.blob,
+    fileName: params.fileName,
+    contentType: params.contentType,
+    previousObjectKey: params.previousObjectKey,
+    onProgress: params.onProgress,
+  });
+}
+
+export async function uploadTenantLogoToR2(params: {
+  businessId: string;
+  blob: Blob;
+  fileName: string;
+  contentType?: string;
+  previousObjectKey?: string | null;
+  onProgress?: (pct: number) => void;
+}): Promise<{ publicUrl: string; objectKey: string; contentType: string; bytes: number }> {
+  if (!params.businessId || params.businessId === 'biz-demo') {
+    throw new Error('Demo store logos cannot be uploaded to Cloudflare R2.');
+  }
+  const uploaded = await uploadBlobToR2Api({
+    scope: 'tenant',
+    businessId: params.businessId,
+    blob: params.blob,
+    fileName: params.fileName,
+    contentType: params.contentType,
+    previousObjectKey: params.previousObjectKey,
+    onProgress: params.onProgress,
+  });
+
+  writeCachedTenantLogo(params.businessId, {
+    url: uploaded.publicUrl,
+    r2ObjectKey: uploaded.objectKey,
+    logoFileName: params.fileName,
+    updatedAt: new Date().toISOString(),
+  });
+
+  return uploaded;
+}
+
+export async function uploadProductPhotoToR2(params: {
+  businessId: string;
+  productId?: string;
+  blob: Blob;
+  fileName: string;
+  contentType?: string;
+  previousObjectKey?: string | null;
+  onProgress?: (pct: number) => void;
+}): Promise<{ publicUrl: string; objectKey: string; contentType: string; bytes: number }> {
+  if (!params.businessId || params.businessId === 'biz-demo') {
+    throw new Error('Demo store product photos cannot be uploaded to Cloudflare R2.');
+  }
+  return uploadBlobToR2Api({
+    scope: 'product',
+    businessId: params.businessId,
+    productId: params.productId,
+    blob: params.blob,
+    fileName: params.fileName,
+    contentType: params.contentType,
+    previousObjectKey: params.previousObjectKey,
+    onProgress: params.onProgress,
+  });
+}
+
+export async function deleteR2Object(params: {
+  scope: 'platform' | 'tenant' | 'product';
+  businessId?: string;
+  objectKey?: string | null;
+}): Promise<void> {
+  const cleanKey = String(params.objectKey || '').trim();
+  if (!cleanKey || !auth.currentUser) return;
+  if (params.scope === 'platform' && !isValidPlatformR2Key(cleanKey)) return;
+  if (params.scope === 'tenant' && !isValidTenantR2Key(cleanKey, params.businessId)) return;
+  if (params.scope === 'product' && !isValidProductR2Key(cleanKey, params.businessId)) return;
+
+  try {
+    const token = await getAuthBearerToken();
+    await fetch(resolveApiUrl('/api/storage/delete'), {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({
+        scope: params.scope,
+        businessId: params.businessId,
+        objectKey: cleanKey,
+      }),
+    });
+  } catch (err: any) {
+    console.warn('Non-blocking R2 object cleanup notice:', err?.message || err);
+  }
+}
+
+export async function checkR2StorageHealth(params?: {
+  scope?: 'platform' | 'tenant';
+  businessId?: string;
+  objectKeys?: string[];
+}): Promise<R2StorageHealthResult> {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return {
+      ok: false,
+      status: 'offline',
+      publicBaseUrl: null,
+      missingVars: [],
+      detail: 'Terminal is offline; using cached CDN assets or static fallbacks.',
+    };
+  }
+
+  if (!auth.currentUser) {
+    return {
+      ok: false,
+      status: 'error',
+      publicBaseUrl: null,
+      missingVars: [],
+      detail: 'Sign in with a verified account to inspect Cloudflare R2 storage health.',
+    };
+  }
+
+  try {
+    const token = await getAuthBearerToken();
+    const qs = new URLSearchParams();
+    if (params?.scope) qs.set('scope', params.scope);
+    if (params?.businessId) qs.set('businessId', params.businessId);
+    if (params?.objectKeys && params.objectKeys.length > 0) {
+      qs.set('keys', params.objectKeys.filter(Boolean).slice(0, 12).join(','));
+    }
+    const querySuffix = qs.toString() ? `?${qs.toString()}` : '';
+    const resp = await fetch(resolveApiUrl(`/api/storage/health${querySuffix}`), {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        Accept: 'application/json',
+      },
+    });
+    const respType = (resp.headers.get('content-type') || '').toLowerCase();
+    const rawBody = await resp.text().catch(() => '');
+    let data: any = null;
+    try {
+      data = rawBody ? JSON.parse(rawBody) : null;
+    } catch {
+      data = null;
+    }
+
+    if (!data || typeof data !== 'object' || respType.includes('text/html')) {
+      return {
+        ok: false,
+        status: 'error',
+        publicBaseUrl: null,
+        missingVars: [],
+        detail: `Storage health endpoint returned non-JSON response (HTTP ${resp.status}). Restart/republish the Express backend and reload.`,
+      };
+    }
+
+    if (!data?.configured) {
+      const missing = Array.isArray(data?.missingVars) ? data.missingVars : [];
+      return {
+        ok: false,
+        status: 'r2_unconfigured',
+        publicBaseUrl: data?.publicBaseUrl || null,
+        missingVars: missing,
+        detail:
+          data?.error ||
+          `Cloudflare R2 env vars missing on server (${missing.join(', ') || 'R2_*'}). Configure them in AI Studio / Cloud Run Secrets.`,
+      };
+    }
+
+    if (data?.ok) {
+      return {
+        ok: true,
+        status: 'ready',
+        publicBaseUrl: data.publicBaseUrl || null,
+        missingVars: [],
+        objects: data.objects || {},
+        detail: `Cloudflare R2 bucket is connected (${data.publicBaseUrl}).`,
+      };
+    }
+
+    return {
+      ok: false,
+      status: 'error',
+      publicBaseUrl: data?.publicBaseUrl || null,
+      missingVars: Array.isArray(data?.missingVars) ? data.missingVars : [],
+      objects: data?.objects || {},
+      detail: data?.error || `Cloudflare R2 health check returned HTTP ${resp.status}.`,
+    };
+  } catch (err: any) {
+    return {
+      ok: false,
+      status: 'error',
+      publicBaseUrl: null,
+      missingVars: [],
+      detail: err?.message || 'Unable to reach SokoPoS R2 storage health endpoint.',
+    };
+  }
+}
+
+function probeImageElementLoad(url: string, timeoutMs = 5000): Promise<boolean> {
+  if (typeof Image === 'undefined') return Promise.resolve(false);
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.referrerPolicy = 'no-referrer';
+    let settled = false;
+    const timer = window.setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      resolve(false);
+    }, timeoutMs);
+
+    img.onload = () => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timer);
+      resolve((img.naturalWidth || img.width || 1) > 0);
+    };
+
+    img.onerror = () => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timer);
+      resolve(false);
+    };
+
+    img.src = url;
+  });
+}
+
+export async function warmBrandingAssetCache(
+  cdnUrl: string,
+  preloadedBlob?: Blob
+): Promise<boolean> {
+  if (typeof window === 'undefined' || !isCdnHttpsUrl(cdnUrl) || isExpiredSignedUrl(cdnUrl)) {
+    return false;
+  }
+
+  if (preloadedBlob && preloadedBlob.size > 0) {
+    if (!sessionObjectUrlMap.has(cdnUrl)) {
+      sessionObjectUrlMap.set(cdnUrl, URL.createObjectURL(preloadedBlob));
+    }
+    if ('caches' in window) {
+      try {
+        const cache = await window.caches.open(BRANDING_CACHE_API_NAME);
+        const syntheticResp = new Response(preloadedBlob, {
+          status: 200,
+          statusText: 'OK',
+          headers: {
+            'Content-Type': preloadedBlob.type || 'image/png',
+            'Cache-Control': 'public, max-age=31536000, immutable',
+          },
+        });
+        await cache.put(cdnUrl, syntheticResp);
+      } catch {
+        // ignore Cache API quota/restriction errors
+      }
+    }
+    return true;
+  }
+
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return false;
+  }
+
+  const controller = new AbortController();
+  const timeout = window.setTimeout(() => controller.abort(), 8000);
+  try {
+    const resp = await fetch(cdnUrl, {
+      method: 'GET',
+      mode: 'cors',
+      signal: controller.signal,
+    });
+    if (!resp.ok) return false;
+    const blob = await resp.clone().blob();
+    if (!blob || blob.size === 0) return false;
+
+    if (!sessionObjectUrlMap.has(cdnUrl)) {
+      sessionObjectUrlMap.set(cdnUrl, URL.createObjectURL(blob));
+    }
+    if ('caches' in window) {
+      try {
+        const cache = await window.caches.open(BRANDING_CACHE_API_NAME);
+        await cache.put(cdnUrl, resp);
+      } catch {
+        // ignore Cache API quota errors
+      }
+    }
+    return true;
+  } catch {
+    return false;
+  } finally {
+    window.clearTimeout(timeout);
+  }
+}
+
+export async function isBrandingUrlCachedOffline(cdnUrl?: string | null): Promise<boolean> {
+  if (typeof window === 'undefined' || !isCdnHttpsUrl(cdnUrl) || isExpiredSignedUrl(cdnUrl)) {
+    return false;
+  }
+  if (sessionObjectUrlMap.has(cdnUrl)) return true;
+  if (!('caches' in window)) return false;
+  try {
+    const cache = await window.caches.open(BRANDING_CACHE_API_NAME);
+    const matched = await cache.match(cdnUrl);
+    return Boolean(matched);
+  } catch {
+    return false;
+  }
+}
+
+export function getSynchronouslyCachedObjectUrl(cdnUrl?: string | null): string | null {
+  if (!cdnUrl || isExpiredSignedUrl(cdnUrl)) return null;
+  return sessionObjectUrlMap.get(cdnUrl) || null;
+}
+
+export async function resolveBrandingAssetForDisplay(
+  cdnUrl: string | null | undefined,
+  fallbackStaticUrl: string
+): Promise<ResolvedBrandingAsset> {
+  if (!cdnUrl || typeof cdnUrl !== 'string') {
+    return { src: fallbackStaticUrl, source: 'static', cachedOffline: false };
+  }
+
+  const trimmed = cdnUrl.trim();
+  if (!trimmed) {
+    return { src: fallbackStaticUrl, source: 'static', cachedOffline: false };
+  }
+
+  // Allow legacy pre-R2 tenant base64 logos to display gracefully until re-uploaded to R2
+  if (isLegacyDataUri(trimmed)) {
+    return { src: trimmed, source: 'legacy_inline', cachedOffline: true };
+  }
+
+  // Relative bundled paths under /public or Vite assets resolve directly as static assets
+  if (trimmed.startsWith('/') && !trimmed.startsWith('//')) {
+    return { src: trimmed, source: 'static', cachedOffline: true };
+  }
+
+  if (!isCdnHttpsUrl(trimmed) || isExpiredSignedUrl(trimmed)) {
+    return { src: fallbackStaticUrl, source: 'static', cachedOffline: false };
+  }
+
+  const existingObjUrl = sessionObjectUrlMap.get(trimmed);
+  if (existingObjUrl) {
+    return { src: existingObjUrl, source: 'cache', cachedOffline: true };
+  }
+
+  const pending = inFlightResolutionMap.get(trimmed);
+  if (pending) return pending;
+
+  const task = (async (): Promise<ResolvedBrandingAsset> => {
+    // 1. Check Cache API first for instant offline resolution
+    if (typeof window !== 'undefined' && 'caches' in window) {
+      try {
+        const cache = await window.caches.open(BRANDING_CACHE_API_NAME);
+        const matched = await cache.match(trimmed);
+        if (matched) {
+          if (matched.type === 'opaque') {
+            return { src: trimmed, source: 'cache', cachedOffline: true };
+          }
+          const blob = await matched.blob();
+          if (blob && blob.size > 0) {
+            const objUrl = sessionObjectUrlMap.get(trimmed) || URL.createObjectURL(blob);
+            sessionObjectUrlMap.set(trimmed, objUrl);
+            return { src: objUrl, source: 'cache', cachedOffline: true };
+          }
+        }
+      } catch {
+        // continue to network lookup
+      }
+    }
+
+    // 2. If offline with no Cache API entry, fall back immediately to bundled static asset
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      return { src: fallbackStaticUrl, source: 'static', cachedOffline: false };
+    }
+
+    // 3. Fetch from R2 CDN with CORS & populate Cache API
+    const controller = new AbortController();
+    const timer = typeof window !== 'undefined' ? window.setTimeout(() => controller.abort(), 8000) : null;
+    try {
+      const resp = await fetch(trimmed, {
+        method: 'GET',
+        mode: 'cors',
+        signal: controller.signal,
+      });
+      if (!resp.ok) {
+        return { src: fallbackStaticUrl, source: 'static', cachedOffline: false };
+      }
+      const blob = await resp.clone().blob();
+      if (!blob || blob.size === 0) {
+        return { src: fallbackStaticUrl, source: 'static', cachedOffline: false };
+      }
+
+      if (typeof window !== 'undefined' && 'caches' in window) {
+        try {
+          const cache = await window.caches.open(BRANDING_CACHE_API_NAME);
+          await cache.put(trimmed, resp);
+        } catch {
+          // ignore cache write failure
+        }
+      }
+      const objUrl = sessionObjectUrlMap.get(trimmed) || URL.createObjectURL(blob);
+      sessionObjectUrlMap.set(trimmed, objUrl);
+      return { src: objUrl, source: 'cache', cachedOffline: true };
+    } catch {
+      // Distinguish CORS-restricted external host (still loadable via <img>) from genuine 404/403/network failures
+      const imgLoadsCleanly = await probeImageElementLoad(trimmed, 5000);
+      if (imgLoadsCleanly) {
+        return { src: trimmed, source: 'cdn', cachedOffline: false };
+      }
+      return { src: fallbackStaticUrl, source: 'static', cachedOffline: false };
+    } finally {
+      if (timer !== null && typeof window !== 'undefined') {
+        window.clearTimeout(timer);
+      }
+    }
+  })().finally(() => {
+    inFlightResolutionMap.delete(trimmed);
+  });
+
+  inFlightResolutionMap.set(trimmed, task);
+  return task;
+}
+
+/**
+ * Verifies a single branding slot's R2 CDN URL, Cache API readiness, CORS status, and R2 -> DB link.
+ * Reconstructs canonical CDN URL when an R2 object exists in the bucket under `r2ObjectKey`.
+ */
+export async function verifyBrandingSlotHealth(params: {
+  slotId: BrandingSlotId;
+  assetUrl?: string | null;
+  r2ObjectKey?: string | null;
+  bucketHealth?: R2StorageHealthResult;
+}): Promise<BrandingSlotDiagnosticResult> {
+  const { slotId, assetUrl } = params;
+  const cleanUrl = sanitizeBrandingUrlForRead(assetUrl);
+  const extractedKey = params.r2ObjectKey || extractR2KeyFromUrl(cleanUrl);
+
+  if (!cleanUrl && !extractedKey) {
+    return {
+      slotId,
+      status: 'static_default',
+      url: null,
+      r2ObjectKey: null,
+      repaired: false,
+      cachedOffline: true,
+      detail: 'Using bundled static fallback asset.',
+    };
+  }
+
+  const headInfo = extractedKey ? params.bucketHealth?.objects?.[extractedKey] : undefined;
+  const canonicalUrlFromR2 =
+    headInfo?.exists && headInfo.publicUrl && isCdnHttpsUrl(headInfo.publicUrl)
+      ? headInfo.publicUrl
+      : null;
+
+  const candidateUrl = cleanUrl || canonicalUrlFromR2;
+
+  if (candidateUrl && isExpiredSignedUrl(candidateUrl)) {
+    if (canonicalUrlFromR2 && !isExpiredSignedUrl(canonicalUrlFromR2)) {
+      await warmBrandingAssetCache(canonicalUrlFromR2).catch(() => {});
+      return {
+        slotId,
+        status: 'repaired',
+        url: canonicalUrlFromR2,
+        r2ObjectKey: extractedKey,
+        repaired: true,
+        cachedOffline: await isBrandingUrlCachedOffline(canonicalUrlFromR2),
+        detail: 'Replaced expired signed URL with public Cloudflare R2 CDN URL.',
+      };
+    }
+    return {
+      slotId,
+      status: 'expired_signed_url',
+      url: candidateUrl,
+      r2ObjectKey: extractedKey,
+      repaired: false,
+      cachedOffline: false,
+      detail: 'URL is a pre-signed link that expired. Re-upload to Cloudflare R2 public CDN.',
+    };
+  }
+
+  if (candidateUrl) {
+    try {
+      const resp = await fetch(candidateUrl, { method: 'GET', mode: 'cors' });
+      if (resp.ok) {
+        const blob = await resp.clone().blob();
+        if (blob && blob.size > 0) {
+          await warmBrandingAssetCache(candidateUrl, blob);
+          const repairedMeta = Boolean((extractedKey && !params.r2ObjectKey) || (!cleanUrl && canonicalUrlFromR2));
+          return {
+            slotId,
+            status: repairedMeta ? 'repaired' : 'healthy',
+            url: candidateUrl,
+            r2ObjectKey: extractedKey,
+            repaired: repairedMeta,
+            cachedOffline: true,
+            detail: repairedMeta
+              ? 'Healthy R2 CDN asset; repaired missing link metadata in Firestore.'
+              : 'Healthy Cloudflare R2 CDN URL and cached offline in Cache API.',
+          };
+        }
+      }
+    } catch {
+      // Fall through to <img> probe
+    }
+
+    const imgLoads = await probeImageElementLoad(candidateUrl, 5000);
+    if (imgLoads) {
+      return {
+        slotId,
+        status: 'cors_missing',
+        url: candidateUrl,
+        r2ObjectKey: extractedKey,
+        repaired: false,
+        cachedOffline: await isBrandingUrlCachedOffline(candidateUrl),
+        detail:
+          'Image loads in <img>, but the R2 public domain lacks CORS headers required for offline Cache API mirroring.',
+      };
+    }
+  }
+
+  // If current URL failed but R2 HeadObject confirms the object exists at a refreshed public URL, repair it
+  if (canonicalUrlFromR2 && canonicalUrlFromR2 !== cleanUrl) {
+    const loads = await probeImageElementLoad(canonicalUrlFromR2, 5000);
+    if (loads) {
+      await warmBrandingAssetCache(canonicalUrlFromR2).catch(() => {});
+      return {
+        slotId,
+        status: 'repaired',
+        url: canonicalUrlFromR2,
+        r2ObjectKey: extractedKey,
+        repaired: true,
+        cachedOffline: await isBrandingUrlCachedOffline(canonicalUrlFromR2),
+        detail: 'Reconnected broken URL to canonical Cloudflare R2 public CDN URL.',
+      };
+    }
+  }
+
+  const bucketCheck = params.bucketHealth;
+  if (bucketCheck?.status === 'r2_unconfigured') {
+    return {
+      slotId,
+      status: 'r2_unconfigured',
+      url: cleanUrl,
+      r2ObjectKey: extractedKey,
+      repaired: false,
+      cachedOffline: false,
+      detail: bucketCheck.detail,
+    };
+  }
+
+  return {
+    slotId,
+    status: 'broken_url',
+    url: cleanUrl,
+    r2ObjectKey: extractedKey,
+    repaired: false,
+    cachedOffline: false,
+    detail:
+      headInfo && !headInfo.exists
+        ? 'Object key is missing in Cloudflare R2 bucket. Re-upload or select a curated preset.'
+        : 'Image URL returned 404/error from CDN. Re-upload asset to Cloudflare R2.',
+  };
+}
+
+export async function evictBrandingAssetCache(
+  oldUrl?: string | null,
+  activeUrls: Array<string | null | undefined> = []
+): Promise<void> {
+  if (!oldUrl || !isCdnHttpsUrl(oldUrl)) return;
+  if (activeUrls.some((u) => u === oldUrl)) return;
+
+  const objUrl = sessionObjectUrlMap.get(oldUrl);
+  if (objUrl) {
+    sessionObjectUrlMap.delete(oldUrl);
+    try {
+      URL.revokeObjectURL(objUrl);
+    } catch {
+      // ignore revoke errors
+    }
+  }
+
+  if (typeof window !== 'undefined' && 'caches' in window) {
+    try {
+      const cache = await window.caches.open(BRANDING_CACHE_API_NAME);
+      await cache.delete(oldUrl);
+    } catch {
+      // ignore Cache API delete errors
+    }
+  }
+}
+
+export async function clearAllBrandingAssetCaches(): Promise<void> {
+  sessionObjectUrlMap.forEach((objUrl) => {
+    try {
+      URL.revokeObjectURL(objUrl);
+    } catch {
+      // ignore revoke errors
+    }
+  });
+  sessionObjectUrlMap.clear();
+  inFlightResolutionMap.clear();
+
+  if (typeof window !== 'undefined') {
+    if (window.localStorage) {
+      try {
+        window.localStorage.removeItem(BRANDING_URL_MAP_STORAGE_KEY);
+        window.localStorage.removeItem(BOOT_LOGO_STORAGE_KEY);
+      } catch {
+        // ignore storage removal errors
+      }
+    }
+    if ('caches' in window) {
+      try {
+        await window.caches.delete(BRANDING_CACHE_API_NAME);
+      } catch {
+        // ignore Cache API delete errors
+      }
+    }
+  }
+}
+
+// =========================================================================
+// PRODUCT CATALOG PHOTOGRAPHY OFFLINE CACHE (sokopos-product-photos-v1)
+// =========================================================================
+
+const productPhotoObjectUrlMap = new Map<string, string>();
+const inFlightProductPhotoMap = new Map<string, Promise<ResolvedProductPhoto>>();
+
+export interface ResolvedProductPhoto {
+  src: string | null;
+  source: 'cache' | 'cdn' | 'none';
+  cachedOffline: boolean;
+}
+
+export function getSynchronouslyCachedProductPhotoUrl(cdnUrl?: string | null): string | null {
+  if (!cdnUrl || !isCdnHttpsUrl(cdnUrl) || isExpiredSignedUrl(cdnUrl)) return null;
+  return productPhotoObjectUrlMap.get(cdnUrl.trim()) || null;
+}
+
+export async function warmProductPhotoCache(
+  cdnUrl: string,
+  preloadedBlob?: Blob
+): Promise<boolean> {
+  if (typeof window === 'undefined' || !isCdnHttpsUrl(cdnUrl) || isExpiredSignedUrl(cdnUrl)) {
+    return false;
+  }
+  const cleanUrl = cdnUrl.trim();
+
+  if (preloadedBlob && preloadedBlob.size > 0) {
+    if (!productPhotoObjectUrlMap.has(cleanUrl)) {
+      productPhotoObjectUrlMap.set(cleanUrl, URL.createObjectURL(preloadedBlob));
+    }
+    if ('caches' in window) {
+      try {
+        const cache = await window.caches.open(PRODUCT_PHOTOS_CACHE_API_NAME);
+        const syntheticResp = new Response(preloadedBlob, {
+          status: 200,
+          statusText: 'OK',
+          headers: {
+            'Content-Type': preloadedBlob.type || 'image/webp',
+            'Cache-Control': 'public, max-age=31536000, immutable',
+          },
+        });
+        await cache.put(cleanUrl, syntheticResp);
+      } catch {
+        // ignore Cache API quota errors
+      }
+    }
+    return true;
+  }
+
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return false;
+  }
+
+  if (productPhotoObjectUrlMap.has(cleanUrl)) {
+    return true;
+  }
+
+  const controller = new AbortController();
+  const timeout = window.setTimeout(() => controller.abort(), 8000);
+  try {
+    const resp = await fetch(cleanUrl, {
+      method: 'GET',
+      mode: 'cors',
+      signal: controller.signal,
+    });
+    if (!resp.ok) return false;
+    const blob = await resp.clone().blob();
+    if (!blob || blob.size === 0) return false;
+
+    if (!productPhotoObjectUrlMap.has(cleanUrl)) {
+      productPhotoObjectUrlMap.set(cleanUrl, URL.createObjectURL(blob));
+    }
+    if ('caches' in window) {
+      try {
+        const cache = await window.caches.open(PRODUCT_PHOTOS_CACHE_API_NAME);
+        await cache.put(cleanUrl, resp);
+      } catch {
+        // ignore Cache API quota errors
+      }
+    }
+    return true;
+  } catch {
+    return false;
+  } finally {
+    window.clearTimeout(timeout);
+  }
+}
+
+export async function resolveProductPhotoForDisplay(
+  cdnUrl?: string | null
+): Promise<ResolvedProductPhoto> {
+  if (!cdnUrl || typeof cdnUrl !== 'string') {
+    return { src: null, source: 'none', cachedOffline: false };
+  }
+  const trimmed = cdnUrl.trim();
+  if (!trimmed || isLegacyDataUri(trimmed) || !isCdnHttpsUrl(trimmed) || isExpiredSignedUrl(trimmed)) {
+    return { src: null, source: 'none', cachedOffline: false };
+  }
+
+  const existingObjUrl = productPhotoObjectUrlMap.get(trimmed);
+  if (existingObjUrl) {
+    return { src: existingObjUrl, source: 'cache', cachedOffline: true };
+  }
+
+  const pending = inFlightProductPhotoMap.get(trimmed);
+  if (pending) return pending;
+
+  const task = (async (): Promise<ResolvedProductPhoto> => {
+    // 1. Check Cache API for instant offline hit
+    if (typeof window !== 'undefined' && 'caches' in window) {
+      try {
+        const cache = await window.caches.open(PRODUCT_PHOTOS_CACHE_API_NAME);
+        const matched = await cache.match(trimmed);
+        if (matched) {
+          if (matched.type === 'opaque') {
+            return { src: trimmed, source: 'cache', cachedOffline: true };
+          }
+          const blob = await matched.blob();
+          if (blob && blob.size > 0) {
+            const objUrl = productPhotoObjectUrlMap.get(trimmed) || URL.createObjectURL(blob);
+            productPhotoObjectUrlMap.set(trimmed, objUrl);
+            return { src: objUrl, source: 'cache', cachedOffline: true };
+          }
+        }
+      } catch {
+        // proceed to network check
+      }
+    }
+
+    // 2. If offline and not in cache, return null immediately for Category Color Monogram fallback
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      return { src: null, source: 'none', cachedOffline: false };
+    }
+
+    // 3. Fetch from R2 CDN with CORS & store in Cache API
+    const controller = new AbortController();
+    const timer = typeof window !== 'undefined' ? window.setTimeout(() => controller.abort(), 8000) : null;
+    try {
+      const resp = await fetch(trimmed, {
+        method: 'GET',
+        mode: 'cors',
+        signal: controller.signal,
+      });
+      if (!resp.ok) {
+        return { src: null, source: 'none', cachedOffline: false };
+      }
+      const blob = await resp.clone().blob();
+      if (!blob || blob.size === 0) {
+        return { src: null, source: 'none', cachedOffline: false };
+      }
+      if (typeof window !== 'undefined' && 'caches' in window) {
+        try {
+          const cache = await window.caches.open(PRODUCT_PHOTOS_CACHE_API_NAME);
+          await cache.put(trimmed, resp);
+        } catch {
+          // ignore cache write failure
+        }
+      }
+      const objUrl = productPhotoObjectUrlMap.get(trimmed) || URL.createObjectURL(blob);
+      productPhotoObjectUrlMap.set(trimmed, objUrl);
+      return { src: objUrl, source: 'cache', cachedOffline: true };
+    } catch {
+      const imgLoads = await probeImageElementLoad(trimmed, 4500);
+      if (imgLoads) {
+        return { src: trimmed, source: 'cdn', cachedOffline: false };
+      }
+      return { src: null, source: 'none', cachedOffline: false };
+    } finally {
+      if (timer !== null && typeof window !== 'undefined') {
+        window.clearTimeout(timer);
+      }
+    }
+  })().finally(() => {
+    inFlightProductPhotoMap.delete(trimmed);
+  });
+
+  inFlightProductPhotoMap.set(trimmed, task);
+  return task;
+}
+
+export async function evictProductPhotoCache(
+  oldUrl?: string | null,
+  activeUrls: Array<string | null | undefined> = []
+): Promise<void> {
+  if (!oldUrl || !isCdnHttpsUrl(oldUrl)) return;
+  const trimmed = oldUrl.trim();
+  if (activeUrls.some((u) => u?.trim() === trimmed)) return;
+
+  const objUrl = productPhotoObjectUrlMap.get(trimmed);
+  if (objUrl) {
+    productPhotoObjectUrlMap.delete(trimmed);
+    try {
+      URL.revokeObjectURL(objUrl);
+    } catch {
+      // ignore revoke error
+    }
+  }
+
+  if (typeof window !== 'undefined' && 'caches' in window) {
+    try {
+      const cache = await window.caches.open(PRODUCT_PHOTOS_CACHE_API_NAME);
+      await cache.delete(trimmed);
+    } catch {
+      // ignore Cache API delete error
+    }
+  }
+}
+
+export async function warmCatalogProductPhotoBatch(urls: Array<string | null | undefined>): Promise<void> {
+  if (typeof window === 'undefined' || (typeof navigator !== 'undefined' && navigator.onLine === false)) {
+    return;
+  }
+  const uniqueUrls = Array.from(
+    new Set(
+      urls
+        .map((u) => (typeof u === 'string' ? u.trim() : ''))
+        .filter((u) => isCdnHttpsUrl(u) && !isExpiredSignedUrl(u) && !productPhotoObjectUrlMap.has(u))
+    )
+  ).slice(0, 24);
+
+  if (uniqueUrls.length === 0) return;
+
+  const CONCURRENCY = 4;
+  for (let i = 0; i < uniqueUrls.length; i += CONCURRENCY) {
+    const slice = uniqueUrls.slice(i, i + CONCURRENCY);
+    await Promise.all(slice.map((u) => resolveProductPhotoForDisplay(u).catch(() => null)));
+  }
+}
+

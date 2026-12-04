@@ -426,7 +426,8 @@ export async function handleApiRequest(request: Request, env: WorkerEnv = {}): P
     pathname.startsWith('/api/auth/password-reset/') ||
     pathname.startsWith('/api/affiliates/') ||
     pathname.startsWith('/api/staff/') ||
-    pathname.startsWith('/api/admin/')
+    pathname.startsWith('/api/admin/') ||
+    pathname.startsWith('/api/storage/')
   ) {
     return jsonResponse(
       {

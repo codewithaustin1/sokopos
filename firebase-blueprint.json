@@ -87,13 +87,14 @@
         "brandingSettings": {
           "type": "object",
           "properties": {
-            "logoBase64": { "type": "string" },
-            "logoFileName": { "type": "string" },
-            "aspectRatio": { "type": "string" },
+            "logoUrl": { "type": "string", "pattern": "^https://.+", "maxLength": 2048 },
+            "r2ObjectKey": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+/branding/[a-zA-Z0-9_.\\-]+$", "maxLength": 512 },
+            "logoFileName": { "type": "string", "maxLength": 160 },
+            "aspectRatio": { "type": "string", "maxLength": 32 },
             "width": { "type": "number" },
             "height": { "type": "number" },
-            "updatedAt": { "type": "string" },
-            "updatedBy": { "type": "string" }
+            "updatedAt": { "type": "string", "maxLength": 64 },
+            "updatedBy": { "type": "string", "maxLength": 160 }
           }
         },
         "legalConsent": {
@@ -140,6 +141,9 @@
         "digitaxSyncedAt": { "type": "string", "maxLength": 64 },
         "digitaxSyncedEnv": { "type": "string", "enum": ["sandbox", "production"] },
         "digitaxSyncedBranchId": { "type": "string", "maxLength": 128 },
+        "imageUrl": { "type": "string", "pattern": "^https://.+", "maxLength": 2048 },
+        "imageR2Key": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+/products/[a-zA-Z0-9_.\\-]+$", "maxLength": 512 },
+        "imageUpdatedAt": { "type": "string", "maxLength": 64 },
         "updatedAt": { "type": "string" },
         "isDeleted": { "type": "boolean" }
       },
@@ -339,25 +343,32 @@
     },
     "PlatformSettings": {
       "title": "PlatformSettings",
-      "description": "Global platform configurations including custom brand logo, favicon, and login page background graphics",
+      "description": "Global platform configurations including Cloudflare R2 CDN HTTPS URLs and object keys for brand logo, favicon, hero visual, and industry showcase cards",
       "type": "object",
       "properties": {
-        "id": { "type": "string" },
-        "loginBgGraphic": { "type": "string" },
-        "loginBgGraphicName": { "type": "string" },
-        "platformLogo": { "type": "string" },
-        "platformLogoName": { "type": "string" },
-        "platformFavicon": { "type": "string" },
-        "platformFaviconName": { "type": "string" },
-        "slotId": { "type": "string" },
-        "assetUrl": { "type": "string" },
-        "assetName": { "type": "string" },
+        "id": { "type": "string", "maxLength": 128 },
+        "loginBgGraphic": { "type": "string", "pattern": "^https://.+", "maxLength": 2048 },
+        "loginBgGraphicName": { "type": "string", "maxLength": 160 },
+        "loginBgGraphicR2Key": { "type": "string", "pattern": "^platform/hero/[a-zA-Z0-9_.\\-]+$", "maxLength": 512 },
+        "platformLogo": { "type": "string", "pattern": "^https://.+", "maxLength": 2048 },
+        "platformLogoName": { "type": "string", "maxLength": 160 },
+        "platformLogoR2Key": { "type": "string", "pattern": "^platform/logo/[a-zA-Z0-9_.\\-]+$", "maxLength": 512 },
+        "platformFavicon": { "type": "string", "pattern": "^https://.+", "maxLength": 2048 },
+        "platformFaviconName": { "type": "string", "maxLength": 160 },
+        "platformFaviconR2Key": { "type": "string", "pattern": "^platform/favicon/[a-zA-Z0-9_.\\-]+$", "maxLength": 512 },
+        "slotId": {
+          "type": "string",
+          "enum": ["logo", "favicon", "hero", "industry_retail", "industry_bars", "industry_supermarkets", "industry_pharmacies"]
+        },
+        "assetUrl": { "type": "string", "pattern": "^https://.+", "maxLength": 2048 },
+        "r2ObjectKey": { "type": "string", "pattern": "^platform/(logo|favicon|hero|industry_retail|industry_bars|industry_supermarkets|industry_pharmacies)/[a-zA-Z0-9_.\\-]+$", "maxLength": 512 },
+        "assetName": { "type": "string", "maxLength": 160 },
         "width": { "type": "number" },
         "height": { "type": "number" },
-        "format": { "type": "string" },
+        "format": { "type": "string", "maxLength": 32 },
         "tiers": { "type": "array" },
-        "updatedAt": { "type": "string" },
-        "updatedBy": { "type": "string" }
+        "updatedAt": { "type": "string", "maxLength": 64 },
+        "updatedBy": { "type": "string", "maxLength": 160 }
       },
       "required": ["updatedAt"]
     },

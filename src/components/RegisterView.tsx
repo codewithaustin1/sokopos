@@ -56,6 +56,8 @@ import {
   SPRING_ENTER_TRANSITION,
   QUICK_EXIT_TRANSITION,
 } from './common/MotionPrimitives';
+import { ProductThumbnail } from './common/ProductThumbnail';
+import { warmCatalogProductPhotoBatch } from '../lib/r2StorageService';
 
 interface RegisterViewProps {
   onProceedToPayment: (method?: PaymentMethod) => void;
@@ -71,6 +73,7 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
   const {
     products,
     categories,
+    categoryList,
     currentLocation,
     cart,
     addToCart,
@@ -383,6 +386,23 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
     () => filteredProducts.slice(registerPageStart, registerPageStart + REGISTER_PAGE_SIZE),
     [filteredProducts, registerPageStart]
   );
+
+  const categoryColorMap = useMemo(() => {
+    const map = new Map<string, string | null>();
+    categoryList.forEach((cat) => {
+      if (cat?.name) {
+        map.set(cat.name.trim().toLowerCase(), cat.color || null);
+      }
+    });
+    return map;
+  }, [categoryList]);
+
+  useEffect(() => {
+    const urls = paginatedRegisterProducts.map((p) => p.imageUrl);
+    if (urls.some(Boolean)) {
+      void warmCatalogProductPhotoBatch(urls);
+    }
+  }, [paginatedRegisterProducts]);
 
   const handleGoToRegisterPage = async (targetPage: number) => {
     if (targetPage < 1) return;
@@ -1041,6 +1061,9 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
                 const isOutOfStock = stock <= 0;
                 const isLowStock = stock > 0 && stock <= prod.reorderPoint;
                 const inCart = cart.find((item) => item.productId === prod.id);
+                const categoryColor = categoryColorMap.get(
+                  String(prod.category || '').trim().toLowerCase()
+                );
 
                 return (
                   <FlipItem key={prod.id} className="h-full">
@@ -1054,7 +1077,7 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
                         addToCart(prod);
                       }}
                       title={isOutOfStock ? `Cannot sell ${prod.name}: 0 stock available` : `Add ${prod.name} to cart`}
-                      className={`w-full h-full rounded-xl p-3.5 min-h-[96px] flex flex-col justify-between text-left transition-all duration-150 select-none relative touch-manipulation ${
+                      className={`w-full h-full rounded-xl p-2.5 sm:p-3 flex flex-col justify-between text-left transition-all duration-150 select-none relative touch-manipulation ${
                         isOutOfStock
                           ? 'bg-slate-100 dark:bg-slate-900/60 border border-slate-300 dark:border-slate-800 opacity-65 cursor-not-allowed'
                           : inCart
@@ -1062,42 +1085,62 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
                           : 'bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-800 cursor-pointer hover:border-[#1d4ed8] dark:hover:border-blue-500 active:scale-[0.98] group'
                       }`}
                     >
-                    {inCart && (
-                      <div className="absolute top-2.5 right-2.5 bg-[#1d4ed8] text-white text-[11px] font-mono font-bold tabular-nums min-w-[24px] h-[24px] px-1.5 rounded-md flex items-center justify-center">
-                        {inCart.quantity}
-                      </div>
-                    )}
+                      {inCart && (
+                        <div className="absolute top-3.5 right-3.5 z-10 bg-[#1d4ed8] text-white text-[11px] font-mono font-bold tabular-nums min-w-[24px] h-[24px] px-1.5 rounded-md flex items-center justify-center shadow-xs">
+                          {inCart.quantity}
+                        </div>
+                      )}
 
-                    <div className="w-full pr-7">
-                      <h4 className={`text-xs sm:text-[13px] font-bold leading-snug line-clamp-2 ${isOutOfStock ? 'text-slate-600 dark:text-slate-400' : 'text-slate-900 dark:text-slate-100 group-hover:text-[#1d4ed8] dark:group-hover:text-blue-400 transition-colors'}`}>
-                        {prod.name}
-                      </h4>
-                    </div>
+                      <div className="w-full space-y-2">
+                        <ProductThumbnail
+                          name={prod.name}
+                          category={prod.category}
+                          categoryColor={categoryColor}
+                          imageUrl={prod.imageUrl}
+                          size="card"
+                        />
 
-                    <div className="mt-3 flex items-baseline justify-between gap-2 w-full">
-                      <div className="min-w-0">
-                        {isOutOfStock ? (
-                          <span className="text-[11px] text-[#b91c1c] dark:text-red-400 font-bold inline-flex items-center gap-1">
-                            <AlertTriangle className="w-3 h-3 shrink-0" />
-                            <span>Out</span>
-                          </span>
-                        ) : isLowStock ? (
-                          <span className="text-[11px] text-amber-700 dark:text-amber-400 font-bold tabular-nums">
-                            {stock} left
-                          </span>
-                        ) : (
-                          <span className="text-[11px] text-slate-600 dark:text-slate-400 font-medium tabular-nums">
-                            {stock} stock
-                          </span>
-                        )}
+                        <h4
+                          className={`text-xs sm:text-[13px] font-bold leading-snug line-clamp-2 ${
+                            isOutOfStock
+                              ? 'text-slate-600 dark:text-slate-400'
+                              : 'text-slate-900 dark:text-slate-100 group-hover:text-[#1d4ed8] dark:group-hover:text-blue-400 transition-colors'
+                          }`}
+                        >
+                          {prod.name}
+                        </h4>
                       </div>
 
-                      <div className="text-right shrink-0">
-                        <div className={`text-xs sm:text-sm font-bold font-mono tabular-nums tracking-tight ${isOutOfStock ? 'text-slate-500 dark:text-slate-500 line-through' : 'text-[#1d4ed8] dark:text-blue-400'}`}>
-                          {currentLocation.currency} {prod.sellingPrice.toFixed(2)}
+                      <div className="mt-2.5 flex items-baseline justify-between gap-2 w-full">
+                        <div className="min-w-0">
+                          {isOutOfStock ? (
+                            <span className="text-[11px] text-[#b91c1c] dark:text-red-400 font-bold inline-flex items-center gap-1">
+                              <AlertTriangle className="w-3 h-3 shrink-0" />
+                              <span>Out</span>
+                            </span>
+                          ) : isLowStock ? (
+                            <span className="text-[11px] text-amber-700 dark:text-amber-400 font-bold tabular-nums">
+                              {stock} left
+                            </span>
+                          ) : (
+                            <span className="text-[11px] text-slate-600 dark:text-slate-400 font-medium tabular-nums">
+                              {stock} stock
+                            </span>
+                          )}
+                        </div>
+
+                        <div className="text-right shrink-0">
+                          <div
+                            className={`text-xs sm:text-sm font-bold font-mono tabular-nums tracking-tight ${
+                              isOutOfStock
+                                ? 'text-slate-500 dark:text-slate-500 line-through'
+                                : 'text-[#1d4ed8] dark:text-blue-400'
+                            }`}
+                          >
+                            {currentLocation.currency} {prod.sellingPrice.toFixed(2)}
+                          </div>
                         </div>
                       </div>
-                    </div>
                     </button>
                   </FlipItem>
                 );
@@ -1127,6 +1170,9 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
                       const isLowStock = stock > 0 && stock <= prod.reorderPoint;
                       const inCart = cart.find((item) => item.productId === prod.id);
                       const rowSubtotal = inCart ? getItemLineTotal(inCart) : 0;
+                      const categoryColor = categoryColorMap.get(
+                        String(prod.category || '').trim().toLowerCase()
+                      );
 
                       return (
                         <FlipTableRow
@@ -1149,21 +1195,30 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
                                 }
                                 addToCart(prod);
                               }}
-                              className="w-full text-left min-h-[44px] flex flex-col justify-center cursor-pointer disabled:cursor-not-allowed"
+                              className="w-full text-left min-h-[44px] flex items-center gap-2.5 cursor-pointer disabled:cursor-not-allowed"
                             >
-                              <div className="font-bold text-slate-900 dark:text-slate-100 leading-snug line-clamp-1">
-                                {prod.name}
-                              </div>
-                              <div className="text-[11px] text-slate-600 dark:text-slate-400 font-mono tabular-nums flex items-center gap-1.5 mt-0.5">
-                                <span>{prod.sku || prod.barcode}</span>
-                                <span className="text-slate-300 dark:text-slate-600" aria-hidden="true">·</span>
-                                {isOutOfStock ? (
-                                  <span className="font-sans font-bold text-[#b91c1c] dark:text-red-400">Out of stock</span>
-                                ) : isLowStock ? (
-                                  <span className="font-sans font-bold text-amber-700 dark:text-amber-400">{stock} left</span>
-                                ) : (
-                                  <span className="font-sans text-slate-600 dark:text-slate-400">{stock} in stock</span>
-                                )}
+                              <ProductThumbnail
+                                name={prod.name}
+                                category={prod.category}
+                                categoryColor={categoryColor}
+                                imageUrl={prod.imageUrl}
+                                size="sm"
+                              />
+                              <div className="min-w-0 flex-1">
+                                <div className="font-bold text-slate-900 dark:text-slate-100 leading-snug line-clamp-1">
+                                  {prod.name}
+                                </div>
+                                <div className="text-[11px] text-slate-600 dark:text-slate-400 font-mono tabular-nums flex items-center gap-1.5 mt-0.5">
+                                  <span>{prod.sku || prod.barcode}</span>
+                                  <span className="text-slate-300 dark:text-slate-600" aria-hidden="true">·</span>
+                                  {isOutOfStock ? (
+                                    <span className="font-sans font-bold text-[#b91c1c] dark:text-red-400">Out of stock</span>
+                                  ) : isLowStock ? (
+                                    <span className="font-sans font-bold text-amber-700 dark:text-amber-400">{stock} left</span>
+                                  ) : (
+                                    <span className="font-sans text-slate-600 dark:text-slate-400">{stock} in stock</span>
+                                  )}
+                                </div>
                               </div>
                             </button>
                           </td>

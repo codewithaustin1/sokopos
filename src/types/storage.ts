@@ -87,11 +87,17 @@ export interface OutboxMutationEntry {
 export interface LargeBrandingAssetMap {
   loginBgGraphic?: string | null;
   loginBgGraphicName?: string | null;
+  loginBgGraphicR2Key?: string | null;
   platformLogo?: string | null;
   platformLogoName?: string | null;
+  platformLogoR2Key?: string | null;
   platformFavicon?: string | null;
   platformFaviconName?: string | null;
-  industryImages?: Partial<Record<IndustrySolutionId, { url: string; name?: string }>>;
+  platformFaviconR2Key?: string | null;
+  industryImages?: Partial<
+    Record<IndustrySolutionId, { url: string; name?: string; r2ObjectKey?: string | null }>
+  >;
+  tenantLogos?: Record<string, { url: string; name?: string | null }>;
 }
 
 export interface LegacyMigrationReceipt {

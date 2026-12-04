@@ -180,6 +180,31 @@ import {
   OutboxDispatchResult,
 } from '../lib/firestoreService';
 import {
+  BUNDLED_STATIC_FAVICON_PATH,
+  BrandingSlotDiagnosticResult,
+  R2StorageHealthResult,
+  checkR2StorageHealth,
+  clearAllBrandingAssetCaches,
+  deleteR2Object,
+  evictBrandingAssetCache,
+  evictProductPhotoCache,
+  extractR2KeyFromUrl,
+  industryIdToSlotId,
+  isCdnHttpsUrl,
+  isLegacyDataUri,
+  isValidProductR2Key,
+  readCachedBrandingUrlMap,
+  readCachedTenantLogo,
+  resolveBrandingAssetForDisplay,
+  sanitizeBrandingUrlForRead,
+  uploadPlatformSlotToR2,
+  uploadTenantLogoToR2,
+  verifyBrandingSlotHealth,
+  warmBrandingAssetCache,
+  writeCachedBrandingSlot,
+  writeCachedTenantLogo,
+} from '../lib/r2StorageService';
+import {
   AnalyticsDailyRollup,
   AnalyticsTarget,
   AnalyticsSavedView,
@@ -316,6 +341,14 @@ interface PosContextType {
   provisionBusiness: (name: string, ownerEmail: string, ownerName: string, plan: BusinessPlanTier) => Business;
   updateBusinessProfile: (updates: Partial<Business>) => void;
   saveBusinessBrandingLogo: (branding: BusinessBrandingSettings | null) => Promise<void>;
+  uploadBusinessBrandingLogoBlob: (params: {
+    blob: Blob;
+    fileName: string;
+    contentType: string;
+    width: number;
+    height: number;
+    aspectRatio: string;
+  }) => Promise<BusinessBrandingSettings>;
   applyBusinessLocalUpdate: (businessId: string, updates: Partial<Business>, syncToFirestore?: boolean) => void;
   updateBusinessStatus: (businessId: string, status: 'active' | 'suspended') => Promise<void>;
   performSystemCleanup: () => Promise<{ removedCount: number; removedBusinesses: string[] }>;
@@ -447,13 +480,13 @@ interface PosContextType {
   confirmDestructiveAction: () => void;
   cancelDestructiveAction: () => void;
 
-  // Platform & Super Admin Custom Branding (Logo, Favicon, Hero Visual & Industry Cards)
+  // Platform & Super Admin Custom Branding (Cloudflare R2 CDN URLs cached locally + IndexedDB + Cache API offline)
   loginBgGraphic: string | null;
   loginBgGraphicName: string | null;
   setLoginBgGraphic: (
     graphic: string | null,
     name?: string,
-    meta?: { width?: number; height?: number; format?: string }
+    meta?: { width?: number; height?: number; format?: string; r2ObjectKey?: string | null }
   ) => Promise<void>;
   removeLoginBgGraphic: () => Promise<void>;
   platformLogo: string | null;
@@ -461,7 +494,7 @@ interface PosContextType {
   setPlatformLogo: (
     logo: string | null,
     name?: string,
-    meta?: { width?: number; height?: number; format?: string }
+    meta?: { width?: number; height?: number; format?: string; r2ObjectKey?: string | null }
   ) => Promise<void>;
   removePlatformLogo: () => Promise<void>;
   platformFavicon: string | null;
@@ -469,19 +502,35 @@ interface PosContextType {
   setPlatformFavicon: (
     favicon: string | null,
     name?: string,
-    meta?: { width?: number; height?: number; format?: string }
+    meta?: { width?: number; height?: number; format?: string; r2ObjectKey?: string | null }
   ) => Promise<void>;
   removePlatformFavicon: () => Promise<void>;
-  industryImages: Partial<Record<IndustrySolutionId, { url: string; name?: string }>>;
+  industryImages: Partial<Record<IndustrySolutionId, { url: string; name?: string; r2ObjectKey?: string | null }>>;
   setIndustryImage: (
     industryId: IndustrySolutionId,
     url: string | null,
     name?: string,
-    meta?: { width?: number; height?: number; format?: string }
+    meta?: { width?: number; height?: number; format?: string; r2ObjectKey?: string | null }
   ) => Promise<void>;
   removeIndustryImage: (industryId: IndustrySolutionId) => Promise<void>;
+  brandingUploadProgress: { slotId: BrandingSlotId; percent: number; stage: string } | null;
+  uploadBrandingSlotFile: (
+    slotId: BrandingSlotId,
+    blob: Blob,
+    fileName: string,
+    contentType: string,
+    meta?: { width?: number; height?: number; format?: string }
+  ) => Promise<string>;
   refreshPlatformSettings: () => Promise<boolean>;
   resetAllPlatformBranding: () => Promise<void>;
+  r2StorageHealth: R2StorageHealthResult | null;
+  brandingDiagnostics: Partial<Record<BrandingSlotId, BrandingSlotDiagnosticResult>>;
+  isCheckingBrandingHealth: boolean;
+  verifyAndRepairBrandingLinks: () => Promise<{
+    repairedCount: number;
+    brokenCount: number;
+    r2Unconfigured: boolean;
+  }>;
 
   // Locations (Scoped to Current Business)
   locations: Location[];
@@ -2289,82 +2338,192 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     setPendingDestructiveAction(null);
   }, []);
 
-  // Platform & Super Admin Custom Branding (large Base64 assets stored in IndexedDB `kv_large`)
-  const [loginBgGraphic, setLoginBgGraphicState] = useState<string | null>(null);
-  const [loginBgGraphicName, setLoginBgGraphicName] = useState<string | null>(null);
+  // Platform & Super Admin Custom Branding (HTTPS CDN URLs cached synchronously in localStorage + offline Cache API)
+  const initialCachedBranding = useMemo(() => readCachedBrandingUrlMap(), []);
 
-  const [platformLogo, setPlatformLogoState] = useState<string | null>(null);
-  const [platformLogoName, setPlatformLogoName] = useState<string | null>(null);
+  const [loginBgGraphic, setLoginBgGraphicState] = useState<string | null>(
+    () => initialCachedBranding.hero?.url || null
+  );
+  const [loginBgGraphicName, setLoginBgGraphicName] = useState<string | null>(
+    () => initialCachedBranding.hero?.name || null
+  );
 
-  const [platformFavicon, setPlatformFaviconState] = useState<string | null>(null);
-  const [platformFaviconName, setPlatformFaviconName] = useState<string | null>(null);
+  const [platformLogo, setPlatformLogoState] = useState<string | null>(
+    () => initialCachedBranding.logo?.url || null
+  );
+  const [platformLogoName, setPlatformLogoName] = useState<string | null>(
+    () => initialCachedBranding.logo?.name || null
+  );
+
+  const [platformFavicon, setPlatformFaviconState] = useState<string | null>(
+    () => initialCachedBranding.favicon?.url || null
+  );
+  const [platformFaviconName, setPlatformFaviconName] = useState<string | null>(
+    () => initialCachedBranding.favicon?.name || null
+  );
 
   const [industryImages, setIndustryImagesState] = useState<
-    Partial<Record<IndustrySolutionId, { url: string; name?: string }>>
-  >({});
+    Partial<Record<IndustrySolutionId, { url: string; name?: string; r2ObjectKey?: string | null }>>
+  >(() => {
+    const next: Partial<
+      Record<IndustrySolutionId, { url: string; name?: string; r2ObjectKey?: string | null }>
+    > = {};
+    const pairs: Array<[IndustrySolutionId, BrandingSlotId]> = [
+      ['retail', 'industry_retail'],
+      ['bars', 'industry_bars'],
+      ['supermarkets', 'industry_supermarkets'],
+      ['pharmacies', 'industry_pharmacies'],
+    ];
+    for (const [indId, slotId] of pairs) {
+      const entry = initialCachedBranding[slotId];
+      if (entry?.url) {
+        next[indId] = {
+          url: entry.url,
+          name: entry.name,
+          r2ObjectKey: entry.r2ObjectKey ?? null,
+        };
+      }
+    }
+    return next;
+  });
 
-  // Automatically update the document favicon in HTML head
+  const brandingR2KeysRef = useRef<Partial<Record<BrandingSlotId, string | null>>>({
+    logo: initialCachedBranding.logo?.r2ObjectKey ?? null,
+    favicon: initialCachedBranding.favicon?.r2ObjectKey ?? null,
+    hero: initialCachedBranding.hero?.r2ObjectKey ?? null,
+    industry_retail: initialCachedBranding.industry_retail?.r2ObjectKey ?? null,
+    industry_bars: initialCachedBranding.industry_bars?.r2ObjectKey ?? null,
+    industry_supermarkets: initialCachedBranding.industry_supermarkets?.r2ObjectKey ?? null,
+    industry_pharmacies: initialCachedBranding.industry_pharmacies?.r2ObjectKey ?? null,
+  });
+
+  const [brandingUploadProgress, setBrandingUploadProgress] = useState<{
+    slotId: BrandingSlotId;
+    percent: number;
+    stage: string;
+  } | null>(null);
+  const [r2StorageHealth, setR2StorageHealth] = useState<R2StorageHealthResult | null>(null);
+  const [brandingDiagnostics, setBrandingDiagnostics] = useState<
+    Partial<Record<BrandingSlotId, BrandingSlotDiagnosticResult>>
+  >({});
+  const [isCheckingBrandingHealth, setIsCheckingBrandingHealth] = useState(false);
+
+  // Warm Cache API in the background for any pre-cached CDN branding URLs on boot
   useEffect(() => {
+    const urls = [
+      platformLogo,
+      platformFavicon,
+      loginBgGraphic,
+      ...Object.values(industryImages).map((v) => v?.url),
+    ].filter((u): u is string => isCdnHttpsUrl(u));
+    urls.forEach((url) => {
+      void warmBrandingAssetCache(url);
+    });
+  }, []);
+
+  // Automatically update the document favicon in HTML head with offline Cache API / static fallback
+  useEffect(() => {
+    let cancelled = false;
     let link: HTMLLinkElement | null = document.querySelector("link[rel*='icon']");
     if (!link) {
       link = document.createElement('link');
       link.rel = 'icon';
       document.head.appendChild(link);
     }
-    if (platformFavicon) {
-      link.href = platformFavicon;
-    } else {
-      // Default SokoPoS favicon: rounded blue badge with crisp bold 'S'
-      link.href =
-        'data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="8" fill="%232563eb"/><text x="16" y="23" font-size="20" font-family="sans-serif" font-weight="900" fill="white" text-anchor="middle">S</text></svg>';
+    if (!platformFavicon) {
+      link.href = BUNDLED_STATIC_FAVICON_PATH;
+      return;
     }
+    resolveBrandingAssetForDisplay(platformFavicon, BUNDLED_STATIC_FAVICON_PATH).then((resolved) => {
+      if (cancelled || !link) return;
+      link.href = resolved.src;
+    });
+    return () => {
+      cancelled = true;
+    };
   }, [platformFavicon]);
 
-  const applyFetchedPlatformSettings = useCallback((settings: NonNullable<Awaited<ReturnType<typeof getPlatformSettingsFromFirestore>>>) => {
-    if (settings.loginBgGraphic !== undefined) {
-      setLoginBgGraphicState(settings.loginBgGraphic);
-      saveLargeKvAsset('login_bg_graphic', settings.loginBgGraphic || null, settings.loginBgGraphicName || null).catch(() => {});
-    }
-    if (settings.loginBgGraphicName !== undefined) {
-      setLoginBgGraphicName(settings.loginBgGraphicName || null);
-    }
+  const applyFetchedPlatformSettings = useCallback(
+    (settings: NonNullable<Awaited<ReturnType<typeof getPlatformSettingsFromFirestore>>>) => {
+      if (settings.loginBgGraphic !== undefined) {
+        const cleanUrl = sanitizeBrandingUrlForRead(settings.loginBgGraphic);
+        const cleanName = cleanUrl ? settings.loginBgGraphicName || null : null;
+        const r2ObjectKey = cleanUrl ? (settings.loginBgGraphicR2Key ?? extractR2KeyFromUrl(cleanUrl)) : null;
+        setLoginBgGraphicState(cleanUrl);
+        setLoginBgGraphicName(cleanName);
+        brandingR2KeysRef.current.hero = r2ObjectKey;
+        writeCachedBrandingSlot(
+          'hero',
+          cleanUrl ? { url: cleanUrl, name: cleanName || undefined, r2ObjectKey, updatedAt: settings.updatedAt } : null
+        );
+        saveLargeKvAsset('login_bg_graphic', cleanUrl, cleanName).catch(() => {});
+        if (cleanUrl) void warmBrandingAssetCache(cleanUrl);
+      }
 
-    if (settings.platformLogo !== undefined) {
-      setPlatformLogoState(settings.platformLogo);
-      saveLargeKvAsset('platform_logo', settings.platformLogo || null, settings.platformLogoName || null).catch(() => {});
-    }
-    if (settings.platformLogoName !== undefined) {
-      setPlatformLogoName(settings.platformLogoName || null);
-    }
+      if (settings.platformLogo !== undefined) {
+        const cleanUrl = sanitizeBrandingUrlForRead(settings.platformLogo);
+        const cleanName = cleanUrl ? settings.platformLogoName || null : null;
+        const r2ObjectKey = cleanUrl ? (settings.platformLogoR2Key ?? extractR2KeyFromUrl(cleanUrl)) : null;
+        setPlatformLogoState(cleanUrl);
+        setPlatformLogoName(cleanName);
+        brandingR2KeysRef.current.logo = r2ObjectKey;
+        writeCachedBrandingSlot(
+          'logo',
+          cleanUrl ? { url: cleanUrl, name: cleanName || undefined, r2ObjectKey, updatedAt: settings.updatedAt } : null
+        );
+        saveLargeKvAsset('platform_logo', cleanUrl, cleanName).catch(() => {});
+        if (cleanUrl) void warmBrandingAssetCache(cleanUrl);
+      }
 
-    if (settings.platformFavicon !== undefined) {
-      setPlatformFaviconState(settings.platformFavicon);
-      saveLargeKvAsset('platform_favicon', settings.platformFavicon || null, settings.platformFaviconName || null).catch(() => {});
-    }
-    if (settings.platformFaviconName !== undefined) {
-      setPlatformFaviconName(settings.platformFaviconName || null);
-    }
+      if (settings.platformFavicon !== undefined) {
+        const cleanUrl = sanitizeBrandingUrlForRead(settings.platformFavicon);
+        const cleanName = cleanUrl ? settings.platformFaviconName || null : null;
+        const r2ObjectKey = cleanUrl ? (settings.platformFaviconR2Key ?? extractR2KeyFromUrl(cleanUrl)) : null;
+        setPlatformFaviconState(cleanUrl);
+        setPlatformFaviconName(cleanName);
+        brandingR2KeysRef.current.favicon = r2ObjectKey;
+        writeCachedBrandingSlot(
+          'favicon',
+          cleanUrl ? { url: cleanUrl, name: cleanName || undefined, r2ObjectKey, updatedAt: settings.updatedAt } : null
+        );
+        saveLargeKvAsset('platform_favicon', cleanUrl, cleanName).catch(() => {});
+        if (cleanUrl) void warmBrandingAssetCache(cleanUrl);
+      }
 
-    if (settings.industryImages) {
-      setIndustryImagesState((prev) => {
-        const next = { ...prev };
-        const ids: IndustrySolutionId[] = ['retail', 'bars', 'supermarkets', 'pharmacies'];
-        for (const id of ids) {
-          const entry = settings.industryImages?.[id];
-          if (entry !== undefined) {
-            if (entry.url) {
-              next[id] = { url: entry.url, name: entry.name };
-              saveLargeKvAsset(`industry_img_${id}`, entry.url, entry.name || null).catch(() => {});
-            } else {
-              delete next[id];
-              saveLargeKvAsset(`industry_img_${id}`, null).catch(() => {});
+      if (settings.industryImages) {
+        setIndustryImagesState((prev) => {
+          const next = { ...prev };
+          const ids: IndustrySolutionId[] = ['retail', 'bars', 'supermarkets', 'pharmacies'];
+          for (const id of ids) {
+            const entry = settings.industryImages?.[id];
+            if (entry !== undefined) {
+              const slotId = industryIdToSlotId(id);
+              const cleanUrl = sanitizeBrandingUrlForRead(entry?.url);
+              const r2ObjectKey = cleanUrl ? (entry?.r2ObjectKey ?? extractR2KeyFromUrl(cleanUrl)) : null;
+              brandingR2KeysRef.current[slotId] = r2ObjectKey;
+              if (cleanUrl) {
+                next[id] = { url: cleanUrl, name: entry?.name, r2ObjectKey };
+                writeCachedBrandingSlot(slotId, {
+                  url: cleanUrl,
+                  name: entry?.name,
+                  r2ObjectKey,
+                  updatedAt: settings.updatedAt,
+                });
+                saveLargeKvAsset(`industry_img_${id}`, cleanUrl, entry?.name || null).catch(() => {});
+                void warmBrandingAssetCache(cleanUrl);
+              } else {
+                delete next[id];
+                writeCachedBrandingSlot(slotId, null);
+                saveLargeKvAsset(`industry_img_${id}`, null).catch(() => {});
+              }
             }
           }
-        }
-        return next;
-      });
-    }
-  }, []);
+          return next;
+        });
+      }
+    },
+    []
+  );
 
   // Automatically load and sync global & per-slot platform settings from Firestore on boot
   useEffect(() => {
@@ -2385,23 +2544,41 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     async (
       graphic: string | null,
       name?: string,
-      meta?: { width?: number; height?: number; format?: string }
+      meta?: { width?: number; height?: number; format?: string; r2ObjectKey?: string | null }
     ) => {
+      if (graphic && isLegacyDataUri(graphic)) {
+        showToast('Base64 data URLs cannot be synced. Upload the image file to Cloudflare R2 CDN instead.', 'warning');
+        return;
+      }
+      const cleanUrl = sanitizeBrandingUrlForRead(graphic);
       const prev = loginBgGraphic;
-      setLoginBgGraphicState(graphic);
-      setLoginBgGraphicName(name || null);
-      await saveLargeKvAsset('login_bg_graphic', graphic, name || null).catch((err) =>
-        console.warn('IndexedDB hero image save notice:', err)
+      const prevR2Key = brandingR2KeysRef.current.hero;
+      const nextR2Key = cleanUrl ? (meta?.r2ObjectKey ?? extractR2KeyFromUrl(cleanUrl)) : null;
+      const nowIso = new Date().toISOString();
+
+      setLoginBgGraphicState(cleanUrl);
+      setLoginBgGraphicName(cleanUrl ? name || null : null);
+      brandingR2KeysRef.current.hero = nextR2Key;
+
+      writeCachedBrandingSlot(
+        'hero',
+        cleanUrl ? { url: cleanUrl, name: name || undefined, r2ObjectKey: nextR2Key, updatedAt: nowIso } : null
+      );
+      if (cleanUrl) void warmBrandingAssetCache(cleanUrl);
+
+      await saveLargeKvAsset('login_bg_graphic', cleanUrl, cleanUrl ? name || null : null).catch((err) =>
+        console.warn('IndexedDB hero URL save notice:', err)
       );
 
       const cloudResult = await saveBrandingSlotToFirestore({
         slotId: 'hero',
-        assetUrl: graphic,
-        assetName: name || '',
-        width: meta?.width,
-        height: meta?.height,
-        format: meta?.format,
-        updatedAt: new Date().toISOString(),
+        assetUrl: cleanUrl,
+        r2ObjectKey: nextR2Key,
+        assetName: cleanUrl ? name || '' : '',
+        width: cleanUrl ? meta?.width : undefined,
+        height: cleanUrl ? meta?.height : undefined,
+        format: cleanUrl ? meta?.format : undefined,
+        updatedAt: nowIso,
         updatedBy: currentUser?.email || (isSuperAdmin ? SUPER_ADMIN_EMAIL : 'super_admin'),
       });
 
@@ -2410,11 +2587,11 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         'business',
         'platform-branding-login-bg',
         'update',
-        graphic
+        cleanUrl
           ? `Configured custom hero showcase visual (${name || 'custom'})`
           : 'Removed custom hero showcase visual; reverted to default Kenyan POS image',
-        { loginBgGraphic: prev ? 'custom-image' : null },
-        { loginBgGraphic: graphic ? 'custom-image' : null, name }
+        { loginBgGraphic: prev || null },
+        { loginBgGraphic: cleanUrl || null, name }
       );
 
       if (!cloudResult.ok) {
@@ -2425,9 +2602,16 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         return;
       }
 
+      if (prevR2Key && prevR2Key !== nextR2Key) {
+        void deleteR2Object({ scope: 'platform', objectKey: prevR2Key });
+      }
+      if (prev && prev !== cleanUrl) {
+        void evictBrandingAssetCache(prev, [cleanUrl]);
+      }
+
       showToast(
-        graphic
-          ? 'Hero showcase image applied & synced across public pages'
+        cleanUrl
+          ? 'Hero showcase image hosted on Cloudflare R2 & synced across public pages'
           : 'Hero showcase visual reverted to curated default.',
         'success'
       );
@@ -2443,23 +2627,41 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     async (
       logo: string | null,
       name?: string,
-      meta?: { width?: number; height?: number; format?: string }
+      meta?: { width?: number; height?: number; format?: string; r2ObjectKey?: string | null }
     ) => {
+      if (logo && isLegacyDataUri(logo)) {
+        showToast('Base64 data URLs cannot be synced. Upload the logo file to Cloudflare R2 CDN instead.', 'warning');
+        return;
+      }
+      const cleanUrl = sanitizeBrandingUrlForRead(logo);
       const prev = platformLogo;
-      setPlatformLogoState(logo);
-      setPlatformLogoName(name || null);
-      await saveLargeKvAsset('platform_logo', logo, name || null).catch((err) =>
-        console.warn('IndexedDB platform logo save notice:', err)
+      const prevR2Key = brandingR2KeysRef.current.logo;
+      const nextR2Key = cleanUrl ? (meta?.r2ObjectKey ?? extractR2KeyFromUrl(cleanUrl)) : null;
+      const nowIso = new Date().toISOString();
+
+      setPlatformLogoState(cleanUrl);
+      setPlatformLogoName(cleanUrl ? name || null : null);
+      brandingR2KeysRef.current.logo = nextR2Key;
+
+      writeCachedBrandingSlot(
+        'logo',
+        cleanUrl ? { url: cleanUrl, name: name || undefined, r2ObjectKey: nextR2Key, updatedAt: nowIso } : null
+      );
+      if (cleanUrl) void warmBrandingAssetCache(cleanUrl);
+
+      await saveLargeKvAsset('platform_logo', cleanUrl, cleanUrl ? name || null : null).catch((err) =>
+        console.warn('IndexedDB platform logo URL save notice:', err)
       );
 
       const cloudResult = await saveBrandingSlotToFirestore({
         slotId: 'logo',
-        assetUrl: logo,
-        assetName: name || '',
-        width: meta?.width,
-        height: meta?.height,
-        format: meta?.format,
-        updatedAt: new Date().toISOString(),
+        assetUrl: cleanUrl,
+        r2ObjectKey: nextR2Key,
+        assetName: cleanUrl ? name || '' : '',
+        width: cleanUrl ? meta?.width : undefined,
+        height: cleanUrl ? meta?.height : undefined,
+        format: cleanUrl ? meta?.format : undefined,
+        updatedAt: nowIso,
         updatedBy: currentUser?.email || (isSuperAdmin ? SUPER_ADMIN_EMAIL : 'super_admin'),
       });
 
@@ -2468,11 +2670,11 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         'business',
         'platform-branding-logo',
         'update',
-        logo
-          ? `Configured custom platform logo (${name || 'custom logo'})`
-          : 'Removed custom platform logo; reverted to default SokoPoS typography setup',
-        { platformLogo: prev ? 'custom-logo' : null },
-        { platformLogo: logo ? 'custom-logo' : null, name }
+        cleanUrl
+          ? `Configured custom platform logo CDN URL (${name || 'custom logo'})`
+          : 'Removed custom platform logo; reverted to default SokoPoS static logo',
+        { platformLogo: prev || null },
+        { platformLogo: cleanUrl || null, name }
       );
 
       if (!cloudResult.ok) {
@@ -2483,10 +2685,17 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         return;
       }
 
+      if (prevR2Key && prevR2Key !== nextR2Key) {
+        void deleteR2Object({ scope: 'platform', objectKey: prevR2Key });
+      }
+      if (prev && prev !== cleanUrl) {
+        void evictBrandingAssetCache(prev, [cleanUrl]);
+      }
+
       showToast(
-        logo
-          ? 'Platform brand logo applied & synced across POS headers'
-          : 'Platform logo removed. Reverted to default SokoPoS brand setup.',
+        cleanUrl
+          ? 'Platform brand logo hosted on Cloudflare R2 & synced across POS headers'
+          : 'Platform logo removed. Reverted to bundled SokoPoS logo.',
         'success'
       );
     },
@@ -2501,23 +2710,41 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     async (
       favicon: string | null,
       name?: string,
-      meta?: { width?: number; height?: number; format?: string }
+      meta?: { width?: number; height?: number; format?: string; r2ObjectKey?: string | null }
     ) => {
+      if (favicon && isLegacyDataUri(favicon)) {
+        showToast('Base64 data URLs cannot be synced. Upload the favicon file to Cloudflare R2 CDN instead.', 'warning');
+        return;
+      }
+      const cleanUrl = sanitizeBrandingUrlForRead(favicon);
       const prev = platformFavicon;
-      setPlatformFaviconState(favicon);
-      setPlatformFaviconName(name || null);
-      await saveLargeKvAsset('platform_favicon', favicon, name || null).catch((err) =>
-        console.warn('IndexedDB platform favicon save notice:', err)
+      const prevR2Key = brandingR2KeysRef.current.favicon;
+      const nextR2Key = cleanUrl ? (meta?.r2ObjectKey ?? extractR2KeyFromUrl(cleanUrl)) : null;
+      const nowIso = new Date().toISOString();
+
+      setPlatformFaviconState(cleanUrl);
+      setPlatformFaviconName(cleanUrl ? name || null : null);
+      brandingR2KeysRef.current.favicon = nextR2Key;
+
+      writeCachedBrandingSlot(
+        'favicon',
+        cleanUrl ? { url: cleanUrl, name: name || undefined, r2ObjectKey: nextR2Key, updatedAt: nowIso } : null
+      );
+      if (cleanUrl) void warmBrandingAssetCache(cleanUrl);
+
+      await saveLargeKvAsset('platform_favicon', cleanUrl, cleanUrl ? name || null : null).catch((err) =>
+        console.warn('IndexedDB platform favicon URL save notice:', err)
       );
 
       const cloudResult = await saveBrandingSlotToFirestore({
         slotId: 'favicon',
-        assetUrl: favicon,
-        assetName: name || '',
-        width: meta?.width,
-        height: meta?.height,
-        format: meta?.format,
-        updatedAt: new Date().toISOString(),
+        assetUrl: cleanUrl,
+        r2ObjectKey: nextR2Key,
+        assetName: cleanUrl ? name || '' : '',
+        width: cleanUrl ? meta?.width : undefined,
+        height: cleanUrl ? meta?.height : undefined,
+        format: cleanUrl ? meta?.format : undefined,
+        updatedAt: nowIso,
         updatedBy: currentUser?.email || (isSuperAdmin ? SUPER_ADMIN_EMAIL : 'super_admin'),
       });
 
@@ -2526,11 +2753,11 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         'business',
         'platform-branding-favicon',
         'update',
-        favicon
-          ? `Configured custom platform favicon (${name || 'custom favicon'})`
-          : 'Removed custom platform favicon; reverted to default SokoPoS favicon setup',
-        { platformFavicon: prev ? 'custom-favicon' : null },
-        { platformFavicon: favicon ? 'custom-favicon' : null, name }
+        cleanUrl
+          ? `Configured custom platform favicon CDN URL (${name || 'custom favicon'})`
+          : 'Removed custom platform favicon; reverted to default SokoPoS icon',
+        { platformFavicon: prev || null },
+        { platformFavicon: cleanUrl || null, name }
       );
 
       if (!cloudResult.ok) {
@@ -2541,10 +2768,17 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         return;
       }
 
+      if (prevR2Key && prevR2Key !== nextR2Key) {
+        void deleteR2Object({ scope: 'platform', objectKey: prevR2Key });
+      }
+      if (prev && prev !== cleanUrl) {
+        void evictBrandingAssetCache(prev, [cleanUrl]);
+      }
+
       showToast(
-        favicon
-          ? 'Platform favicon applied & synced to browser tabs'
-          : 'Platform favicon removed. Reverted to default SokoPoS icon setup.',
+        cleanUrl
+          ? 'Platform favicon hosted on Cloudflare R2 & synced to browser tabs'
+          : 'Platform favicon removed. Reverted to default SokoPoS icon.',
         'success'
       );
     },
@@ -2560,39 +2794,49 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       industryId: IndustrySolutionId,
       url: string | null,
       name?: string,
-      meta?: { width?: number; height?: number; format?: string }
+      meta?: { width?: number; height?: number; format?: string; r2ObjectKey?: string | null }
     ) => {
-      const slotMap: Record<IndustrySolutionId, BrandingSlotId> = {
-        retail: 'industry_retail',
-        bars: 'industry_bars',
-        supermarkets: 'industry_supermarkets',
-        pharmacies: 'industry_pharmacies',
-      };
-      const slotId = slotMap[industryId];
+      if (url && isLegacyDataUri(url)) {
+        showToast('Base64 data URLs cannot be synced. Upload the image file to Cloudflare R2 CDN instead.', 'warning');
+        return;
+      }
+      const slotId = industryIdToSlotId(industryId);
+      const cleanUrl = sanitizeBrandingUrlForRead(url);
       const prevUrl = industryImages[industryId]?.url || null;
+      const prevR2Key = brandingR2KeysRef.current[slotId];
+      const nextR2Key = cleanUrl ? (meta?.r2ObjectKey ?? extractR2KeyFromUrl(cleanUrl)) : null;
+      const nowIso = new Date().toISOString();
 
       setIndustryImagesState((prev) => {
         const next = { ...prev };
-        if (url) {
-          next[industryId] = { url, name };
+        if (cleanUrl) {
+          next[industryId] = { url: cleanUrl, name, r2ObjectKey: nextR2Key };
         } else {
           delete next[industryId];
         }
         return next;
       });
+      brandingR2KeysRef.current[slotId] = nextR2Key;
 
-      await saveLargeKvAsset(`industry_img_${industryId}`, url, name || null).catch((err) =>
-        console.warn(`IndexedDB industry image save (${industryId}) notice:`, err)
+      writeCachedBrandingSlot(
+        slotId,
+        cleanUrl ? { url: cleanUrl, name, r2ObjectKey: nextR2Key, updatedAt: nowIso } : null
+      );
+      if (cleanUrl) void warmBrandingAssetCache(cleanUrl);
+
+      await saveLargeKvAsset(`industry_img_${industryId}`, cleanUrl, cleanUrl ? name || null : null).catch((err) =>
+        console.warn(`IndexedDB industry URL save (${industryId}) notice:`, err)
       );
 
       const cloudResult = await saveBrandingSlotToFirestore({
         slotId,
-        assetUrl: url,
-        assetName: name || '',
-        width: meta?.width,
-        height: meta?.height,
-        format: meta?.format,
-        updatedAt: new Date().toISOString(),
+        assetUrl: cleanUrl,
+        r2ObjectKey: nextR2Key,
+        assetName: cleanUrl ? name || '' : '',
+        width: cleanUrl ? meta?.width : undefined,
+        height: cleanUrl ? meta?.height : undefined,
+        format: cleanUrl ? meta?.format : undefined,
+        updatedAt: nowIso,
         updatedBy: currentUser?.email || (isSuperAdmin ? SUPER_ADMIN_EMAIL : 'super_admin'),
       });
 
@@ -2601,11 +2845,11 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         'business',
         `platform-branding-${slotId}`,
         'update',
-        url
-          ? `Configured custom ${industryId} industry photo (${name || 'custom'})`
+        cleanUrl
+          ? `Configured custom ${industryId} industry photo CDN URL (${name || 'custom'})`
           : `Reverted ${industryId} industry photo to default curated visual`,
-        { [slotId]: prevUrl ? 'custom-image' : null },
-        { [slotId]: url ? 'custom-image' : null, name }
+        { [slotId]: prevUrl || null },
+        { [slotId]: cleanUrl || null, name }
       );
 
       if (!cloudResult.ok) {
@@ -2616,9 +2860,16 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         return;
       }
 
+      if (prevR2Key && prevR2Key !== nextR2Key) {
+        void deleteR2Object({ scope: 'platform', objectKey: prevR2Key });
+      }
+      if (prevUrl && prevUrl !== cleanUrl) {
+        void evictBrandingAssetCache(prevUrl, [cleanUrl]);
+      }
+
       showToast(
-        url
-          ? `Custom ${industryId} card photo applied & synced`
+        cleanUrl
+          ? `Custom ${industryId} card photo hosted on Cloudflare R2 & synced`
           : `Reverted ${industryId} card photo to Kenyan default`,
         'success'
       );
@@ -2633,19 +2884,254 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     [setIndustryImage]
   );
 
+  const uploadBrandingSlotFile = useCallback(
+    async (
+      slotId: BrandingSlotId,
+      blob: Blob,
+      fileName: string,
+      contentType: string,
+      meta?: { width?: number; height?: number; format?: string }
+    ): Promise<string> => {
+      setBrandingUploadProgress({ slotId, percent: 5, stage: 'Uploading to Cloudflare R2...' });
+      try {
+        const { publicUrl, objectKey } = await uploadPlatformSlotToR2({
+          slotId,
+          blob,
+          fileName,
+          contentType,
+          previousObjectKey: brandingR2KeysRef.current[slotId] ?? null,
+          onProgress: (pct) => {
+            setBrandingUploadProgress({
+              slotId,
+              percent: pct,
+              stage: pct >= 99 ? 'Saving URL & key to Firestore...' : 'Uploading to Cloudflare R2...',
+            });
+          },
+        });
+
+        const assetMeta = { ...meta, r2ObjectKey: objectKey };
+        if (slotId === 'logo') {
+          await setPlatformLogo(publicUrl, fileName, assetMeta);
+        } else if (slotId === 'favicon') {
+          await setPlatformFavicon(publicUrl, fileName, assetMeta);
+        } else if (slotId === 'hero') {
+          await setLoginBgGraphic(publicUrl, fileName, assetMeta);
+        } else {
+          const industryMap: Partial<Record<BrandingSlotId, IndustrySolutionId>> = {
+            industry_retail: 'retail',
+            industry_bars: 'bars',
+            industry_supermarkets: 'supermarkets',
+            industry_pharmacies: 'pharmacies',
+          };
+          const industryId = industryMap[slotId];
+          if (industryId) {
+            await setIndustryImage(industryId, publicUrl, fileName, assetMeta);
+          }
+        }
+        return publicUrl;
+      } finally {
+        setBrandingUploadProgress(null);
+      }
+    },
+    [setIndustryImage, setLoginBgGraphic, setPlatformFavicon, setPlatformLogo]
+  );
+
   const refreshPlatformSettings = useCallback(async (): Promise<boolean> => {
     try {
       const settings = await getPlatformSettingsFromFirestore(true);
-      if (!settings) return false;
+      if (!settings) {
+        if (isFirestoreQuotaCooldownActive()) {
+          showToast(
+            'Firestore daily read quota reached; continuing with cached branding URLs.',
+            'warning'
+          );
+        }
+        return false;
+      }
 
       applyFetchedPlatformSettings(settings);
-      showToast('Platform branding synced from Firestore', 'success');
+      showToast('Platform branding URLs synced from Firestore', 'success');
       return true;
     } catch {
       showToast('Could not refresh platform branding from Firestore.', 'warning');
       return false;
     }
   }, [applyFetchedPlatformSettings, showToast]);
+
+  const verifyAndRepairBrandingLinks = useCallback(async (): Promise<{
+    repairedCount: number;
+    brokenCount: number;
+    r2Unconfigured: boolean;
+  }> => {
+    setIsCheckingBrandingHealth(true);
+    try {
+      const slots: Array<{
+        slotId: BrandingSlotId;
+        url: string | null;
+        name: string;
+        r2ObjectKey: string | null;
+      }> = [
+        {
+          slotId: 'logo',
+          url: platformLogo,
+          name: platformLogoName || '',
+          r2ObjectKey: brandingR2KeysRef.current.logo ?? extractR2KeyFromUrl(platformLogo),
+        },
+        {
+          slotId: 'favicon',
+          url: platformFavicon,
+          name: platformFaviconName || '',
+          r2ObjectKey: brandingR2KeysRef.current.favicon ?? extractR2KeyFromUrl(platformFavicon),
+        },
+        {
+          slotId: 'hero',
+          url: loginBgGraphic,
+          name: loginBgGraphicName || '',
+          r2ObjectKey: brandingR2KeysRef.current.hero ?? extractR2KeyFromUrl(loginBgGraphic),
+        },
+        {
+          slotId: 'industry_retail',
+          url: industryImages.retail?.url || null,
+          name: industryImages.retail?.name || '',
+          r2ObjectKey:
+            industryImages.retail?.r2ObjectKey ??
+            brandingR2KeysRef.current.industry_retail ??
+            extractR2KeyFromUrl(industryImages.retail?.url),
+        },
+        {
+          slotId: 'industry_bars',
+          url: industryImages.bars?.url || null,
+          name: industryImages.bars?.name || '',
+          r2ObjectKey:
+            industryImages.bars?.r2ObjectKey ??
+            brandingR2KeysRef.current.industry_bars ??
+            extractR2KeyFromUrl(industryImages.bars?.url),
+        },
+        {
+          slotId: 'industry_supermarkets',
+          url: industryImages.supermarkets?.url || null,
+          name: industryImages.supermarkets?.name || '',
+          r2ObjectKey:
+            industryImages.supermarkets?.r2ObjectKey ??
+            brandingR2KeysRef.current.industry_supermarkets ??
+            extractR2KeyFromUrl(industryImages.supermarkets?.url),
+        },
+        {
+          slotId: 'industry_pharmacies',
+          url: industryImages.pharmacies?.url || null,
+          name: industryImages.pharmacies?.name || '',
+          r2ObjectKey:
+            industryImages.pharmacies?.r2ObjectKey ??
+            brandingR2KeysRef.current.industry_pharmacies ??
+            extractR2KeyFromUrl(industryImages.pharmacies?.url),
+        },
+      ];
+
+      const bucketHealth = await checkR2StorageHealth({
+        scope: 'platform',
+        objectKeys: slots.map((s) => s.r2ObjectKey).filter((k): k is string => Boolean(k)),
+      });
+      setR2StorageHealth(bucketHealth);
+
+      const results = await Promise.all(
+        slots.map((s) =>
+          verifyBrandingSlotHealth({
+            slotId: s.slotId,
+            assetUrl: s.url,
+            r2ObjectKey: s.r2ObjectKey,
+            bucketHealth,
+          })
+        )
+      );
+
+      const nextDiagnostics: Partial<Record<BrandingSlotId, BrandingSlotDiagnosticResult>> = {};
+      let repairedCount = 0;
+      let brokenCount = 0;
+      const actor = currentUser?.email || (isSuperAdmin ? SUPER_ADMIN_EMAIL : 'super_admin');
+      const nowIso = new Date().toISOString();
+
+      for (const res of results) {
+        nextDiagnostics[res.slotId] = res;
+        if (res.status === 'repaired' && res.url) {
+          repairedCount++;
+          const slotMeta = slots.find((s) => s.slotId === res.slotId);
+          const repairedName = slotMeta?.name || '';
+          const repairedKey = res.r2ObjectKey ?? extractR2KeyFromUrl(res.url);
+          brandingR2KeysRef.current[res.slotId] = repairedKey;
+
+          writeCachedBrandingSlot(res.slotId, {
+            url: res.url,
+            name: repairedName || undefined,
+            r2ObjectKey: repairedKey,
+            updatedAt: nowIso,
+          });
+
+          if (res.slotId === 'logo') {
+            setPlatformLogoState(res.url);
+            setPlatformLogoName(repairedName || null);
+            void saveLargeKvAsset('platform_logo', res.url, repairedName || null).catch(() => {});
+          } else if (res.slotId === 'favicon') {
+            setPlatformFaviconState(res.url);
+            setPlatformFaviconName(repairedName || null);
+            void saveLargeKvAsset('platform_favicon', res.url, repairedName || null).catch(() => {});
+          } else if (res.slotId === 'hero') {
+            setLoginBgGraphicState(res.url);
+            setLoginBgGraphicName(repairedName || null);
+            void saveLargeKvAsset('login_bg_graphic', res.url, repairedName || null).catch(() => {});
+          } else {
+            const indMap: Partial<Record<BrandingSlotId, IndustrySolutionId>> = {
+              industry_retail: 'retail',
+              industry_bars: 'bars',
+              industry_supermarkets: 'supermarkets',
+              industry_pharmacies: 'pharmacies',
+            };
+            const indId = indMap[res.slotId];
+            if (indId) {
+              setIndustryImagesState((prev) => ({
+                ...prev,
+                [indId]: { url: res.url!, name: repairedName || undefined, r2ObjectKey: repairedKey },
+              }));
+              void saveLargeKvAsset(`industry_img_${indId}`, res.url, repairedName || null).catch(() => {});
+            }
+          }
+
+          await saveBrandingSlotToFirestore({
+            slotId: res.slotId,
+            assetUrl: res.url,
+            r2ObjectKey: repairedKey,
+            assetName: repairedName,
+            updatedAt: nowIso,
+            updatedBy: actor,
+          }).catch(() => {});
+        } else if (
+          res.status === 'broken_url' ||
+          res.status === 'expired_signed_url' ||
+          res.status === 'r2_unconfigured'
+        ) {
+          brokenCount++;
+        }
+      }
+
+      setBrandingDiagnostics(nextDiagnostics);
+      return {
+        repairedCount,
+        brokenCount,
+        r2Unconfigured: bucketHealth.status === 'r2_unconfigured',
+      };
+    } finally {
+      setIsCheckingBrandingHealth(false);
+    }
+  }, [
+    currentUser?.email,
+    industryImages,
+    isSuperAdmin,
+    loginBgGraphic,
+    loginBgGraphicName,
+    platformFavicon,
+    platformFaviconName,
+    platformLogo,
+    platformLogoName,
+  ]);
 
   const resetAllPlatformBranding = useCallback(async () => {
     const hadAny = Boolean(
@@ -2654,6 +3140,10 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         loginBgGraphic ||
         Object.keys(industryImages).length > 0
     );
+    const oldR2Keys = Object.values(brandingR2KeysRef.current).filter(
+      (k): k is string => Boolean(k)
+    );
+
     setLoginBgGraphicState(null);
     setLoginBgGraphicName(null);
     setPlatformLogoState(null);
@@ -2661,8 +3151,12 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     setPlatformFaviconState(null);
     setPlatformFaviconName(null);
     setIndustryImagesState({});
+    brandingR2KeysRef.current = {};
 
-    await clearAllLargeBrandingKv().catch(() => {});
+    await Promise.all([
+      clearAllBrandingAssetCaches().catch(() => {}),
+      clearAllLargeBrandingKv().catch(() => {}),
+    ]);
 
     const cloudResult = await clearAllBrandingSlotsInFirestore(
       currentUser?.email || (isSuperAdmin ? SUPER_ADMIN_EMAIL : 'super_admin')
@@ -2674,7 +3168,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         'business',
         'platform-branding-reset-all',
         'update',
-        'Reset all custom platform branding assets (logo, favicon, hero visual, and industry cards) to defaults',
+        'Reset all custom platform branding assets (logo, favicon, hero visual, and industry cards) to static defaults',
         { hadCustomAssets: true },
         { loginBgGraphic: null, platformLogo: null, platformFavicon: null, industryImages: {} }
       );
@@ -2688,7 +3182,11 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       return;
     }
 
-    showToast('All platform branding assets reset to SokoPoS defaults', 'success');
+    oldR2Keys.forEach((key) => {
+      void deleteR2Object({ scope: 'platform', objectKey: key });
+    });
+
+    showToast('All platform branding assets reset to bundled SokoPoS defaults', 'success');
   }, [
     currentUser?.email,
     industryImages,
@@ -4499,13 +4997,34 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       recordId: id,
       businessId: target.businessId,
       onConfirm: () => {
-        setAllProducts((prev) => prev.filter((p) => p.id !== id));
+        const remainingProducts = allProducts.filter((p) => p.id !== id);
+        setAllProducts(remainingProducts);
+        const targetBizId = target.businessId || activeBusinessId;
+        const targetR2Key = target.imageR2Key || extractR2KeyFromUrl(target.imageUrl);
+        if (target.imageUrl) {
+          const activeUrls = remainingProducts.map((p) => p.imageUrl);
+          void evictProductPhotoCache(target.imageUrl, activeUrls);
+        }
+        if (
+          targetR2Key &&
+          isOnline &&
+          !isDemoBusinessId(targetBizId) &&
+          isValidProductR2Key(targetR2Key, targetBizId) &&
+          !remainingProducts.some((p) => p.imageR2Key === targetR2Key || p.imageUrl === target.imageUrl)
+        ) {
+          void deleteR2Object({
+            scope: 'product',
+            businessId: targetBizId,
+            objectKey: targetR2Key,
+          });
+        }
+
         void queueMutationToOutbox({
-          businessId: target.businessId || activeBusinessId,
+          businessId: targetBizId,
           collectionName: 'products',
           docId: id,
           operation: 'delete',
-          payload: { id, businessId: target.businessId || activeBusinessId },
+          payload: { id, businessId: targetBizId },
           label: `Delete product ${target.name}`,
         });
         if (isSuperAdmin) {
@@ -4929,7 +5448,31 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       businessId: currentBusiness.id,
       onConfirm: () => {
         const idSet = new Set(cleanIds);
-        setAllProducts((prev) => prev.filter((p) => !idSet.has(p.id)));
+        const remainingProducts = allProducts.filter((p) => !idSet.has(p.id));
+        const activeUrls = remainingProducts.map((p) => p.imageUrl);
+        setAllProducts(remainingProducts);
+
+        targets.forEach((t) => {
+          const targetBizId = t.businessId || activeBusinessId;
+          const targetR2Key = t.imageR2Key || extractR2KeyFromUrl(t.imageUrl);
+          if (t.imageUrl) {
+            void evictProductPhotoCache(t.imageUrl, activeUrls);
+          }
+          if (
+            targetR2Key &&
+            isOnline &&
+            !isDemoBusinessId(targetBizId) &&
+            isValidProductR2Key(targetR2Key, targetBizId) &&
+            !remainingProducts.some((p) => p.imageR2Key === targetR2Key || p.imageUrl === t.imageUrl)
+          ) {
+            void deleteR2Object({
+              scope: 'product',
+              businessId: targetBizId,
+              objectKey: targetR2Key,
+            });
+          }
+        });
+
         const enqueueBulkDeletedProducts = () => {
           const entries = targets.map((t) =>
             buildOutboxEntry({
@@ -9660,20 +10203,33 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
           if (normalizedBootPricing && normalizedBootPricing.length > 0) {
             setPricingTiers(normalizedBootPricing);
           }
-          if (hydrated.branding.loginBgGraphic) {
-            setLoginBgGraphicState(hydrated.branding.loginBgGraphic);
-            setLoginBgGraphicName(hydrated.branding.loginBgGraphicName || null);
+          const cleanHero = sanitizeBrandingUrlForRead(hydrated.branding.loginBgGraphic);
+          if (cleanHero) {
+            setLoginBgGraphicState((prev) => prev || cleanHero);
+            setLoginBgGraphicName((prev) => prev || hydrated.branding.loginBgGraphicName || null);
           }
-          if (hydrated.branding.platformLogo) {
-            setPlatformLogoState(hydrated.branding.platformLogo);
-            setPlatformLogoName(hydrated.branding.platformLogoName || null);
+          const cleanLogo = sanitizeBrandingUrlForRead(hydrated.branding.platformLogo);
+          if (cleanLogo) {
+            setPlatformLogoState((prev) => prev || cleanLogo);
+            setPlatformLogoName((prev) => prev || hydrated.branding.platformLogoName || null);
           }
-          if (hydrated.branding.platformFavicon) {
-            setPlatformFaviconState(hydrated.branding.platformFavicon);
-            setPlatformFaviconName(hydrated.branding.platformFaviconName || null);
+          const cleanFavicon = sanitizeBrandingUrlForRead(hydrated.branding.platformFavicon);
+          if (cleanFavicon) {
+            setPlatformFaviconState((prev) => prev || cleanFavicon);
+            setPlatformFaviconName((prev) => prev || hydrated.branding.platformFaviconName || null);
           }
           if (hydrated.branding.industryImages && Object.keys(hydrated.branding.industryImages).length > 0) {
-            setIndustryImagesState(hydrated.branding.industryImages);
+            const cleanedInd: Partial<Record<IndustrySolutionId, { url: string; name?: string; r2ObjectKey?: string | null }>> = {};
+            (Object.keys(hydrated.branding.industryImages) as IndustrySolutionId[]).forEach((indId) => {
+              const entry = hydrated.branding.industryImages?.[indId];
+              const cleanUrl = sanitizeBrandingUrlForRead(entry?.url);
+              if (cleanUrl) {
+                cleanedInd[indId] = { url: cleanUrl, name: entry?.name, r2ObjectKey: entry?.r2ObjectKey ?? null };
+              }
+            });
+            if (Object.keys(cleanedInd).length > 0) {
+              setIndustryImagesState((prev) => ({ ...cleanedInd, ...prev }));
+            }
           }
           setOutboxItems(hydrated.outbox || []);
           setOpfsSnapshots(hydrated.opfsManifests || []);
@@ -9741,20 +10297,40 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         if (hydrated.biTargets) setAllAnalyticsTargets(hydrated.biTargets);
         if (hydrated.biSavedViews) setAllAnalyticsSavedViews(hydrated.biSavedViews);
 
-        if (hydrated.branding.loginBgGraphic) {
-          setLoginBgGraphicState(hydrated.branding.loginBgGraphic);
-          setLoginBgGraphicName(hydrated.branding.loginBgGraphicName || null);
+        const cleanHero = sanitizeBrandingUrlForRead(hydrated.branding.loginBgGraphic);
+        if (cleanHero) {
+          setLoginBgGraphicState((prev) => prev || cleanHero);
+          setLoginBgGraphicName((prev) => prev || hydrated.branding.loginBgGraphicName || null);
         }
-        if (hydrated.branding.platformLogo) {
-          setPlatformLogoState(hydrated.branding.platformLogo);
-          setPlatformLogoName(hydrated.branding.platformLogoName || null);
+        const cleanLogo = sanitizeBrandingUrlForRead(hydrated.branding.platformLogo);
+        if (cleanLogo) {
+          setPlatformLogoState((prev) => prev || cleanLogo);
+          setPlatformLogoName((prev) => prev || hydrated.branding.platformLogoName || null);
         }
-        if (hydrated.branding.platformFavicon) {
-          setPlatformFaviconState(hydrated.branding.platformFavicon);
-          setPlatformFaviconName(hydrated.branding.platformFaviconName || null);
+        const cleanFavicon = sanitizeBrandingUrlForRead(hydrated.branding.platformFavicon);
+        if (cleanFavicon) {
+          setPlatformFaviconState((prev) => prev || cleanFavicon);
+          setPlatformFaviconName((prev) => prev || hydrated.branding.platformFaviconName || null);
         }
         if (hydrated.branding.industryImages && Object.keys(hydrated.branding.industryImages).length > 0) {
-          setIndustryImagesState(hydrated.branding.industryImages);
+          const cleanedInd: Partial<Record<IndustrySolutionId, { url: string; name?: string; r2ObjectKey?: string | null }>> = {};
+          (Object.keys(hydrated.branding.industryImages) as IndustrySolutionId[]).forEach((indId) => {
+            const entry = hydrated.branding.industryImages?.[indId];
+            const cleanUrl = sanitizeBrandingUrlForRead(entry?.url);
+            if (cleanUrl) {
+              cleanedInd[indId] = { url: cleanUrl, name: entry?.name, r2ObjectKey: entry?.r2ObjectKey ?? null };
+            }
+          });
+          if (Object.keys(cleanedInd).length > 0) {
+            setIndustryImagesState((prev) => ({ ...cleanedInd, ...prev }));
+          }
+        }
+        if (hydrated.branding.tenantLogos) {
+          Object.values(hydrated.branding.tenantLogos).forEach((entry) => {
+            if (entry?.url && isCdnHttpsUrl(entry.url)) {
+              void warmBrandingAssetCache(entry.url);
+            }
+          });
         }
 
         setOutboxItems(hydrated.outbox || []);
@@ -13076,14 +13652,32 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
   const saveBusinessBrandingLogo = async (branding: BusinessBrandingSettings | null): Promise<void> => {
     if (!currentBusiness) return;
     const oldBiz = currentBusiness;
+    const prevUrl = oldBiz.brandingSettings?.logoUrl || null;
+    const prevR2Key =
+      oldBiz.brandingSettings?.r2ObjectKey ||
+      extractR2KeyFromUrl(prevUrl) ||
+      readCachedTenantLogo(activeBusinessId)?.r2ObjectKey ||
+      null;
+
+    const cleanLogoUrl = branding ? sanitizeBrandingUrlForRead(branding.logoUrl) : null;
+    const nextR2Key = cleanLogoUrl
+      ? (branding?.r2ObjectKey ?? extractR2KeyFromUrl(cleanLogoUrl))
+      : null;
+
     const nextBranding: BusinessBrandingSettings = branding
       ? {
-          ...branding,
+          logoUrl: cleanLogoUrl,
+          r2ObjectKey: nextR2Key,
+          logoFileName: branding.logoFileName,
+          aspectRatio: branding.aspectRatio || '4:1',
+          width: branding.width || 400,
+          height: branding.height || 100,
           updatedAt: branding.updatedAt || new Date().toISOString(),
           updatedBy: branding.updatedBy || currentUser?.email || currentBusiness.ownerEmail,
         }
       : {
-          logoBase64: null,
+          logoUrl: null,
+          r2ObjectKey: null,
           logoFileName: undefined,
           aspectRatio: '4:1',
           width: 400,
@@ -13101,6 +13695,20 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       prev.map((b) => (b.id === activeBusinessId ? updatedBiz : b))
     );
 
+    if (cleanLogoUrl && activeBusinessId !== 'biz-demo') {
+      writeCachedTenantLogo(activeBusinessId, {
+        url: cleanLogoUrl,
+        r2ObjectKey: nextR2Key,
+        logoFileName: nextBranding.logoFileName,
+        width: nextBranding.width,
+        height: nextBranding.height,
+        aspectRatio: nextBranding.aspectRatio,
+        updatedAt: nextBranding.updatedAt,
+      });
+    } else if (activeBusinessId !== 'biz-demo') {
+      writeCachedTenantLogo(activeBusinessId, null);
+    }
+
     if (isOnline && activeBusinessId !== 'biz-demo') {
       try {
         await updateBusinessInFirestore(activeBusinessId, {
@@ -13112,8 +13720,87 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         );
         throw err;
       }
+
+      if (prevR2Key && prevR2Key !== nextR2Key) {
+        void deleteR2Object({
+          scope: 'tenant',
+          businessId: activeBusinessId,
+          objectKey: prevR2Key,
+        });
+      }
+      if (prevUrl && prevUrl !== cleanLogoUrl) {
+        void evictBrandingAssetCache(prevUrl, [cleanLogoUrl]);
+      }
     }
   };
+
+  const uploadBusinessBrandingLogoBlob = async (params: {
+    blob: Blob;
+    fileName: string;
+    contentType: string;
+    width: number;
+    height: number;
+    aspectRatio: string;
+  }): Promise<BusinessBrandingSettings> => {
+    if (!currentBusiness) {
+      throw new Error('No active business selected.');
+    }
+    if (activeBusinessId === 'biz-demo' || isDemoSession) {
+      throw new Error('Demo store logos cannot be uploaded to Cloudflare R2.');
+    }
+    const previousKey =
+      currentBusiness.brandingSettings?.r2ObjectKey ||
+      extractR2KeyFromUrl(currentBusiness.brandingSettings?.logoUrl) ||
+      null;
+
+    const uploaded = await uploadTenantLogoToR2({
+      businessId: activeBusinessId,
+      blob: params.blob,
+      fileName: params.fileName,
+      contentType: params.contentType,
+      previousObjectKey: previousKey,
+    });
+
+    const nextBranding: BusinessBrandingSettings = {
+      logoUrl: uploaded.publicUrl,
+      r2ObjectKey: uploaded.objectKey,
+      logoFileName: params.fileName.slice(0, 160),
+      aspectRatio: params.aspectRatio,
+      width: params.width,
+      height: params.height,
+      updatedAt: new Date().toISOString(),
+      updatedBy: currentUser?.email || currentBusiness.ownerEmail,
+    };
+
+    await saveBusinessBrandingLogo(nextBranding);
+    return nextBranding;
+  };
+
+  // Sync active business logo URL from Firestore into localStorage, IndexedDB, and Cache API
+  useEffect(() => {
+    if (!currentBusiness || currentBusiness.id === 'biz-demo' || isDemoSession) return;
+    const branding = currentBusiness.brandingSettings;
+    if (!branding) return;
+
+    const cleanUrl = sanitizeBrandingUrlForRead(branding.logoUrl);
+    if (cleanUrl) {
+      writeCachedTenantLogo(currentBusiness.id, {
+        url: cleanUrl,
+        r2ObjectKey: branding.r2ObjectKey ?? extractR2KeyFromUrl(cleanUrl),
+        logoFileName: branding.logoFileName,
+        width: branding.width,
+        height: branding.height,
+        aspectRatio: branding.aspectRatio,
+        updatedAt: branding.updatedAt,
+      });
+      void warmBrandingAssetCache(cleanUrl);
+    } else if (branding.logoUrl === null) {
+      writeCachedTenantLogo(currentBusiness.id, null);
+    }
+  }, [
+    currentBusiness,
+    isDemoSession,
+  ]);
 
   const recordMerchantLegalConsent = async (): Promise<BusinessLegalConsent> => {
     if (!currentUser || !currentBusiness) {
@@ -14193,6 +14880,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         provisionBusiness,
         updateBusinessProfile,
         saveBusinessBrandingLogo,
+        uploadBusinessBrandingLogoBlob,
         applyBusinessLocalUpdate,
         updateBusinessStatus,
         performSystemCleanup,
@@ -14305,8 +14993,14 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         industryImages,
         setIndustryImage,
         removeIndustryImage,
+        brandingUploadProgress,
+        uploadBrandingSlotFile,
         refreshPlatformSettings,
         resetAllPlatformBranding,
+        r2StorageHealth,
+        brandingDiagnostics,
+        isCheckingBrandingHealth,
+        verifyAndRepairBrandingLinks,
 
         locations,
         currentLocation,

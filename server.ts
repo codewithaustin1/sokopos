@@ -5,7 +5,19 @@ import { createServer as createViteServer } from 'vite';
 import crypto from 'crypto';
 import bcrypt from 'bcryptjs';
 import rateLimit from 'express-rate-limit';
+import multer from 'multer';
 import { GoogleGenAI, Type } from '@google/genai';
+import {
+  checkR2BucketHealth,
+  deleteImageFromR2,
+  getR2ConfigStatus,
+  headR2Object,
+  isObjectKeyOwnedByScope,
+  isValidPlatformSlotId,
+  MAX_R2_IMAGE_BYTES,
+  sanitizeBusinessIdForR2,
+  uploadImageToR2,
+} from './src/server/r2Storage';
 import {
   DarajaAdapter,
   getActivePaymentAdapter,
@@ -74,6 +86,8 @@ async function startServer() {
     if (req.protocol === 'https' || req.get('x-forwarded-proto') === 'https') {
       res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
     }
+    const r2Status = getR2ConfigStatus();
+    const r2CspOrigin = r2Status.publicBaseUrl ? ` ${r2Status.publicBaseUrl}` : '';
     res.setHeader(
       'Content-Security-Policy',
       [
@@ -82,7 +96,7 @@ async function startServer() {
         "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
         "font-src 'self' data: https://fonts.gstatic.com",
         "img-src 'self' data: blob: https:",
-        "connect-src 'self' https://*.googleapis.com https://*.firebaseio.com https://*.firebaseapp.com https://identitytoolkit.googleapis.com https://securetoken.googleapis.com https://firestore.googleapis.com https://api.paystack.co https://api.digitax.tech https://sandbox.safaricom.co.ke https://api.safaricom.co.ke https://cloudflareinsights.com https://static.cloudflareinsights.com",
+        `connect-src 'self'${r2CspOrigin} https://*.r2.dev https://*.r2.cloudflarestorage.com https://*.googleapis.com https://*.storage.googleapis.com https://firebasestorage.googleapis.com https://storage.googleapis.com https://*.firebasestorage.app https://*.firebaseio.com https://*.firebaseapp.com https://identitytoolkit.googleapis.com https://securetoken.googleapis.com https://firestore.googleapis.com https://api.paystack.co https://api.digitax.tech https://sandbox.safaricom.co.ke https://api.safaricom.co.ke https://cloudflareinsights.com https://static.cloudflareinsights.com`,
         "frame-src 'self' https://checkout.paystack.com https://*.firebaseapp.com https://accounts.google.com",
         "object-src 'none'",
         "base-uri 'self'",
@@ -375,7 +389,8 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
   async function verifyTenantCallerAccess(
     caller: AuthenticatedCaller,
     businessId: string,
-    requireManagerOrOwner = false
+    requireManagerOrOwner = false,
+    allowedRoles: readonly string[] = ['business_owner', 'manager', 'super_admin']
   ): Promise<{
     allowed: boolean;
     bizDoc: Record<string, any> | null;
@@ -402,8 +417,7 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
     const isMember = Boolean(
       userDoc?.businessId &&
         String(userDoc.businessId).trim() === cleanBizId &&
-        (!requireManagerOrOwner ||
-          ['business_owner', 'manager', 'super_admin'].includes(String(userDoc.role || '')))
+        (!requireManagerOrOwner || allowedRoles.includes(String(userDoc.role || '')))
     );
     if (isOwner || isMember) {
       return { allowed: true, bizDoc };
@@ -12025,6 +12039,277 @@ Extract:
     } catch (err: any) {
       console.warn('Telemetry overview fallback activated (empty/unreachable Firestore):', err?.message || err);
       return res.json(buildEmptyTrafficOverview(rangeDays, excludeDemo, dateKeys));
+    }
+  });
+
+  // =========================================================================
+  // CLOUDFLARE R2 BRANDING OBJECT STORAGE PIPELINE (SERVER-SIDE S3 SDK)
+  // =========================================================================
+  const r2StorageLimiter = rateLimit({
+    windowMs: 60 * 1000,
+    max: 60,
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: { error: 'Too many storage requests. Please wait a moment and retry.' },
+    statusCode: 429,
+  });
+
+  const r2UploadMiddleware = multer({
+    storage: multer.memoryStorage(),
+    limits: {
+      fileSize: MAX_R2_IMAGE_BYTES,
+      files: 1,
+      fields: 10,
+    },
+  });
+
+  app.post(
+    '/api/storage/upload',
+    r2StorageLimiter,
+    (req, res, next) => {
+      r2UploadMiddleware.single('file')(req as any, res as any, (err: any) => {
+        if (!err) return next();
+        if (err instanceof multer.MulterError && err.code === 'LIMIT_FILE_SIZE') {
+          return res.status(413).json({ error: 'Uploaded image exceeds the 5 MB size limit.' });
+        }
+        return res.status(400).json({ error: err?.message || 'Invalid multipart image upload.' });
+      });
+    },
+    async (req, res) => {
+      try {
+        const caller = await requireVerifiedCaller(req, res);
+        if (!caller) return;
+
+        const r2Config = getR2ConfigStatus();
+        if (!r2Config.configured) {
+          return res.status(503).json({
+            code: 'R2_NOT_CONFIGURED',
+            error: `Cloudflare R2 storage is not configured on the server (missing: ${r2Config.missingVars.join(', ')}).`,
+            missingVars: r2Config.missingVars,
+          });
+        }
+
+        const file = (req as any).file as Express.Multer.File | undefined;
+        if (!file || !file.buffer) {
+          return res.status(400).json({ error: 'Image file field "file" is required.' });
+        }
+
+        const scopeRaw = String(req.body?.scope || '').trim().toLowerCase();
+        if (scopeRaw !== 'tenant' && scopeRaw !== 'platform' && scopeRaw !== 'product') {
+          return res.status(400).json({ error: 'Invalid upload scope. Expected "tenant", "product", or "platform".' });
+        }
+        const scope = scopeRaw as 'tenant' | 'platform' | 'product';
+        const businessId = String(req.body?.businessId || '').trim();
+        const slotIdRaw = String(req.body?.slotId || '').trim();
+        const productIdRaw = String(req.body?.productId || '').trim();
+        const previousObjectKey = String(req.body?.previousObjectKey || '').trim();
+
+        if (scope === 'platform') {
+          if (!caller.isSuperAdmin) {
+            return res.status(403).json({ error: 'Super Admin privileges required for platform branding uploads.' });
+          }
+          if (!isValidPlatformSlotId(slotIdRaw)) {
+            return res.status(400).json({ error: 'Invalid platform branding slotId.' });
+          }
+        } else {
+          try {
+            sanitizeBusinessIdForR2(businessId);
+          } catch (bizErr: any) {
+            return res.status(400).json({ error: bizErr?.message || 'Invalid tenant businessId.' });
+          }
+          const allowedProductRoles = ['business_owner', 'manager', 'inventory_clerk', 'super_admin'];
+          const access = await verifyTenantCallerAccess(
+            caller,
+            businessId,
+            true,
+            scope === 'product' ? allowedProductRoles : ['business_owner', 'manager', 'super_admin']
+          );
+          if (!access.allowed) {
+            return res.status(403).json({
+              error:
+                access.reason === 'demo_store'
+                  ? 'Demo store images cannot be uploaded to cloud object storage.'
+                  : scope === 'product'
+                  ? 'Only the store owner, manager, or authorized inventory clerk can upload product catalog photos.'
+                  : 'Only the store owner or an authorized manager can upload tenant branding assets.',
+            });
+          }
+        }
+
+        const uploaded = await uploadImageToR2({
+          scope,
+          businessId: scope !== 'platform' ? businessId : undefined,
+          slotId: scope === 'platform' ? (slotIdRaw as any) : undefined,
+          productId: scope === 'product' ? productIdRaw : undefined,
+          buffer: file.buffer,
+          declaredMime: file.mimetype,
+          originalName: file.originalname,
+          uploadedByUid: caller.uid,
+        });
+
+        // Clean up previous object only if it is strictly owned by the exact same scope/tenant prefix
+        if (
+          previousObjectKey &&
+          previousObjectKey !== uploaded.objectKey &&
+          isObjectKeyOwnedByScope(previousObjectKey, scope, scope !== 'platform' ? businessId : undefined)
+        ) {
+          deleteImageFromR2({
+            scope,
+            businessId: scope !== 'platform' ? businessId : undefined,
+            objectKey: previousObjectKey,
+          }).catch((cleanupErr) => {
+            console.warn('Non-fatal R2 old object cleanup note:', cleanupErr?.message || cleanupErr);
+          });
+        }
+
+        return res.json({
+          ok: true,
+          scope,
+          objectKey: uploaded.objectKey,
+          publicUrl: uploaded.publicUrl,
+          contentType: uploaded.contentType,
+          bytes: uploaded.bytes,
+        });
+      } catch (err: any) {
+        const message = err?.message || 'Failed to upload image to Cloudflare R2.';
+        const status = /exceeds|unsupported|invalid|sanitization|empty/i.test(message) ? 400 : 500;
+        return res.status(status).json({ error: message });
+      }
+    }
+  );
+
+  const handleR2DeleteObject = async (req: express.Request, res: express.Response) => {
+    try {
+      const caller = await requireVerifiedCaller(req, res);
+      if (!caller) return;
+
+      const r2Config = getR2ConfigStatus();
+      if (!r2Config.configured) {
+        return res.status(503).json({
+          code: 'R2_NOT_CONFIGURED',
+          error: `Cloudflare R2 storage is not configured on the server (missing: ${r2Config.missingVars.join(', ')}).`,
+          missingVars: r2Config.missingVars,
+        });
+      }
+
+      const scopeRaw = String(req.body?.scope || req.query?.scope || '').trim().toLowerCase();
+      if (scopeRaw !== 'tenant' && scopeRaw !== 'platform' && scopeRaw !== 'product') {
+        return res.status(400).json({ error: 'Invalid scope. Expected "tenant", "product", or "platform".' });
+      }
+      const scope = scopeRaw as 'tenant' | 'platform' | 'product';
+      const businessId = String(req.body?.businessId || req.query?.businessId || '').trim();
+      const objectKey = String(req.body?.objectKey || req.query?.objectKey || '').trim();
+
+      if (!objectKey) {
+        return res.status(400).json({ error: 'objectKey is required.' });
+      }
+
+      if (scope === 'platform') {
+        if (!caller.isSuperAdmin) {
+          return res.status(403).json({ error: 'Super Admin privileges required for platform branding deletion.' });
+        }
+      } else {
+        try {
+          sanitizeBusinessIdForR2(businessId);
+        } catch (bizErr: any) {
+          return res.status(400).json({ error: bizErr?.message || 'Invalid tenant businessId.' });
+        }
+        const allowedProductRoles = ['business_owner', 'manager', 'inventory_clerk', 'super_admin'];
+        const access = await verifyTenantCallerAccess(
+          caller,
+          businessId,
+          true,
+          scope === 'product' ? allowedProductRoles : ['business_owner', 'manager', 'super_admin']
+        );
+        if (!access.allowed) {
+          return res.status(403).json({
+            error:
+              scope === 'product'
+                ? 'Only the store owner, manager, or authorized inventory clerk can delete product catalog photos.'
+                : 'Only the store owner or an authorized manager can delete tenant branding assets.',
+          });
+        }
+      }
+
+      if (!isObjectKeyOwnedByScope(objectKey, scope, scope !== 'platform' ? businessId : undefined)) {
+        return res.status(403).json({ error: 'Requested objectKey is outside your authorized R2 prefix.' });
+      }
+
+      const result = await deleteImageFromR2({
+        scope,
+        businessId: scope !== 'platform' ? businessId : undefined,
+        objectKey,
+      });
+
+      return res.json({ ok: true, ...result });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Failed to delete object from Cloudflare R2.' });
+    }
+  };
+
+  app.post('/api/storage/delete', r2StorageLimiter, handleR2DeleteObject);
+  app.delete('/api/storage/object', r2StorageLimiter, handleR2DeleteObject);
+
+  app.get('/api/storage/health', r2StorageLimiter, async (req, res) => {
+    try {
+      const caller = await requireVerifiedCaller(req, res);
+      if (!caller) return;
+
+      const health = await checkR2BucketHealth();
+      const keysParam = String(req.query?.keys || '').trim();
+      const scopeParam = String(req.query?.scope || '').trim().toLowerCase();
+      const businessId = String(req.query?.businessId || '').trim();
+
+      const objects: Record<string, any> = {};
+
+      if (keysParam && health.configured && health.reachable) {
+        if (scopeParam !== 'platform' && scopeParam !== 'tenant' && scopeParam !== 'product') {
+          return res.status(400).json({ error: 'Query parameter "scope" must be "platform", "tenant", or "product" when checking keys.' });
+        }
+        if (scopeParam === 'platform' && !caller.isSuperAdmin) {
+          return res.status(403).json({ error: 'Super Admin privileges required for platform R2 object verification.' });
+        }
+        if (scopeParam === 'tenant' || scopeParam === 'product') {
+          const access = await verifyTenantCallerAccess(caller, businessId, false);
+          if (!access.allowed) {
+            return res.status(403).json({ error: 'Not authorized to inspect R2 objects for this tenant.' });
+          }
+        }
+
+        const keys = keysParam
+          .split(',')
+          .map((k) => k.trim())
+          .filter(Boolean)
+          .slice(0, 12);
+
+        const checks = await Promise.all(
+          keys.map((key) =>
+            headR2Object({
+              scope: scopeParam as 'tenant' | 'platform' | 'product',
+              businessId: scopeParam !== 'platform' ? businessId : undefined,
+              objectKey: key,
+            })
+          )
+        );
+        for (const chk of checks) {
+          objects[chk.objectKey] = chk;
+        }
+      }
+
+      return res.json({
+        ok: health.configured && health.reachable,
+        ...health,
+        objects,
+      });
+    } catch (err: any) {
+      return res.status(500).json({
+        ok: false,
+        configured: getR2ConfigStatus().configured,
+        reachable: false,
+        missingVars: getR2ConfigStatus().missingVars,
+        publicBaseUrl: getR2ConfigStatus().publicBaseUrl,
+        error: err?.message || 'R2 health check failed.',
+      });
     }
   });
 

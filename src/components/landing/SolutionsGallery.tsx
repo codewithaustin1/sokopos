@@ -17,6 +17,7 @@ import industryBarRestaurant from '../../assets/images/industry_bar_restaurant_1
 import industrySupermarket from '../../assets/images/industry_supermarket_1794857446020.jpg';
 import industryPharmacy from '../../assets/images/industry_pharmacy_1794857446477.jpg';
 import { usePos } from '../../context/PosContext';
+import { useCachedBrandingAsset } from '../../hooks/useCachedBrandingAsset';
 
 export interface RetailIndustryItem {
   id: 'retail' | 'bars' | 'supermarkets' | 'pharmacies';
@@ -181,9 +182,14 @@ export const SolutionsGallery: React.FC<SolutionsGalleryProps> = ({
 
   const activeModalIndustry =
     RETAIL_INDUSTRIES.find((item) => item.id === modalIndustryId) || null;
-  const activeModalImage = activeModalIndustry
-    ? industryImages[activeModalIndustry.id]?.url || activeModalIndustry.image
-    : '';
+  const resolvedShowcaseImage = useCachedBrandingAsset(
+    industryImages[currentIndustry.id]?.url,
+    currentIndustry.image
+  );
+  const resolvedModalImage = useCachedBrandingAsset(
+    activeModalIndustry ? industryImages[activeModalIndustry.id]?.url : null,
+    activeModalIndustry ? activeModalIndustry.image : currentIndustry.image
+  );
   const activeModalIndex = activeModalIndustry
     ? RETAIL_INDUSTRIES.findIndex((item) => item.id === activeModalIndustry.id)
     : -1;
@@ -222,8 +228,6 @@ export const SolutionsGallery: React.FC<SolutionsGalleryProps> = ({
   };
 
   const CurrentIcon = currentIndustry.icon;
-  const currentResolvedImage =
-    industryImages[currentIndustry.id]?.url || currentIndustry.image;
   const isCurrentFailed = Boolean(failedImages[currentIndustry.id]);
 
   return (
@@ -361,12 +365,18 @@ export const SolutionsGallery: React.FC<SolutionsGalleryProps> = ({
               </div>
             ) : (
               <img
-                src={currentResolvedImage}
+                src={resolvedShowcaseImage.src}
                 alt={currentIndustry.imageAlt}
                 loading="lazy"
                 decoding="async"
                 referrerPolicy="no-referrer"
-                onError={() => markImageFailed(currentIndustry.id)}
+                onError={() => {
+                  if (resolvedShowcaseImage.src !== currentIndustry.image) {
+                    resolvedShowcaseImage.handleImageError();
+                  } else {
+                    markImageFailed(currentIndustry.id);
+                  }
+                }}
                 className="w-full h-full object-cover transition-transform duration-500 motion-reduce:transition-none"
               />
             )}
@@ -474,12 +484,18 @@ export const SolutionsGallery: React.FC<SolutionsGalleryProps> = ({
                       </div>
                     ) : (
                       <img
-                        src={activeModalImage}
+                        src={resolvedModalImage.src}
                         alt={activeModalIndustry.imageAlt}
                         loading="lazy"
                         decoding="async"
                         referrerPolicy="no-referrer"
-                        onError={() => markImageFailed(activeModalIndustry.id)}
+                        onError={() => {
+                          if (resolvedModalImage.src !== activeModalIndustry.image) {
+                            resolvedModalImage.handleImageError();
+                          } else {
+                            markImageFailed(activeModalIndustry.id);
+                          }
+                        }}
                         className="w-full h-full object-cover"
                       />
                     )}

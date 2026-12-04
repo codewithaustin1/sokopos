@@ -201,12 +201,24 @@ export function detectImageFormatLabel(src: string, fallbackName?: string | null
   return 'Image';
 }
 
-export function validateBrandingAssetUrl(rawUrl: string): { valid: boolean; error?: string } {
+export function validateBrandingAssetUrl(
+  rawUrl: string,
+  options: { allowDataUri?: boolean } = {}
+): { valid: boolean; error?: string } {
   const trimmed = rawUrl.trim();
   if (!trimmed) {
-    return { valid: false, error: 'Enter an image URL to verify and apply.' };
+    return { valid: false, error: 'Enter an https:// image URL to verify and apply.' };
+  }
+  if (trimmed.length > 2048) {
+    return { valid: false, error: 'Image URL exceeds the 2,048-character limit.' };
   }
   if (trimmed.startsWith('data:image/')) {
+    if (!options.allowDataUri) {
+      return {
+        valid: false,
+        error: 'Inline Base64 data: URLs are not stored in Firestore. Upload a file to host on Cloudflare R2 CDN or paste an https:// URL.',
+      };
+    }
     if (!/^data:image\/(png|jpeg|jpg|webp|svg\+xml|x-icon|vnd\.microsoft\.icon)[;,]/i.test(trimmed)) {
       return { valid: false, error: 'Data URL must be a PNG, JPG, WebP, SVG, or ICO image.' };
     }
@@ -214,12 +226,12 @@ export function validateBrandingAssetUrl(rawUrl: string): { valid: boolean; erro
   }
   try {
     const parsed = new URL(trimmed);
-    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
-      return { valid: false, error: 'URL must use https:// or http://.' };
+    if (parsed.protocol !== 'https:') {
+      return { valid: false, error: 'URL must use https:// for CDN and PWA security.' };
     }
     return { valid: true };
   } catch {
-    return { valid: false, error: 'Enter a valid https://, http://, or data:image/ URL.' };
+    return { valid: false, error: 'Enter a valid https:// image URL.' };
   }
 }
 
@@ -579,6 +591,268 @@ export async function optimizeBrandingSlotFile(
   return { dataUrl: optimized, metrics: check };
 }
 
+export interface OptimizedStorageBlobResult {
+  blob: Blob;
+  contentType: string;
+  extension: string;
+  metrics: InspectedImageAsset;
+}
+
+function canvasToBlob(canvas: HTMLCanvasElement, mimeType: string, quality: number): Promise<Blob | null> {
+  return new Promise((resolve) => {
+    canvas.toBlob((b) => resolve(b), mimeType, quality);
+  });
+}
+
+function extractSvgDimensionsFromMarkup(svgText: string): { width: number; height: number } | null {
+  try {
+    const widthMatch = svgText.match(/<svg[^>]*\bwidth=["']?(\d+(?:\.\d+)?)(?:px)?["']?/i);
+    const heightMatch = svgText.match(/<svg[^>]*\bheight=["']?(\d+(?:\.\d+)?)(?:px)?["']?/i);
+    if (widthMatch && heightMatch) {
+      const w = Math.round(parseFloat(widthMatch[1]));
+      const h = Math.round(parseFloat(heightMatch[1]));
+      if (w > 0 && h > 0) return { width: w, height: h };
+    }
+    const viewBoxMatch = svgText.match(/viewBox=["']?\s*[\d.-]+[\s,]+[\d.-]+[\s,]+([\d.]+)[\s,]+([\d.]+)\s*["']?/i);
+    if (viewBoxMatch) {
+      const w = Math.round(parseFloat(viewBoxMatch[1]));
+      const h = Math.round(parseFloat(viewBoxMatch[2]));
+      if (w > 0 && h > 0) return { width: w, height: h };
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+/**
+ * Validates and optimizes a user-selected branding File directly into a binary Blob
+ * ready for Cloudflare R2 CDN upload (never encoding into Firestore Base64 payloads).
+ */
+export async function optimizeBrandingSlotToBlob(
+  slotId: BrandingSlotId,
+  file: File
+): Promise<OptimizedStorageBlobResult> {
+  const spec = BRANDING_SLOT_SPECS[slotId];
+  const validation = validateBrandingAssetFile(file, {
+    allowIco: spec.allowIco,
+    maxBytes: spec.maxFileBytes,
+    label: spec.label,
+  });
+
+  if (!validation.valid) {
+    throw new Error(validation.error || 'Invalid image file.');
+  }
+
+  const lowerName = (file.name || '').toLowerCase();
+
+  // 1. SVG vector path
+  if (file.type === 'image/svg+xml' || lowerName.endsWith('.svg')) {
+    const rawSvg = await file.text();
+    const safeSvg = sanitizeSvgTextIfNeeded(rawSvg);
+    const blob = new Blob([safeSvg], { type: 'image/svg+xml' });
+    if (blob.size > 1024 * 1024) {
+      throw new Error('SVG asset exceeds the 1 MB CDN asset cap. Simplify the vector or export as PNG.');
+    }
+    const objUrl = URL.createObjectURL(blob);
+    try {
+      const check = await inspectImageAsset(objUrl);
+      const dims = check.valid ? { width: check.width, height: check.height } : extractSvgDimensionsFromMarkup(safeSvg);
+      if (!dims || !dims.width || !dims.height) {
+        throw new Error(check.error || 'SVG image has missing viewBox or width/height dimensions.');
+      }
+      return {
+        blob,
+        contentType: 'image/svg+xml',
+        extension: 'svg',
+        metrics: {
+          valid: true,
+          width: dims.width,
+          height: dims.height,
+          aspectRatio: dims.width / dims.height,
+          format: 'SVG',
+        },
+      };
+    } finally {
+      URL.revokeObjectURL(objUrl);
+    }
+  }
+
+  // 2. ICO favicon path
+  if (
+    file.type === 'image/x-icon' ||
+    file.type === 'image/vnd.microsoft.icon' ||
+    file.type === 'image/ico' ||
+    lowerName.endsWith('.ico')
+  ) {
+    if (file.size > 512 * 1024) {
+      throw new Error('ICO favicon exceeds 512 KB. Use a 64×64 or 128×128 PNG or ICO.');
+    }
+    const objUrl = URL.createObjectURL(file);
+    try {
+      const check = await inspectImageAsset(objUrl);
+      return {
+        blob: file,
+        contentType: 'image/x-icon',
+        extension: 'ico',
+        metrics: check.valid
+          ? { ...check, format: 'ICO' }
+          : { valid: true, width: 64, height: 64, aspectRatio: 1, format: 'ICO' },
+      };
+    } finally {
+      URL.revokeObjectURL(objUrl);
+    }
+  }
+
+  // 3. Raster image path (PNG, JPG, WebP)
+  const sourceObjUrl = URL.createObjectURL(file);
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error('The selected file could not be decoded as a valid image.'));
+      el.src = sourceObjUrl;
+    });
+
+    const origW = img.naturalWidth || img.width;
+    const origH = img.naturalHeight || img.height;
+    if (!origW || !origH) {
+      throw new Error('Image has invalid dimensions (0 × 0).');
+    }
+
+    const fitsBounds = origW <= spec.maxWidth && origH <= spec.maxHeight;
+    if (fitsBounds && file.size <= 512 * 1024) {
+      const contentType = file.type || (lowerName.endsWith('.webp') ? 'image/webp' : lowerName.endsWith('.png') ? 'image/png' : 'image/jpeg');
+      const ext = contentType === 'image/webp' ? 'webp' : contentType === 'image/png' ? 'png' : 'jpg';
+      return {
+        blob: file,
+        contentType,
+        extension: ext,
+        metrics: {
+          valid: true,
+          width: origW,
+          height: origH,
+          aspectRatio: origW / origH,
+          format: detectImageFormatLabel('', file.name),
+        },
+      };
+    }
+
+    let width = origW;
+    let height = origH;
+    if (width > spec.maxWidth || height > spec.maxHeight) {
+      const ratio = Math.min(spec.maxWidth / width, spec.maxHeight / height);
+      width = Math.max(1, Math.round(width * ratio));
+      height = Math.max(1, Math.round(height * ratio));
+    }
+
+    const canvas = document.createElement('canvas');
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) {
+      throw new Error('Canvas 2D context is not available in this browser.');
+    }
+
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(img, 0, 0, width, height);
+
+    const sourceHasTransparencyFormat =
+      file.type === 'image/png' ||
+      file.type === 'image/webp' ||
+      lowerName.endsWith('.png') ||
+      lowerName.endsWith('.webp');
+
+    let targetMime =
+      spec.outputFormat === 'image/png'
+        ? 'image/png'
+        : spec.outputFormat === 'image/webp'
+        ? 'image/webp'
+        : sourceHasTransparencyFormat
+        ? 'image/webp'
+        : 'image/jpeg';
+
+    let blob = await canvasToBlob(canvas, targetMime, spec.quality);
+    if (!blob && targetMime === 'image/webp') {
+      targetMime = sourceHasTransparencyFormat ? 'image/png' : 'image/jpeg';
+      blob = await canvasToBlob(canvas, targetMime, spec.quality);
+    }
+    if (!blob) {
+      throw new Error('Failed to encode optimized image blob for upload.');
+    }
+
+    // Compact further if raster asset is above 1.2 MB
+    const maxTargetBytes = 1.2 * 1024 * 1024;
+    if (blob.size > maxTargetBytes) {
+      let stepQuality = Math.min(spec.quality, 0.8);
+      while (blob && blob.size > maxTargetBytes && stepQuality >= 0.48) {
+        const nextMime = targetMime === 'image/png' ? 'image/webp' : targetMime;
+        const candidate = await canvasToBlob(canvas, nextMime, stepQuality);
+        if (candidate) {
+          blob = candidate;
+          targetMime = nextMime;
+        }
+        stepQuality -= 0.1;
+      }
+    }
+
+    const ext = targetMime === 'image/webp' ? 'webp' : targetMime === 'image/png' ? 'png' : 'jpg';
+    const format = targetMime === 'image/webp' ? 'WebP' : targetMime === 'image/png' ? 'PNG' : 'JPG';
+
+    return {
+      blob,
+      contentType: targetMime,
+      extension: ext,
+      metrics: {
+        valid: true,
+        width,
+        height,
+        aspectRatio: width / height,
+        format,
+      },
+    };
+  } finally {
+    URL.revokeObjectURL(sourceObjUrl);
+  }
+}
+
+/**
+ * Converts a built-in curated preset (inline SVG or bundled asset URL) into an uploadable Blob + metrics
+ * so selecting a preset uploads cleanly to Cloudflare R2 CDN without ever storing data: URIs in Firestore.
+ */
+export async function presetAssetUrlToBlob(
+  presetUrl: string,
+  presetName = 'preset-asset'
+): Promise<OptimizedStorageBlobResult> {
+  const resp = await fetch(presetUrl);
+  if (!resp.ok) {
+    throw new Error('Could not load preset asset for CDN upload.');
+  }
+  const rawBlob = await resp.blob();
+  const isSvg = presetUrl.startsWith('data:image/svg+xml') || rawBlob.type.includes('svg');
+  const contentType = isSvg ? 'image/svg+xml' : rawBlob.type || 'image/jpeg';
+  const extension = isSvg ? 'svg' : contentType.includes('png') ? 'png' : contentType.includes('webp') ? 'webp' : 'jpg';
+
+  const file = new File([rawBlob], `${presetName}.${extension}`, { type: contentType });
+  const check = await inspectImageAsset(presetUrl);
+
+  return {
+    blob: file,
+    contentType,
+    extension,
+    metrics: check.valid
+      ? check
+      : {
+          valid: true,
+          width: isSvg ? 400 : 1200,
+          height: isSvg ? 100 : 675,
+          aspectRatio: isSvg ? 4 : 16 / 9,
+          format: isSvg ? 'SVG' : 'JPG',
+        },
+  };
+}
+
 export interface StandardizedCanvasResizeOptions {
   targetWidth?: number;
   targetHeight?: number;
@@ -590,6 +864,8 @@ export interface StandardizedCanvasResizeOptions {
 }
 
 export interface StandardizedCanvasResizeResult {
+  blob: Blob;
+  contentType: string;
   base64DataUrl: string;
   width: number;
   height: number;
@@ -701,19 +977,149 @@ export async function resizeImageToStandardAspectRatio(
   }
 
   if (base64DataUrl.length > 750 * 1024) {
-    throw new Error('Resized branding image exceeds the 750 KB Firestore limit. Choose a simpler graphic.');
+    throw new Error('Resized branding image exceeds the 750 KB size limit. Choose a simpler graphic.');
   }
+
+  const finalMimeMatch = base64DataUrl.match(/^data:([^;]+);/);
+  const finalContentType = finalMimeMatch?.[1] || outputMimeType;
+  const blob = await new Promise<Blob>((resolve, reject) => {
+    canvas.toBlob(
+      (b) => {
+        if (b && b.size > 0) resolve(b);
+        else reject(new Error('Failed to encode resized logo blob for R2 upload.'));
+      },
+      finalContentType,
+      quality
+    );
+  });
 
   const gcd = (a: number, b: number): number => (b === 0 ? a : gcd(b, a % b));
   const divisor = gcd(targetWidth, targetHeight);
   const aspectRatioLabel = `${targetWidth / divisor}:${targetHeight / divisor}`;
 
   return {
+    blob,
+    contentType: blob.type || finalContentType,
     base64DataUrl,
     width: targetWidth,
     height: targetHeight,
     aspectRatioLabel,
-    sizeKb: estimateAssetSizeKb(base64DataUrl),
+    sizeKb: Math.max(1, Math.round(blob.size / 1024)),
   };
 }
 
+export interface ProductPhotoOptimizeResult {
+  blob: Blob;
+  contentType: string;
+  extension: 'webp' | 'jpg';
+  width: number;
+  height: number;
+  sizeKb: number;
+  format: string;
+}
+
+/**
+ * Center-crops and resizes any product photo (file upload or camera snapshot)
+ * into a uniform 1:1 square 512x512 WebP thumbnail (~25-80 KB) for Cloudflare R2 storage.
+ */
+export async function optimizeProductPhotoToWebp(
+  source: File | Blob,
+  originalName = 'product-photo.webp'
+): Promise<ProductPhotoOptimizeResult> {
+  if (!source || source.size === 0) {
+    throw new Error('Selected product photo is empty.');
+  }
+  if (source.size > 5 * 1024 * 1024) {
+    throw new Error(
+      `Photo is too large (${(source.size / (1024 * 1024)).toFixed(2)} MB). Maximum allowed file size is 5 MB.`
+    );
+  }
+
+  const fileForValidation =
+    source instanceof File
+      ? source
+      : new File([source], originalName, { type: source.type || 'image/jpeg' });
+
+  const validation = validateBrandingAssetFile(fileForValidation, {
+    allowIco: false,
+    maxBytes: 5 * 1024 * 1024,
+    label: 'product photo',
+  });
+  if (!validation.valid) {
+    throw new Error(validation.error || 'Please choose a valid PNG, JPG, or WebP photo.');
+  }
+
+  const TARGET_SIZE = 512;
+  const sourceUrl = URL.createObjectURL(source);
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error('Could not decode the selected product image.'));
+      el.src = sourceUrl;
+    });
+
+    const srcW = img.naturalWidth || img.width;
+    const srcH = img.naturalHeight || img.height;
+    if (!srcW || !srcH) {
+      throw new Error('Selected product image has invalid dimensions (0 × 0).');
+    }
+
+    const canvas = document.createElement('canvas');
+    canvas.width = TARGET_SIZE;
+    canvas.height = TARGET_SIZE;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) {
+      throw new Error('Canvas 2D context is unavailable in this browser.');
+    }
+
+    ctx.clearRect(0, 0, TARGET_SIZE, TARGET_SIZE);
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+
+    // Center-crop ("cover") into exact 1:1 square
+    const scale = Math.max(TARGET_SIZE / srcW, TARGET_SIZE / srcH);
+    const drawW = Math.max(1, Math.round(srcW * scale));
+    const drawH = Math.max(1, Math.round(srcH * scale));
+    const offsetX = Math.round((TARGET_SIZE - drawW) / 2);
+    const offsetY = Math.round((TARGET_SIZE - drawH) / 2);
+    ctx.drawImage(img, offsetX, offsetY, drawW, drawH);
+
+    let targetMime: 'image/webp' | 'image/jpeg' = 'image/webp';
+    let quality = 0.84;
+    let blob = await canvasToBlob(canvas, targetMime, quality);
+
+    if (!blob || blob.type !== 'image/webp') {
+      targetMime = 'image/jpeg';
+      ctx.fillStyle = '#f8fafc';
+      ctx.fillRect(0, 0, TARGET_SIZE, TARGET_SIZE);
+      ctx.drawImage(img, offsetX, offsetY, drawW, drawH);
+      blob = await canvasToBlob(canvas, targetMime, quality);
+    }
+
+    if (!blob) {
+      throw new Error('Failed to encode square product photo.');
+    }
+
+    // Keep thumbnails compact (~<=160 KB) for instant offline Cache API storage across large catalogs
+    const MAX_THUMB_BYTES = 160 * 1024;
+    while (blob && blob.size > MAX_THUMB_BYTES && quality >= 0.52) {
+      quality -= 0.08;
+      const next = await canvasToBlob(canvas, targetMime, quality);
+      if (next) blob = next;
+    }
+
+    const extension = targetMime === 'image/webp' ? 'webp' : 'jpg';
+    return {
+      blob,
+      contentType: blob.type || targetMime,
+      extension,
+      width: TARGET_SIZE,
+      height: TARGET_SIZE,
+      sizeKb: Math.max(1, Math.round(blob.size / 1024)),
+      format: extension === 'webp' ? 'WebP' : 'JPG',
+    };
+  } finally {
+    URL.revokeObjectURL(sourceUrl);
+  }
+}

@@ -32,6 +32,8 @@ import {
   isPlaceholderOrRepeatedKraPin,
 } from '../utils/privacyAndKraSecurity';
 import { ModalOverlay } from './common/MotionPrimitives';
+import { BUNDLED_STATIC_LOGO_PATH, readCachedTenantLogo } from '../lib/r2StorageService';
+import { useCachedBrandingAsset } from '../hooks/useCachedBrandingAsset';
 
 export const ReceiptModal: React.FC = () => {
   const {
@@ -71,6 +73,17 @@ export const ReceiptModal: React.FC = () => {
   );
   const etimsRelayEnabled = isEtimsRelayEnabled(currentBusiness?.taxSettings);
   const kraQrEnabled = isKraQrEnabled(currentBusiness?.taxSettings);
+
+  const cachedTenantLogo =
+    !isDemoReceipt && currentBusiness?.id && !isDemoBusinessId(currentBusiness.id)
+      ? readCachedTenantLogo(currentBusiness.id)
+      : null;
+  const receiptLogoSource =
+    currentBusiness?.brandingSettings?.logoUrl ||
+    cachedTenantLogo?.url ||
+    currentBusiness?.brandingSettings?.logoBase64 ||
+    null;
+  const resolvedReceiptLogo = useCachedBrandingAsset(receiptLogoSource, BUNDLED_STATIC_LOGO_PATH);
 
   // Generate KRA eTIMS verification QR code ONLY from a genuinely verified Digitax/KRA URL
   useEffect(() => {
@@ -368,11 +381,13 @@ export const ReceiptModal: React.FC = () => {
                 <Printer className="w-3 h-3 text-blue-700" /> Duplicate Receipt • Manager Reprint
               </div>
             )}
-            {currentBusiness?.brandingSettings?.logoBase64 && (
+            {receiptLogoSource && (
               <div className="flex justify-center pb-1.5">
                 <img
-                  src={currentBusiness.brandingSettings.logoBase64}
+                  src={resolvedReceiptLogo.src}
                   alt={`${currentBusiness?.name || 'Business'} Logo`}
+                  referrerPolicy="no-referrer"
+                  onError={resolvedReceiptLogo.handleImageError}
                   className="h-9 max-w-[160px] object-contain"
                 />
               </div>

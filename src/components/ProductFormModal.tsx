@@ -1,11 +1,34 @@
-import React, { useState, useEffect } from 'react';
-import { X, Barcode, Save, Sparkles, Trash2, Camera, CheckCircle2, FileCheck } from 'lucide-react';
+import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
+import {
+  X,
+  Barcode,
+  Save,
+  Sparkles,
+  Trash2,
+  Camera,
+  CheckCircle2,
+  FileCheck,
+  Upload,
+  Loader2,
+  AlertCircle,
+  RotateCcw,
+} from 'lucide-react';
 import { KraTaxTypeCode, Product } from '../types';
 import { getExpectedTaxRateForCode } from '../utils/etimsFiscalMapper';
 import { usePos } from '../context/PosContext';
 import { PackageScannerModal } from './PackageScannerModal';
 import { ParsedProductPackage } from '../types/aiVision';
 import { ModalOverlay } from './common/MotionPrimitives';
+import { ProductThumbnail } from './common/ProductThumbnail';
+import { optimizeProductPhotoToWebp } from '../utils/imageOptimizer';
+import {
+  uploadProductPhotoToR2,
+  deleteR2Object,
+  warmProductPhotoCache,
+  evictProductPhotoCache,
+  extractR2KeyFromUrl,
+} from '../lib/r2StorageService';
+import { isDemoBusinessId } from '../lib/firestoreService';
 
 interface ProductFormModalProps {
   isOpen: boolean;
@@ -16,6 +39,16 @@ interface ProductFormModalProps {
   initialBarcode?: string;
 }
 
+interface StagedProductPhoto {
+  blob: Blob;
+  previewUrl: string;
+  width: number;
+  height: number;
+  sizeKb: number;
+  format: string;
+  fileName: string;
+}
+
 export const ProductFormModal: React.FC<ProductFormModalProps> = ({
   isOpen,
   onClose,
@@ -24,7 +57,19 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
   initialDraftProduct,
   initialBarcode,
 }) => {
-  const { categories, locations, suppliers, addProduct, updateProduct, deleteProduct, currentLocation } = usePos();
+  const {
+    categories,
+    categoryList,
+    locations,
+    suppliers,
+    addProduct,
+    updateProduct,
+    deleteProduct,
+    currentLocation,
+    currentBusiness,
+    isOnline,
+    showToast,
+  } = usePos();
 
   const [name, setName] = useState('');
   const [sku, setSku] = useState('');
@@ -43,7 +88,95 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
   const [isAiScannerOpen, setIsAiScannerOpen] = useState(false);
   const [aiPopulatedNotice, setAiPopulatedNotice] = useState<string | null>(null);
 
+  // Product photography states
+  const [stagedPhoto, setStagedPhoto] = useState<StagedProductPhoto | null>(null);
+  const [pendingRemovePhoto, setPendingRemovePhoto] = useState(false);
+  const [isOptimizingPhoto, setIsOptimizingPhoto] = useState(false);
+  const [isUploadingPhoto, setIsUploadingPhoto] = useState(false);
+  const [uploadProgress, setUploadProgress] = useState(0);
+  const [photoError, setPhotoError] = useState<string | null>(null);
+  const [isCameraOpen, setIsCameraOpen] = useState(false);
+  const [cameraError, setCameraError] = useState<string | null>(null);
+
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const cameraStreamRef = useRef<MediaStream | null>(null);
+
+  const isDemoStore = isDemoBusinessId(currentBusiness?.id);
+
+  const selectedCategoryColor = useMemo(() => {
+    const match = categoryList.find(
+      (c) => c.name.trim().toLowerCase() === category.trim().toLowerCase()
+    );
+    return match?.color || null;
+  }, [categoryList, category]);
+
+  const stopCameraStream = useCallback(() => {
+    if (cameraStreamRef.current) {
+      cameraStreamRef.current.getTracks().forEach((track) => {
+        try {
+          track.stop();
+        } catch {
+          // ignore stop error
+        }
+      });
+      cameraStreamRef.current = null;
+    }
+    if (videoRef.current) {
+      videoRef.current.srcObject = null;
+    }
+    setIsCameraOpen(false);
+  }, []);
+
+  const clearStagedPhoto = useCallback(() => {
+    setStagedPhoto((prev) => {
+      if (prev?.previewUrl) {
+        try {
+          URL.revokeObjectURL(prev.previewUrl);
+        } catch {
+          // ignore revoke error
+        }
+      }
+      return null;
+    });
+  }, []);
+
   useEffect(() => {
+    if (!isCameraOpen || !cameraStreamRef.current || !videoRef.current) return;
+    const videoEl = videoRef.current;
+    videoEl.srcObject = cameraStreamRef.current;
+    videoEl.play().catch(() => {
+      // autoplay blocked fallback
+    });
+  }, [isCameraOpen]);
+
+  useEffect(() => {
+    if (!isOpen) {
+      stopCameraStream();
+      clearStagedPhoto();
+      setPendingRemovePhoto(false);
+      setPhotoError(null);
+      setCameraError(null);
+      setIsOptimizingPhoto(false);
+      setIsUploadingPhoto(false);
+      setUploadProgress(0);
+    }
+  }, [isOpen, stopCameraStream, clearStagedPhoto]);
+
+  useEffect(() => {
+    return () => {
+      stopCameraStream();
+      clearStagedPhoto();
+    };
+  }, [stopCameraStream, clearStagedPhoto]);
+
+  useEffect(() => {
+    clearStagedPhoto();
+    setPendingRemovePhoto(false);
+    setPhotoError(null);
+    setCameraError(null);
+    stopCameraStream();
+
     if (productToEdit) {
       setName(productToEdit.name);
       setSku(productToEdit.sku);
@@ -109,7 +242,17 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
       });
       setInitialStocks(defaultStocks);
     }
-  }, [productToEdit, initialAiProduct, initialDraftProduct, initialBarcode, isOpen, categories, locations]);
+  }, [
+    productToEdit,
+    initialAiProduct,
+    initialDraftProduct,
+    initialBarcode,
+    isOpen,
+    categories,
+    locations,
+    clearStagedPhoto,
+    stopCameraStream,
+  ]);
 
   const applyAiParsedData = (data: ParsedProductPackage) => {
     setName(data.productName);
@@ -129,9 +272,121 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
     setBarcode(`616${Math.floor(100000000 + Math.random() * 900000000)}`);
   };
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const processPhotoSource = async (source: Blob | File, originalName: string) => {
+    setIsOptimizingPhoto(true);
+    setPhotoError(null);
+    setCameraError(null);
+    try {
+      const optimized = await optimizeProductPhotoToWebp(source, originalName);
+      const previewUrl = URL.createObjectURL(optimized.blob);
+      const baseSlug = (name.trim() || sku.trim() || 'product')
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/^-+|-+$/g, '')
+        .slice(0, 40) || 'product';
+
+      setStagedPhoto((prev) => {
+        if (prev?.previewUrl) {
+          try {
+            URL.revokeObjectURL(prev.previewUrl);
+          } catch {
+            // ignore revoke error
+          }
+        }
+        return {
+          blob: optimized.blob,
+          previewUrl,
+          width: optimized.width,
+          height: optimized.height,
+          sizeKb: optimized.sizeKb,
+          format: optimized.format,
+          fileName: `${baseSlug}.${optimized.extension}`,
+        };
+      });
+      setPendingRemovePhoto(false);
+    } catch (err: any) {
+      setPhotoError(err?.message || 'Unable to process this product image.');
+    } finally {
+      setIsOptimizingPhoto(false);
+    }
+  };
+
+  const handlePhotoFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    await processPhotoSource(file, file.name);
+  };
+
+  const handleOpenCamera = async () => {
+    setCameraError(null);
+    setPhotoError(null);
+
+    if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
+      setCameraError('Live camera capture is unavailable in this browser. Upload a photo file instead.');
+      return;
+    }
+
+    try {
+      stopCameraStream();
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: {
+          facingMode: { ideal: 'environment' },
+          width: { ideal: 1024 },
+          height: { ideal: 1024 },
+        },
+        audio: false,
+      });
+      cameraStreamRef.current = stream;
+      setIsCameraOpen(true);
+    } catch (err: any) {
+      const msg =
+        err?.name === 'NotAllowedError'
+          ? 'Camera permission was denied. Allow camera access or choose an image file.'
+          : err?.name === 'NotFoundError'
+          ? 'No camera device found on this terminal. Choose an image file instead.'
+          : 'Could not start camera preview. Choose an image file instead.';
+      setCameraError(msg);
+    }
+  };
+
+  const handleCaptureCameraFrame = async () => {
+    const video = videoRef.current;
+    if (!video || !video.videoWidth || !video.videoHeight) {
+      setCameraError('Camera stream is not ready yet. Wait a moment and try again.');
+      return;
+    }
+
+    const canvas = document.createElement('canvas');
+    canvas.width = video.videoWidth;
+    canvas.height = video.videoHeight;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) {
+      setCameraError('Canvas capture failed in this browser.');
+      return;
+    }
+    ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+    stopCameraStream();
+
+    const capturedBlob = await new Promise<Blob | null>((resolve) =>
+      canvas.toBlob(resolve, 'image/jpeg', 0.92)
+    );
+    if (!capturedBlob) {
+      setPhotoError('Failed to capture camera snapshot.');
+      return;
+    }
+    await processPhotoSource(capturedBlob, `camera-${Date.now()}.jpg`);
+  };
+
+  const handleModalClose = () => {
+    if (isUploadingPhoto) return;
+    stopCameraStream();
+    onClose();
+  };
+
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!name.trim()) return;
+    if (!name.trim() || isUploadingPhoto || isOptimizingPhoto) return;
 
     const bPrice = parseFloat(buyingPrice) || 0;
     const sPrice = parseFloat(sellingPrice) || 0;
@@ -143,6 +398,82 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
     const resolvedExplicitCode = taxTypeCode === 'AUTO' ? undefined : taxTypeCode;
     const explicitRate =
       resolvedExplicitCode ? getExpectedTaxRateForCode(resolvedExplicitCode) ?? 0.16 : undefined;
+
+    const targetProductId =
+      productToEdit?.id ||
+      `prod-${Date.now()}-${Math.random().toString(36).substring(2, 8)}-${Math.floor(1000 + Math.random() * 9000)}`;
+
+    const existingImageUrl = productToEdit?.imageUrl || null;
+    const existingR2Key =
+      productToEdit?.imageR2Key || extractR2KeyFromUrl(existingImageUrl) || null;
+
+    let photoPatch: {
+      imageUrl?: string | null;
+      imageR2Key?: string | null;
+      imageUpdatedAt?: string | null;
+    } = {};
+
+    if (stagedPhoto) {
+      if (isDemoStore) {
+        setPhotoError('Demo store product photos cannot be uploaded to Cloudflare R2.');
+        return;
+      }
+      if (!isOnline) {
+        setPhotoError(
+          'You are currently offline. Connect to the internet to upload this photo, or remove the staged photo to save SKU text details offline.'
+        );
+        return;
+      }
+
+      setIsUploadingPhoto(true);
+      setUploadProgress(5);
+      setPhotoError(null);
+      try {
+        const uploaded = await uploadProductPhotoToR2({
+          businessId: currentBusiness.id,
+          productId: targetProductId,
+          blob: stagedPhoto.blob,
+          fileName: stagedPhoto.fileName,
+          contentType: stagedPhoto.blob.type,
+          previousObjectKey: existingR2Key,
+          onProgress: (pct) => setUploadProgress(pct),
+        });
+
+        void warmProductPhotoCache(uploaded.publicUrl, stagedPhoto.blob);
+        if (existingImageUrl && existingImageUrl !== uploaded.publicUrl) {
+          void evictProductPhotoCache(existingImageUrl);
+        }
+
+        photoPatch = {
+          imageUrl: uploaded.publicUrl,
+          imageR2Key: uploaded.objectKey,
+          imageUpdatedAt: new Date().toISOString(),
+        };
+      } catch (err: any) {
+        const msg = err?.message || 'Failed to upload product photo to Cloudflare R2.';
+        setPhotoError(msg);
+        showToast(msg, 'error');
+        setIsUploadingPhoto(false);
+        return;
+      }
+      setIsUploadingPhoto(false);
+    } else if (pendingRemovePhoto && productToEdit) {
+      photoPatch = {
+        imageUrl: null,
+        imageR2Key: null,
+        imageUpdatedAt: new Date().toISOString(),
+      };
+      if (existingR2Key && !isDemoStore && isOnline) {
+        void deleteR2Object({
+          scope: 'product',
+          businessId: productToEdit.businessId || currentBusiness.id,
+          objectKey: existingR2Key,
+        });
+      }
+      if (existingImageUrl) {
+        void evictProductPhotoCache(existingImageUrl);
+      }
+    }
 
     if (productToEdit) {
       updateProduct(productToEdit.id, {
@@ -162,9 +493,11 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
         supplierId: supplierId || null,
         supplierName: suppName,
         stockByLocation: initialStocks,
+        ...photoPatch,
       });
     } else {
       addProduct({
+        id: targetProductId,
         name,
         sku,
         barcode,
@@ -181,17 +514,23 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
         supplierId: supplierId || null,
         supplierName: suppName,
         stockByLocation: initialStocks,
+        ...photoPatch,
       });
     }
 
+    stopCameraStream();
+    clearStagedPhoto();
     onClose();
   };
+
+  const hasSavedPhoto = Boolean(productToEdit?.imageUrl && !pendingRemovePhoto);
+  const canUploadToR2 = !isDemoStore && isOnline;
 
   return (
     <>
       <ModalOverlay
         isOpen={isOpen}
-        onBackdropClick={onClose}
+        onBackdropClick={handleModalClose}
         id="product-form-modal"
         containerClassName="fixed inset-0 z-50 flex items-center justify-center p-2 sm:p-4 overflow-y-auto"
       >
@@ -206,7 +545,12 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
               Synchronized with cloud catalog across all branches
             </p>
           </div>
-          <button onClick={onClose} className="text-slate-400 hover:text-white p-1 rounded cursor-pointer">
+          <button
+            type="button"
+            disabled={isUploadingPhoto}
+            onClick={handleModalClose}
+            className="text-slate-400 hover:text-white p-1 rounded cursor-pointer disabled:opacity-40"
+          >
             <X className="w-5 h-5" />
           </button>
         </div>
@@ -249,6 +593,193 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
               )}
             </div>
           )}
+
+          {/* Product Catalog Photography (Cloudflare R2 Square WebP) */}
+          <div className="p-3 bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 rounded-xl space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                Product Photo (512 × 512 Square WebP)
+              </span>
+              {stagedPhoto ? (
+                <span className="text-[11px] font-mono tabular-nums text-blue-700 dark:text-blue-400 font-semibold">
+                  Staged · {stagedPhoto.sizeKb} KB {stagedPhoto.format}
+                </span>
+              ) : hasSavedPhoto ? (
+                <span className="text-[11px] text-emerald-700 dark:text-emerald-400 font-semibold">
+                  R2 CDN · Cached offline
+                </span>
+              ) : pendingRemovePhoto ? (
+                <span className="text-[11px] text-amber-700 dark:text-amber-400 font-semibold">
+                  Removal staged
+                </span>
+              ) : (
+                <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                  Category monogram active
+                </span>
+              )}
+            </div>
+
+            {isCameraOpen ? (
+              <div className="space-y-2.5">
+                <div className="relative mx-auto w-full max-w-[260px] aspect-square rounded-xl overflow-hidden bg-slate-950 border border-slate-700">
+                  <video
+                    ref={videoRef}
+                    playsInline
+                    muted
+                    autoPlay
+                    className="w-full h-full object-cover"
+                  />
+                  <div
+                    aria-hidden="true"
+                    className="pointer-events-none absolute inset-3 rounded-lg border border-white/40"
+                  />
+                </div>
+                <div className="flex items-center justify-center gap-2">
+                  <button
+                    type="button"
+                    onClick={stopCameraStream}
+                    className="min-h-[40px] px-3.5 py-2 rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 text-xs font-semibold cursor-pointer"
+                  >
+                    Cancel Camera
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isOptimizingPhoto}
+                    onClick={() => void handleCaptureCameraFrame()}
+                    className="min-h-[40px] px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                  >
+                    <Camera className="w-3.5 h-3.5" />
+                    <span>Capture Square Photo</span>
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div className="flex items-center gap-3.5">
+                {stagedPhoto ? (
+                  <div className="w-20 h-20 rounded-xl overflow-hidden border border-blue-400 bg-slate-100 dark:bg-slate-800 shrink-0">
+                    <img
+                      src={stagedPhoto.previewUrl}
+                      alt={name || 'Staged product preview'}
+                      className="w-full h-full object-cover"
+                    />
+                  </div>
+                ) : (
+                  <ProductThumbnail
+                    name={name || 'New SKU'}
+                    category={category}
+                    categoryColor={selectedCategoryColor}
+                    imageUrl={pendingRemovePhoto ? null : productToEdit?.imageUrl}
+                    size="lg"
+                  />
+                )}
+
+                <div className="flex-1 min-w-0 space-y-2">
+                  <input
+                    ref={fileInputRef}
+                    type="file"
+                    accept="image/png,image/jpeg,image/webp"
+                    onChange={(e) => void handlePhotoFileChange(e)}
+                    className="hidden"
+                  />
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={!canUploadToR2 || isOptimizingPhoto || isUploadingPhoto}
+                      onClick={() => fileInputRef.current?.click()}
+                      className="min-h-[38px] px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-100 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+                    >
+                      {isOptimizingPhoto ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin text-blue-600" />
+                      ) : (
+                        <Upload className="w-3.5 h-3.5 text-slate-600 dark:text-slate-300" />
+                      )}
+                      <span>{stagedPhoto || hasSavedPhoto ? 'Replace Photo' : 'Upload Photo'}</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      disabled={!canUploadToR2 || isOptimizingPhoto || isUploadingPhoto}
+                      onClick={() => void handleOpenCamera()}
+                      className="min-h-[38px] px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-100 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+                    >
+                      <Camera className="w-3.5 h-3.5 text-slate-600 dark:text-slate-300" />
+                      <span>Take Photo</span>
+                    </button>
+
+                    {stagedPhoto && (
+                      <button
+                        type="button"
+                        disabled={isUploadingPhoto}
+                        onClick={() => {
+                          clearStagedPhoto();
+                          setPhotoError(null);
+                        }}
+                        className="min-h-[38px] px-2.5 py-1.5 rounded-lg text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/30 text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                        <span>Discard</span>
+                      </button>
+                    )}
+
+                    {!stagedPhoto && hasSavedPhoto && (
+                      <button
+                        type="button"
+                        disabled={isUploadingPhoto}
+                        onClick={() => setPendingRemovePhoto(true)}
+                        className="min-h-[38px] px-2.5 py-1.5 rounded-lg text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/30 text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        <span>Remove</span>
+                      </button>
+                    )}
+
+                    {pendingRemovePhoto && productToEdit?.imageUrl && !stagedPhoto && (
+                      <button
+                        type="button"
+                        disabled={isUploadingPhoto}
+                        onClick={() => setPendingRemovePhoto(false)}
+                        className="min-h-[38px] px-2.5 py-1.5 rounded-lg text-blue-600 hover:bg-blue-50 dark:hover:bg-blue-950/30 text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
+                      >
+                        <RotateCcw className="w-3.5 h-3.5" />
+                        <span>Keep Existing</span>
+                      </button>
+                    )}
+                  </div>
+
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-snug">
+                    {isDemoStore
+                      ? 'Sign in with a live merchant account to upload product photos to Cloudflare R2.'
+                      : !isOnline
+                      ? 'Terminal is offline. Reconnect to upload new product photos.'
+                      : 'Auto center-cropped to 512 × 512 WebP on save and cached offline on this terminal.'}
+                  </p>
+                </div>
+              </div>
+            )}
+
+            {isUploadingPhoto && (
+              <div className="space-y-1">
+                <div className="flex items-center justify-between text-[11px] font-semibold text-blue-700 dark:text-blue-400">
+                  <span>Uploading thumbnail to Cloudflare R2…</span>
+                  <span className="font-mono tabular-nums">{uploadProgress}%</span>
+                </div>
+                <div className="w-full h-1.5 bg-slate-200 dark:bg-slate-700 rounded-full overflow-hidden">
+                  <div
+                    className="h-full bg-blue-600 transition-all duration-150"
+                    style={{ width: `${Math.min(100, Math.max(8, uploadProgress))}%` }}
+                  />
+                </div>
+              </div>
+            )}
+
+            {(photoError || cameraError) && (
+              <div className="flex items-start gap-2 p-2 rounded-lg bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-900 text-rose-700 dark:text-rose-300 text-[11px] font-medium">
+                <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                <span>{photoError || cameraError}</span>
+              </div>
+            )}
+          </div>
 
           <div>
             <label className="block text-xs font-bold text-slate-700 mb-1">
@@ -514,11 +1045,12 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
             {productToEdit ? (
               <button
                 type="button"
+                disabled={isUploadingPhoto}
                 onClick={() => {
                   deleteProduct(productToEdit.id);
-                  onClose();
+                  handleModalClose();
                 }}
-                className="px-3 py-2 bg-red-50 hover:bg-red-100 text-red-600 font-bold text-xs rounded-xl transition flex items-center gap-1.5 cursor-pointer"
+                className="px-3 py-2 bg-red-50 hover:bg-red-100 text-red-600 font-bold text-xs rounded-xl transition flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
                 title="Delete this product"
               >
                 <Trash2 className="w-3.5 h-3.5" />
@@ -531,17 +1063,29 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
             <div className="flex items-center gap-2">
               <button
                 type="button"
-                onClick={onClose}
-                className="px-4 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-xs rounded-xl transition cursor-pointer"
+                disabled={isUploadingPhoto}
+                onClick={handleModalClose}
+                className="px-4 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-xs rounded-xl transition cursor-pointer disabled:opacity-50"
               >
                 Cancel
               </button>
               <button
                 type="submit"
-                className="px-5 py-2 bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs rounded-xl shadow-xs transition flex items-center gap-1.5 cursor-pointer"
+                disabled={isUploadingPhoto || isOptimizingPhoto}
+                className="px-5 py-2 bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white font-bold text-xs rounded-xl shadow-xs transition flex items-center gap-1.5 cursor-pointer"
               >
-                <Save className="w-4 h-4" />
-                <span>{productToEdit ? 'Save Changes' : 'Create Product'}</span>
+                {isUploadingPhoto ? (
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                ) : (
+                  <Save className="w-4 h-4" />
+                )}
+                <span>
+                  {isUploadingPhoto
+                    ? `Uploading ${uploadProgress}%`
+                    : productToEdit
+                    ? 'Save Changes'
+                    : 'Create Product'}
+                </span>
               </button>
             </div>
           </div>

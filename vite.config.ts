@@ -11,7 +11,7 @@ export default defineConfig(() => {
       tailwindcss(),
       VitePWA({
         registerType: 'prompt',
-        includeAssets: ['favicon.ico', 'apple-touch-icon.png', 'icon.svg'],
+        includeAssets: ['favicon.ico', 'apple-touch-icon.png', 'icon.svg', 'sokopos-logo.svg'],
         manifest: {
           id: '/',
           name: 'SokoPoS Point of Sale',
@@ -156,12 +156,13 @@ export default defineConfig(() => {
       },
     },
     resolve: {
-      dedupe: ['react', 'react-dom'],
+      dedupe: ['react', 'react-dom', 'react/jsx-runtime', 'react/jsx-dev-runtime'],
       alias: {
         '@': path.resolve(__dirname, '.'),
       },
     },
     optimizeDeps: {
+      noDiscovery: true,
       include: [
         'react',
         'react-dom',
@@ -171,7 +172,18 @@ export default defineConfig(() => {
         'framer-motion',
         'lucide-react',
         'recharts',
+        'firebase/app',
+        'firebase/auth',
+        'firebase/firestore',
+        '@paystack/inline-js',
+        '@zxing/library',
+        'bcryptjs',
+        'canvas-confetti',
+        'jsbarcode',
+        'jspdf',
+        'qrcode',
       ],
+      exclude: ['@aws-sdk/client-s3', 'multer'],
     },
     server: {
       // HMR is disabled in AI Studio via DISABLE_HMR env var.

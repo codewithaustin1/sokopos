@@ -362,28 +362,51 @@
         <script>
           (function() {
             try {
-              var customLogo = localStorage.getItem('sokopos_platform_logo_v1');
-              if (customLogo) {
-                var container = document.getElementById('loading-logo-container');
-                if (container) {
-                  container.style.background = '#ffffff';
-                  container.style.border = '2px solid rgba(37, 99, 235, 0.25)';
-                  container.style.width = 'auto';
-                  container.style.minWidth = '72px';
-                  container.style.maxWidth = '200px';
-                  container.style.height = '72px';
-                  container.style.padding = '8px 14px';
-                  var img = document.createElement('img');
-                  img.src = customLogo;
-                  img.alt = 'POS Logo';
-                  img.style.height = '100%';
-                  img.style.width = 'auto';
-                  img.style.maxWidth = '100%';
-                  img.style.objectFit = 'contain';
-                  container.innerHTML = '';
-                  container.appendChild(img);
-                }
+              var container = document.getElementById('loading-logo-container');
+              if (!container) return;
+              var rawCachedLogo = localStorage.getItem('sokopos_platform_logo_v1');
+              var hasCdnLogo = Boolean(rawCachedLogo && rawCachedLogo.indexOf('https://') === 0);
+              var fallbackStatic = '/sokopos-logo.svg';
+
+              var img = document.createElement('img');
+              img.alt = 'SokoPoS Logo';
+              img.style.height = '100%';
+              img.style.width = 'auto';
+              img.style.maxWidth = '100%';
+              img.style.objectFit = 'contain';
+
+              if (hasCdnLogo) {
+                container.style.background = '#ffffff';
+                container.style.border = '2px solid rgba(37, 99, 235, 0.25)';
+                container.style.width = 'auto';
+                container.style.minWidth = '72px';
+                container.style.maxWidth = '200px';
+                container.style.height = '72px';
+                container.style.padding = '8px 14px';
+                img.src = rawCachedLogo;
+              } else {
+                container.style.background = 'transparent';
+                container.style.boxShadow = 'none';
+                img.src = fallbackStatic;
               }
+
+              img.onerror = function() {
+                if (img.src.indexOf(fallbackStatic) === -1) {
+                  container.style.background = 'transparent';
+                  container.style.border = 'none';
+                  container.style.boxShadow = 'none';
+                  container.style.width = '68px';
+                  container.style.padding = '0';
+                  img.src = fallbackStatic;
+                } else {
+                  container.style.background = 'linear-gradient(135deg, #2563eb, #4f46e5)';
+                  container.style.boxShadow = '0 14px 32px rgba(37, 99, 235, 0.35)';
+                  container.innerHTML = '<span id="loading-logo-text">S</span>';
+                }
+              };
+
+              container.innerHTML = '';
+              container.appendChild(img);
             } catch(e) {}
           })();
         </script>

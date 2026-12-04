@@ -18,6 +18,7 @@ import { Product } from '../../types';
 import { usePos } from '../../context/PosContext';
 import { BarcodeRenderer } from '../BarcodeRenderer';
 import { DrawerOverlay } from '../common/MotionPrimitives';
+import { ProductThumbnail } from '../common/ProductThumbnail';
 
 interface ProductInspectorDrawerProps {
   product: Product | null;
@@ -40,6 +41,7 @@ export const ProductInspectorDrawer: React.FC<ProductInspectorDrawerProps> = ({
 }) => {
   const {
     locations,
+    categoryList,
     currentLocation,
     updateProduct,
     adjustStock,
@@ -134,17 +136,41 @@ export const ProductInspectorDrawer: React.FC<ProductInspectorDrawerProps> = ({
       >
         {/* Header */}
         <div className="px-5 py-4 border-b border-slate-200 flex items-start justify-between gap-3 shrink-0">
-          <div className="min-w-0">
-            <div className="flex items-center gap-2 text-xs text-slate-500">
-              <span className="font-mono font-semibold text-slate-700 tabular-nums">{activeProduct.sku}</span>
-              <span aria-hidden="true">·</span>
-              <span>{activeProduct.category || 'All'}</span>
-              <span aria-hidden="true">·</span>
-              <span className="capitalize">{activeProduct.unit || 'piece'}</span>
+          <div className="flex items-start gap-3.5 min-w-0 flex-1">
+            <ProductThumbnail
+              name={activeProduct.name}
+              category={activeProduct.category}
+              categoryColor={
+                categoryList.find(
+                  (c) =>
+                    c.name.trim().toLowerCase() ===
+                    String(activeProduct.category || '').trim().toLowerCase()
+                )?.color || null
+              }
+              imageUrl={activeProduct.imageUrl}
+              size="lg"
+            />
+            <div className="min-w-0 flex-1">
+              <div className="flex flex-wrap items-center gap-1.5 text-xs text-slate-500">
+                <span className="font-mono font-semibold text-slate-700 tabular-nums">{activeProduct.sku}</span>
+                <span aria-hidden="true">·</span>
+                <span>{activeProduct.category || 'All'}</span>
+                <span aria-hidden="true">·</span>
+                <span className="capitalize">{activeProduct.unit || 'piece'}</span>
+              </div>
+              <h3 className="text-base font-bold text-slate-900 mt-1 leading-snug break-words">
+                {activeProduct.name}
+              </h3>
+              {canManage && (
+                <button
+                  type="button"
+                  onClick={() => onEditFull(activeProduct)}
+                  className="mt-1 text-[11px] font-semibold text-blue-600 hover:text-blue-700 cursor-pointer"
+                >
+                  {activeProduct.imageUrl ? 'Change Photo' : 'Add Photo'}
+                </button>
+              )}
             </div>
-            <h3 className="text-base font-bold text-slate-900 mt-1 leading-snug break-words">
-              {activeProduct.name}
-            </h3>
           </div>
           <button
             type="button"

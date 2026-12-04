@@ -19,6 +19,41 @@ export function isChunkLoadError(err: unknown): boolean {
   );
 }
 
+export function isStaleReactHookMismatchError(err: unknown): boolean {
+  if (!err) return false;
+  const msg =
+    typeof err === 'string'
+      ? err
+      : err instanceof Error
+      ? `${err.name}: ${err.message}`
+      : String(err);
+  const lower = msg.toLowerCase();
+  return (
+    lower.includes('invalid hook call') ||
+    /cannot read properties of null \(reading ['"]use(state|effect|context|ref|memo|callback|reducer|layouteffect|id)['"]\)/.test(
+      lower
+    )
+  );
+}
+
+const CHUNK_RELOAD_GUARD_KEY = 'sokopos_chunk_reload_at';
+
+export function triggerGuardedPageReload(reason?: unknown): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    const lastReload = Number(sessionStorage.getItem(CHUNK_RELOAD_GUARD_KEY) || '0');
+    if (!Number.isFinite(lastReload) || Date.now() - lastReload > 15_000) {
+      sessionStorage.setItem(CHUNK_RELOAD_GUARD_KEY, String(Date.now()));
+      console.warn('[SokoPoS] Recovering from stale module chunk via reload:', reason);
+      window.location.reload();
+      return true;
+    }
+  } catch {
+    // Ignore storage restrictions
+  }
+  return false;
+}
+
 const wait = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 /**
@@ -67,6 +102,11 @@ export class SilentLazyBoundary extends Component<SilentBoundaryProps, SilentBou
   }
 
   public componentDidCatch(error: Error) {
+    if (isChunkLoadError(error) || isStaleReactHookMismatchError(error)) {
+      if (triggerGuardedPageReload(error?.message || error)) {
+        return;
+      }
+    }
     console.warn('[SokoPoS] Isolated optional module error:', error?.message || error);
   }
 
