@@ -41,7 +41,6 @@ import {
   QrCode,
   Copy,
   Mail,
-  Landmark,
   UploadCloud,
   Image as ImageIcon,
   Loader2,
@@ -58,7 +57,7 @@ import { SUPER_ADMIN_EMAIL, isSuperAdminEmail } from '../data/initialData';
 import { ResetStoreModal } from './ResetStoreModal';
 import { TaxManagementPanel } from './TaxManagementPanel';
 import { LoyaltySettingsPanel } from './LoyaltySettingsPanel';
-import { PaystackSubaccountPanel } from './common/PaystackSubaccountPanel';
+import { MerchantDarajaSettingsPanel } from './common/MerchantDarajaSettingsPanel';
 import { BillingHistoryPanel } from './BillingHistoryPanel';
 import { SettingsSectionHeader } from './common/SettingsSectionHeader';
 import { StaffAndRolesTab } from './settings/StaffAndRolesTab';
@@ -138,9 +137,9 @@ const NAV_GROUPS: Array<{
       {
         id: 'settlement',
         domId: 'tab-settlement-btn',
-        label: 'Paystack Settlement',
+        label: 'M-Pesa Live Checkout',
         group: 'Payments & Compliance',
-        icon: Landmark,
+        icon: Smartphone,
       },
       {
         id: 'tax',
@@ -250,6 +249,7 @@ export const BusinessProfileSettingsModal: React.FC<BusinessProfileSettingsViewP
     transactions,
     storeSalesBackups,
     downloadSalesBackup,
+    refreshTenantSalesBackups,
     canResetStore,
     openPricingPage,
     soundFx,
@@ -263,6 +263,13 @@ export const BusinessProfileSettingsModal: React.FC<BusinessProfileSettingsViewP
   );
 
   const [isResetStoreModalOpen, setIsResetStoreModalOpen] = useState(false);
+  const [downloadingBackupId, setDownloadingBackupId] = useState<string | null>(null);
+
+  React.useEffect(() => {
+    if (activeTab === 'reset') {
+      void refreshTenantSalesBackups(false);
+    }
+  }, [activeTab, refreshTenantSalesBackups]);
 
   const requestedTab = initialTab || businessSettingsDefaultTab;
   const prevRequestedTabRef = React.useRef<BusinessSettingsTabId | undefined>(requestedTab);
@@ -804,9 +811,11 @@ export const BusinessProfileSettingsModal: React.FC<BusinessProfileSettingsViewP
   );
 
   const activeNavMeta = ALL_NAV_ITEMS.find((item) => item.id === activeTab) || ALL_NAV_ITEMS[0];
-  const isPaystackVerified = Boolean(
-    currentBusiness?.paystackSubaccountCode?.startsWith('ACCT_') &&
-      currentBusiness?.paystackSubaccountStatus === 'verified'
+  const isDarajaVerified = Boolean(
+    currentBusiness?.darajaConfig?.status === 'verified' ||
+      locations.some(
+        (loc) => loc.darajaConfig?.status === 'verified' && loc.darajaConfig?.overrideEnabled !== false
+      )
   );
   const activeTaxRuleCount = currentBusiness?.taxSettings?.rules?.filter((r) => r.isActive).length ?? 3;
   const loyaltyPointsPerUnit = currentBusiness?.loyaltySettings?.pointsPerCurrencyUnit || 10;
@@ -825,9 +834,9 @@ export const BusinessProfileSettingsModal: React.FC<BusinessProfileSettingsViewP
         return (
           <span
             className={`w-1.5 h-1.5 rounded-full shrink-0 ${
-              isPaystackVerified ? 'bg-emerald-500' : 'bg-slate-300 dark:bg-slate-600'
+              isDarajaVerified ? 'bg-emerald-500' : 'bg-slate-300 dark:bg-slate-600'
             }`}
-            title={isPaystackVerified ? 'Paystack verified' : 'Not linked'}
+            title={isDarajaVerified ? 'Daraja M-Pesa verified' : 'Not configured'}
           />
         );
       case 'tax':
@@ -1773,11 +1782,11 @@ export const BusinessProfileSettingsModal: React.FC<BusinessProfileSettingsViewP
           )}
 
           {/* ========================================================= */}
-          {/* TAB: PAYSTACK SETTLEMENT SUBACCOUNT */}
+          {/* TAB: M-PESA LIVE CHECKOUT (DARAJA API) */}
           {/* ========================================================= */}
           {activeTab === 'settlement' && currentBusiness && (
             <div className="max-w-4xl mx-auto">
-              <PaystackSubaccountPanel targetBusiness={currentBusiness} />
+              <MerchantDarajaSettingsPanel targetBusiness={currentBusiness} locations={locations} />
             </div>
           )}
 
@@ -3311,16 +3320,36 @@ export const BusinessProfileSettingsModal: React.FC<BusinessProfileSettingsViewP
                                   <div className="text-slate-500 dark:text-slate-400 tabular-nums">
                                     {b.transactionCount} transactions · {b.currency} {b.grossSales.toLocaleString()} gross · Purged by{' '}
                                     {b.purgedByName} ({b.purgedByRole})
+                                    {b.storageBackend ? (
+                                      <>
+                                        {' · '}
+                                        <span className="font-medium text-slate-600 dark:text-slate-300">
+                                          {b.storageBackend === 'r2'
+                                            ? 'R2 Archive'
+                                            : b.storageBackend === 'firestore'
+                                            ? 'Cloud Backup'
+                                            : 'Local'}
+                                        </span>
+                                      </>
+                                    ) : null}
                                   </div>
                                 </div>
                                 <button
                                   id={`download-backup-${b.id}`}
                                   type="button"
-                                  onClick={() => downloadSalesBackup(b.id)}
-                                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 font-medium text-xs border border-slate-200 dark:border-slate-700 transition cursor-pointer self-start sm:self-auto"
+                                  disabled={downloadingBackupId === b.id}
+                                  onClick={() => {
+                                    setDownloadingBackupId(b.id);
+                                    void Promise.resolve(downloadSalesBackup(b.id)).finally(() =>
+                                      setDownloadingBackupId(null)
+                                    );
+                                  }}
+                                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 font-medium text-xs border border-slate-200 dark:border-slate-700 transition cursor-pointer self-start sm:self-auto disabled:opacity-50"
                                 >
                                   <Download className="w-3.5 h-3.5" />
-                                  <span>Download JSON</span>
+                                  <span>
+                                    {downloadingBackupId === b.id ? 'Fetching...' : 'Download JSON'}
+                                  </span>
                                 </button>
                               </div>
                             ))}

@@ -420,6 +420,51 @@ service cloud.firestore {
              (!('digitaxOverrideEnabled' in data) || data.digitaxOverrideEnabled is bool);
     }
 
+    function isValidDarajaConfigMap(cfg) {
+      return cfg is map &&
+             !('consumerKey' in cfg) &&
+             !('consumerSecret' in cfg) &&
+             !('passkey' in cfg) &&
+             !('consumer_key' in cfg) &&
+             !('consumer_secret' in cfg) &&
+             cfg.keys().hasAll(['status', 'environment', 'transactionType', 'shortCode', 'hasCredentials']) &&
+             cfg.keys().hasOnly([
+               'status', 'environment', 'transactionType', 'shortCode', 'partyB',
+               'accountReferencePrefix', 'consumerKeyMasked', 'consumerSecretMasked', 'passkeyMasked',
+               'hasCredentials', 'overrideEnabled', 'verifiedAt', 'updatedAt', 'updatedBy', 'lastError',
+               'c2bRegisteredAt', 'c2bResponseType', 'c2bValidationUrl', 'c2bConfirmationUrl', 'c2bLastError'
+             ]) &&
+             cfg.status in ['unconfigured', 'verified', 'error'] &&
+             cfg.environment in ['sandbox', 'production'] &&
+             cfg.transactionType in ['CustomerBuyGoodsOnline', 'CustomerPayBillOnline'] &&
+             cfg.shortCode is string && cfg.shortCode.size() <= 16 &&
+             (!('partyB' in cfg) || cfg.partyB == null || (cfg.partyB is string && cfg.partyB.size() <= 16)) &&
+             (!('accountReferencePrefix' in cfg) || cfg.accountReferencePrefix == null || (cfg.accountReferencePrefix is string && cfg.accountReferencePrefix.size() <= 24)) &&
+             (!('consumerKeyMasked' in cfg) || cfg.consumerKeyMasked == null || (cfg.consumerKeyMasked is string && cfg.consumerKeyMasked.size() <= 32)) &&
+             (!('consumerSecretMasked' in cfg) || cfg.consumerSecretMasked == null || (cfg.consumerSecretMasked is string && cfg.consumerSecretMasked.size() <= 32)) &&
+             (!('passkeyMasked' in cfg) || cfg.passkeyMasked == null || (cfg.passkeyMasked is string && cfg.passkeyMasked.size() <= 32)) &&
+             cfg.hasCredentials is bool &&
+             (!('overrideEnabled' in cfg) || cfg.overrideEnabled == null || cfg.overrideEnabled is bool) &&
+             (!('verifiedAt' in cfg) || cfg.verifiedAt == null || (cfg.verifiedAt is string && cfg.verifiedAt.size() <= 64)) &&
+             (!('updatedAt' in cfg) || cfg.updatedAt == null || (cfg.updatedAt is string && cfg.updatedAt.size() <= 64)) &&
+             (!('updatedBy' in cfg) || cfg.updatedBy == null || (cfg.updatedBy is string && cfg.updatedBy.size() <= 160)) &&
+             (!('lastError' in cfg) || cfg.lastError == null || (cfg.lastError is string && cfg.lastError.size() <= 300)) &&
+             (!('c2bRegisteredAt' in cfg) || cfg.c2bRegisteredAt == null || (cfg.c2bRegisteredAt is string && cfg.c2bRegisteredAt.size() <= 64)) &&
+             (!('c2bResponseType' in cfg) || cfg.c2bResponseType == null || cfg.c2bResponseType in ['Completed', 'Cancelled']) &&
+             (!('c2bValidationUrl' in cfg) || cfg.c2bValidationUrl == null || (cfg.c2bValidationUrl is string && cfg.c2bValidationUrl.size() <= 512)) &&
+             (!('c2bConfirmationUrl' in cfg) || cfg.c2bConfirmationUrl == null || (cfg.c2bConfirmationUrl is string && cfg.c2bConfirmationUrl.size() <= 512)) &&
+             (!('c2bLastError' in cfg) || cfg.c2bLastError == null || (cfg.c2bLastError is string && cfg.c2bLastError.size() <= 300));
+    }
+
+    function isValidEntityDarajaConfig(data) {
+      return !('darajaConsumerKey' in data) &&
+             !('darajaConsumerSecret' in data) &&
+             !('darajaPasskey' in data) &&
+             (!('darajaConfig' in data) ||
+              data.darajaConfig == null ||
+              isValidDarajaConfigMap(data.darajaConfig));
+    }
+
     function isValidTransactionEtimsPins(data) {
       return !('etimsData' in data) ||
              data.etimsData == null ||
@@ -455,7 +500,7 @@ service cloud.firestore {
              (!('kraPin' in data) || isValidKraPinOrEmpty(data.kraPin));
     }
 
-    // Businesses Collection (Tenants - billing, status, taxNumber/taxSettings, and Paystack subaccount fields protected)
+    // Businesses Collection (Tenants - billing, status, taxNumber/taxSettings, darajaConfig, and legacy settlement fields protected)
     match /businesses/{businessId} {
       allow get: if isSignedIn() && isValidId(businessId) && (
         isSuperAdmin() ||
@@ -468,7 +513,7 @@ service cloud.firestore {
       );
       allow create: if isEmailVerified() && isValidId(businessId) && (
         !('legalConsent' in request.resource.data) || isValidLegalConsent(request.resource.data.legalConsent)
-      ) && isValidBusinessTaxFields(request.resource.data) && isValidBusinessBrandingSettings(request.resource.data, businessId) && isValidReferralFields(request.resource.data) && (
+      ) && isValidBusinessTaxFields(request.resource.data) && isValidBusinessBrandingSettings(request.resource.data, businessId) && isValidEntityDarajaConfig(request.resource.data) && isValidReferralFields(request.resource.data) && (
         isSuperAdmin() ||
         (
           businessId != 'biz-demo' &&
@@ -479,7 +524,8 @@ service cloud.firestore {
           (!('plan' in request.resource.data) || request.resource.data.plan == 'free') &&
           (!('status' in request.resource.data) || request.resource.data.status == 'active') &&
           !('subscription' in request.resource.data) &&
-          (!('paystackSubaccountStatus' in request.resource.data) || request.resource.data.paystackSubaccountStatus != 'verified')
+          (!('paystackSubaccountStatus' in request.resource.data) || request.resource.data.paystackSubaccountStatus != 'verified') &&
+          (!('darajaConfig' in request.resource.data) || request.resource.data.darajaConfig == null || !('status' in request.resource.data.darajaConfig) || request.resource.data.darajaConfig.status != 'verified')
         )
       );
       allow update: if isEmailVerified() && isValidId(businessId) && (
@@ -491,6 +537,9 @@ service cloud.firestore {
       ) && (
         !request.resource.data.diff(resource.data).affectedKeys().hasAny(['brandingSettings']) ||
         isValidBusinessBrandingSettings(request.resource.data, businessId)
+      ) && (
+        !request.resource.data.diff(resource.data).affectedKeys().hasAny(['darajaConfig']) ||
+        isValidEntityDarajaConfig(request.resource.data)
       ) && isValidReferralFields(request.resource.data) && (
         isSuperAdmin() ||
         (
@@ -499,6 +548,7 @@ service cloud.firestore {
             hasTenantAccess(businessId)
           ) &&
           (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['taxNumber', 'taxSettings']) || isOwnerOrBusinessOwnerRole(businessId)) &&
+          (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['darajaConfig']) || isOwnerOrBusinessOwnerRole(businessId)) &&
           (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['referredByAffiliateId', 'referredByCode', 'referredAt']) ||
             (isOwnerOf(businessId) && hasUnsetReferralFields(resource.data))) &&
           !request.resource.data.diff(resource.data).affectedKeys().hasAny([
@@ -616,11 +666,18 @@ service cloud.firestore {
         (resource != null && resource.data.businessId is string && hasTenantAccess(resource.data.businessId))
       );
       allow list: if hasTenantListAccess(resource.data.businessId);
-      allow create: if isValidId(locationId) && isValidLocationDigitaxFields(request.resource.data) && (
+      allow create: if isValidId(locationId) && isValidLocationDigitaxFields(request.resource.data) && isValidEntityDarajaConfig(request.resource.data) && (
         isSuperAdmin() ||
-        (isEmailVerified() && request.resource.data.businessId is string && request.resource.data.businessId.size() > 0 && request.resource.data.businessId != 'biz-demo' && hasTenantAccess(request.resource.data.businessId))
+        (
+          isEmailVerified() &&
+          request.resource.data.businessId is string &&
+          request.resource.data.businessId.size() > 0 &&
+          request.resource.data.businessId != 'biz-demo' &&
+          hasTenantAccess(request.resource.data.businessId) &&
+          (!('darajaConfig' in request.resource.data) || isOwnerOrBusinessOwnerRole(request.resource.data.businessId))
+        )
       );
-      allow update: if isValidId(locationId) && isValidLocationDigitaxFields(request.resource.data) && (
+      allow update: if isValidId(locationId) && isValidLocationDigitaxFields(request.resource.data) && isValidEntityDarajaConfig(request.resource.data) && (
         isSuperAdmin() ||
         (
           resource != null &&
@@ -636,7 +693,8 @@ service cloud.firestore {
               'digitaxHasApiKey',
               'digitaxKeyMasked',
               'digitaxKeyUpdatedAt',
-              'digitaxOverrideEnabled'
+              'digitaxOverrideEnabled',
+              'darajaConfig'
             ]) ||
             isOwnerOrBusinessOwnerRole(resource.data.businessId)
           )
@@ -1093,7 +1151,7 @@ service cloud.firestore {
       allow delete: if isSuperAdmin() && isValidTrafficEventId(eventId);
     }
 
-    // Server-side Payment Gateway Records (Daraja STK & Paystack webhook/verify audit log)
+    // Server-side Payment Gateway Records (Daraja STK & archived Paystack verify audit log)
     function isValidPaymentRecordId(recordId) {
       return recordId is string &&
              recordId.size() > 0 &&
@@ -1105,7 +1163,7 @@ service cloud.firestore {
       return data.keys().hasAll(['reference', 'provider', 'status']) &&
              data.keys().hasOnly([
                'reference', 'provider', 'flowType', 'channel', 'amountKes', 'status',
-               'businessId', 'planId', 'billingCycle', 'durationDays',
+               'businessId', 'locationId', 'darajaEnv', 'planId', 'billingCycle', 'durationDays',
                'checkoutRequestId', 'merchantRequestId', 'mpesaReceiptNumber',
                'phone', 'customerEmail', 'ownerEmail', 'resultCode', 'pollAttempts',
                'resolvedBy', 'adminNote', 'reconciledByEmail', 'gatewayResponse',
@@ -1119,6 +1177,8 @@ service cloud.firestore {
              (!('channel' in data) || data.channel in ['mpesa_stk', 'card']) &&
              (!('amountKes' in data) || (data.amountKes is number && data.amountKes >= 0)) &&
              (!('businessId' in data) || (data.businessId is string && data.businessId.size() <= 128)) &&
+             (!('locationId' in data) || (data.locationId is string && data.locationId.size() <= 128)) &&
+             (!('darajaEnv' in data) || data.darajaEnv in ['sandbox', 'production']) &&
              (!('planId' in data) || (data.planId is string && data.planId.size() <= 64)) &&
              (!('billingCycle' in data) || (data.billingCycle is string && data.billingCycle.size() <= 32)) &&
              (!('durationDays' in data) || (data.durationDays is number && data.durationDays >= 0)) &&

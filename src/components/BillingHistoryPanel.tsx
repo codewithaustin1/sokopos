@@ -355,7 +355,7 @@ export const BillingHistoryPanel: React.FC = () => {
               </p>
               <p className="text-xs text-slate-500 dark:text-slate-400">
                 {records.length === 0
-                  ? 'Completed M-Pesa Express and Paystack card payments will appear here with verification codes.'
+                  ? 'Completed Safaricom M-Pesa Express subscription payments will appear here with verification codes.'
                   : 'Try switching status tabs or clearing your search query.'}
               </p>
             </div>

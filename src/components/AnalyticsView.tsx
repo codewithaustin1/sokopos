@@ -109,8 +109,10 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
     isBiSyncing,
     isBiDataLoading,
     biLastSyncedAt,
+    biArchiveStats,
     refreshTenantBiData,
     syncAnalyticsRollups,
+    compactBiArchivesNow,
     saveAnalyticsTarget,
     saveAnalyticsSavedView,
     deleteAnalyticsSavedView,
@@ -657,6 +659,12 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
             <span>{skuRows.length} active SKUs</span>
             <span aria-hidden="true">·</span>
             <span>{lastSyncDisplay}</span>
+            {!isDemoSession && biArchiveStats.archivedCount > 0 && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span>{biArchiveStats.archivedCount}d R2 archive</span>
+              </>
+            )}
             <span aria-hidden="true">·</span>
             <span className="font-mono">{currency}</span>
           </p>
@@ -671,7 +679,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
               refreshTenantBiData(true).catch(() => {});
             }}
             disabled={isBiSyncing || isBiDataLoading}
-            title="Sync & refresh daily P&L rollup snapshots from Firestore"
+            title="Sync 30d live rollups &amp; load R2 historical archives"
             className="p-2 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-600 transition cursor-pointer disabled:opacity-50"
           >
             <RefreshCw className={`w-4 h-4 ${isBiSyncing || isBiDataLoading ? 'animate-spin text-blue-600' : ''}`} />
@@ -733,22 +741,36 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
                   </button>
                 )}
                 {!isDemoSession && (
-                  <button
-                    type="button"
-                    disabled={isBiDataLoading}
-                    onClick={() => {
-                      setIsToolsMenuOpen(false);
-                      refreshTenantBiData(true).catch(() => {});
-                    }}
-                    className="w-full px-3.5 py-2 text-left text-xs text-slate-700 hover:bg-slate-50 flex items-center gap-2.5 cursor-pointer disabled:opacity-50"
-                  >
-                    <History className="w-3.5 h-3.5 text-slate-500" />
-                    <span>
-                      {isBiDataLoading
-                        ? 'Refreshing 5-year rollups...'
-                        : 'Refresh 5-Year Rollups'}
-                    </span>
-                  </button>
+                  <>
+                    <button
+                      type="button"
+                      disabled={isBiDataLoading}
+                      onClick={() => {
+                        setIsToolsMenuOpen(false);
+                        refreshTenantBiData(true).catch(() => {});
+                      }}
+                      className="w-full px-3.5 py-2 text-left text-xs text-slate-700 hover:bg-slate-50 flex items-center gap-2.5 cursor-pointer disabled:opacity-50"
+                    >
+                      <History className="w-3.5 h-3.5 text-slate-500" />
+                      <span>
+                        {isBiDataLoading
+                          ? 'Refreshing 5-year rollups...'
+                          : 'Refresh 5-Year Rollups'}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isBiSyncing}
+                      onClick={() => {
+                        setIsToolsMenuOpen(false);
+                        void compactBiArchivesNow();
+                      }}
+                      className="w-full px-3.5 py-2 text-left text-xs text-slate-700 hover:bg-slate-50 flex items-center gap-2.5 cursor-pointer disabled:opacity-50"
+                    >
+                      <RefreshCw className="w-3.5 h-3.5 text-slate-500" />
+                      <span>Compact &amp; Archive &gt;30d BI to R2</span>
+                    </button>
+                  </>
                 )}
                 {canResetStore(currentBusiness?.id || '').allowed && (
                   <>

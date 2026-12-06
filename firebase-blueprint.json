@@ -65,12 +65,30 @@
         "referredByAffiliateId": { "type": "string", "maxLength": 128 },
         "referredByCode": { "type": "string", "maxLength": 32 },
         "referredAt": { "type": "string", "maxLength": 64 },
-        "paystackSubaccountCode": { "type": "string" },
-        "paystackSettlementBank": { "type": "string" },
-        "paystackSettlementAccountMask": { "type": "string" },
-        "paystackSubaccountStatus": { "type": "string", "enum": ["verified", "unconfigured", "inactive"] },
-        "paystackSubaccountVerifiedAt": { "type": "string" },
-        "paystackFeeBearer": { "type": "string", "enum": ["subaccount"] },
+        "darajaConfig": {
+          "type": "object",
+          "properties": {
+            "status": { "type": "string", "enum": ["unconfigured", "verified", "error"] },
+            "environment": { "type": "string", "enum": ["sandbox", "production"] },
+            "transactionType": { "type": "string", "enum": ["CustomerBuyGoodsOnline", "CustomerPayBillOnline"] },
+            "shortCode": { "type": "string", "maxLength": 32 },
+            "partyB": { "type": "string", "maxLength": 32 },
+            "accountReferencePrefix": { "type": "string", "maxLength": 32 },
+            "consumerKeyMasked": { "type": "string", "maxLength": 32 },
+            "consumerSecretMasked": { "type": "string", "maxLength": 32 },
+            "passkeyMasked": { "type": "string", "maxLength": 32 },
+            "hasCredentials": { "type": "boolean" },
+            "verifiedAt": { "type": "string", "maxLength": 64 },
+            "updatedAt": { "type": "string", "maxLength": 64 },
+            "updatedBy": { "type": "string", "maxLength": 160 },
+            "lastError": { "type": "string", "maxLength": 256 },
+            "c2bRegisteredAt": { "type": "string", "maxLength": 64 },
+            "c2bResponseType": { "type": "string", "enum": ["Completed", "Cancelled"] },
+            "c2bValidationUrl": { "type": "string", "maxLength": 512 },
+            "c2bConfirmationUrl": { "type": "string", "maxLength": 512 },
+            "c2bLastError": { "type": "string", "maxLength": 300 }
+          }
+        },
         "retailTheme": { "type": "string", "enum": ["classic", "emerald", "amber", "burgundy", "industrial"] },
         "hardwareSettings": {
           "type": "object",
@@ -263,7 +281,32 @@
         "digitaxHasApiKey": { "type": "boolean" },
         "digitaxKeyMasked": { "type": "string", "maxLength": 32 },
         "digitaxKeyUpdatedAt": { "type": "string", "maxLength": 64 },
-        "digitaxOverrideEnabled": { "type": "boolean" }
+        "digitaxOverrideEnabled": { "type": "boolean" },
+        "darajaConfig": {
+          "type": "object",
+          "properties": {
+            "status": { "type": "string", "enum": ["unconfigured", "verified", "error"] },
+            "environment": { "type": "string", "enum": ["sandbox", "production"] },
+            "transactionType": { "type": "string", "enum": ["CustomerBuyGoodsOnline", "CustomerPayBillOnline"] },
+            "shortCode": { "type": "string", "maxLength": 32 },
+            "partyB": { "type": "string", "maxLength": 32 },
+            "accountReferencePrefix": { "type": "string", "maxLength": 32 },
+            "consumerKeyMasked": { "type": "string", "maxLength": 32 },
+            "consumerSecretMasked": { "type": "string", "maxLength": 32 },
+            "passkeyMasked": { "type": "string", "maxLength": 32 },
+            "hasCredentials": { "type": "boolean" },
+            "overrideEnabled": { "type": "boolean" },
+            "verifiedAt": { "type": "string", "maxLength": 64 },
+            "updatedAt": { "type": "string", "maxLength": 64 },
+            "updatedBy": { "type": "string", "maxLength": 160 },
+            "lastError": { "type": "string", "maxLength": 256 },
+            "c2bRegisteredAt": { "type": "string", "maxLength": 64 },
+            "c2bResponseType": { "type": "string", "enum": ["Completed", "Cancelled"] },
+            "c2bValidationUrl": { "type": "string", "maxLength": 512 },
+            "c2bConfirmationUrl": { "type": "string", "maxLength": 512 },
+            "c2bLastError": { "type": "string", "maxLength": 300 }
+          }
+        }
       },
       "required": ["id", "businessId", "name", "code", "city"]
     },
@@ -512,7 +555,7 @@
     },
     "AffiliateCommission": {
       "title": "AffiliateCommission",
-      "description": "Immutable recurring commission ledger entry tied to a Paystack subscription payment",
+      "description": "Immutable recurring commission ledger entry tied to a paid subscription payment",
       "type": "object",
       "properties": {
         "id": { "type": "string" },
@@ -603,7 +646,7 @@
     },
     "PaymentRecord": {
       "title": "PaymentRecord",
-      "description": "Server-authoritative payment intent, Daraja STK Push / Paystack webhook audit, and verification record",
+      "description": "Server-authoritative payment intent, Daraja STK Push / archived Paystack audit, and verification record",
       "type": "object",
       "properties": {
         "reference": { "type": "string", "maxLength": 128 },
@@ -613,6 +656,8 @@
         "amountKes": { "type": "number" },
         "status": { "type": "string", "enum": ["pending", "pay_offline", "success", "failed", "abandoned"] },
         "businessId": { "type": "string", "maxLength": 128 },
+        "locationId": { "type": "string", "maxLength": 128 },
+        "darajaEnv": { "type": "string", "enum": ["sandbox", "production"] },
         "planId": { "type": "string", "maxLength": 64 },
         "billingCycle": { "type": "string", "maxLength": 32 },
         "durationDays": { "type": "number" },
@@ -816,7 +861,7 @@
     },
     "/payment_records/{recordId}": {
       "schema": "PaymentRecord",
-      "description": "Server-side payment intents, Daraja STK Push callbacks, and Paystack webhook records"
+      "description": "Server-side payment intents, Daraja STK Push callbacks, and archived Paystack audit records"
     },
     "/analytics_daily_rollups/{rollupId}": {
       "schema": "AnalyticsDailyRollup",

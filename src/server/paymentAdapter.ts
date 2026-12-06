@@ -1,7 +1,9 @@
 import crypto from 'crypto';
 
-export type PaymentProviderName = 'paystack' | 'daraja';
-export type PaymentChannel = 'mpesa_stk' | 'card';
+export type PaymentProviderName = 'daraja';
+export type PaymentRecordProvider = 'daraja' | 'paystack';
+export type PaymentChannel = 'mpesa_stk';
+export type PaymentRecordChannel = 'mpesa_stk' | 'card';
 export type PaymentFlowType = 'pos_sale' | 'subscription';
 
 export interface MpesaStkInitParams {
@@ -12,8 +14,6 @@ export interface MpesaStkInitParams {
   callbackUrl?: string;
   accountReference?: string;
   transactionDesc?: string;
-  subaccount?: string;
-  bearer?: 'account' | 'subaccount';
   metadata?: Record<string, any>;
 }
 
@@ -29,75 +29,9 @@ export interface MpesaStkInitResult {
   error?: string;
 }
 
-export interface CardCheckoutInitParams {
-  amountKes: number;
-  email: string;
-  reference: string;
-  callbackUrl?: string;
-  channels?: ('card' | 'mobile_money')[];
-  subaccount?: string;
-  bearer?: 'account' | 'subaccount';
-  metadata?: Record<string, any>;
-}
-
-export interface CardCheckoutInitResult {
-  success: boolean;
-  provider: PaymentProviderName;
-  reference: string;
-  authorizationUrl?: string;
-  accessCode?: string;
-  status: 'pending' | 'failed';
-  error?: string;
-}
-
-export interface SettlementBankOption {
-  name: string;
-  code: string;
-  type: string;
-  currency: string;
-  active: boolean;
-}
-
-export interface SubaccountDetails {
-  found: boolean;
-  subaccountCode: string;
-  businessName?: string;
-  settlementBank?: string;
-  accountNumberMask?: string;
-  percentageCharge?: number;
-  active: boolean;
-  error?: string;
-}
-
-export interface CreateSubaccountParams {
-  businessName: string;
-  settlementBankCode: string;
-  accountNumber: string;
-  primaryContactEmail?: string;
-  primaryContactPhone?: string;
-  description?: string;
-}
-
-export interface CreateSubaccountResult {
-  success: boolean;
-  subaccountCode?: string;
-  businessName?: string;
-  settlementBank?: string;
-  accountNumberMask?: string;
-  active?: boolean;
-  error?: string;
-}
-
-export function maskAccountNumber(accountNumber: string | undefined | null): string {
-  const clean = String(accountNumber || '').trim();
-  if (!clean) return '****';
-  if (clean.length <= 4) return `****${clean}`;
-  return `****${clean.slice(-4)}`;
-}
-
 export interface PaymentVerificationResult {
   verified: boolean;
-  provider: PaymentProviderName;
+  provider: PaymentRecordProvider;
   reference: string;
   status: 'success' | 'pending' | 'failed' | 'abandoned';
   amountKes?: number;
@@ -113,7 +47,6 @@ export interface PaymentProviderAdapter {
   readonly providerName: PaymentProviderName;
   isConfigured(): boolean;
   initiateMpesaStk(params: MpesaStkInitParams): Promise<MpesaStkInitResult>;
-  initializeCardCheckout(params: CardCheckoutInitParams): Promise<CardCheckoutInitResult>;
   verifyTransaction(reference: string): Promise<PaymentVerificationResult>;
   verifyWebhookSignature(rawBody: string, signature: string | undefined): boolean;
 }
@@ -132,375 +65,7 @@ export function normalizeKenyanPhone(phone: string): string {
   return phone.startsWith('+') ? phone : `+${digits}`;
 }
 
-export class PaystackAdapter implements PaymentProviderAdapter {
-  readonly providerName: PaymentProviderName = 'paystack';
-  private readonly baseUrl = 'https://api.paystack.co';
 
-  private getSecretKey(): string {
-    return (process.env.PAYSTACK_SECRET_KEY || '').trim();
-  }
-
-  private async fetchWithTimeout(url: string, init: RequestInit, timeoutMs = 15_000): Promise<Response> {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
-    try {
-      return await fetch(url, { ...init, signal: controller.signal });
-    } finally {
-      clearTimeout(timer);
-    }
-  }
-
-  isConfigured(): boolean {
-    const key = this.getSecretKey();
-    return Boolean(key && !key.includes('MY_PAYSTACK_SECRET_KEY'));
-  }
-
-  async initiateMpesaStk(params: MpesaStkInitParams): Promise<MpesaStkInitResult> {
-    const secretKey = this.getSecretKey();
-    if (!this.isConfigured()) {
-      return {
-        success: false,
-        provider: this.providerName,
-        reference: params.reference,
-        status: 'failed',
-        displayText: 'Paystack API key is not configured on the server.',
-        error: 'PAYSTACK_SECRET_KEY is not configured in server environment variables.',
-      };
-    }
-
-    const normalizedPhone = normalizeKenyanPhone(params.phone);
-    const amountSubunits = Math.round(Number(params.amountKes) * 100);
-    if (!Number.isFinite(amountSubunits) || amountSubunits < 100) {
-      return {
-        success: false,
-        provider: this.providerName,
-        reference: params.reference,
-        status: 'failed',
-        displayText: 'Invalid payment amount.',
-        error: 'Amount must be at least KES 1.00.',
-      };
-    }
-
-    const payload: Record<string, any> = {
-      email: params.email,
-      amount: String(amountSubunits),
-      currency: 'KES',
-      reference: params.reference,
-      mobile_money: {
-        phone: normalizedPhone,
-        provider: 'mpesa',
-      },
-      metadata: params.metadata || {},
-    };
-    if (params.subaccount) {
-      payload.subaccount = params.subaccount;
-      payload.bearer = params.bearer || 'subaccount';
-    }
-
-    const response = await this.fetchWithTimeout(
-      `${this.baseUrl}/charge`,
-      {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${secretKey}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify(payload),
-      },
-      20_000
-    );
-
-    const data: any = await response.json().catch(() => ({}));
-    if (!response.ok || !data?.status) {
-      return {
-        success: false,
-        provider: this.providerName,
-        reference: params.reference,
-        status: 'failed',
-        displayText: data?.message || 'Failed to initiate M-Pesa STK Push.',
-        error: data?.message || `Paystack error (${response.status})`,
-      };
-    }
-
-    const txStatus = data?.data?.status;
-    return {
-      success: true,
-      provider: this.providerName,
-      reference: data?.data?.reference || params.reference,
-      status: txStatus === 'success' ? 'success' : txStatus === 'pay_offline' ? 'pay_offline' : 'pending',
-      displayText:
-        data?.data?.display_text ||
-        `M-Pesa STK prompt sent to ${normalizedPhone}. Please enter your M-Pesa PIN.`,
-    };
-  }
-
-  async initializeCardCheckout(params: CardCheckoutInitParams): Promise<CardCheckoutInitResult> {
-    const secretKey = this.getSecretKey();
-    if (!this.isConfigured()) {
-      return {
-        success: false,
-        provider: this.providerName,
-        reference: params.reference,
-        status: 'failed',
-        error: 'PAYSTACK_SECRET_KEY is not configured in server environment variables.',
-      };
-    }
-
-    const amountSubunits = Math.round(Number(params.amountKes) * 100);
-    if (!Number.isFinite(amountSubunits) || amountSubunits < 100) {
-      return {
-        success: false,
-        provider: this.providerName,
-        reference: params.reference,
-        status: 'failed',
-        error: 'Amount must be at least KES 1.00.',
-      };
-    }
-
-    const payload: Record<string, any> = {
-      email: params.email,
-      amount: String(amountSubunits),
-      currency: 'KES',
-      reference: params.reference,
-      channels: params.channels && params.channels.length > 0 ? params.channels : ['card'],
-      ...(params.callbackUrl ? { callback_url: params.callbackUrl } : {}),
-      metadata: params.metadata || {},
-    };
-    if (params.subaccount) {
-      payload.subaccount = params.subaccount;
-      payload.bearer = params.bearer || 'subaccount';
-    }
-
-    const response = await this.fetchWithTimeout(
-      `${this.baseUrl}/transaction/initialize`,
-      {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${secretKey}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify(payload),
-      },
-      20_000
-    );
-
-    const data: any = await response.json().catch(() => ({}));
-    if (!response.ok || !data?.status || !data?.data?.authorization_url) {
-      return {
-        success: false,
-        provider: this.providerName,
-        reference: params.reference,
-        status: 'failed',
-        error: data?.message || `Failed to initialize card checkout (${response.status})`,
-      };
-    }
-
-    return {
-      success: true,
-      provider: this.providerName,
-      reference: data.data.reference || params.reference,
-      authorizationUrl: data.data.authorization_url,
-      accessCode: data.data.access_code,
-      status: 'pending',
-    };
-  }
-
-  async listSettlementBanks(country = 'kenya'): Promise<SettlementBankOption[]> {
-    const secretKey = this.getSecretKey();
-    if (!this.isConfigured()) {
-      return [];
-    }
-    const response = await this.fetchWithTimeout(
-      `${this.baseUrl}/bank?country=${encodeURIComponent(country)}&perPage=100`,
-      {
-        headers: {
-          Authorization: `Bearer ${secretKey}`,
-        },
-      },
-      15_000
-    );
-    const data: any = await response.json().catch(() => ({}));
-    if (!response.ok || !data?.status || !Array.isArray(data?.data)) {
-      return [];
-    }
-    return data.data
-      .filter((b: any) => b?.code && b?.name && b.active !== false)
-      .map((b: any) => ({
-        name: String(b.name),
-        code: String(b.code),
-        type: String(b.type || 'bank'),
-        currency: String(b.currency || 'KES'),
-        active: b.active !== false,
-      }));
-  }
-
-  async fetchSubaccount(subaccountCode: string): Promise<SubaccountDetails> {
-    const cleanCode = String(subaccountCode || '').trim();
-    if (!this.isConfigured()) {
-      return {
-        found: false,
-        subaccountCode: cleanCode,
-        active: false,
-        error: 'PAYSTACK_SECRET_KEY is not configured in server environment variables.',
-      };
-    }
-    if (!cleanCode || !cleanCode.startsWith('ACCT_')) {
-      return {
-        found: false,
-        subaccountCode: cleanCode,
-        active: false,
-        error: 'Paystack subaccount code must start with ACCT_.',
-      };
-    }
-
-    const secretKey = this.getSecretKey();
-    const response = await this.fetchWithTimeout(
-      `${this.baseUrl}/subaccount/${encodeURIComponent(cleanCode)}`,
-      {
-        headers: {
-          Authorization: `Bearer ${secretKey}`,
-        },
-      },
-      15_000
-    );
-    const data: any = await response.json().catch(() => ({}));
-    if (!response.ok || !data?.status || !data?.data) {
-      return {
-        found: false,
-        subaccountCode: cleanCode,
-        active: false,
-        error: data?.message || `Subaccount ${cleanCode} was not found on Paystack (${response.status}).`,
-      };
-    }
-
-    const sa = data.data;
-    return {
-      found: true,
-      subaccountCode: String(sa.subaccount_code || cleanCode),
-      businessName: sa.business_name ? String(sa.business_name) : undefined,
-      settlementBank: sa.settlement_bank ? String(sa.settlement_bank) : undefined,
-      accountNumberMask: maskAccountNumber(sa.account_number),
-      percentageCharge: typeof sa.percentage_charge === 'number' ? sa.percentage_charge : undefined,
-      active: sa.active !== false,
-    };
-  }
-
-  async createSubaccount(params: CreateSubaccountParams): Promise<CreateSubaccountResult> {
-    if (!this.isConfigured()) {
-      return {
-        success: false,
-        error: 'PAYSTACK_SECRET_KEY is not configured in server environment variables.',
-      };
-    }
-
-    const secretKey = this.getSecretKey();
-    const response = await this.fetchWithTimeout(
-      `${this.baseUrl}/subaccount`,
-      {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${secretKey}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          business_name: params.businessName.trim(),
-          settlement_bank: params.settlementBankCode.trim(),
-          account_number: params.accountNumber.trim(),
-          percentage_charge: 0,
-          description: params.description || `SokoPoS merchant settlement for ${params.businessName}`,
-          ...(params.primaryContactEmail ? { primary_contact_email: params.primaryContactEmail } : {}),
-          ...(params.primaryContactPhone ? { primary_contact_phone: params.primaryContactPhone } : {}),
-        }),
-      },
-      20_000
-    );
-
-    const data: any = await response.json().catch(() => ({}));
-    if (!response.ok || !data?.status || !data?.data?.subaccount_code) {
-      return {
-        success: false,
-        error: data?.message || `Failed to create Paystack subaccount (${response.status}).`,
-      };
-    }
-
-    const sa = data.data;
-    return {
-      success: true,
-      subaccountCode: String(sa.subaccount_code),
-      businessName: sa.business_name ? String(sa.business_name) : params.businessName,
-      settlementBank: sa.settlement_bank ? String(sa.settlement_bank) : params.settlementBankCode,
-      accountNumberMask: maskAccountNumber(sa.account_number || params.accountNumber),
-      active: sa.active !== false,
-    };
-  }
-
-  async verifyTransaction(reference: string): Promise<PaymentVerificationResult> {
-    const secretKey = this.getSecretKey();
-    if (!this.isConfigured()) {
-      return {
-        verified: false,
-        provider: this.providerName,
-        reference,
-        status: 'failed',
-        error: 'PAYSTACK_SECRET_KEY is not configured on the server.',
-      };
-    }
-
-    const response = await this.fetchWithTimeout(
-      `${this.baseUrl}/transaction/verify/${encodeURIComponent(reference)}`,
-      {
-        headers: {
-          Authorization: `Bearer ${secretKey}`,
-        },
-      },
-      15_000
-    );
-
-    const data: any = await response.json().catch(() => ({}));
-    if (!response.ok || !data?.status) {
-      return {
-        verified: false,
-        provider: this.providerName,
-        reference,
-        status: response.status === 404 ? 'pending' : 'failed',
-        error: data?.message || `Verification request failed (${response.status})`,
-      };
-    }
-
-    const tx = data.data || {};
-    const txStatus = String(tx.status || '').toLowerCase();
-    const isSuccess = txStatus === 'success';
-
-    return {
-      verified: isSuccess,
-      provider: this.providerName,
-      reference: tx.reference || reference,
-      status: isSuccess
-        ? 'success'
-        : txStatus === 'failed'
-        ? 'failed'
-        : txStatus === 'abandoned'
-        ? 'abandoned'
-        : 'pending',
-      amountKes: typeof tx.amount === 'number' ? tx.amount / 100 : undefined,
-      channel: tx.channel,
-      gatewayResponse: tx.gateway_response,
-      paidAt: tx.paid_at,
-      metadata: tx.metadata && typeof tx.metadata === 'object' ? tx.metadata : undefined,
-    };
-  }
-
-  verifyWebhookSignature(rawBody: string, signature: string | undefined): boolean {
-    const secretKey = this.getSecretKey();
-    if (!secretKey || !signature) return false;
-    const expected = crypto.createHmac('sha512', secretKey).update(rawBody).digest('hex');
-    try {
-      return crypto.timingSafeEqual(Buffer.from(expected), Buffer.from(signature));
-    } catch {
-      return false;
-    }
-  }
-}
 
 
 export function normalizeDarajaMsisdn(phone: string): string {
@@ -574,11 +139,30 @@ export function parseDarajaStkCallback(body: any): DarajaCallbackParsed | null {
   return parsed;
 }
 
+export interface DarajaCredentialsConfig {
+  environment: 'sandbox' | 'production';
+  transactionType: 'CustomerBuyGoodsOnline' | 'CustomerPayBillOnline';
+  shortCode: string;
+  partyB?: string;
+  passkey: string;
+  consumerKey: string;
+  consumerSecret: string;
+  accountReferencePrefix?: string;
+}
+
 export class DarajaAdapter implements PaymentProviderAdapter {
   readonly providerName: PaymentProviderName = 'daraja';
-  private cachedToken: { token: string; expiresAt: number } | null = null;
+  private static readonly tokenCache = new Map<string, { token: string; expiresAt: number }>();
+  private readonly credentialsOverride?: DarajaCredentialsConfig;
+
+  constructor(credentialsOverride?: DarajaCredentialsConfig) {
+    this.credentialsOverride = credentialsOverride;
+  }
 
   getEnvironment(): 'sandbox' | 'production' {
+    if (this.credentialsOverride) {
+      return this.credentialsOverride.environment === 'production' ? 'production' : 'sandbox';
+    }
     const raw = (process.env.DARAJA_ENV || 'sandbox').trim().toLowerCase();
     return raw === 'production' || raw === 'live' ? 'production' : 'sandbox';
   }
@@ -589,9 +173,31 @@ export class DarajaAdapter implements PaymentProviderAdapter {
       : 'https://sandbox.safaricom.co.ke';
   }
 
-  private getCredentials() {
+  private getCredentials(): DarajaCredentialsConfig {
+    if (this.credentialsOverride) {
+      const shortCode = String(this.credentialsOverride.shortCode || '').trim();
+      const txType =
+        this.credentialsOverride.transactionType === 'CustomerBuyGoodsOnline'
+          ? 'CustomerBuyGoodsOnline'
+          : 'CustomerPayBillOnline';
+      const partyB = String(this.credentialsOverride.partyB || '').trim() || shortCode;
+      return {
+        environment: this.credentialsOverride.environment === 'production' ? 'production' : 'sandbox',
+        transactionType: txType,
+        shortCode,
+        partyB,
+        passkey: String(this.credentialsOverride.passkey || '').trim(),
+        consumerKey: String(this.credentialsOverride.consumerKey || '').trim(),
+        consumerSecret: String(this.credentialsOverride.consumerSecret || '').trim(),
+        accountReferencePrefix: this.credentialsOverride.accountReferencePrefix
+          ? String(this.credentialsOverride.accountReferencePrefix).trim()
+          : undefined,
+      };
+    }
+
     const shortCode = (process.env.DARAJA_SHORTCODE || '').trim();
     return {
+      environment: this.getEnvironment(),
       consumerKey: (process.env.DARAJA_CONSUMER_KEY || '').trim(),
       consumerSecret: (process.env.DARAJA_CONSUMER_SECRET || '').trim(),
       shortCode,
@@ -604,19 +210,34 @@ export class DarajaAdapter implements PaymentProviderAdapter {
     };
   }
 
+  private getTokenCacheKey(creds: DarajaCredentialsConfig): string {
+    const keyHash = crypto
+      .createHash('sha256')
+      .update(creds.consumerKey || '')
+      .digest('hex')
+      .slice(0, 12);
+    return `${creds.environment}:${creds.shortCode}:${keyHash}`;
+  }
+
   isConfigured(): boolean {
     const { consumerKey, consumerSecret, shortCode, passkey } = this.getCredentials();
     return Boolean(consumerKey && consumerSecret && shortCode && passkey);
   }
 
-  private async getAccessToken(forceRefresh = false): Promise<string> {
-    if (!forceRefresh && this.cachedToken && Date.now() < this.cachedToken.expiresAt - 60_000) {
-      return this.cachedToken.token;
+  private async fetchOAuthToken(forceRefresh = false): Promise<{ token: string; expiresInSec: number }> {
+    const creds = this.getCredentials();
+    const { consumerKey, consumerSecret } = creds;
+    if (!consumerKey || !consumerSecret) {
+      throw new Error('Daraja Consumer Key and Consumer Secret are required.');
     }
 
-    const { consumerKey, consumerSecret } = this.getCredentials();
-    if (!consumerKey || !consumerSecret) {
-      throw new Error('DARAJA_CONSUMER_KEY and DARAJA_CONSUMER_SECRET are not configured.');
+    const cacheKey = this.getTokenCacheKey(creds);
+    const cached = DarajaAdapter.tokenCache.get(cacheKey);
+    if (!forceRefresh && cached && Date.now() < cached.expiresAt - 60_000) {
+      return {
+        token: cached.token,
+        expiresInSec: Math.max(60, Math.round((cached.expiresAt - Date.now()) / 1000)),
+      };
     }
 
     const authBasic = Buffer.from(`${consumerKey}:${consumerSecret}`).toString('base64');
@@ -640,20 +261,57 @@ export class DarajaAdapter implements PaymentProviderAdapter {
 
     const data: any = await resp.json().catch(() => ({}));
     if (!resp.ok || !data?.access_token) {
-      this.cachedToken = null;
+      DarajaAdapter.tokenCache.delete(cacheKey);
       throw new Error(
         data?.errorMessage ||
           data?.error_description ||
-          `Daraja OAuth failed (${resp.status}). Verify DARAJA_CONSUMER_KEY and DARAJA_CONSUMER_SECRET match DARAJA_ENV=${this.getEnvironment()}.`
+          `Daraja OAuth failed (${resp.status}). Verify Consumer Key & Consumer Secret match ${this.getEnvironment()} mode.`
       );
     }
 
     const expiresInSec = Math.max(120, Number(data.expires_in) || 3599);
-    this.cachedToken = {
-      token: String(data.access_token),
+    const token = String(data.access_token);
+    DarajaAdapter.tokenCache.set(cacheKey, {
+      token,
       expiresAt: Date.now() + expiresInSec * 1000,
-    };
-    return this.cachedToken.token;
+    });
+    return { token, expiresInSec };
+  }
+
+  private async getAccessToken(forceRefresh = false): Promise<string> {
+    const res = await this.fetchOAuthToken(forceRefresh);
+    return res.token;
+  }
+
+  async testConnection(): Promise<{
+    success: boolean;
+    environment: 'sandbox' | 'production';
+    expiresInSec?: number;
+    error?: string;
+  }> {
+    const env = this.getEnvironment();
+    const creds = this.getCredentials();
+    if (!creds.consumerKey || !creds.consumerSecret || !creds.shortCode || !creds.passkey) {
+      return {
+        success: false,
+        environment: env,
+        error: 'Shortcode, Passkey, Consumer Key, and Consumer Secret are all required.',
+      };
+    }
+    try {
+      const oauth = await this.fetchOAuthToken(true);
+      return {
+        success: true,
+        environment: env,
+        expiresInSec: oauth.expiresInSec,
+      };
+    } catch (err: any) {
+      return {
+        success: false,
+        environment: env,
+        error: err?.message || `Unable to authenticate with Safaricom ${env} OAuth API.`,
+      };
+    }
   }
 
   private buildPassword(shortCode: string, passkey: string, timestamp: string): string {
@@ -667,9 +325,9 @@ export class DarajaAdapter implements PaymentProviderAdapter {
         provider: this.providerName,
         reference: params.reference,
         status: 'failed',
-        displayText: 'Safaricom Daraja credentials are not configured on the server.',
+        displayText: 'Safaricom Daraja credentials are not configured.',
         error:
-          'DARAJA_CONSUMER_KEY, DARAJA_CONSUMER_SECRET, DARAJA_SHORTCODE, and DARAJA_PASSKEY must be configured.',
+          'Daraja Consumer Key, Consumer Secret, Shortcode, and Passkey must be configured.',
       };
     }
 
@@ -709,13 +367,27 @@ export class DarajaAdapter implements PaymentProviderAdapter {
     }
 
     try {
-      const { shortCode, partyB, passkey, transactionType } = this.getCredentials();
-      const accountReference = String(params.accountReference || params.reference || 'SokoPoS')
-        .replace(/[^a-zA-Z0-9_-]/g, '')
-        .slice(0, 12) || 'SokoPoS';
-      const transactionDesc = String(params.transactionDesc || 'SokoPoS Plan')
-        .replace(/[^a-zA-Z0-9 _-]/g, '')
-        .slice(0, 13) || 'SokoPoS Plan';
+      const { shortCode, partyB, passkey, transactionType, accountReferencePrefix } = this.getCredentials();
+      const env = this.getEnvironment();
+      // Safaricom's public Sandbox test shortcode 174379 only supports CustomerPayBillOnline.
+      // Automatically map sandbox 174379 to CustomerPayBillOnline so merchants testing in Sandbox
+      // don't get "Bad Request - Invalid TransactionType" from Safaricom's simulator.
+      const effectiveTxType =
+        env === 'sandbox' && shortCode === '174379'
+          ? 'CustomerPayBillOnline'
+          : transactionType;
+      const effectivePartyB =
+        effectiveTxType === 'CustomerBuyGoodsOnline' ? partyB || shortCode : shortCode;
+
+      const rawAccountRef = params.accountReference || accountReferencePrefix || params.reference || 'SokoPoS';
+      const accountReference =
+        String(rawAccountRef)
+          .replace(/[^a-zA-Z0-9_-]/g, '')
+          .slice(0, 12) || 'SokoPoS';
+      const transactionDesc =
+        String(params.transactionDesc || 'SokoPoS POS')
+          .replace(/[^a-zA-Z0-9 _-]/g, '')
+          .slice(0, 13) || 'SokoPoS POS';
 
       const sendStkRequest = async (token: string) => {
         const timestamp = formatDarajaTimestamp();
@@ -724,10 +396,10 @@ export class DarajaAdapter implements PaymentProviderAdapter {
           BusinessShortCode: shortCode,
           Password: password,
           Timestamp: timestamp,
-          TransactionType: transactionType,
+          TransactionType: effectiveTxType,
           Amount: amountKes,
           PartyA: msisdn,
-          PartyB: partyB,
+          PartyB: effectivePartyB,
           PhoneNumber: msisdn,
           CallBackURL: params.callbackUrl,
           AccountReference: accountReference,
@@ -763,10 +435,13 @@ export class DarajaAdapter implements PaymentProviderAdapter {
       }
 
       if (!resp.ok || String(data?.ResponseCode) !== '0' || !data?.CheckoutRequestID) {
-        const errMsg =
+        const rawErrMsg =
           data?.errorMessage ||
           data?.ResponseDescription ||
           `Daraja STK Push failed (${resp.status}).`;
+        const errMsg = /invalid transactiontype/i.test(rawErrMsg)
+          ? `${rawErrMsg}. Verify whether shortcode ${shortCode} is a Buy Goods Till or Paybill in Store Settings → M-Pesa Live Checkout.`
+          : rawErrMsg;
         return {
           success: false,
           provider: this.providerName,
@@ -803,15 +478,7 @@ export class DarajaAdapter implements PaymentProviderAdapter {
     }
   }
 
-  async initializeCardCheckout(params: CardCheckoutInitParams): Promise<CardCheckoutInitResult> {
-    return {
-      success: false,
-      provider: this.providerName,
-      reference: params.reference,
-      status: 'failed',
-      error: 'Daraja API does not process card payments. Use Paystack for card channels.',
-    };
-  }
+
 
   async verifyTransaction(checkoutRequestId: string): Promise<PaymentVerificationResult> {
     if (!this.isConfigured()) {
@@ -996,12 +663,243 @@ export class DarajaAdapter implements PaymentProviderAdapter {
   verifyWebhookSignature(): boolean {
     return true;
   }
+
+  async registerC2BUrls(params: {
+    validationUrl: string;
+    confirmationUrl: string;
+    responseType?: 'Completed' | 'Cancelled';
+  }): Promise<{
+    success: boolean;
+    responseType: 'Completed' | 'Cancelled';
+    shortCode: string;
+    conversationId?: string;
+    originatorConversationId?: string;
+    responseDescription?: string;
+    error?: string;
+  }> {
+    const creds = this.getCredentials();
+    const responseType: 'Completed' | 'Cancelled' =
+      params.responseType === 'Cancelled' ? 'Cancelled' : 'Completed';
+
+    if (!creds.consumerKey || !creds.consumerSecret || !creds.shortCode) {
+      return {
+        success: false,
+        responseType,
+        shortCode: creds.shortCode || '',
+        error: 'Shortcode, Consumer Key, and Consumer Secret are required to register C2B webhooks.',
+      };
+    }
+
+    const forbidden = /(mpesa|safaricom|query|sql|exe|cmd)/i;
+    const extractPathAndQuery = (urlStr: string): string => {
+      try {
+        const u = new URL(urlStr);
+        return `${u.pathname}${u.search}`;
+      } catch {
+        return urlStr;
+      }
+    };
+    if (
+      forbidden.test(extractPathAndQuery(params.validationUrl)) ||
+      forbidden.test(extractPathAndQuery(params.confirmationUrl))
+    ) {
+      return {
+        success: false,
+        responseType,
+        shortCode: creds.shortCode,
+        error: 'C2B callback URLs cannot contain Safaricom-restricted keywords (mpesa, safaricom, query, sql, exe, cmd).',
+      };
+    }
+
+    const payload = {
+      ShortCode: creds.shortCode,
+      ResponseType: responseType,
+      ConfirmationURL: params.confirmationUrl,
+      ValidationURL: params.validationUrl,
+    };
+
+    const callRegister = async (version: 'v2' | 'v1', token: string) => {
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 18_000);
+      try {
+        const resp = await fetch(`${this.getBaseUrl()}/mpesa/c2b/${version}/registerurl`, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${token}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify(payload),
+          signal: controller.signal,
+        });
+        const data: any = await resp.json().catch(() => ({}));
+        return { resp, data };
+      } finally {
+        clearTimeout(timeout);
+      }
+    };
+
+    try {
+      let token = await this.getAccessToken();
+      let { resp, data } = await callRegister('v2', token);
+      if (resp.status === 401) {
+        token = await this.getAccessToken(true);
+        ({ resp, data } = await callRegister('v2', token));
+      }
+      if (resp.status === 404) {
+        ({ resp, data } = await callRegister('v1', token));
+      }
+
+      const desc = String(data?.ResponseDescription || '').trim();
+      const isOk =
+        resp.ok &&
+        (String(data?.ResponseCode || '') === '0' ||
+          /success/i.test(desc) ||
+          Boolean(data?.ConversationID || data?.OriginatorCoversationID || data?.OriginatorConversationID));
+
+      if (!isOk) {
+        return {
+          success: false,
+          responseType,
+          shortCode: creds.shortCode,
+          error:
+            data?.errorMessage ||
+            desc ||
+            `Safaricom C2B URL registration failed (${resp.status}).`,
+        };
+      }
+
+      return {
+        success: true,
+        responseType,
+        shortCode: creds.shortCode,
+        conversationId: data?.ConversationID ? String(data.ConversationID) : undefined,
+        originatorConversationId:
+          data?.OriginatorCoversationID || data?.OriginatorConversationID
+            ? String(data.OriginatorCoversationID || data.OriginatorConversationID)
+            : undefined,
+        responseDescription: desc || 'C2B Validation & Confirmation URLs registered successfully.',
+      };
+    } catch (err: any) {
+      return {
+        success: false,
+        responseType,
+        shortCode: creds.shortCode,
+        error: err?.message || 'Unable to reach Safaricom Daraja C2B registerurl API.',
+      };
+    }
+  }
+
+  async simulateC2B(params: {
+    amountKes: number;
+    msisdn: string;
+    billRefNumber?: string;
+    commandId?: 'CustomerPayBillOnline' | 'CustomerBuyGoodsOnline';
+  }): Promise<{
+    success: boolean;
+    shortCode: string;
+    responseCode?: string;
+    responseDescription?: string;
+    error?: string;
+  }> {
+    if (this.getEnvironment() !== 'sandbox') {
+      return {
+        success: false,
+        shortCode: this.getCredentials().shortCode || '',
+        error: 'Safaricom C2B simulation is only available in Sandbox mode.',
+      };
+    }
+
+    const creds = this.getCredentials();
+    const msisdn = normalizeDarajaMsisdn(params.msisdn);
+    const amountKes = Math.round(Number(params.amountKes));
+    if (!Number.isFinite(amountKes) || amountKes < 1) {
+      return {
+        success: false,
+        shortCode: creds.shortCode,
+        error: 'Simulated C2B amount must be at least KES 1.',
+      };
+    }
+    if (!/^254(7|1)\d{8}$/.test(msisdn)) {
+      return {
+        success: false,
+        shortCode: creds.shortCode,
+        error: 'Enter a valid Kenyan phone number (e.g. 254708374149).',
+      };
+    }
+
+    const commandId =
+      params.commandId ||
+      (creds.transactionType === 'CustomerBuyGoodsOnline' && creds.shortCode !== '174379'
+        ? 'CustomerBuyGoodsOnline'
+        : 'CustomerPayBillOnline');
+    const billRefNumber =
+      commandId === 'CustomerPayBillOnline'
+        ? String(params.billRefNumber || creds.accountReferencePrefix || 'SOKOPOS').slice(0, 20)
+        : String(params.billRefNumber || '');
+
+    try {
+      const sendSim = async (token: string) => {
+        const controller = new AbortController();
+        const timeout = setTimeout(() => controller.abort(), 18_000);
+        try {
+          const resp = await fetch('https://sandbox.safaricom.co.ke/mpesa/c2b/v1/simulate', {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${token}`,
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({
+              ShortCode: creds.shortCode,
+              CommandID: commandId,
+              Amount: amountKes,
+              Msisdn: msisdn,
+              ...(billRefNumber ? { BillRefNumber: billRefNumber } : {}),
+            }),
+            signal: controller.signal,
+          });
+          const data: any = await resp.json().catch(() => ({}));
+          return { resp, data };
+        } finally {
+          clearTimeout(timeout);
+        }
+      };
+
+      let token = await this.getAccessToken();
+      let { resp, data } = await sendSim(token);
+      if (resp.status === 401) {
+        token = await this.getAccessToken(true);
+        ({ resp, data } = await sendSim(token));
+      }
+
+      if (!resp.ok || (data?.ResponseCode !== undefined && String(data.ResponseCode) !== '0')) {
+        return {
+          success: false,
+          shortCode: creds.shortCode,
+          error:
+            data?.errorMessage ||
+            data?.ResponseDescription ||
+            `Safaricom Sandbox C2B simulate failed (${resp.status}).`,
+        };
+      }
+
+      return {
+        success: true,
+        shortCode: creds.shortCode,
+        responseCode: data?.ResponseCode ? String(data.ResponseCode) : '0',
+        responseDescription: String(
+          data?.ResponseDescription || 'Safaricom Sandbox C2B payment simulation accepted.'
+        ),
+      };
+    } catch (err: any) {
+      return {
+        success: false,
+        shortCode: creds.shortCode,
+        error: err?.message || 'Unable to reach Safaricom Sandbox C2B simulate API.',
+      };
+    }
+  }
 }
 
 export function getActivePaymentAdapter(): PaymentProviderAdapter {
-  const configured = (process.env.PAYMENT_PROVIDER || 'paystack').trim().toLowerCase();
-  if (configured === 'daraja') {
-    return new DarajaAdapter();
-  }
-  return new PaystackAdapter();
+  return new DarajaAdapter();
 }

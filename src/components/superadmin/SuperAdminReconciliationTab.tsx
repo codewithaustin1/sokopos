@@ -388,8 +388,8 @@ export const SuperAdminReconciliationTab: React.FC = () => {
   return (
     <div className="space-y-6">
       <SettingsSectionHeader
-        title="Daraja & Paystack Payment Reconciliation"
-        description="Inspect cross-tenant M-Pesa STK Push and Paystack card transactions, run manual Daraja STK Query sweeps, and settle verified orphan payments with full audit notes."
+        title="Daraja M-Pesa Payment Reconciliation"
+        description="Inspect cross-tenant M-Pesa STK Push transactions (and archived historical Paystack records), run manual Daraja STK Query sweeps, and settle verified orphan payments with full audit notes."
         meta={
           <span className="font-mono tabular-nums">
             {pollerStatus?.lastSweepAt
@@ -472,7 +472,7 @@ export const SuperAdminReconciliationTab: React.FC = () => {
             </span>
           </div>
           <span className="text-[11px] text-slate-500 dark:text-slate-400 font-mono">
-            Paystack: {gatewayConfig?.paystackConfigured ? 'READY' : 'UNCONFIGURED'}
+            Legacy Paystack: ARCHIVED (Read-only)
           </span>
         </div>
 
@@ -586,7 +586,7 @@ export const SuperAdminReconciliationTab: React.FC = () => {
           >
             <option value="all">All Gateways ({computedSummary.total})</option>
             <option value="daraja">Daraja M-Pesa STK ({computedSummary.darajaCount})</option>
-            <option value="paystack">Paystack ({computedSummary.paystackCount})</option>
+            <option value="paystack">Paystack (Archived) ({computedSummary.paystackCount})</option>
           </select>
         </div>
       </div>
@@ -595,7 +595,7 @@ export const SuperAdminReconciliationTab: React.FC = () => {
       {isLoading ? (
         <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl py-14 text-center text-xs text-slate-500 dark:text-slate-400">
           <Loader2 className="w-6 h-6 animate-spin text-blue-600 mx-auto mb-2" />
-          <span>Loading cross-tenant Daraja & Paystack payment ledger...</span>
+          <span>Loading cross-tenant Daraja M-Pesa payment ledger...</span>
         </div>
       ) : filteredRecords.length === 0 ? (
         <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl py-12 text-center">
@@ -605,7 +605,7 @@ export const SuperAdminReconciliationTab: React.FC = () => {
           </h4>
           <p className="text-xs text-slate-500 dark:text-slate-400 mt-1 max-w-md mx-auto">
             {enrichedRecords.length === 0
-              ? 'No Daraja STK Push or Paystack checkout intents have been recorded yet.'
+              ? 'No Daraja STK Push payment intents have been recorded yet.'
               : 'Adjust the gateway, status filter, or search query to locate a transaction.'}
           </p>
         </div>

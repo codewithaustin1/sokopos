@@ -31,9 +31,18 @@ export function formatTransactionReceiptText(
         : transaction.paymentMethod.toUpperCase()
     }${
       transaction.paymentDetails.mpesaCode ? ` (${transaction.paymentDetails.mpesaCode})` : ''
-    }${
-      transaction.paymentDetails.cardLast4 ? ` (*${transaction.paymentDetails.cardLast4})` : ''
-    }`,
+    }${(() => {
+      const cardParts = [
+        transaction.paymentMethod === 'card' ||
+        transaction.paymentDetails.cardLast4 ||
+        transaction.paymentDetails.cardAuthCode
+          ? transaction.paymentDetails.cardNetwork
+          : undefined,
+        transaction.paymentDetails.cardLast4 ? `*${transaction.paymentDetails.cardLast4}` : undefined,
+        transaction.paymentDetails.cardAuthCode,
+      ].filter(Boolean);
+      return cardParts.length > 0 ? ` (${cardParts.join(' · ')})` : '';
+    })()}`,
     ...(transaction.customerName
       ? [
           `Customer: ${transaction.customerName}`,
@@ -116,10 +125,14 @@ export function formatTransactionReceiptText(
             : b.method === 'loyalty_points'
             ? 'Loyalty Points'
             : b.method.toUpperCase();
+        const cardParts =
+          b.method === 'card' || b.cardLast4 || b.cardAuthCode
+            ? [b.cardNetwork, b.cardLast4 ? `*${b.cardLast4}` : undefined, b.cardAuthCode].filter(Boolean)
+            : [];
         const ref = b.mpesaCode
           ? ` (${b.mpesaCode})`
-          : b.cardLast4
-          ? ` (*${b.cardLast4})`
+          : cardParts.length > 0
+          ? ` (${cardParts.join(' · ')})`
           : b.loyaltyPointsRedeemed
           ? ` (-${b.loyaltyPointsRedeemed} pts)`
           : '';

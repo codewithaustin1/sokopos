@@ -42,7 +42,8 @@ export const SetupChecklistCard: React.FC<SetupChecklistCardProps> = ({
     const hasPaymentOrTill = Boolean(
       currentLocation?.mpesaTill?.trim() ||
         currentLocation?.mpesaPaybill?.trim() ||
-        currentBusiness?.paystackSubaccountStatus === 'verified'
+        currentLocation?.darajaConfig?.status === 'verified' ||
+        currentBusiness?.darajaConfig?.status === 'verified'
     );
     const hasShift = Boolean(activeShift || (shiftHistory && shiftHistory.length > 0));
     const hasSale = (transactions || []).length > 0;
@@ -85,7 +86,8 @@ export const SetupChecklistCard: React.FC<SetupChecklistCardProps> = ({
     products,
     currentLocation?.mpesaTill,
     currentLocation?.mpesaPaybill,
-    currentBusiness?.paystackSubaccountStatus,
+    currentLocation?.darajaConfig?.status,
+    currentBusiness?.darajaConfig?.status,
     activeShift,
     shiftHistory,
     transactions,

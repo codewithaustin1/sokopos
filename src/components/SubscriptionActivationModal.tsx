@@ -10,8 +10,6 @@ import {
   X,
   Lock,
   CheckCircle2,
-  CreditCard,
-  ExternalLink,
   RefreshCw,
   Copy,
   Printer,
@@ -25,7 +23,6 @@ import {
   pollSubscriptionPaymentStatus,
   validateKenyanMpesaPhone,
   verifyServerPayment,
-  ClientPaymentChannel,
   PaymentConfigResponse,
   PendingSubscriptionCheckout,
 } from '../lib/paymentService';
@@ -94,10 +91,8 @@ export const SubscriptionActivationModal: React.FC<SubscriptionActivationModalPr
   const [gatewayConfig, setGatewayConfig] = useState<PaymentConfigResponse | null>(null);
   const pollAbortControllerRef = useRef<AbortController | null>(null);
 
-  const [paymentChannel, setPaymentChannel] = useState<ClientPaymentChannel>('mpesa_stk');
   const [phoneNumber, setPhoneNumber] = useState(() => currentLocation?.phone || '');
   const [phoneTouched, setPhoneTouched] = useState(false);
-  const [payerEmail, setPayerEmail] = useState(() => currentUser?.email || currentBusiness?.ownerEmail || '');
   const [isProcessingPayment, setIsProcessingPayment] = useState(false);
   const [paymentStep, setPaymentStep] = useState<'select' | 'pending' | 'success'>('select');
   const [paymentRef, setPaymentRef] = useState<string>('');
@@ -105,7 +100,6 @@ export const SubscriptionActivationModal: React.FC<SubscriptionActivationModalPr
   const [paidAtIso, setPaidAtIso] = useState<string>('');
   const [expiresAtIso, setExpiresAtIso] = useState<string>('');
   const [paidAmountKes, setPaidAmountKes] = useState<number | null>(null);
-  const [cardAuthUrl, setCardAuthUrl] = useState<string | null>(null);
   const [statusMessage, setStatusMessage] = useState<string>('');
   const [paymentError, setPaymentError] = useState<string | null>(null);
   const [resumeNotice, setResumeNotice] = useState<string | null>(null);
@@ -254,9 +248,7 @@ export const SubscriptionActivationModal: React.FC<SubscriptionActivationModalPr
         const restoredBilling = matchingPending.billingCycle === 'annual' ? 'annual' : 'monthly';
         setSelectedPlanId(restoredPlan);
         setBillingCycle(restoredBilling);
-        setPaymentChannel(matchingPending.channel || 'mpesa_stk');
         if (matchingPending.phone) setPhoneNumber(matchingPending.phone);
-        if (matchingPending.authorizationUrl) setCardAuthUrl(matchingPending.authorizationUrl);
         setPaymentRef(matchingPending.reference);
         setPaidAmountKes(matchingPending.amountKes);
 
@@ -301,11 +293,9 @@ export const SubscriptionActivationModal: React.FC<SubscriptionActivationModalPr
             `Resumed pending checkout (${matchingPending.reference}) from your active session.`
           );
           setStatusMessage(
-            matchingPending.channel === 'card'
-              ? 'Waiting for Paystack card confirmation. Complete checkout or click Verify Payment Status.'
-              : `M-Pesa prompt was sent${
-                  matchingPending.phone ? ` to ${matchingPending.phone}` : ''
-                }. Enter your M-Pesa PIN or verify status below.`
+            `M-Pesa prompt was sent${
+              matchingPending.phone ? ` to ${matchingPending.phone}` : ''
+            }. Enter your M-Pesa PIN or verify status below.`
           );
           setPaymentStep('pending');
           setIsProcessingPayment(true);
@@ -317,7 +307,6 @@ export const SubscriptionActivationModal: React.FC<SubscriptionActivationModalPr
         setPaymentStep('select');
         setPaymentRef('');
         setMpesaReceiptNumber('');
-        setCardAuthUrl(null);
         setResumeNotice(null);
         setPaidAtIso('');
         setExpiresAtIso('');
@@ -405,7 +394,6 @@ export const SubscriptionActivationModal: React.FC<SubscriptionActivationModalPr
       setPaymentStep('select');
       setPaymentRef('');
       setMpesaReceiptNumber('');
-      setCardAuthUrl(null);
     }
     onClose();
   };
@@ -415,7 +403,6 @@ export const SubscriptionActivationModal: React.FC<SubscriptionActivationModalPr
     setPaymentStep('select');
     setPaymentRef('');
     setMpesaReceiptNumber('');
-    setCardAuthUrl(null);
     setIsProcessingPayment(false);
     onClose();
     onSuccess?.();
@@ -457,35 +444,23 @@ export const SubscriptionActivationModal: React.FC<SubscriptionActivationModalPr
     setPaymentError(null);
     setResumeNotice(null);
     setAuthRecoveryCode(null);
-    setCardAuthUrl(null);
     setMpesaReceiptNumber('');
 
-    if (paymentChannel === 'mpesa_stk') {
-      setPhoneTouched(true);
-      if (!phoneValidation.valid) {
-        setPaymentError(
-          phoneValidation.error ||
-            'Enter a valid Kenyan M-Pesa number (07XXXXXXXX, 01XXXXXXXX, or +2547XXXXXXXX).'
-        );
-        return;
-      }
-    }
-    if (paymentChannel === 'card' && (!payerEmail.trim() || !payerEmail.includes('@'))) {
-      setPaymentError('Please enter a valid email address for card receipt & 3DS verification.');
+    setPhoneTouched(true);
+    if (!phoneValidation.valid) {
+      setPaymentError(
+        phoneValidation.error ||
+          'Enter a valid Kenyan M-Pesa number (07XXXXXXXX, 01XXXXXXXX, or +2547XXXXXXXX).'
+      );
       return;
     }
 
-    const normalizedMpesaPhone =
-      paymentChannel === 'mpesa_stk' ? phoneValidation.msisdn : undefined;
-    const displayMpesaPhone =
-      paymentChannel === 'mpesa_stk' ? phoneValidation.formattedDisplay : phoneNumber;
+    const normalizedMpesaPhone = phoneValidation.msisdn;
+    const displayMpesaPhone = phoneValidation.formattedDisplay;
+    const receiptEmail = currentUser?.email || currentBusiness?.ownerEmail || 'billing@sokopos.co.ke';
 
     pollAbortControllerRef.current?.abort();
     setIsProcessingPayment(true);
-
-    const isDarajaActive =
-      paymentChannel === 'mpesa_stk' &&
-      gatewayConfig?.subscriptionMpesaProvider === 'daraja';
 
     try {
       const syncResult = await ensureBusinessSyncedForCheckout();
@@ -500,18 +475,14 @@ export const SubscriptionActivationModal: React.FC<SubscriptionActivationModalPr
 
       setPaymentStep('pending');
       setStatusMessage(
-        paymentChannel === 'mpesa_stk'
-          ? isDarajaActive
-            ? `Sending Safaricom M-Pesa Express STK prompt to ${displayMpesaPhone}...`
-            : `Sending M-Pesa STK Push to ${displayMpesaPhone}...`
-          : 'Initializing secure Paystack Card checkout...'
+        `Sending Safaricom M-Pesa Express STK prompt to ${displayMpesaPhone}...`
       );
 
       trackPlatformEvent('subscription_checkout_start', {
         businessId: currentBusiness?.id,
         businessName: currentBusiness?.name,
         planId: selectedPlanId,
-        channel: paymentChannel,
+        channel: 'mpesa_stk',
         amountKes: payableAmount,
         dedupeKey: `sub-checkout-${currentBusiness?.id || 'anon'}-${selectedPlanId}`,
         dedupeTtlMs: 10_000,
@@ -520,10 +491,10 @@ export const SubscriptionActivationModal: React.FC<SubscriptionActivationModalPr
       const initRes = await initiateServerPayment(
         {
           flowType: 'subscription',
-          channel: paymentChannel,
+          channel: 'mpesa_stk',
           amountKes: payableAmount,
           phone: normalizedMpesaPhone,
-          email: payerEmail || currentBusiness?.ownerEmail || 'billing@sokopos.co.ke',
+          email: receiptEmail,
           businessId: currentBusiness?.id,
           planId: selectedPlanId,
           metadata: {
@@ -546,36 +517,29 @@ export const SubscriptionActivationModal: React.FC<SubscriptionActivationModalPr
             planId: normalizePlanTier(existing.planId || selectedPlanId) as any,
             billingCycle: existing.billingCycle === 'annual' ? 'annual' : 'monthly',
             amountKes: existing.amountKes || payableAmount,
-            provider: existing.provider,
-            channel: existing.channel || paymentChannel,
+            provider: existing.provider || 'daraja',
+            channel: 'mpesa_stk',
             phone: existing.phone || displayMpesaPhone,
-            payerEmail,
-            authorizationUrl: existing.authorizationUrl,
+            payerEmail: receiptEmail,
             initiatedAt: existing.createdAt || new Date().toISOString(),
           };
           trackPendingSubscription(resumedCheckout);
           setPaymentRef(existing.reference);
           setPaidAmountKes(existing.amountKes || payableAmount);
-          if (existing.authorizationUrl) setCardAuthUrl(existing.authorizationUrl);
           setResumeNotice(
             `Active payment (${existing.reference}) already awaiting confirmation. Resumed live tracking to prevent duplicate payment.`
           );
           setStatusMessage(
-            existing.channel === 'card'
-              ? 'Complete the active Paystack Card checkout or verify payment status below.'
-              : `Awaiting M-Pesa PIN authorization${
-                  existing.phone ? ` on ${existing.phone}` : ''
-                }. Enter your M-Pesa PIN or click Verify Payment Status.`
+            `Awaiting M-Pesa PIN authorization${
+              existing.phone ? ` on ${existing.phone}` : ''
+            }. Enter your M-Pesa PIN or click Verify Payment Status.`
           );
           pollUntilVerified(existing.reference);
           return;
         }
 
         setPaymentError(
-          initRes.error ||
-            (isDarajaActive
-              ? 'Could not send Safaricom M-Pesa STK prompt.'
-              : 'Could not initiate Paystack payment.')
+          initRes.error || 'Could not send Safaricom M-Pesa STK prompt.'
         );
         if (
           initRes.code === 'TENANT_ACCESS_DENIED' ||
@@ -596,11 +560,10 @@ export const SubscriptionActivationModal: React.FC<SubscriptionActivationModalPr
         planId: selectedPlanId,
         billingCycle,
         amountKes: payableAmount,
-        provider: initRes.provider,
-        channel: paymentChannel,
-        phone: paymentChannel === 'mpesa_stk' ? normalizedMpesaPhone || phoneNumber : undefined,
-        payerEmail,
-        authorizationUrl: initRes.authorizationUrl,
+        provider: initRes.provider || 'daraja',
+        channel: 'mpesa_stk',
+        phone: normalizedMpesaPhone || phoneNumber,
+        payerEmail: receiptEmail,
         initiatedAt: new Date().toISOString(),
       };
       trackPendingSubscription(pendingPayload);
@@ -609,13 +572,6 @@ export const SubscriptionActivationModal: React.FC<SubscriptionActivationModalPr
 
       if (initRes.status === 'success') {
         await completeActivation(initRes.reference);
-        return;
-      }
-
-      if (initRes.authorizationUrl) {
-        setCardAuthUrl(initRes.authorizationUrl);
-        setStatusMessage('Redirecting to secure Paystack Checkout...');
-        window.location.href = initRes.authorizationUrl;
         return;
       }
 
@@ -653,14 +609,11 @@ export const SubscriptionActivationModal: React.FC<SubscriptionActivationModalPr
       billingCycle,
       durationLabel,
       amountKes: paidAmountKes ?? payableAmount,
-      channel: paymentChannel,
-      provider:
-        paymentChannel === 'mpesa_stk' && gatewayConfig?.subscriptionMpesaProvider === 'daraja'
-          ? 'daraja'
-          : 'paystack',
+      channel: 'mpesa_stk',
+      provider: 'daraja',
       reference: paymentRef,
       mpesaReceiptNumber: mpesaReceiptNumber || undefined,
-      phoneOrEmail: paymentChannel === 'mpesa_stk' ? phoneNumber : payerEmail,
+      phoneOrEmail: phoneNumber || currentBusiness?.ownerEmail || currentUser?.email,
       paidAt: paidAtIso || new Date().toISOString(),
       expiresAt: expiresAtIso || currentBusiness?.subscription?.expiresAt,
       status: 'Paid & Verified',
@@ -731,11 +684,7 @@ export const SubscriptionActivationModal: React.FC<SubscriptionActivationModalPr
             <div className="py-8 px-4 text-center space-y-4">
               <div className="relative inline-flex items-center justify-center">
                 <div className="w-16 h-16 rounded-full bg-emerald-500/10 border-2 border-emerald-500 flex items-center justify-center">
-                  {paymentChannel === 'card' ? (
-                    <CreditCard className="w-8 h-8 text-blue-600" />
-                  ) : (
-                    <Phone className="w-8 h-8 text-emerald-600" />
-                  )}
+                  <Phone className="w-8 h-8 text-emerald-600" />
                 </div>
                 <div className="absolute -top-1 -right-1">
                   <Loader2 className="w-6 h-6 text-blue-600 animate-spin" />
@@ -744,9 +693,7 @@ export const SubscriptionActivationModal: React.FC<SubscriptionActivationModalPr
 
               <div className="space-y-1.5">
                 <h3 className="text-base font-black text-slate-900">
-                  {paymentChannel === 'card'
-                    ? 'Complete Card Checkout'
-                    : 'Awaiting M-Pesa PIN Authorization'}
+                  Awaiting M-Pesa PIN Authorization
                 </h3>
                 <p className="text-xs text-slate-600 max-w-md mx-auto leading-relaxed">
                   {statusMessage}
@@ -761,20 +708,6 @@ export const SubscriptionActivationModal: React.FC<SubscriptionActivationModalPr
               {resumeNotice && (
                 <div className="p-2.5 rounded-xl bg-amber-50 border border-amber-200 text-amber-800 text-[11px] font-medium max-w-md mx-auto">
                   {resumeNotice}
-                </div>
-              )}
-
-              {cardAuthUrl && (
-                <div className="pt-1">
-                  <a
-                    href={cardAuthUrl}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs shadow-sm transition"
-                  >
-                    <span>Open Paystack Card Checkout</span>
-                    <ExternalLink className="w-3.5 h-3.5" />
-                  </a>
                 </div>
               )}
 
@@ -803,7 +736,6 @@ export const SubscriptionActivationModal: React.FC<SubscriptionActivationModalPr
                     clearPendingSubscription();
                     setIsProcessingPayment(false);
                     setPaymentStep('select');
-                    setCardAuthUrl(null);
                     setResumeNotice(null);
                   }}
                   className="px-4 py-2 rounded-xl border border-slate-300 text-slate-700 hover:bg-slate-100 font-bold text-xs cursor-pointer"
@@ -847,9 +779,7 @@ export const SubscriptionActivationModal: React.FC<SubscriptionActivationModalPr
                 </div>
 
                 <div className="px-4 py-2.5 flex items-center justify-between gap-3">
-                  <span className="text-slate-500">
-                    {paymentChannel === 'mpesa_stk' ? 'M-Pesa Receipt Code' : 'Payment Channel'}
-                  </span>
+                  <span className="text-slate-500">M-Pesa Receipt Code</span>
                   {mpesaReceiptNumber ? (
                     <div className="flex items-center gap-2">
                       <span className="font-mono tabular-nums font-bold text-emerald-700">
@@ -873,13 +803,11 @@ export const SubscriptionActivationModal: React.FC<SubscriptionActivationModalPr
                         )}
                       </button>
                     </div>
-                  ) : paymentChannel === 'mpesa_stk' ? (
+                  ) : (
                     <span className="text-slate-500 inline-flex items-center gap-1.5">
                       <Loader2 className="w-3 h-3 animate-spin text-slate-400" />
                       <span>Syncing M-Pesa receipt code...</span>
                     </span>
-                  ) : (
-                    <span className="font-semibold text-slate-800">Paystack Card Checkout</span>
                   )}
                 </div>
 
@@ -891,11 +819,11 @@ export const SubscriptionActivationModal: React.FC<SubscriptionActivationModalPr
                   </span>
                 </div>
 
-                {(phoneNumber || payerEmail) && (
+                {phoneNumber && (
                   <div className="px-4 py-2.5 flex items-center justify-between gap-3">
-                    <span className="text-slate-500">Payer Contact</span>
+                    <span className="text-slate-500">M-Pesa Number</span>
                     <span className="font-mono tabular-nums text-slate-800">
-                      {paymentChannel === 'mpesa_stk' ? phoneNumber : payerEmail}
+                      {phoneNumber}
                     </span>
                   </div>
                 )}
@@ -980,86 +908,39 @@ export const SubscriptionActivationModal: React.FC<SubscriptionActivationModalPr
                 </button>
               </div>
 
-              {/* Payment Method Selector */}
+              {/* Safaricom M-Pesa STK Push Checkout */}
               <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200 space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex bg-slate-200/80 p-0.5 rounded-lg text-[11px]">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setPaymentChannel('mpesa_stk');
-                        setPaymentError(null);
-                      }}
-                      className={`px-3 py-1.5 rounded-md font-bold transition flex items-center gap-1.5 cursor-pointer ${
-                        paymentChannel === 'mpesa_stk'
-                          ? 'bg-emerald-600 text-white shadow-xs'
-                          : 'text-slate-600 hover:text-slate-900'
-                      }`}
-                    >
-                      <Phone className="w-3.5 h-3.5" />
-                      <span>M-Pesa STK Push</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setPaymentChannel('card');
-                        setPaymentError(null);
-                      }}
-                      className={`px-3 py-1.5 rounded-md font-bold transition flex items-center gap-1.5 cursor-pointer ${
-                        paymentChannel === 'card'
-                          ? 'bg-blue-600 text-white shadow-xs'
-                          : 'text-slate-600 hover:text-slate-900'
-                      }`}
-                    >
-                      <CreditCard className="w-3.5 h-3.5" />
-                      <span>Debit / Credit Card</span>
-                    </button>
+                  <div className="inline-flex items-center gap-1.5 text-xs font-bold text-emerald-700">
+                    <Phone className="w-3.5 h-3.5" />
+                    <span>M-Pesa Express STK Push</span>
                   </div>
 
                   <span className="text-[11px] font-semibold text-slate-500">
-                    {paymentChannel === 'mpesa_stk' &&
-                    gatewayConfig?.subscriptionMpesaProvider === 'daraja'
-                      ? `Safaricom M-Pesa Express${
-                          gatewayConfig.darajaEnv === 'sandbox' ? ' (Sandbox)' : ''
-                        }`
-                      : 'Secured by Paystack KES'}
+                    {`Safaricom Daraja${
+                      gatewayConfig?.darajaEnv === 'sandbox' ? ' (Sandbox)' : ''
+                    }`}
                   </span>
                 </div>
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 items-center">
-                  {paymentChannel === 'mpesa_stk' ? (
-                    <div>
-                      <label
-                        htmlFor="sub-mpesa-phone-input"
-                        className="block text-[10px] font-bold text-slate-600 uppercase mb-1"
-                      >
-                        M-Pesa Phone Number
-                      </label>
-                      <HardenedKenyanPhoneInput
-                        id="sub-mpesa-phone-input"
-                        value={phoneNumber}
-                        onChange={(formatted, msisdn, isValid) => {
-                          setPhoneNumber(formatted);
-                          if (paymentError) setPaymentError(null);
-                        }}
-                        showValidationBanner={true}
-                      />
-                    </div>
-                  ) : (
-                    <div>
-                      <label className="block text-[10px] font-bold text-slate-600 uppercase mb-1">
-                        Billing Receipt Email
-                      </label>
-                      <input
-                        type="email"
-                        required
-                        value={payerEmail}
-                        onChange={(e) => setPayerEmail(e.target.value)}
-                        placeholder="owner@business.co.ke"
-                        className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-xl text-slate-900 font-medium focus:outline-hidden focus:ring-2 focus:ring-blue-500"
-                      />
-                    </div>
-                  )}
+                  <div>
+                    <label
+                      htmlFor="sub-mpesa-phone-input"
+                      className="block text-[10px] font-bold text-slate-600 uppercase mb-1"
+                    >
+                      M-Pesa Phone Number
+                    </label>
+                    <HardenedKenyanPhoneInput
+                      id="sub-mpesa-phone-input"
+                      value={phoneNumber}
+                      onChange={(formatted) => {
+                        setPhoneNumber(formatted);
+                        if (paymentError) setPaymentError(null);
+                      }}
+                      showValidationBanner={true}
+                    />
+                  </div>
 
                   <div className="bg-white p-2.5 rounded-xl border border-slate-200 flex flex-col justify-center">
                     <div className="text-[10px] text-slate-500 font-medium">Activation Amount:</div>

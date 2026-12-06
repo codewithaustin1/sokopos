@@ -403,7 +403,7 @@ export const LegalPageView: React.FC<LegalPageViewProps> = ({
                   id="faq-search-input"
                   value={faqSearchQuery}
                   onChange={(e) => setFaqSearchQuery(e.target.value)}
-                  placeholder="Search questions (e.g. pricing, eTIMS, Paystack, M-Pesa, shifts, stock transfer, offline)..."
+                  placeholder="Search questions (e.g. pricing, eTIMS, PDQ card, M-Pesa, shifts, stock transfer, offline)..."
                   className="w-full pl-10 pr-16 py-2.5 bg-neutral-100 border border-neutral-300 rounded-xl text-xs text-black placeholder-neutral-500 focus:outline-none focus:border-emerald-500 transition"
                 />
                 {faqSearchQuery && (
@@ -440,7 +440,7 @@ export const LegalPageView: React.FC<LegalPageViewProps> = ({
             <div className="space-y-3">
               {filteredFaqs.length === 0 ? (
                 <div className="bg-white/90 backdrop-blur-md rounded-2xl border border-white/60 p-12 text-center text-neutral-500 text-xs">
-                  No questions found matching your search. Try searching for &ldquo;pricing&rdquo;, &ldquo;eTIMS&rdquo;, &ldquo;Paystack&rdquo;, or &ldquo;offline&rdquo;.
+                  No questions found matching your search. Try searching for &ldquo;pricing&rdquo;, &ldquo;eTIMS&rdquo;, &ldquo;M-Pesa&rdquo;, or &ldquo;offline&rdquo;.
                 </div>
               ) : (
                 filteredFaqs.map((faq) => {

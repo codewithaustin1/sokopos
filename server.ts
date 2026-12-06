@@ -8,13 +8,26 @@ import rateLimit from 'express-rate-limit';
 import multer from 'multer';
 import { GoogleGenAI, Type } from '@google/genai';
 import {
+  buildBiArchiveObjectKey,
+  buildSalesBackupIndexKey,
+  buildSalesBackupObjectKey,
+  buildTelemetryMonthObjectKey,
   checkR2BucketHealth,
   deleteImageFromR2,
+  getJsonFromR2,
   getR2ConfigStatus,
+  getR2PublicConfigUrls,
   headR2Object,
   isObjectKeyOwnedByScope,
   isValidPlatformSlotId,
   MAX_R2_IMAGE_BYTES,
+  PLATFORM_PRICING_TIERS_KEY,
+  PLATFORM_PUBLIC_MANIFEST_KEY,
+  PLATFORM_TELEMETRY_MIGRATION_KEY,
+  PLATFORM_TELEMETRY_MILESTONES_KEY,
+  putJsonToR2,
+  sanitizeArchiveYear,
+  sanitizeBackupIdForR2,
   sanitizeBusinessIdForR2,
   uploadImageToR2,
 } from './src/server/r2Storage';
@@ -22,16 +35,43 @@ import {
   DarajaAdapter,
   getActivePaymentAdapter,
   parseDarajaStkCallback,
-  PaystackAdapter,
   PaymentChannel,
   PaymentFlowType,
   PaymentProviderAdapter,
-  SettlementBankOption,
+  PaymentRecordChannel,
+  PaymentRecordProvider,
 } from './src/server/paymentAdapter';
 import {
   DarajaSubscriptionPoller,
   PendingDarajaSubscriptionTask,
 } from './src/server/darajaPoller';
+import {
+  decryptEnvelopeCredentials,
+  deleteDarajaSecretEnvelope,
+  getPosStkIntentByCheckoutRequestId,
+  getPosStkIntentByRef,
+  isValidDarajaShortcode,
+  normalizeDarajaEnvironment,
+  normalizeDarajaTransactionType,
+  readDarajaSecretEnvelope,
+  resolveMerchantDarajaCredentials,
+  sanitizeLocationIdForDaraja,
+  savePosStkIntent,
+  toPublicDarajaMetadata,
+  writeDarajaSecretEnvelope,
+} from './src/server/darajaMerchantVault';
+import {
+  attachSaleToClaimedC2BReceipt,
+  buildCleanDarajaC2BUrls,
+  claimC2BReceipt,
+  formatC2BPayerDetails,
+  ingestC2BReceipt,
+  listC2BReceiptsForBusiness,
+  releaseC2BReceipt,
+  resolveMerchantFromC2BWebhook,
+  subscribeC2BStreamListener,
+  type C2BSseEventType,
+} from './src/server/darajaC2BInbox';
 import {
   CANONICAL_ORIGIN,
   injectRouteSeoIntoHtml,
@@ -77,7 +117,7 @@ async function startServer() {
   app.set('trust proxy', 1);
   app.disable('x-powered-by');
 
-  // Security headers compatible with AI Studio iframe preview, Firebase Auth/Firestore, and Paystack Checkout
+  // Security headers compatible with AI Studio iframe preview and Firebase Auth/Firestore
   app.use((req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
@@ -92,15 +132,15 @@ async function startServer() {
       'Content-Security-Policy',
       [
         "default-src 'self'",
-        "script-src 'self' 'unsafe-inline' 'unsafe-eval' https://js.paystack.co https://apis.google.com https://www.gstatic.com https://accounts.google.com https://static.cloudflareinsights.com https://cloudflareinsights.com",
+        "script-src 'self' 'unsafe-inline' 'unsafe-eval' https://apis.google.com https://www.gstatic.com https://accounts.google.com https://static.cloudflareinsights.com https://cloudflareinsights.com",
         "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
         "font-src 'self' data: https://fonts.gstatic.com",
         "img-src 'self' data: blob: https:",
-        `connect-src 'self'${r2CspOrigin} https://*.r2.dev https://*.r2.cloudflarestorage.com https://*.googleapis.com https://*.storage.googleapis.com https://firebasestorage.googleapis.com https://storage.googleapis.com https://*.firebasestorage.app https://*.firebaseio.com https://*.firebaseapp.com https://identitytoolkit.googleapis.com https://securetoken.googleapis.com https://firestore.googleapis.com https://api.paystack.co https://api.digitax.tech https://sandbox.safaricom.co.ke https://api.safaricom.co.ke https://cloudflareinsights.com https://static.cloudflareinsights.com`,
-        "frame-src 'self' https://checkout.paystack.com https://*.firebaseapp.com https://accounts.google.com",
+        `connect-src 'self'${r2CspOrigin} https://*.r2.dev https://*.r2.cloudflarestorage.com https://*.googleapis.com https://*.storage.googleapis.com https://firebasestorage.googleapis.com https://storage.googleapis.com https://*.firebasestorage.app https://*.firebaseio.com https://*.firebaseapp.com https://identitytoolkit.googleapis.com https://securetoken.googleapis.com https://firestore.googleapis.com https://api.digitax.tech https://sandbox.safaricom.co.ke https://api.safaricom.co.ke https://cloudflareinsights.com https://static.cloudflareinsights.com`,
+        "frame-src 'self' https://*.firebaseapp.com https://accounts.google.com",
         "object-src 'none'",
         "base-uri 'self'",
-        "form-action 'self' https://checkout.paystack.com",
+        "form-action 'self'",
         "frame-ancestors 'self' https://aistudio.google.com https://*.google.com",
       ].join('; ')
     );
@@ -696,8 +736,22 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
     };
 
     try {
-      const doc = await getFirestoreDoc('platform_settings', 'pricing_tiers', preferredBearerToken);
-      const rawTiers = Array.isArray(doc?.tiers) ? doc.tiers : [];
+      let rawTiers: any[] = [];
+      if (getR2ConfigStatus().configured) {
+        const r2Pricing = await getJsonFromR2<{ tiers?: any[] }>(PLATFORM_PRICING_TIERS_KEY).catch(() => null);
+        if (Array.isArray(r2Pricing?.tiers) && r2Pricing.tiers.length > 0) {
+          rawTiers = r2Pricing.tiers;
+        } else {
+          const r2Manifest = await getJsonFromR2<{ tiers?: any[] }>(PLATFORM_PUBLIC_MANIFEST_KEY).catch(() => null);
+          if (Array.isArray(r2Manifest?.tiers) && r2Manifest.tiers.length > 0) {
+            rawTiers = r2Manifest.tiers;
+          }
+        }
+      }
+      if (rawTiers.length === 0) {
+        const doc = await getFirestoreDoc('platform_settings', 'pricing_tiers', preferredBearerToken);
+        rawTiers = Array.isArray(doc?.tiers) ? doc.tiers : [];
+      }
       for (const t of rawTiers) {
         if (!t || typeof t !== 'object') continue;
         const id = normalizeServerPlanTier(t.id, null);
@@ -738,7 +792,7 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
         };
       }
     } catch {
-      // Fall back safely to defaults when Firestore pricing doc is unreachable
+      // Fall back safely to defaults when R2 & Firestore pricing docs are unreachable
     }
 
     return { limits: nextLimits, pricing: nextPricing };
@@ -7039,16 +7093,18 @@ Extract:
   });
 
   // -------------------------------------------------------------
-  // Unified Payment Gateway API (Hybrid: Daraja M-Pesa Subscriptions + Paystack Cards & POS)
+  // Unified Payment Gateway API (Safaricom Daraja M-Pesa STK + C2B v2)
   // -------------------------------------------------------------
   interface StoredPaymentIntent {
     reference: string;
-    provider: 'paystack' | 'daraja';
+    provider: PaymentRecordProvider;
     flowType: PaymentFlowType;
-    channel: PaymentChannel;
+    channel: PaymentChannel | 'card';
     amountKes: number;
     status: 'pending' | 'pay_offline' | 'success' | 'failed' | 'abandoned';
     businessId?: string;
+    locationId?: string;
+    darajaEnv?: 'sandbox' | 'production';
     ownerEmail?: string;
     planId?: string;
     billingCycle?: 'monthly' | 'annual';
@@ -7069,43 +7125,23 @@ Extract:
   }
 
   const darajaAdapter = new DarajaAdapter();
-  const paystackAdapter = new PaystackAdapter();
   const paymentIntents = new Map<string, StoredPaymentIntent>();
   const checkoutRequestToRef = new Map<string, string>();
   const processedSubscriptionRefs = new Set<string>();
-  const verifiedSubaccountCache = new Map<
-    string,
-    { code: string; status: 'verified' | 'unconfigured' | 'inactive'; bank?: string; mask?: string }
-  >();
-  let cachedKenyaBanks: { items: SettlementBankOption[]; fetchedAt: number } | null = null;
 
-  function resolveAdapterForPayment(
-    flowType: PaymentFlowType,
-    channel: PaymentChannel
-  ): PaymentProviderAdapter {
-    // Hybrid routing: Subscriptions over M-Pesa STK route through Safaricom Daraja when configured;
-    // Card payments and POS store sales/subaccounts stay on Paystack.
-    if (flowType === 'subscription' && channel === 'mpesa_stk') {
-      if (darajaAdapter.isConfigured()) {
-        return darajaAdapter;
-      }
-      const preferred = (process.env.PAYMENT_PROVIDER || '').trim().toLowerCase();
-      if (preferred === 'daraja' && !paystackAdapter.isConfigured()) {
-        return darajaAdapter;
-      }
-    }
-    return paystackAdapter;
+  function resolveAdapterForPayment(): PaymentProviderAdapter {
+    return darajaAdapter;
   }
 
   async function activateSubscriptionFromPayment(params: {
     reference: string;
-    provider: 'paystack' | 'daraja';
+    provider: PaymentRecordProvider;
     businessId?: string;
     planId?: string;
     billingCycle?: 'monthly' | 'annual';
     durationDays?: number;
     amountKes: number;
-    channel: PaymentChannel;
+    channel: PaymentRecordChannel;
     paidAt?: string;
     mpesaReceiptNumber?: string;
     preferredBearerToken?: string;
@@ -7363,17 +7399,15 @@ Extract:
   darajaPoller.start();
 
   app.get('/api/payments/config', (_req, res) => {
-    const subscriptionMpesaAdapter = resolveAdapterForPayment('subscription', 'mpesa_stk');
+    const subscriptionMpesaAdapter = resolveAdapterForPayment();
     return res.json({
       provider: subscriptionMpesaAdapter.providerName,
       configured: subscriptionMpesaAdapter.isConfigured(),
       subscriptionMpesaProvider: subscriptionMpesaAdapter.providerName,
-      cardProvider: 'paystack',
       darajaConfigured: darajaAdapter.isConfigured(),
       darajaEnv: darajaAdapter.getEnvironment(),
-      paystackConfigured: paystackAdapter.isConfigured(),
       firestoreAdminConfigured: hasServiceAccountCredentials(),
-      channels: ['mpesa_stk', 'card'],
+      channels: ['mpesa_stk'],
     });
   });
 
@@ -7417,7 +7451,7 @@ Extract:
         const biz = bizId ? bizMap.get(bizId) : undefined;
         mergedMap.set(ref, {
           reference: ref,
-          provider: doc.provider === 'daraja' ? 'daraja' : 'paystack',
+          provider: doc.provider === 'paystack' ? 'paystack' : 'daraja',
           flowType: doc.flowType === 'pos_sale' ? 'pos_sale' : 'subscription',
           channel: doc.channel === 'card' ? 'card' : 'mpesa_stk',
           amountKes: Number(doc.amountKes || 0),
@@ -7604,11 +7638,192 @@ Extract:
     }
   });
 
+  const PUBLIC_MANIFEST_SERVER_TTL_MS = 5 * 60 * 1000;
+  let cachedPublicPlatformManifest: {
+    manifest: Record<string, any>;
+    fetchedAt: number;
+  } | null = null;
+
+  app.get('/api/platform-config/public', async (_req, res) => {
+    try {
+      const urls = getR2PublicConfigUrls();
+      if (!urls.configured) {
+        return res.json({
+          ok: true,
+          configured: false,
+          found: false,
+          manifestUrl: null,
+          pricingUrl: null,
+          manifest: null,
+        });
+      }
+
+      if (
+        cachedPublicPlatformManifest &&
+        Date.now() - cachedPublicPlatformManifest.fetchedAt < PUBLIC_MANIFEST_SERVER_TTL_MS
+      ) {
+        res.setHeader('Cache-Control', 'public, max-age=60, stale-while-revalidate=300');
+        return res.json({
+          ok: true,
+          configured: true,
+          found: true,
+          manifestUrl: urls.manifestUrl,
+          pricingUrl: urls.pricingUrl,
+          manifest: cachedPublicPlatformManifest.manifest,
+        });
+      }
+
+      const manifest = await getJsonFromR2<Record<string, any>>(PLATFORM_PUBLIC_MANIFEST_KEY).catch(() => null);
+      if (!manifest || typeof manifest !== 'object') {
+        return res.json({
+          ok: true,
+          configured: true,
+          found: false,
+          manifestUrl: urls.manifestUrl,
+          pricingUrl: urls.pricingUrl,
+          manifest: null,
+        });
+      }
+
+      cachedPublicPlatformManifest = {
+        manifest,
+        fetchedAt: Date.now(),
+      };
+      res.setHeader('Cache-Control', 'public, max-age=60, stale-while-revalidate=300');
+      return res.json({
+        ok: true,
+        configured: true,
+        found: true,
+        manifestUrl: urls.manifestUrl,
+        pricingUrl: urls.pricingUrl,
+        manifest,
+      });
+    } catch (err: any) {
+      return res.status(500).json({
+        ok: false,
+        error: err?.message || 'Failed to read platform public config manifest.',
+      });
+    }
+  });
+
+  app.post('/api/admin/platform-manifest/publish', async (req, res) => {
+    try {
+      const caller = await requireSuperAdminCaller(req, res);
+      if (!caller) return;
+
+      const r2Status = getR2ConfigStatus();
+      if (!r2Status.configured) {
+        return res.status(503).json({
+          ok: false,
+          code: 'R2_NOT_CONFIGURED',
+          error: `Cloudflare R2 is not configured (${r2Status.missingVars.join(', ')}).`,
+        });
+      }
+
+      const incomingSettings =
+        req.body?.settings && typeof req.body.settings === 'object' ? req.body.settings : null;
+      const incomingTiers = Array.isArray(req.body?.tiers) ? req.body.tiers : null;
+      const clearAllSlots = Boolean(req.body?.clearAllSlots);
+
+      const existingManifest =
+        (await getJsonFromR2<Record<string, any>>(PLATFORM_PUBLIC_MANIFEST_KEY).catch(() => null)) || {};
+      const nowIso = new Date().toISOString();
+      const actor = String(caller.email || SUPER_ADMIN_EMAIL).slice(0, 160);
+
+      let nextManifest: Record<string, any> = {
+        ...existingManifest,
+        version: Number(existingManifest.version || 0) + 1,
+        updatedAt: nowIso,
+        updatedBy: actor,
+      };
+
+      if (clearAllSlots) {
+        nextManifest = {
+          version: Number(existingManifest.version || 0) + 1,
+          id: 'global',
+          platformLogo: null,
+          platformLogoName: '',
+          platformLogoR2Key: null,
+          platformFavicon: null,
+          platformFaviconName: '',
+          platformFaviconR2Key: null,
+          loginBgGraphic: null,
+          loginBgGraphicName: '',
+          loginBgGraphicR2Key: null,
+          industryImages: {},
+          ...(Array.isArray(existingManifest.tiers) ? { tiers: existingManifest.tiers } : {}),
+          updatedAt: nowIso,
+          updatedBy: actor,
+        };
+      } else if (incomingSettings) {
+        const mergedIndustry =
+          incomingSettings.industryImages && typeof incomingSettings.industryImages === 'object'
+            ? {
+                ...(existingManifest.industryImages && typeof existingManifest.industryImages === 'object'
+                  ? existingManifest.industryImages
+                  : {}),
+                ...incomingSettings.industryImages,
+              }
+            : existingManifest.industryImages || {};
+
+        nextManifest = {
+          ...existingManifest,
+          ...incomingSettings,
+          industryImages: mergedIndustry,
+          version: Number(existingManifest.version || 0) + 1,
+          updatedAt: incomingSettings.updatedAt || nowIso,
+          updatedBy: incomingSettings.updatedBy || actor,
+        };
+      }
+
+      if (incomingTiers) {
+        nextManifest.tiers = incomingTiers;
+        await putJsonToR2({
+          objectKey: PLATFORM_PRICING_TIERS_KEY,
+          data: {
+            id: 'pricing_tiers',
+            tiers: incomingTiers,
+            updatedAt: nowIso,
+            updatedBy: actor,
+          },
+          cacheControl: 'public, max-age=60, stale-while-revalidate=300',
+        });
+        invalidateServerPricingTiersCache();
+      }
+
+      const published = await putJsonToR2({
+        objectKey: PLATFORM_PUBLIC_MANIFEST_KEY,
+        data: nextManifest,
+        cacheControl: 'public, max-age=60, stale-while-revalidate=300',
+      });
+
+      cachedPublicPlatformManifest = {
+        manifest: nextManifest,
+        fetchedAt: Date.now(),
+      };
+
+      const urls = getR2PublicConfigUrls();
+      return res.json({
+        ok: true,
+        objectKey: published.objectKey,
+        manifestUrl: urls.manifestUrl || published.publicUrl,
+        pricingUrl: urls.pricingUrl,
+        manifest: nextManifest,
+      });
+    } catch (err: any) {
+      return res.status(500).json({
+        ok: false,
+        error: err?.message || 'Failed to publish platform manifest to Cloudflare R2.',
+      });
+    }
+  });
+
   app.post('/api/admin/pricing-tiers/invalidate-cache', async (req, res) => {
     try {
       const caller = await requireSuperAdminCaller(req, res);
       if (!caller) return;
       invalidateServerPricingTiersCache();
+      cachedPublicPlatformManifest = null;
       return res.json({ success: true });
     } catch (err: any) {
       return res.status(500).json({ error: err?.message || 'Failed to invalidate pricing cache.' });
@@ -7832,9 +8047,9 @@ Extract:
 
       const baseRecord = {
         reference: cleanRef,
-        provider: (memRecord?.provider || (dbRecord?.provider === 'daraja' ? 'daraja' : 'paystack')) as 'daraja' | 'paystack',
+        provider: (memRecord?.provider || (dbRecord?.provider === 'paystack' ? 'paystack' : 'daraja')) as PaymentRecordProvider,
         flowType: (memRecord?.flowType || (dbRecord?.flowType === 'pos_sale' ? 'pos_sale' : 'subscription')) as PaymentFlowType,
-        channel: (memRecord?.channel || (dbRecord?.channel === 'card' ? 'card' : 'mpesa_stk')) as PaymentChannel,
+        channel: (memRecord?.channel || (dbRecord?.channel === 'card' ? 'card' : 'mpesa_stk')) as PaymentChannel | 'card',
         amountKes: Number(memRecord?.amountKes ?? dbRecord?.amountKes ?? 0),
         status: String(memRecord?.status || dbRecord?.status || 'pending') as StoredPaymentIntent['status'],
         businessId: memRecord?.businessId || (dbRecord?.businessId ? String(dbRecord.businessId) : undefined),
@@ -7959,218 +8174,1153 @@ Extract:
     }
   });
 
-  app.get('/api/payments/banks', async (_req, res) => {
+  // ---------------------------------------------------------------------------
+  // Per-Tenant & Multi-Branch Safaricom Daraja Merchant Configuration Console
+  // ---------------------------------------------------------------------------
+  app.get('/api/merchants/daraja/config', async (req, res) => {
     try {
-      if (cachedKenyaBanks && Date.now() - cachedKenyaBanks.fetchedAt < 6 * 60 * 60 * 1000) {
-        return res.json({ success: true, banks: cachedKenyaBanks.items });
+      const caller = await requireVerifiedCaller(req, res);
+      if (!caller) return;
+
+      const businessId = String(req.query.businessId || '').trim();
+      if (!businessId || businessId === 'biz-demo') {
+        return res.status(400).json({ success: false, error: 'Valid businessId is required.' });
       }
-      const paystack = new PaystackAdapter();
-      if (!paystack.isConfigured()) {
-        return res.status(503).json({
+      try {
+        sanitizeBusinessIdForR2(businessId);
+      } catch {
+        return res.status(400).json({ success: false, error: 'Invalid businessId format.' });
+      }
+
+      const access = await verifyTenantCallerAccess(caller, businessId, false);
+      if (!access.allowed) {
+        return res.status(403).json({
           success: false,
-          banks: [],
-          error: 'PAYSTACK_SECRET_KEY is not configured on the server.',
+          code: 'TENANT_ACCESS_DENIED',
+          error: 'Access denied for this store Daraja configuration.',
         });
       }
-      const banks = await paystack.listSettlementBanks('kenya');
-      if (banks.length > 0) {
-        cachedKenyaBanks = { items: banks, fetchedAt: Date.now() };
+
+      const defaultEnv = await readDarajaSecretEnvelope(businessId).catch(() => null);
+      const defaultConfig = defaultEnv
+        ? toPublicDarajaMetadata(defaultEnv)
+        : access.bizDoc?.darajaConfig || null;
+
+      const locations = await queryFirestoreDocsWithToken('locations', 'businessId', businessId, 100, caller.bearerToken).catch(() => []);
+      const extraIds = String(req.query.locationIds || '')
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const allLocationIds = new Set<string>([
+        ...locations.map((l: any) => String(l?.id || '').trim()).filter(Boolean),
+        ...extraIds,
+      ]);
+
+      const branchOverrides: Record<string, any> = {};
+      await Promise.all(
+        Array.from(allLocationIds).map(async (locId) => {
+          try {
+            sanitizeLocationIdForDaraja(locId);
+            const branchEnv = await readDarajaSecretEnvelope(businessId, locId);
+            if (branchEnv) {
+              branchOverrides[locId] = toPublicDarajaMetadata(branchEnv);
+            } else {
+              const locDoc = locations.find((l: any) => String(l?.id || '') === locId);
+              if (locDoc?.darajaConfig) {
+                branchOverrides[locId] = locDoc.darajaConfig;
+              }
+            }
+          } catch {
+            // Skip invalid location IDs
+          }
+        })
+      );
+
+      const resolveOriginForC2B = (): string => {
+        const parseOrigin = (raw?: string): string => {
+          const trimmed = String(raw || '').trim();
+          if (!trimmed || /^MY_/i.test(trimmed)) return '';
+          const withScheme = /^https?:\/\//i.test(trimmed)
+            ? trimmed
+            : /^[a-z0-9.-]+\.[a-z]{2,}(?::\d+)?(?:\/.*)?$/i.test(trimmed)
+            ? `https://${trimmed}`
+            : '';
+          if (!withScheme) return '';
+          try {
+            return new URL(withScheme).origin;
+          } catch {
+            return '';
+          }
+        };
+        const envOrigin =
+          parseOrigin(process.env.APP_URL) ||
+          parseOrigin(process.env.RAILWAY_STATIC_URL || process.env.RAILWAY_PUBLIC_DOMAIN);
+        if (envOrigin) return envOrigin;
+        const forwardedProto = String(req.headers['x-forwarded-proto'] || req.protocol || 'https')
+          .split(',')[0]
+          .trim();
+        const forwardedHost = String(req.headers['x-forwarded-host'] || '')
+          .split(',')[0]
+          .trim();
+        const reqHost = forwardedHost || req.get('host') || 'localhost:3000';
+        const isLocalHost = reqHost.startsWith('localhost') || reqHost.startsWith('127.0.0.1');
+        const computedProto = isLocalHost ? forwardedProto : 'https';
+        return `${computedProto}://${reqHost}`.replace(/\/+$/, '');
+      };
+      const c2bBaseOrigin = resolveOriginForC2B();
+      const c2bUrls: {
+        default: { validationUrl: string; confirmationUrl: string };
+        branches: Record<string, { validationUrl: string; confirmationUrl: string }>;
+      } = {
+        default: buildCleanDarajaC2BUrls({ appBaseUrl: c2bBaseOrigin, businessId }),
+        branches: {},
+      };
+      for (const locId of allLocationIds) {
+        try {
+          sanitizeLocationIdForDaraja(locId);
+          c2bUrls.branches[locId] = buildCleanDarajaC2BUrls({
+            appBaseUrl: c2bBaseOrigin,
+            businessId,
+            locationId: locId,
+          });
+        } catch {
+          // skip invalid location ID
+        }
       }
-      return res.json({ success: true, banks });
+
+      return res.json({
+        success: true,
+        businessId,
+        defaultConfig,
+        branchOverrides,
+        c2bUrls,
+        r2VaultConfigured: getR2ConfigStatus().configured,
+      });
     } catch (err: any) {
-      console.error('Error in /api/payments/banks:', err);
-      return res.status(500).json({ success: false, banks: [], error: err?.message || 'Failed to load settlement banks.' });
+      console.error('Error in GET /api/merchants/daraja/config:', redactPiiInText(String(err?.message || err)));
+      return res.status(500).json({
+        success: false,
+        error: 'Failed to load store M-Pesa Daraja configuration.',
+      });
     }
   });
 
-  app.post('/api/payments/subaccounts', async (req, res) => {
+  app.post('/api/merchants/daraja/test', async (req, res) => {
     try {
-      const authHeader = req.headers.authorization;
-      const bearerToken = authHeader?.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
-      if (!bearerToken) {
-        return res.status(401).json({
+      const caller = await requireVerifiedCaller(req, res);
+      if (!caller) return;
+
+      const body = req.body || {};
+      const businessId = String(body.businessId || '').trim();
+      const rawLocId = body.locationId ? String(body.locationId).trim() : undefined;
+
+      if (!businessId || businessId === 'biz-demo') {
+        return res.status(400).json({ success: false, error: 'Valid live store businessId is required.' });
+      }
+      try {
+        sanitizeBusinessIdForR2(businessId);
+        if (rawLocId) sanitizeLocationIdForDaraja(rawLocId);
+      } catch (idErr: any) {
+        return res.status(400).json({ success: false, error: idErr?.message || 'Invalid tenant or branch identifier.' });
+      }
+
+      const ownerCheck = await verifyTenantOwnerAccess(caller, businessId);
+      if (!ownerCheck.allowed) {
+        return res.status(403).json({
           success: false,
-          error: 'Sign in with a verified Business Owner or Super Admin Google account to manage Paystack settlement.',
+          code: 'TENANT_OWNER_REQUIRED',
+          error: 'Only the Business Owner or Super Admin can test Daraja API credentials.',
         });
       }
 
-      const caller = await verifyFirebaseIdToken(bearerToken);
-      if (!caller || !caller.email) {
-        return res.status(401).json({
-          success: false,
-          error: 'Invalid or expired authentication session. Please refresh and sign in again.',
-        });
-      }
+      const existing = await readDarajaSecretEnvelope(businessId, rawLocId).catch(() => null);
+      const existingDecrypted = decryptEnvelopeCredentials(existing);
 
-      const {
-        action,
-        businessId,
-        subaccountCode,
-        businessName,
-        settlementBankCode,
-        settlementBankName,
-        accountNumber,
-        primaryContactEmail,
-        primaryContactPhone,
-      } = req.body || {};
+      const environment = normalizeDarajaEnvironment(body.environment ?? existing?.environment);
+      const transactionType = normalizeDarajaTransactionType(body.transactionType ?? existing?.transactionType);
+      const shortCode = String(body.shortCode ?? existing?.shortCode ?? '').trim();
+      const rawPartyB = String(body.partyB ?? existing?.partyB ?? '').trim();
+      const partyB = transactionType === 'CustomerBuyGoodsOnline' ? rawPartyB : shortCode;
 
-      const cleanBusinessId = String(businessId || '').trim();
-      if (!cleanBusinessId) {
-        return res.status(400).json({ success: false, error: 'businessId is required.' });
-      }
-      if (cleanBusinessId === 'biz-demo') {
-        return res.status(400).json({
-          success: false,
-          error: 'Demo sandbox stores cannot be linked to a live Paystack settlement subaccount.',
-        });
-      }
+      const consumerKey = String(body.consumerKey || '').trim() || existingDecrypted?.consumerKey || '';
+      const consumerSecret = String(body.consumerSecret || '').trim() || existingDecrypted?.consumerSecret || '';
+      const passkey = String(body.passkey || '').trim() || existingDecrypted?.passkey || '';
 
-      const bizDoc = await getFirestoreDoc('businesses', cleanBusinessId, bearerToken);
-      const isCallerSuperAdmin = caller.email === SUPER_ADMIN_EMAIL && caller.emailVerified;
-      const isCallerOwner = Boolean(
-        bizDoc?.ownerEmail &&
-          String(bizDoc.ownerEmail).trim().toLowerCase() === caller.email &&
-          caller.emailVerified
-      );
-
-      if (!isCallerSuperAdmin && !isCallerOwner) {
+      if (!isValidDarajaShortcode(shortCode)) {
         return res.status(422).json({
           success: false,
-          code: 'TENANT_ACCESS_DENIED',
-          error: 'Only the verified Business Owner or Super Admin can modify Paystack settlement settings.',
+          error:
+            transactionType === 'CustomerBuyGoodsOnline'
+              ? 'Enter a valid 4–12 digit Head Office / Store Shortcode.'
+              : 'Enter a valid 4–12 digit Paybill Shortcode.',
         });
       }
-
-      const paystack = new PaystackAdapter();
-      if (action !== 'unlink' && !paystack.isConfigured()) {
+      if (transactionType === 'CustomerBuyGoodsOnline' && !isValidDarajaShortcode(partyB)) {
         return res.status(422).json({
           success: false,
-          code: 'GATEWAY_NOT_CONFIGURED',
-          error: 'PAYSTACK_SECRET_KEY is not configured on the server.',
+          error: 'Buy Goods mode requires a valid 4–12 digit Till Number.',
         });
       }
-
-      const nowIso = new Date().toISOString();
-      let settlementFields: {
-        paystackSubaccountCode: string;
-        paystackSettlementBank: string;
-        paystackSettlementAccountMask: string;
-        paystackSubaccountStatus: 'verified' | 'unconfigured' | 'inactive';
-        paystackSubaccountVerifiedAt: string;
-        paystackFeeBearer: 'subaccount';
-      };
-
-      if (action === 'verify_existing') {
-        const cleanCode = String(subaccountCode || '').trim();
-        if (!cleanCode.startsWith('ACCT_')) {
-          return res.status(400).json({
-            success: false,
-            error: 'Paystack subaccount code must start with ACCT_.',
-          });
-        }
-        const details = await paystack.fetchSubaccount(cleanCode);
-        if (!details.found) {
-          return res.status(400).json({
-            success: false,
-            error: details.error || `Subaccount ${cleanCode} could not be verified on Paystack.`,
-          });
-        }
-        const status: 'verified' | 'inactive' = details.active ? 'verified' : 'inactive';
-        settlementFields = {
-          paystackSubaccountCode: details.subaccountCode,
-          paystackSettlementBank: details.settlementBank || 'Paystack Settlement Account',
-          paystackSettlementAccountMask: details.accountNumberMask || '****',
-          paystackSubaccountStatus: status,
-          paystackSubaccountVerifiedAt: nowIso,
-          paystackFeeBearer: 'subaccount',
-        };
-      } else if (action === 'create') {
-        const bankCode = String(settlementBankCode || '').trim();
-        const acctNum = String(accountNumber || '').trim();
-        const resolvedBizName = String(businessName || bizDoc?.name || '').trim();
-        if (!resolvedBizName || !bankCode || !acctNum) {
-          return res.status(400).json({
-            success: false,
-            error: 'Business name, settlement bank/provider, and account number are required.',
-          });
-        }
-        const created = await paystack.createSubaccount({
-          businessName: resolvedBizName,
-          settlementBankCode: bankCode,
-          accountNumber: acctNum,
-          primaryContactEmail: primaryContactEmail || bizDoc?.ownerEmail || caller.email,
-          primaryContactPhone: primaryContactPhone || bizDoc?.phone || undefined,
-          description: `SokoPoS merchant settlement for ${resolvedBizName} (${cleanBusinessId})`,
-        });
-        if (!created.success || !created.subaccountCode) {
-          return res.status(400).json({
-            success: false,
-            error: created.error || 'Failed to create Paystack subaccount.',
-          });
-        }
-        const status: 'verified' | 'inactive' = created.active !== false ? 'verified' : 'inactive';
-        settlementFields = {
-          paystackSubaccountCode: created.subaccountCode,
-          paystackSettlementBank: String(settlementBankName || created.settlementBank || bankCode),
-          paystackSettlementAccountMask: created.accountNumberMask || '****',
-          paystackSubaccountStatus: status,
-          paystackSubaccountVerifiedAt: nowIso,
-          paystackFeeBearer: 'subaccount',
-        };
-      } else if (action === 'unlink') {
-        settlementFields = {
-          paystackSubaccountCode: '',
-          paystackSettlementBank: '',
-          paystackSettlementAccountMask: '',
-          paystackSubaccountStatus: 'unconfigured',
-          paystackSubaccountVerifiedAt: '',
-          paystackFeeBearer: 'subaccount',
-        };
-      } else {
-        return res.status(400).json({
+      if (!consumerKey || !consumerSecret || !passkey) {
+        return res.status(422).json({
           success: false,
-          error: 'action must be one of verify_existing, create, or unlink.',
+          error: 'Consumer Key, Consumer Secret, and Lipa na M-Pesa Passkey are required to test the connection.',
         });
       }
 
-      verifiedSubaccountCache.set(cleanBusinessId, {
-        code: settlementFields.paystackSubaccountCode,
-        status: settlementFields.paystackSubaccountStatus,
-        bank: settlementFields.paystackSettlementBank,
-        mask: settlementFields.paystackSettlementAccountMask,
+      const testAdapter = new DarajaAdapter({
+        environment,
+        transactionType,
+        shortCode,
+        partyB,
+        passkey,
+        consumerKey,
+        consumerSecret,
       });
 
-      const persistedToFirestore = bizDoc
-        ? await patchFirestoreDoc(
-            'businesses',
-            cleanBusinessId,
-            settlementFields,
-            Object.keys(settlementFields),
-            bearerToken
-          )
-        : false;
-
-      if (action !== 'unlink' && settlementFields.paystackSubaccountStatus === 'verified') {
-        recordTelemetryEventOnServer({
-          eventType: 'subaccount_verified',
-          sessionId: `srv-${cleanBusinessId}`,
-          businessId: cleanBusinessId,
-          businessName: String(businessName || bizDoc?.name || cleanBusinessId).trim(),
-          channel: 'paystack_subaccount',
-          deviceType: 'desktop',
+      const testResult = await testAdapter.testConnection();
+      if (!testResult.success) {
+        return res.status(422).json({
+          success: false,
+          environment: testResult.environment,
+          error: testResult.error || 'Daraja OAuth test failed.',
         });
       }
 
       return res.json({
         success: true,
-        persistedToFirestore,
-        settlement: settlementFields,
+        environment: testResult.environment,
+        expiresInSec: testResult.expiresInSec,
+        message: `Connected to Safaricom Daraja (${testResult.environment === 'production' ? 'Production Live' : 'Sandbox'}).`,
       });
     } catch (err: any) {
-      console.error('Error in /api/payments/subaccounts:', err);
+      console.error('Error in POST /api/merchants/daraja/test:', redactPiiInText(String(err?.message || err)));
       return res.status(500).json({
         success: false,
-        error: err?.message || 'Failed to manage Paystack subaccount.',
+        error: err?.message || 'Failed to test Daraja OAuth connection.',
+      });
+    }
+  });
+
+  app.post('/api/merchants/daraja/config', async (req, res) => {
+    try {
+      const caller = await requireVerifiedCaller(req, res);
+      if (!caller) return;
+
+      const body = req.body || {};
+      const action = String(body.action || 'save').trim();
+      const businessId = String(body.businessId || '').trim();
+      const rawLocId = body.locationId ? String(body.locationId).trim() : undefined;
+      const scope: 'business' | 'branch' = rawLocId ? 'branch' : 'business';
+
+      if (!businessId || businessId === 'biz-demo') {
+        return res.status(400).json({ success: false, error: 'Demo stores cannot save live Daraja credentials.' });
+      }
+      try {
+        sanitizeBusinessIdForR2(businessId);
+        if (rawLocId) sanitizeLocationIdForDaraja(rawLocId);
+      } catch (idErr: any) {
+        return res.status(400).json({ success: false, error: idErr?.message || 'Invalid tenant or branch identifier.' });
+      }
+
+      const ownerCheck = await verifyTenantOwnerAccess(caller, businessId);
+      if (!ownerCheck.allowed) {
+        return res.status(403).json({
+          success: false,
+          code: 'TENANT_OWNER_REQUIRED',
+          error: 'Only the verified Business Owner or Super Admin can modify Daraja M-Pesa settings.',
+        });
+      }
+
+      const nowIso = new Date().toISOString();
+
+      // 1. Disconnect / clear stored secret bundle
+      if (action === 'disconnect' || action === 'remove_override') {
+        await deleteDarajaSecretEnvelope(businessId, rawLocId);
+        const unconfiguredMeta = {
+          status: 'unconfigured' as const,
+          environment: 'sandbox' as const,
+          transactionType: 'CustomerPayBillOnline' as const,
+          shortCode: '',
+          hasCredentials: false,
+          ...(scope === 'branch' ? { overrideEnabled: false } : {}),
+          updatedAt: nowIso,
+          updatedBy: caller.email,
+        };
+
+        const persistedToFirestore =
+          scope === 'branch' && rawLocId
+            ? await patchFirestoreDoc(
+                'locations',
+                rawLocId,
+                { darajaConfig: null },
+                ['darajaConfig'],
+                caller.bearerToken
+              ).catch(() => false)
+            : await patchFirestoreDoc(
+                'businesses',
+                businessId,
+                { darajaConfig: unconfiguredMeta },
+                ['darajaConfig'],
+                caller.bearerToken
+              ).catch(() => false);
+
+        return res.json({
+          success: true,
+          disconnected: true,
+          scope,
+          businessId,
+          locationId: rawLocId,
+          persistedToFirestore,
+          darajaConfig: scope === 'branch' ? null : unconfiguredMeta,
+        });
+      }
+
+      const existing = await readDarajaSecretEnvelope(businessId, rawLocId).catch(() => null);
+      const existingDecrypted = decryptEnvelopeCredentials(existing);
+
+      // 2. Toggle branch override on/off without erasing saved credentials
+      if (action === 'toggle_override' && scope === 'branch' && rawLocId) {
+        if (!existing || !existingDecrypted) {
+          return res.status(400).json({
+            success: false,
+            error: 'No saved branch Daraja credentials to toggle. Save branch credentials first.',
+          });
+        }
+        const overrideEnabled = body.overrideEnabled !== false;
+        const saved = await writeDarajaSecretEnvelope({
+          businessId,
+          locationId: rawLocId,
+          status: existing.status,
+          environment: existing.environment,
+          transactionType: existing.transactionType,
+          shortCode: existing.shortCode,
+          partyB: existing.partyB,
+          accountReferencePrefix: existing.accountReferencePrefix,
+          overrideEnabled,
+          consumerKey: existingDecrypted.consumerKey,
+          consumerSecret: existingDecrypted.consumerSecret,
+          passkey: existingDecrypted.passkey,
+          verifiedAt: existing.verifiedAt,
+          updatedBy: caller.email,
+          lastError: existing.lastError,
+          c2bRegisteredAt: existing.c2bRegisteredAt,
+          c2bResponseType: existing.c2bResponseType,
+          c2bValidationUrl: existing.c2bValidationUrl,
+          c2bConfirmationUrl: existing.c2bConfirmationUrl,
+          c2bLastError: existing.c2bLastError,
+        });
+
+        const persistedToFirestore = await patchFirestoreDoc(
+          'locations',
+          rawLocId,
+          { darajaConfig: saved.metadata },
+          ['darajaConfig'],
+          caller.bearerToken
+        ).catch(() => false);
+
+        return res.json({
+          success: true,
+          scope,
+          businessId,
+          locationId: rawLocId,
+          persistedToFirestore,
+          storageBackend: saved.storageBackend,
+          darajaConfig: saved.metadata,
+        });
+      }
+
+      // 3. Save & verify credentials against Safaricom OAuth
+      const environment = normalizeDarajaEnvironment(body.environment ?? existing?.environment);
+      const transactionType = normalizeDarajaTransactionType(body.transactionType ?? existing?.transactionType);
+      const shortCode = String(body.shortCode ?? existing?.shortCode ?? '').trim();
+      const rawPartyB = String(body.partyB ?? existing?.partyB ?? '').trim();
+      const partyB = transactionType === 'CustomerBuyGoodsOnline' ? rawPartyB : shortCode;
+      const accountReferencePrefix = String(
+        body.accountReferencePrefix ?? existing?.accountReferencePrefix ?? ''
+      )
+        .replace(/[^a-zA-Z0-9_-]/g, '')
+        .slice(0, 12);
+      const overrideEnabled = scope === 'branch' ? body.overrideEnabled !== false : undefined;
+
+      const consumerKey = String(body.consumerKey || '').trim() || existingDecrypted?.consumerKey || '';
+      const consumerSecret = String(body.consumerSecret || '').trim() || existingDecrypted?.consumerSecret || '';
+      const passkey = String(body.passkey || '').trim() || existingDecrypted?.passkey || '';
+
+      if (!isValidDarajaShortcode(shortCode)) {
+        return res.status(422).json({
+          success: false,
+          error:
+            transactionType === 'CustomerBuyGoodsOnline'
+              ? 'Head Office / Store Shortcode must be 4–12 digits.'
+              : 'Paybill Shortcode must be 4–12 digits.',
+        });
+      }
+      if (transactionType === 'CustomerBuyGoodsOnline' && !isValidDarajaShortcode(partyB)) {
+        return res.status(422).json({
+          success: false,
+          error: 'Till Number (PartyB) must be 4–12 digits for Buy Goods mode.',
+        });
+      }
+      if (!consumerKey || !consumerSecret || !passkey) {
+        return res.status(422).json({
+          success: false,
+          error: 'Consumer Key, Consumer Secret, and Lipa na M-Pesa Passkey are required.',
+        });
+      }
+
+      const verifyAdapter = new DarajaAdapter({
+        environment,
+        transactionType,
+        shortCode,
+        partyB,
+        passkey,
+        consumerKey,
+        consumerSecret,
+        accountReferencePrefix: accountReferencePrefix || undefined,
+      });
+
+      const oauthCheck = await verifyAdapter.testConnection();
+      if (!oauthCheck.success) {
+        return res.status(422).json({
+          success: false,
+          code: 'DARAJA_AUTH_FAILED',
+          environment: oauthCheck.environment,
+          error:
+            oauthCheck.error ||
+            `Safaricom ${environment} OAuth verification failed. Check your Consumer Key and Consumer Secret.`,
+        });
+      }
+
+      const sameC2BTarget =
+        existing &&
+        existing.environment === environment &&
+        existing.shortCode === shortCode;
+
+      const saved = await writeDarajaSecretEnvelope({
+        businessId,
+        locationId: rawLocId,
+        status: 'verified',
+        environment,
+        transactionType,
+        shortCode,
+        partyB,
+        accountReferencePrefix: accountReferencePrefix || undefined,
+        overrideEnabled,
+        consumerKey,
+        consumerSecret,
+        passkey,
+        verifiedAt: nowIso,
+        updatedBy: caller.email,
+        ...(sameC2BTarget
+          ? {
+              c2bRegisteredAt: existing?.c2bRegisteredAt,
+              c2bResponseType: existing?.c2bResponseType,
+              c2bValidationUrl: existing?.c2bValidationUrl,
+              c2bConfirmationUrl: existing?.c2bConfirmationUrl,
+              c2bLastError: existing?.c2bLastError,
+            }
+          : {}),
+      });
+
+      const persistedToFirestore =
+        scope === 'branch' && rawLocId
+          ? await patchFirestoreDoc(
+              'locations',
+              rawLocId,
+              { darajaConfig: saved.metadata },
+              ['darajaConfig'],
+              caller.bearerToken
+            ).catch(() => false)
+          : await patchFirestoreDoc(
+              'businesses',
+              businessId,
+              { darajaConfig: saved.metadata },
+              ['darajaConfig'],
+              caller.bearerToken
+            ).catch(() => false);
+
+      recordTelemetryEventOnServer({
+        eventType: 'daraja_merchant_verified',
+        sessionId: `srv-daraja-${businessId}${rawLocId ? `-${rawLocId}` : ''}`,
+        businessId,
+        businessName: String(ownerCheck.bizDoc?.name || businessId).trim(),
+        channel: `daraja_${environment}`,
+        deviceType: 'desktop',
+      });
+
+      return res.json({
+        success: true,
+        scope,
+        businessId,
+        locationId: rawLocId,
+        persistedToFirestore,
+        storageBackend: saved.storageBackend,
+        expiresInSec: oauthCheck.expiresInSec,
+        darajaConfig: saved.metadata,
+      });
+    } catch (err: any) {
+      console.error('Error in POST /api/merchants/daraja/config:', redactPiiInText(String(err?.message || err)));
+      return res.status(500).json({
+        success: false,
+        error: err?.message || 'Failed to save merchant Daraja configuration.',
+      });
+    }
+  });
+
+  // ---------------------------------------------------------------------------
+  // Daraja C2B v2 Counter UX: Webhooks, SSE Stream, Claim Lock, Register & Simulate
+  // ---------------------------------------------------------------------------
+  const resolveServerBaseOrigin = (req: express.Request): string => {
+    const parseOrigin = (raw?: string): string => {
+      const trimmed = String(raw || '').trim();
+      if (!trimmed || /^MY_/i.test(trimmed)) return '';
+      const withScheme = /^https?:\/\//i.test(trimmed)
+        ? trimmed
+        : /^[a-z0-9.-]+\.[a-z]{2,}(?::\d+)?(?:\/.*)?$/i.test(trimmed)
+        ? `https://${trimmed}`
+        : '';
+      if (!withScheme) return '';
+      try {
+        return new URL(withScheme).origin;
+      } catch {
+        return '';
+      }
+    };
+    const envOrigin =
+      parseOrigin(process.env.APP_URL) ||
+      parseOrigin(process.env.RAILWAY_STATIC_URL || process.env.RAILWAY_PUBLIC_DOMAIN);
+    if (envOrigin) return envOrigin;
+    const forwardedProto = String(req.headers['x-forwarded-proto'] || req.protocol || 'https')
+      .split(',')[0]
+      .trim();
+    const forwardedHost = String(req.headers['x-forwarded-host'] || '')
+      .split(',')[0]
+      .trim();
+    const reqHost = forwardedHost || req.get('host') || 'localhost:3000';
+    const isLocalHost = reqHost.startsWith('localhost') || reqHost.startsWith('127.0.0.1');
+    const computedProto = isLocalHost ? forwardedProto : 'https';
+    return `${computedProto}://${reqHost}`.replace(/\/+$/, '');
+  };
+
+  async function requirePosC2BAccess(
+    req: express.Request,
+    res: express.Response,
+    requestedBusinessId: string
+  ): Promise<{
+    businessId: string;
+    actorId: string;
+    actorRole: string;
+    isManagerOrOwner: boolean;
+  } | null> {
+    const cleanBizId = String(requestedBusinessId || '').trim();
+    if (!cleanBizId || cleanBizId === 'biz-demo') {
+      res.status(400).json({ success: false, error: 'Valid live businessId is required.' });
+      return null;
+    }
+
+    const staffToken = verifyStaffTerminalToken(req.headers.authorization);
+    if (staffToken) {
+      if (staffToken.businessId !== cleanBizId) {
+        res.status(403).json({ success: false, error: 'Staff terminal token does not match store.' });
+        return null;
+      }
+      const role = String(staffToken.role || 'cashier').toLowerCase();
+      return {
+        businessId: cleanBizId,
+        actorId: staffToken.cashierId,
+        actorRole: role,
+        isManagerOrOwner: role === 'business_owner' || role === 'manager' || role === 'supervisor' || role === 'super_admin',
+      };
+    }
+
+    const caller = await requireVerifiedCaller(req, res);
+    if (!caller) return null;
+    const access = await verifyTenantCallerAccess(caller, cleanBizId, false);
+    if (!access.allowed) {
+      res.status(403).json({
+        success: false,
+        code: 'TENANT_ACCESS_DENIED',
+        error: 'Access denied for this store live M-Pesa C2B inbox.',
+      });
+      return null;
+    }
+    return {
+      businessId: cleanBizId,
+      actorId: caller.uid,
+      actorRole: caller.isSuperAdmin ? 'super_admin' : 'business_owner',
+      isManagerOrOwner: true,
+    };
+  }
+
+  // Safaricom C2B v2 Validation Webhook (clean path free of Safaricom-restricted keywords)
+  app.post('/api/c2b/validation', async (req, res) => {
+    try {
+      const body = req.body || {};
+      const transAmount = Number(body.TransAmount);
+      const shortCode = String(body.BusinessShortCode || '').trim();
+      const bizQuery = typeof req.query.biz === 'string' ? req.query.biz : undefined;
+      const locQuery = typeof req.query.loc === 'string' ? req.query.loc : undefined;
+      const sigQuery = typeof req.query.sig === 'string' ? req.query.sig : undefined;
+
+      const resolved = await resolveMerchantFromC2BWebhook({
+        bizQuery,
+        locQuery,
+        sigQuery,
+        businessShortCode: shortCode,
+      });
+
+      if (!resolved.matched || !shortCode || !Number.isFinite(transAmount) || transAmount <= 0) {
+        return res.status(200).json({
+          ResultCode: 'C2B00011',
+          ResultDesc: 'Rejected',
+        });
+      }
+
+      return res.status(200).json({
+        ResultCode: '0',
+        ResultDesc: 'Accepted',
+      });
+    } catch {
+      return res.status(200).json({
+        ResultCode: '0',
+        ResultDesc: 'Accepted',
+      });
+    }
+  });
+
+  // Safaricom C2B v2 Confirmation Webhook (clean path free of Safaricom-restricted keywords)
+  app.post('/api/c2b/confirmation', async (req, res) => {
+    try {
+      const body = req.body || {};
+      const transId = String(body.TransID || '').trim().toUpperCase();
+      const transAmount = Number(body.TransAmount);
+      const shortCode = String(body.BusinessShortCode || '').trim();
+      const bizQuery = typeof req.query.biz === 'string' ? req.query.biz : undefined;
+      const locQuery = typeof req.query.loc === 'string' ? req.query.loc : undefined;
+      const sigQuery = typeof req.query.sig === 'string' ? req.query.sig : undefined;
+
+      const resolved = await resolveMerchantFromC2BWebhook({
+        bizQuery,
+        locQuery,
+        sigQuery,
+        businessShortCode: shortCode,
+      });
+
+      if (!resolved.matched || !resolved.businessId) {
+        console.warn('[DarajaC2B] Rejected C2B confirmation with invalid/unknown tenant signature.');
+        return res.status(403).json({
+          ResultCode: 'C2B00016',
+          ResultDesc: 'Rejected',
+        });
+      }
+
+      if (!transId || !Number.isFinite(transAmount) || transAmount <= 0 || !shortCode) {
+        return res.status(400).json({
+          ResultCode: 'C2B00013',
+          ResultDesc: 'Rejected',
+        });
+      }
+
+      const payer = formatC2BPayerDetails({
+        FirstName: body.FirstName,
+        MiddleName: body.MiddleName,
+        LastName: body.LastName,
+        MSISDN: body.MSISDN,
+      });
+
+      ingestC2BReceipt({
+        businessId: resolved.businessId,
+        locationId: resolved.locationId,
+        shortCode,
+        transactionType: String(body.TransactionType || 'Pay Bill / Till').trim(),
+        transId,
+        transAmount,
+        transTime: String(body.TransTime || '').trim() || new Date().toISOString(),
+        billRefNumber: body.BillRefNumber ? String(body.BillRefNumber) : undefined,
+        invoiceNumber: body.InvoiceNumber ? String(body.InvoiceNumber) : undefined,
+        payerDisplayName: payer.payerDisplayName,
+        payerPhoneMasked: payer.payerPhoneMasked,
+        source: 'daraja_webhook',
+      });
+
+      return res.status(200).json({
+        ResultCode: '0',
+        ResultDesc: 'Accepted',
+      });
+    } catch (err: any) {
+      console.error('[DarajaC2B] Confirmation webhook error:', redactPiiInText(String(err?.message || err)));
+      return res.status(200).json({
+        ResultCode: '0',
+        ResultDesc: 'Accepted',
+      });
+    }
+  });
+
+  // Register C2B v2 Validation & Confirmation URLs with Safaricom Daraja
+  app.post('/api/merchants/daraja/c2b/register', async (req, res) => {
+    try {
+      const caller = await requireVerifiedCaller(req, res);
+      if (!caller) return;
+
+      const body = req.body || {};
+      const businessId = String(body.businessId || '').trim();
+      const rawLocId = body.locationId ? String(body.locationId).trim() : undefined;
+      const scope: 'business' | 'branch' = rawLocId ? 'branch' : 'business';
+      const responseType: 'Completed' | 'Cancelled' =
+        body.responseType === 'Cancelled' ? 'Cancelled' : 'Completed';
+
+      if (!businessId || businessId === 'biz-demo') {
+        return res.status(400).json({ success: false, error: 'Valid live businessId is required.' });
+      }
+      try {
+        sanitizeBusinessIdForR2(businessId);
+        if (rawLocId) sanitizeLocationIdForDaraja(rawLocId);
+      } catch (idErr: any) {
+        return res.status(400).json({ success: false, error: idErr?.message || 'Invalid store or branch ID.' });
+      }
+
+      const ownerCheck = await verifyTenantOwnerAccess(caller, businessId);
+      if (!ownerCheck.allowed) {
+        return res.status(403).json({
+          success: false,
+          code: 'TENANT_OWNER_REQUIRED',
+          error: 'Only the Business Owner or Super Admin can register Daraja C2B webhooks.',
+        });
+      }
+
+      const existing = await readDarajaSecretEnvelope(businessId, rawLocId).catch(() => null);
+      const decrypted = decryptEnvelopeCredentials(existing);
+      if (!existing || !decrypted || existing.status !== 'verified') {
+        return res.status(400).json({
+          success: false,
+          error: 'Save and verify Daraja API credentials before registering C2B webhooks.',
+        });
+      }
+
+      const appBaseUrl = resolveServerBaseOrigin(req);
+      const { validationUrl, confirmationUrl } = buildCleanDarajaC2BUrls({
+        appBaseUrl,
+        businessId,
+        locationId: rawLocId,
+      });
+
+      const adapter = new DarajaAdapter(decrypted);
+      const regRes = await adapter.registerC2BUrls({
+        validationUrl,
+        confirmationUrl,
+        responseType,
+      });
+
+      if (!regRes.success) {
+        await writeDarajaSecretEnvelope({
+          businessId,
+          locationId: rawLocId,
+          status: existing.status,
+          environment: existing.environment,
+          transactionType: existing.transactionType,
+          shortCode: existing.shortCode,
+          partyB: existing.partyB,
+          accountReferencePrefix: existing.accountReferencePrefix,
+          overrideEnabled: existing.overrideEnabled,
+          consumerKey: decrypted.consumerKey,
+          consumerSecret: decrypted.consumerSecret,
+          passkey: decrypted.passkey,
+          verifiedAt: existing.verifiedAt,
+          updatedBy: caller.email,
+          lastError: existing.lastError,
+          c2bRegisteredAt: existing.c2bRegisteredAt,
+          c2bResponseType: existing.c2bResponseType,
+          c2bValidationUrl: validationUrl,
+          c2bConfirmationUrl: confirmationUrl,
+          c2bLastError: regRes.error || 'Daraja C2B registration failed.',
+        }).catch(() => undefined);
+
+        return res.status(422).json({
+          success: false,
+          validationUrl,
+          confirmationUrl,
+          error: regRes.error || 'Safaricom Daraja rejected C2B webhook registration.',
+        });
+      }
+
+      const nowIso = new Date().toISOString();
+      const saved = await writeDarajaSecretEnvelope({
+        businessId,
+        locationId: rawLocId,
+        status: existing.status,
+        environment: existing.environment,
+        transactionType: existing.transactionType,
+        shortCode: existing.shortCode,
+        partyB: existing.partyB,
+        accountReferencePrefix: existing.accountReferencePrefix,
+        overrideEnabled: existing.overrideEnabled,
+        consumerKey: decrypted.consumerKey,
+        consumerSecret: decrypted.consumerSecret,
+        passkey: decrypted.passkey,
+        verifiedAt: existing.verifiedAt,
+        updatedBy: caller.email,
+        lastError: existing.lastError,
+        c2bRegisteredAt: nowIso,
+        c2bResponseType: responseType,
+        c2bValidationUrl: validationUrl,
+        c2bConfirmationUrl: confirmationUrl,
+      });
+
+      const persistedToFirestore =
+        scope === 'branch' && rawLocId
+          ? await patchFirestoreDoc(
+              'locations',
+              rawLocId,
+              { darajaConfig: saved.metadata },
+              ['darajaConfig'],
+              caller.bearerToken
+            ).catch(() => false)
+          : await patchFirestoreDoc(
+              'businesses',
+              businessId,
+              { darajaConfig: saved.metadata },
+              ['darajaConfig'],
+              caller.bearerToken
+            ).catch(() => false);
+
+      return res.json({
+        success: true,
+        scope,
+        businessId,
+        locationId: rawLocId,
+        shortCode: regRes.shortCode,
+        responseType: regRes.responseType,
+        validationUrl,
+        confirmationUrl,
+        conversationId: regRes.conversationId,
+        responseDescription: regRes.responseDescription,
+        persistedToFirestore,
+        darajaConfig: saved.metadata,
+      });
+    } catch (err: any) {
+      console.error('Error in POST /api/merchants/daraja/c2b/register:', redactPiiInText(String(err?.message || err)));
+      return res.status(500).json({
+        success: false,
+        error: err?.message || 'Failed to register Daraja C2B URLs.',
+      });
+    }
+  });
+
+  // Sandbox C2B Payment Simulator (supports direct counter test AND Safaricom Sandbox simulate API)
+  app.post('/api/merchants/daraja/c2b/simulate', async (req, res) => {
+    try {
+      const caller = await requireVerifiedCaller(req, res);
+      if (!caller) return;
+
+      const body = req.body || {};
+      const businessId = String(body.businessId || '').trim();
+      const rawLocId = body.locationId ? String(body.locationId).trim() : undefined;
+      const mode: 'direct_webhook' | 'safaricom_sandbox' =
+        body.mode === 'safaricom_sandbox' ? 'safaricom_sandbox' : 'direct_webhook';
+      const amountKes = Number(body.amountKes);
+      const msisdnRaw = String(body.msisdn || '254708374149').trim();
+      const billRefNumber = body.billRefNumber ? String(body.billRefNumber).trim() : undefined;
+      const customerName = String(body.customerName || 'Amina Wanjiku').trim();
+
+      if (!businessId || businessId === 'biz-demo') {
+        return res.status(400).json({ success: false, error: 'Valid live businessId is required.' });
+      }
+      if (!Number.isFinite(amountKes) || amountKes < 1) {
+        return res.status(422).json({ success: false, error: 'Simulation amount must be at least KES 1.' });
+      }
+
+      const ownerCheck = await verifyTenantOwnerAccess(caller, businessId);
+      if (!ownerCheck.allowed) {
+        return res.status(403).json({
+          success: false,
+          code: 'TENANT_OWNER_REQUIRED',
+          error: 'Only the Business Owner or Super Admin can run Sandbox C2B simulations.',
+        });
+      }
+
+      const existing = await readDarajaSecretEnvelope(businessId, rawLocId).catch(() => null);
+      const decrypted = decryptEnvelopeCredentials(existing);
+      const fallbackResolved = !existing ? await resolveMerchantDarajaCredentials(businessId, rawLocId) : null;
+      const activeEnv = existing?.environment || fallbackResolved?.credentials.environment || 'sandbox';
+      const activeCreds = decrypted || fallbackResolved?.credentials;
+
+      if (!activeCreds) {
+        return res.status(400).json({
+          success: false,
+          error: 'Save and verify Sandbox Daraja credentials before simulating C2B payments.',
+        });
+      }
+      if (activeEnv !== 'sandbox') {
+        return res.status(403).json({
+          success: false,
+          error: 'C2B payment simulator is disabled in Production Live mode.',
+        });
+      }
+
+      const commandId: 'CustomerPayBillOnline' | 'CustomerBuyGoodsOnline' =
+        body.commandId === 'CustomerBuyGoodsOnline' ||
+        (body.commandId !== 'CustomerPayBillOnline' &&
+          activeCreds.transactionType === 'CustomerBuyGoodsOnline' &&
+          activeCreds.shortCode !== '174379')
+          ? 'CustomerBuyGoodsOnline'
+          : 'CustomerPayBillOnline';
+
+      if (mode === 'safaricom_sandbox') {
+        const adapter = new DarajaAdapter(activeCreds);
+        const simRes = await adapter.simulateC2B({
+          amountKes,
+          msisdn: msisdnRaw,
+          billRefNumber,
+          commandId,
+        });
+        if (!simRes.success) {
+          return res.status(422).json({
+            success: false,
+            error: simRes.error || 'Safaricom Sandbox C2B simulate rejected request.',
+          });
+        }
+        return res.json({
+          success: true,
+          mode,
+          shortCode: simRes.shortCode,
+          responseDescription: simRes.responseDescription,
+        });
+      }
+
+      // Direct local signed C2B webhook simulation (instant live SSE push in private preview containers)
+      const transId = `SIM${crypto.randomBytes(4).toString('hex').toUpperCase().slice(0, 7)}`;
+      const nameParts = customerName.split(/\s+/).filter(Boolean);
+      const payer = formatC2BPayerDetails({
+        FirstName: nameParts[0] || 'Sandbox',
+        MiddleName: nameParts.length > 2 ? nameParts.slice(1, -1).join(' ') : undefined,
+        LastName: nameParts.length > 1 ? nameParts[nameParts.length - 1] : 'Customer',
+        MSISDN: msisdnRaw,
+      });
+
+      const ingested = ingestC2BReceipt({
+        businessId,
+        locationId: rawLocId,
+        shortCode: activeCreds.partyB || activeCreds.shortCode,
+        transactionType:
+          commandId === 'CustomerBuyGoodsOnline' ? 'Buy Goods' : 'Pay Bill',
+        transId,
+        transAmount: amountKes,
+        transTime: new Date().toISOString(),
+        billRefNumber: billRefNumber || activeCreds.accountReferencePrefix || undefined,
+        payerDisplayName: payer.payerDisplayName,
+        payerPhoneMasked: payer.payerPhoneMasked,
+        isSimulated: true,
+        source: 'sandbox_simulator',
+      });
+
+      return res.json({
+        success: true,
+        mode,
+        receipt: ingested.receipt,
+      });
+    } catch (err: any) {
+      console.error('Error in POST /api/merchants/daraja/c2b/simulate:', redactPiiInText(String(err?.message || err)));
+      return res.status(500).json({
+        success: false,
+        error: err?.message || 'Failed to simulate Daraja C2B payment.',
+      });
+    }
+  });
+
+  // Live SSE stream for open POS registers (authenticated via Bearer header, zero JWT in URL)
+  app.get('/api/merchants/daraja/c2b/stream', async (req, res) => {
+    const businessId = String(req.query.businessId || '').trim();
+    const locationId = req.query.locationId ? String(req.query.locationId).trim() : undefined;
+
+    const access = await requirePosC2BAccess(req, res, businessId);
+    if (!access) return;
+
+    res.status(200);
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders?.();
+
+    const writeSse = (eventName: string, data: unknown) => {
+      try {
+        res.write(`event: ${eventName}\n`);
+        res.write(`data: ${JSON.stringify(data)}\n\n`);
+      } catch {
+        // stream closed
+      }
+    };
+
+    const initialReceipts = listC2BReceiptsForBusiness(businessId, locationId, 60);
+    writeSse('snapshot', {
+      businessId,
+      locationId: locationId || null,
+      receipts: initialReceipts,
+      serverTime: new Date().toISOString(),
+    });
+
+    const listenerId = `sse-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
+    const unsubscribe = subscribeC2BStreamListener({
+      id: listenerId,
+      businessId,
+      locationId,
+      send: (eventType: C2BSseEventType, receipt) => {
+        writeSse(eventType, { receipt });
+      },
+    });
+
+    const keepAliveTimer = setInterval(() => {
+      try {
+        res.write(`: heartbeat ${Date.now()}\n\n`);
+      } catch {
+        // handled on close
+      }
+    }, 20_000);
+
+    req.on('close', () => {
+      clearInterval(keepAliveTimer);
+      unsubscribe();
+    });
+  });
+
+  // Manual Inbox snapshot fetch fallback
+  app.get('/api/merchants/daraja/c2b/inbox', async (req, res) => {
+    try {
+      const businessId = String(req.query.businessId || '').trim();
+      const locationId = req.query.locationId ? String(req.query.locationId).trim() : undefined;
+      const access = await requirePosC2BAccess(req, res, businessId);
+      if (!access) return;
+
+      const receipts = listC2BReceiptsForBusiness(businessId, locationId, 80);
+      return res.json({
+        success: true,
+        businessId,
+        receipts,
+      });
+    } catch (err: any) {
+      return res.status(500).json({
+        success: false,
+        error: err?.message || 'Failed to load C2B branch inbox.',
+      });
+    }
+  });
+
+  // Atomic Server Claim Lock on 1-Tap Settle / Checkout Application
+  app.post('/api/merchants/daraja/c2b/claim', async (req, res) => {
+    try {
+      const body = req.body || {};
+      const businessId = String(body.businessId || '').trim();
+      const access = await requirePosC2BAccess(req, res, businessId);
+      if (!access) return;
+
+      const transId = String(body.transId || '').trim().toUpperCase();
+      if (!transId) {
+        return res.status(400).json({ success: false, error: 'transId is required to claim payment.' });
+      }
+
+      const result = claimC2BReceipt({
+        businessId,
+        transId,
+        cashierId: String(body.cashierId || access.actorId).trim(),
+        cashierName: String(body.cashierName || 'Cashier').trim(),
+        terminalName: String(body.terminalName || 'POS Terminal').trim(),
+        locationId: body.locationId ? String(body.locationId).trim() : undefined,
+      });
+
+      if (result.conflict) {
+        return res.status(409).json({
+          success: false,
+          conflict: true,
+          error: result.error,
+          receipt: result.receipt,
+        });
+      }
+      if (result.notFound || !result.success) {
+        return res.status(result.notFound ? 404 : 400).json({
+          success: false,
+          error: result.error || 'Could not claim C2B receipt.',
+        });
+      }
+
+      return res.json({
+        success: true,
+        receipt: result.receipt,
+      });
+    } catch (err: any) {
+      return res.status(500).json({
+        success: false,
+        error: err?.message || 'Failed to lock C2B receipt.',
+      });
+    }
+  });
+
+  // Stamp POS Receipt Number & Transaction ID onto claimed C2B receipt
+  app.post('/api/merchants/daraja/c2b/attach-sale', async (req, res) => {
+    try {
+      const body = req.body || {};
+      const businessId = String(body.businessId || '').trim();
+      const access = await requirePosC2BAccess(req, res, businessId);
+      if (!access) return;
+
+      const transId = String(body.transId || '').trim().toUpperCase();
+      const transactionId = String(body.transactionId || '').trim();
+      const receiptNumber = String(body.receiptNumber || '').trim();
+      if (!transId || !transactionId || !receiptNumber) {
+        return res.status(400).json({
+          success: false,
+          error: 'transId, transactionId, and receiptNumber are required.',
+        });
+      }
+
+      const updated = attachSaleToClaimedC2BReceipt({
+        businessId,
+        transId,
+        transactionId,
+        receiptNumber,
+      });
+      if (!updated) {
+        return res.status(404).json({ success: false, error: 'Claimed C2B receipt not found.' });
+      }
+      return res.json({ success: true, receipt: updated });
+    } catch (err: any) {
+      return res.status(500).json({
+        success: false,
+        error: err?.message || 'Failed to attach POS receipt to C2B entry.',
+      });
+    }
+  });
+
+  // Release a claimed receipt if checkout was aborted before tendering
+  app.post('/api/merchants/daraja/c2b/release', async (req, res) => {
+    try {
+      const body = req.body || {};
+      const businessId = String(body.businessId || '').trim();
+      const access = await requirePosC2BAccess(req, res, businessId);
+      if (!access) return;
+
+      const transId = String(body.transId || '').trim().toUpperCase();
+      if (!transId) {
+        return res.status(400).json({ success: false, error: 'transId is required.' });
+      }
+
+      const relRes = releaseC2BReceipt({
+        businessId,
+        transId,
+        cashierId: body.cashierId ? String(body.cashierId).trim() : access.actorId,
+        forceOwnerOrManager: access.isManagerOrOwner,
+      });
+      if (!relRes.success) {
+        return res.status(409).json({
+          success: false,
+          error: relRes.error || 'Could not release claimed C2B receipt.',
+        });
+      }
+      return res.json({ success: true, receipt: relRes.receipt });
+    } catch (err: any) {
+      return res.status(500).json({
+        success: false,
+        error: err?.message || 'Failed to release C2B receipt lock.',
       });
     }
   });
@@ -8179,8 +9329,23 @@ Extract:
     try {
       const { flowType, channel, amountKes, phone, email, businessId, planId, metadata } = req.body || {};
 
-      const resolvedChannel: PaymentChannel = channel === 'card' ? 'card' : 'mpesa_stk';
       const resolvedFlow: PaymentFlowType = flowType === 'subscription' ? 'subscription' : 'pos_sale';
+      if (channel === 'card') {
+        if (resolvedFlow === 'pos_sale') {
+          return res.status(422).json({
+            success: false,
+            code: 'PDQ_TERMINAL_ONLY',
+            error:
+              'Card payments on the POS register use your external bank PDQ terminal. Complete the sale directly at the register.',
+          });
+        }
+        return res.status(422).json({
+          success: false,
+          code: 'CARD_CHECKOUT_REMOVED',
+          error: 'Store subscriptions use Safaricom M-Pesa STK Push via Daraja only.',
+        });
+      }
+      const resolvedChannel: PaymentChannel = 'mpesa_stk';
 
       const bearerToken = extractBearerToken(req);
       let verifiedCaller: AuthenticatedCaller | null = null;
@@ -8237,17 +9402,51 @@ Extract:
         }
       }
 
-      const adapter = resolveAdapterForPayment(resolvedFlow, resolvedChannel);
+      let adapter: PaymentProviderAdapter;
+      let resolvedPosLocationId: string | undefined;
+      let resolvedPosDarajaEnv: 'sandbox' | 'production' | undefined;
+
+      if (resolvedFlow === 'pos_sale') {
+        const cleanBizId = String(businessId || '').trim();
+        const rawLocId =
+          typeof req.body?.locationId === 'string' && req.body.locationId.trim()
+            ? req.body.locationId.trim()
+            : typeof metadata?.locationId === 'string' && metadata.locationId.trim()
+            ? String(metadata.locationId).trim()
+            : undefined;
+
+        if (!cleanBizId || cleanBizId === 'biz-demo') {
+          return res.status(422).json({
+            success: false,
+            code: 'DARAJA_NOT_CONFIGURED',
+            error:
+              'Live M-Pesa Express STK Push is unavailable for demo stores. Use Dynamic QR Scan or Cash instead.',
+          });
+        }
+
+        const resolvedMerchant = await resolveMerchantDarajaCredentials(cleanBizId, rawLocId);
+        if (!resolvedMerchant) {
+          return res.status(422).json({
+            success: false,
+            code: 'DARAJA_NOT_CONFIGURED',
+            error:
+              'Safaricom Daraja is not connected for this store or branch yet. Configure it in Store Settings → M-Pesa Live Checkout, or switch to Dynamic QR Scan.',
+          });
+        }
+
+        adapter = new DarajaAdapter(resolvedMerchant.credentials);
+        resolvedPosLocationId = resolvedMerchant.locationId || rawLocId;
+        resolvedPosDarajaEnv = resolvedMerchant.credentials.environment;
+      } else {
+        adapter = resolveAdapterForPayment();
+      }
 
       if (!adapter.isConfigured()) {
         return res.status(422).json({
           success: false,
           code: 'GATEWAY_NOT_CONFIGURED',
           provider: adapter.providerName,
-          error:
-            adapter.providerName === 'daraja'
-              ? 'Safaricom Daraja credentials are not configured on the server. Set DARAJA_CONSUMER_KEY, DARAJA_CONSUMER_SECRET, DARAJA_SHORTCODE, and DARAJA_PASSKEY.'
-              : `${adapter.providerName.toUpperCase()} is not configured on the server. Set PAYSTACK_SECRET_KEY in environment variables.`,
+          error: 'Safaricom Daraja credentials are not configured on the server.',
         });
       }
 
@@ -8328,7 +9527,7 @@ Extract:
               if (Number.isFinite(ageMs) && ageMs >= 0 && ageMs <= PENDING_WINDOW_MS) {
                 activePending = {
                   reference: String(doc.reference),
-                  provider: doc.provider === 'daraja' ? 'daraja' : 'paystack',
+                  provider: doc.provider === 'paystack' ? 'paystack' : 'daraja',
                   flowType: 'subscription',
                   channel: doc.channel === 'card' ? 'card' : 'mpesa_stk',
                   amountKes: Number(doc.amountKes || 0),
@@ -8375,34 +9574,6 @@ Extract:
         }
       }
 
-      // Resolve Paystack subaccount for POS sales (subscriptions settle to main platform account)
-      let posSubaccountCode: string | undefined;
-      if (resolvedFlow === 'pos_sale') {
-        const cleanBizId = String(businessId || '').trim();
-        if (!cleanBizId || cleanBizId === 'biz-demo') {
-          return res.status(422).json({
-            success: false,
-            code: 'SUBACCOUNT_REQUIRED',
-            error: 'Live Paystack checkout is unavailable for sandbox or unassigned stores.',
-          });
-        }
-
-        const bizDoc = await getFirestoreDoc('businesses', cleanBizId, bearerToken);
-        const cachedSa = verifiedSubaccountCache.get(cleanBizId);
-
-        const resolvedCode = String(bizDoc?.paystackSubaccountCode || cachedSa?.code || '').trim();
-        const resolvedStatus = String(bizDoc?.paystackSubaccountStatus || cachedSa?.status || '').trim();
-
-        if (!resolvedCode || !resolvedCode.startsWith('ACCT_') || resolvedStatus !== 'verified') {
-          return res.status(422).json({
-            success: false,
-            code: 'SUBACCOUNT_REQUIRED',
-            error: 'Paystack subaccount not verified for this store. Link or create an ACCT_ subaccount in Business Settings → Paystack Settlement before accepting live M-Pesa STK or Card payments.',
-          });
-        }
-        posSubaccountCode = resolvedCode;
-      }
-
       const reference = `SOKO-${resolvedFlow === 'subscription' ? 'SUB' : 'POS'}-${Date.now()}-${Math.random()
         .toString(36)
         .slice(2, 7)
@@ -8418,9 +9589,10 @@ Extract:
         flowType: resolvedFlow,
         channel: resolvedChannel,
         businessId: businessId || 'unknown',
+        ...(resolvedPosLocationId ? { locationId: resolvedPosLocationId } : {}),
+        ...(resolvedPosDarajaEnv ? { darajaEnv: resolvedPosDarajaEnv } : {}),
         planId: normalizedPlanId || planId || undefined,
         ...(resolvedFlow === 'subscription' ? { billingCycle, durationDays } : {}),
-        ...(posSubaccountCode ? { subaccount: posSubaccountCode } : {}),
       };
 
       const cleanEnvUrl = (raw?: string): string => {
@@ -8494,165 +9666,125 @@ Extract:
         darajaCallbackSecret ? `&token=${encodeURIComponent(darajaCallbackSecret)}` : ''
       }`;
 
-      const useHostedRedirect =
-        resolvedChannel === 'card' ||
-        (resolvedFlow === 'subscription' && adapter.providerName === 'paystack');
-
-      if (!useHostedRedirect && resolvedChannel === 'mpesa_stk') {
-        if (!phone || String(phone).replace(/\D/g, '').length < 9) {
-          return res.status(400).json({ success: false, error: 'Valid Kenyan M-Pesa phone number is required.' });
-        }
-
-        const result = await adapter.initiateMpesaStk({
-          amountKes: effectiveAmountKes,
-          phone: String(phone),
-          email: payerEmail,
-          reference,
-          ...(adapter.providerName === 'daraja'
-            ? {
-                callbackUrl: darajaCallbackUrl,
-                accountReference: 'SokoPoS',
-                transactionDesc: `${(normalizedPlanId || 'Business').toUpperCase()} Plan`.slice(0, 13),
-              }
-            : {}),
-          ...(posSubaccountCode ? { subaccount: posSubaccountCode, bearer: 'subaccount' as const } : {}),
-          metadata: sharedMeta,
-        });
-
-        if (!result.success) {
-          return res.status(400).json(result);
-        }
-
-        const nowIso = new Date().toISOString();
-        const intentRecord: StoredPaymentIntent = {
-          reference: result.reference,
-          provider: result.provider,
-          flowType: resolvedFlow,
-          channel: resolvedChannel,
-          amountKes: effectiveAmountKes,
-          status: result.status,
-          businessId,
-          ownerEmail: subscriptionOwnerEmail || verifiedCaller?.email || payerEmail,
-          planId: normalizedPlanId || planId,
-          billingCycle: resolvedFlow === 'subscription' ? billingCycle : undefined,
-          durationDays,
-          checkoutRequestId: result.checkoutRequestId,
-          merchantRequestId: result.merchantRequestId,
-          phone: String(phone),
-          createdAt: nowIso,
-        };
-        paymentIntents.set(result.reference, intentRecord);
-        if (result.checkoutRequestId) {
-          checkoutRequestToRef.set(result.checkoutRequestId, result.reference);
-        }
-
-        await patchFirestoreDoc('payment_records', result.reference, {
-          reference: result.reference,
-          provider: result.provider,
-          flowType: resolvedFlow,
-          channel: resolvedChannel,
-          amountKes: effectiveAmountKes,
-          status: result.status,
-          businessId: businessId || '',
-          ownerEmail: subscriptionOwnerEmail || verifiedCaller?.email || payerEmail,
-          planId: normalizedPlanId || planId || '',
-          billingCycle: resolvedFlow === 'subscription' ? billingCycle : '',
-          durationDays: durationDays || 30,
-          checkoutRequestId: result.checkoutRequestId || '',
-          merchantRequestId: result.merchantRequestId || '',
-          phone: String(phone || ''),
-          customerEmail: payerEmail,
-          createdAt: nowIso,
-          updatedAt: nowIso,
-        }).catch(() => {});
-
-        if (
-          result.provider === 'daraja' &&
-          resolvedFlow === 'subscription' &&
-          result.checkoutRequestId &&
-          (result.status === 'pending' || result.status === 'pay_offline')
-        ) {
-          darajaPoller.enlistPendingTransaction({
-            reference: result.reference,
-            checkoutRequestId: result.checkoutRequestId,
-            businessId,
-            planId: normalizedPlanId || planId,
-            billingCycle,
-            durationDays,
-            amountKes: effectiveAmountKes,
-            phone: String(phone || ''),
-            createdAtMs: Date.now(),
-            status: result.status,
-          });
-        }
-
-        return res.json({
-          ...result,
-          mode: 'stk_push',
-        });
+      if (!phone || String(phone).replace(/\D/g, '').length < 9) {
+        return res.status(400).json({ success: false, error: 'Valid Kenyan M-Pesa phone number is required.' });
       }
 
-      const callbackPath = resolvedFlow === 'subscription' ? '/pos' : '/';
-      const callbackUrl = `${appBaseUrl}${callbackPath}?payment_ref=${encodeURIComponent(reference)}`;
-      const hostedChannels: ('card' | 'mobile_money')[] =
-        resolvedFlow === 'subscription'
-          ? resolvedChannel === 'card'
-            ? ['card', 'mobile_money']
-            : ['mobile_money', 'card']
-          : ['card'];
+      const posAccountRef =
+        metadata?.receiptNumber ||
+        metadata?.accountReference ||
+        undefined;
+      const posTransactionDesc = metadata?.storeName
+        ? String(metadata.storeName).slice(0, 13)
+        : 'SokoPoS Sale';
 
-      const cardResult = await adapter.initializeCardCheckout({
+      const result = await adapter.initiateMpesaStk({
         amountKes: effectiveAmountKes,
+        phone: String(phone),
         email: payerEmail,
         reference,
-        callbackUrl,
-        channels: hostedChannels,
-        ...(posSubaccountCode ? { subaccount: posSubaccountCode, bearer: 'subaccount' as const } : {}),
+        callbackUrl: darajaCallbackUrl,
+        ...(resolvedFlow === 'pos_sale'
+          ? {
+              ...(posAccountRef ? { accountReference: String(posAccountRef) } : {}),
+              transactionDesc: posTransactionDesc,
+            }
+          : {
+              accountReference: 'SokoPoS',
+              transactionDesc: `${(normalizedPlanId || 'Business').toUpperCase()} Plan`.slice(0, 13),
+            }),
         metadata: sharedMeta,
       });
 
-      if (!cardResult.success) {
-        return res.status(400).json(cardResult);
+      if (!result.success) {
+        return res.status(400).json(result);
       }
 
       const nowIso = new Date().toISOString();
-      paymentIntents.set(cardResult.reference, {
-        reference: cardResult.reference,
-        provider: cardResult.provider,
+      const intentRecord: StoredPaymentIntent = {
+        reference: result.reference,
+        provider: result.provider,
         flowType: resolvedFlow,
         channel: resolvedChannel,
         amountKes: effectiveAmountKes,
-        status: 'pending',
+        status: result.status,
         businessId,
+        ...(resolvedPosLocationId ? { locationId: resolvedPosLocationId } : {}),
+        ...(resolvedPosDarajaEnv ? { darajaEnv: resolvedPosDarajaEnv } : {}),
         ownerEmail: subscriptionOwnerEmail || verifiedCaller?.email || payerEmail,
         planId: normalizedPlanId || planId,
         billingCycle: resolvedFlow === 'subscription' ? billingCycle : undefined,
         durationDays,
-        authorizationUrl: cardResult.authorizationUrl,
+        checkoutRequestId: result.checkoutRequestId,
+        merchantRequestId: result.merchantRequestId,
+        phone: String(phone),
         createdAt: nowIso,
-      });
+      };
+      paymentIntents.set(result.reference, intentRecord);
+      if (result.checkoutRequestId) {
+        checkoutRequestToRef.set(result.checkoutRequestId, result.reference);
+      }
 
-      await patchFirestoreDoc('payment_records', cardResult.reference, {
-        reference: cardResult.reference,
-        provider: cardResult.provider,
+      if (resolvedFlow === 'pos_sale' && businessId) {
+        savePosStkIntent({
+          reference: result.reference,
+          businessId,
+          locationId: resolvedPosLocationId,
+          darajaEnv: resolvedPosDarajaEnv || 'sandbox',
+          checkoutRequestId: result.checkoutRequestId,
+          merchantRequestId: result.merchantRequestId,
+          amountKes: effectiveAmountKes,
+          phone: String(phone),
+          status: result.status,
+          createdAt: nowIso,
+        });
+      }
+
+      await patchFirestoreDoc('payment_records', result.reference, {
+        reference: result.reference,
+        provider: result.provider,
         flowType: resolvedFlow,
         channel: resolvedChannel,
         amountKes: effectiveAmountKes,
-        status: 'pending',
+        status: result.status,
         businessId: businessId || '',
+        ...(resolvedPosLocationId ? { locationId: resolvedPosLocationId } : {}),
+        ...(resolvedPosDarajaEnv ? { darajaEnv: resolvedPosDarajaEnv } : {}),
         ownerEmail: subscriptionOwnerEmail || verifiedCaller?.email || payerEmail,
         planId: normalizedPlanId || planId || '',
         billingCycle: resolvedFlow === 'subscription' ? billingCycle : '',
         durationDays: durationDays || 30,
+        checkoutRequestId: result.checkoutRequestId || '',
+        merchantRequestId: result.merchantRequestId || '',
+        phone: String(phone || ''),
         customerEmail: payerEmail,
-        authorizationUrl: cardResult.authorizationUrl || '',
         createdAt: nowIso,
         updatedAt: nowIso,
       }).catch(() => {});
 
+      if (
+        result.provider === 'daraja' &&
+        resolvedFlow === 'subscription' &&
+        result.checkoutRequestId &&
+        (result.status === 'pending' || result.status === 'pay_offline')
+      ) {
+        darajaPoller.enlistPendingTransaction({
+          reference: result.reference,
+          checkoutRequestId: result.checkoutRequestId,
+          businessId,
+          planId: normalizedPlanId || planId,
+          billingCycle,
+          durationDays,
+          amountKes: effectiveAmountKes,
+          phone: String(phone || ''),
+          createdAtMs: Date.now(),
+          status: result.status,
+        });
+      }
+
       return res.json({
-        ...cardResult,
-        mode: 'redirect',
+        ...result,
+        mode: 'stk_push',
       });
     } catch (err: any) {
       console.error('Error in /api/payments/initiate:', err);
@@ -8684,6 +9816,34 @@ Extract:
       let intent = ref ? paymentIntents.get(ref) : undefined;
 
       if (!intent) {
+        const diskPosIntent = getPosStkIntentByCheckoutRequestId(parsed.checkoutRequestId);
+        if (diskPosIntent) {
+          ref = diskPosIntent.reference;
+          intent = {
+            reference: diskPosIntent.reference,
+            provider: 'daraja',
+            flowType: 'pos_sale',
+            channel: 'mpesa_stk',
+            amountKes: diskPosIntent.amountKes,
+            status: diskPosIntent.status,
+            businessId: diskPosIntent.businessId,
+            locationId: diskPosIntent.locationId,
+            darajaEnv: diskPosIntent.darajaEnv,
+            checkoutRequestId: diskPosIntent.checkoutRequestId,
+            merchantRequestId: diskPosIntent.merchantRequestId,
+            mpesaReceiptNumber: diskPosIntent.mpesaReceiptNumber,
+            phone: diskPosIntent.phone,
+            resolvedBy: diskPosIntent.resolvedBy,
+            gatewayResponse: diskPosIntent.gatewayResponse,
+            paidAt: diskPosIntent.paidAt,
+            createdAt: diskPosIntent.createdAt,
+          };
+          checkoutRequestToRef.set(parsed.checkoutRequestId, ref);
+          paymentIntents.set(ref, intent);
+        }
+      }
+
+      if (!intent) {
         const docs = await queryFirestoreDocs(
           'payment_records',
           'checkoutRequestId',
@@ -8701,6 +9861,11 @@ Extract:
             amountKes: Number(doc.amountKes || 0),
             status: (doc.status as StoredPaymentIntent['status']) || 'pending',
             businessId: doc.businessId ? String(doc.businessId) : undefined,
+            locationId: doc.locationId ? String(doc.locationId) : undefined,
+            darajaEnv:
+              doc.darajaEnv === 'production' || doc.darajaEnv === 'sandbox'
+                ? doc.darajaEnv
+                : undefined,
             planId: doc.planId ? String(doc.planId) : undefined,
             billingCycle: doc.billingCycle === 'annual' ? 'annual' : 'monthly',
             durationDays: doc.durationDays ? Number(doc.durationDays) : undefined,
@@ -8724,7 +9889,14 @@ Extract:
       const providedSig = String(req.query?.sig || '').trim();
       const hasValidSig = Boolean(configuredSecret) || verifyDarajaCallbackSig(intent.reference, providedSig);
       if (!hasValidSig && parsed.resultCode === 0) {
-        const liveCheck = await darajaAdapter.verifyTransaction(parsed.checkoutRequestId);
+        let cbVerifyAdapter = darajaAdapter;
+        if (intent.flowType === 'pos_sale' && intent.businessId) {
+          const resolvedCreds = await resolveMerchantDarajaCredentials(intent.businessId, intent.locationId);
+          if (resolvedCreds) {
+            cbVerifyAdapter = new DarajaAdapter(resolvedCreds.credentials);
+          }
+        }
+        const liveCheck = await cbVerifyAdapter.verifyTransaction(parsed.checkoutRequestId);
         if (!liveCheck.verified || liveCheck.status !== 'success') {
           console.warn('[Daraja Callback] Rejected unverified ResultCode=0 callback for:', parsed.checkoutRequestId);
           return res.status(401).json({ ResultCode: 1, ResultDesc: 'Callback authenticity verification failed' });
@@ -8747,6 +9919,21 @@ Extract:
             intent.status = 'failed';
             intent.gatewayResponse = mismatchMsg;
             paymentIntents.set(resolvedRef, intent);
+            if (intent.flowType === 'pos_sale' && intent.businessId) {
+              savePosStkIntent({
+                reference: resolvedRef,
+                businessId: intent.businessId,
+                locationId: intent.locationId,
+                darajaEnv: intent.darajaEnv || 'sandbox',
+                checkoutRequestId: parsed.checkoutRequestId,
+                merchantRequestId: intent.merchantRequestId,
+                amountKes: intent.amountKes,
+                phone: intent.phone,
+                status: 'failed',
+                gatewayResponse: mismatchMsg,
+                createdAt: intent.createdAt,
+              });
+            }
           }
           await patchFirestoreDoc('payment_records', resolvedRef, {
             reference: resolvedRef,
@@ -8780,6 +9967,25 @@ Extract:
         };
         paymentIntents.set(resolvedRef, updatedIntent);
 
+        if (updatedIntent.flowType === 'pos_sale' && updatedIntent.businessId) {
+          savePosStkIntent({
+            reference: resolvedRef,
+            businessId: updatedIntent.businessId,
+            locationId: updatedIntent.locationId,
+            darajaEnv: updatedIntent.darajaEnv || 'sandbox',
+            checkoutRequestId: parsed.checkoutRequestId,
+            merchantRequestId: updatedIntent.merchantRequestId,
+            amountKes: updatedIntent.amountKes || parsed.amountKes || 0,
+            phone: parsed.phoneNumber || updatedIntent.phone,
+            status: 'success',
+            mpesaReceiptNumber: resolvedReceipt,
+            resolvedBy: updatedIntent.resolvedBy,
+            gatewayResponse: parsed.resultDesc,
+            paidAt: resolvedPaidAt,
+            createdAt: updatedIntent.createdAt,
+          });
+        }
+
         if (updatedIntent.flowType === 'subscription' && updatedIntent.businessId) {
           const activatedSub = await activateSubscriptionFromPayment({
             reference: resolvedRef,
@@ -8809,6 +10015,8 @@ Extract:
           amountKes: updatedIntent.amountKes || parsed.amountKes || 0,
           status: 'success',
           businessId: updatedIntent.businessId || '',
+          ...(updatedIntent.locationId ? { locationId: updatedIntent.locationId } : {}),
+          ...(updatedIntent.darajaEnv ? { darajaEnv: updatedIntent.darajaEnv } : {}),
           planId: updatedIntent.planId || '',
           checkoutRequestId: parsed.checkoutRequestId,
           merchantRequestId: updatedIntent.merchantRequestId || '',
@@ -8832,6 +10040,21 @@ Extract:
         intent.status = failStatus;
         intent.gatewayResponse = parsed.resultDesc;
         paymentIntents.set(resolvedRef, intent);
+        if (intent.flowType === 'pos_sale' && intent.businessId) {
+          savePosStkIntent({
+            reference: resolvedRef,
+            businessId: intent.businessId,
+            locationId: intent.locationId,
+            darajaEnv: intent.darajaEnv || 'sandbox',
+            checkoutRequestId: parsed.checkoutRequestId,
+            merchantRequestId: intent.merchantRequestId,
+            amountKes: intent.amountKes,
+            phone: intent.phone,
+            status: failStatus,
+            gatewayResponse: parsed.resultDesc,
+            createdAt: intent.createdAt,
+          });
+        }
       }
 
       await patchFirestoreDoc('payment_records', resolvedRef, {
@@ -8865,16 +10088,50 @@ Extract:
 
       let cached = paymentIntents.get(reference);
       if (!cached) {
+        const diskPosIntent = getPosStkIntentByRef(reference);
+        if (diskPosIntent) {
+          cached = {
+            reference: diskPosIntent.reference,
+            provider: 'daraja',
+            flowType: 'pos_sale',
+            channel: 'mpesa_stk',
+            amountKes: diskPosIntent.amountKes,
+            status: diskPosIntent.status,
+            businessId: diskPosIntent.businessId,
+            locationId: diskPosIntent.locationId,
+            darajaEnv: diskPosIntent.darajaEnv,
+            checkoutRequestId: diskPosIntent.checkoutRequestId,
+            merchantRequestId: diskPosIntent.merchantRequestId,
+            mpesaReceiptNumber: diskPosIntent.mpesaReceiptNumber,
+            phone: diskPosIntent.phone,
+            resolvedBy: diskPosIntent.resolvedBy,
+            gatewayResponse: diskPosIntent.gatewayResponse,
+            paidAt: diskPosIntent.paidAt,
+            createdAt: diskPosIntent.createdAt,
+          };
+          paymentIntents.set(reference, cached);
+          if (cached.checkoutRequestId) {
+            checkoutRequestToRef.set(cached.checkoutRequestId, reference);
+          }
+        }
+      }
+
+      if (!cached) {
         const dbRecord = await getFirestoreDoc('payment_records', reference);
         if (dbRecord && dbRecord.reference) {
           cached = {
             reference: String(dbRecord.reference),
-            provider: dbRecord.provider === 'daraja' ? 'daraja' : 'paystack',
+            provider: dbRecord.provider === 'paystack' ? 'paystack' : 'daraja',
             flowType: dbRecord.flowType === 'pos_sale' ? 'pos_sale' : 'subscription',
             channel: dbRecord.channel === 'card' ? 'card' : 'mpesa_stk',
             amountKes: Number(dbRecord.amountKes || 0),
             status: (dbRecord.status as StoredPaymentIntent['status']) || 'pending',
             businessId: dbRecord.businessId ? String(dbRecord.businessId) : undefined,
+            locationId: dbRecord.locationId ? String(dbRecord.locationId) : undefined,
+            darajaEnv:
+              dbRecord.darajaEnv === 'production' || dbRecord.darajaEnv === 'sandbox'
+                ? dbRecord.darajaEnv
+                : undefined,
             planId: dbRecord.planId ? String(dbRecord.planId) : undefined,
             billingCycle: dbRecord.billingCycle === 'annual' ? 'annual' : 'monthly',
             durationDays: dbRecord.durationDays ? Number(dbRecord.durationDays) : undefined,
@@ -8913,11 +10170,18 @@ Extract:
 
       if (cached && cached.status === 'success') {
         if (!cached.mpesaReceiptNumber) {
-          const freshDbDoc = await getFirestoreDoc('payment_records', reference).catch(() => null);
-          if (freshDbDoc?.mpesaReceiptNumber) {
-            cached.mpesaReceiptNumber = String(freshDbDoc.mpesaReceiptNumber);
-            if (freshDbDoc.resolvedBy) cached.resolvedBy = String(freshDbDoc.resolvedBy);
+          const freshDiskDoc = cached.flowType === 'pos_sale' ? getPosStkIntentByRef(reference) : null;
+          if (freshDiskDoc?.mpesaReceiptNumber) {
+            cached.mpesaReceiptNumber = freshDiskDoc.mpesaReceiptNumber;
+            if (freshDiskDoc.resolvedBy) cached.resolvedBy = freshDiskDoc.resolvedBy;
             paymentIntents.set(reference, cached);
+          } else {
+            const freshDbDoc = await getFirestoreDoc('payment_records', reference).catch(() => null);
+            if (freshDbDoc?.mpesaReceiptNumber) {
+              cached.mpesaReceiptNumber = String(freshDbDoc.mpesaReceiptNumber);
+              if (freshDbDoc.resolvedBy) cached.resolvedBy = String(freshDbDoc.resolvedBy);
+              paymentIntents.set(reference, cached);
+            }
           }
         }
         const normalizedCachedPlan =
@@ -8980,17 +10244,40 @@ Extract:
         });
       }
 
-      const verifyAdapter =
-        cached?.provider === 'daraja'
-          ? darajaAdapter
-          : cached?.provider === 'paystack'
-          ? paystackAdapter
-          : getActivePaymentAdapter();
+      if (cached?.provider === 'paystack') {
+        return res.json({
+          verified: false,
+          provider: 'paystack',
+          reference: cached.reference,
+          status: cached.status === 'pending' ? 'abandoned' : cached.status,
+          flowType: cached.flowType,
+          businessId: cached.businessId,
+          planId: cached.planId,
+          gatewayResponse: 'Legacy Paystack gateway is retired. Historical record is read-only.',
+          error:
+            'Legacy Paystack gateway is retired. Please start a new Safaricom M-Pesa STK payment or ask support to reconcile.',
+        });
+      }
 
-      const verifyLookupKey =
-        verifyAdapter.providerName === 'daraja'
-          ? cached?.checkoutRequestId || reference
-          : reference;
+      let verifyAdapter: PaymentProviderAdapter;
+      if (cached?.flowType === 'pos_sale' && cached.provider === 'daraja' && cached.businessId) {
+        const resolvedMerchant = await resolveMerchantDarajaCredentials(cached.businessId, cached.locationId);
+        if (!resolvedMerchant) {
+          return res.status(422).json({
+            verified: false,
+            provider: 'daraja',
+            reference: cached.reference,
+            status: 'failed',
+            code: 'DARAJA_NOT_CONFIGURED',
+            error: 'Merchant Daraja credentials could not be resolved to verify this STK Push.',
+          });
+        }
+        verifyAdapter = new DarajaAdapter(resolvedMerchant.credentials);
+      } else {
+        verifyAdapter = getActivePaymentAdapter();
+      }
+
+      const verifyLookupKey = cached?.checkoutRequestId || reference;
 
       const verification = await verifyAdapter.verifyTransaction(verifyLookupKey);
       const clientReference = cached?.reference || reference;
@@ -9070,6 +10357,16 @@ Extract:
           updatedAt: new Date().toISOString(),
         }).catch(() => {});
         darajaPoller.markResolved(clientReference);
+      } else if (verification.verified && verification.status === 'success' && resolvedFlowType === 'pos_sale') {
+        await patchFirestoreDoc('payment_records', clientReference, {
+          reference: clientReference,
+          provider: verification.provider || verifyAdapter.providerName,
+          status: 'success',
+          resolvedBy: 'daraja_stk_query',
+          gatewayResponse: verification.gatewayResponse || 'Approved',
+          paidAt: verification.paidAt || new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+        }).catch(() => {});
       } else if (verification.status === 'failed' || verification.status === 'abandoned') {
         await patchFirestoreDoc('payment_records', clientReference, {
           reference: clientReference,
@@ -9089,6 +10386,24 @@ Extract:
         if (normalizedPlanId) cached.planId = normalizedPlanId;
         if (activatedSubscription) cached.activatedSubscription = activatedSubscription;
         paymentIntents.set(clientReference, cached);
+        if (cached.flowType === 'pos_sale' && cached.businessId && verification.status !== 'pending') {
+          savePosStkIntent({
+            reference: clientReference,
+            businessId: cached.businessId,
+            locationId: cached.locationId,
+            darajaEnv: cached.darajaEnv || 'sandbox',
+            checkoutRequestId: cached.checkoutRequestId,
+            merchantRequestId: cached.merchantRequestId,
+            amountKes: cached.amountKes,
+            phone: cached.phone,
+            status: verification.status,
+            mpesaReceiptNumber: cached.mpesaReceiptNumber,
+            resolvedBy: verification.verified ? 'daraja_stk_query' : cached.resolvedBy,
+            gatewayResponse: verification.gatewayResponse,
+            paidAt: verification.paidAt,
+            createdAt: cached.createdAt,
+          });
+        }
       }
 
       return res.json({
@@ -9146,7 +10461,7 @@ Extract:
         if (flowFilter !== 'all' && doc.flowType && doc.flowType !== flowFilter) continue;
         mergedMap.set(ref, {
           reference: ref,
-          provider: doc.provider === 'daraja' ? 'daraja' : 'paystack',
+          provider: doc.provider === 'paystack' ? 'paystack' : 'daraja',
           flowType: doc.flowType || 'subscription',
           channel: doc.channel === 'card' ? 'card' : 'mpesa_stk',
           amountKes: Number(doc.amountKes || 0),
@@ -10890,196 +12205,9 @@ Extract:
     }
   });
 
-  app.post('/api/payments/webhook', async (req: any, res) => {
-    try {
-      const adapter = paystackAdapter;
-      const signature = req.headers['x-paystack-signature'] as string | undefined;
-      const rawBody = req.rawBody || JSON.stringify(req.body || {});
-
-      if (!adapter.verifyWebhookSignature(rawBody, signature)) {
-        return res.status(401).json({ error: 'Invalid webhook signature' });
-      }
-
-      const payload = req.body || {};
-      const eventName = String(payload.event || '');
-      const data = payload.data || {};
-      const metadata = data.metadata || data.subscription?.metadata || {};
-      const ref = data.reference ? String(data.reference) : `evt-${Date.now()}`;
-      const existing = paymentIntents.get(ref);
-
-      const flowType: PaymentFlowType = metadata.flowType || existing?.flowType || 'pos_sale';
-      const channel: PaymentChannel = data.channel === 'card' ? 'card' : existing?.channel || 'mpesa_stk';
-      const businessId: string | undefined = metadata.businessId || existing?.businessId;
-      const planId: string | undefined = metadata.planId || existing?.planId;
-      const transactionId: string | undefined = metadata.transactionId;
-      const amountKes = typeof data.amount === 'number' ? data.amount / 100 : existing?.amountKes || 0;
-      const nowIso = new Date().toISOString();
-
-      if (eventName === 'charge.success' && data.reference) {
-        paymentIntents.set(ref, {
-          reference: ref,
-          provider: adapter.providerName,
-          flowType,
-          channel,
-          amountKes,
-          status: 'success',
-          businessId,
-          planId,
-          gatewayResponse: data.gateway_response || 'Approved',
-          paidAt: data.paid_at || nowIso,
-          createdAt: existing?.createdAt || nowIso,
-        });
-
-        await patchFirestoreDoc('payment_records', ref, {
-          reference: ref,
-          provider: adapter.providerName,
-          event: eventName,
-          flowType,
-          channel,
-          amountKes,
-          status: 'success',
-          businessId: businessId || '',
-          planId: planId || '',
-          customerEmail: data.customer?.email || '',
-          gatewayResponse: data.gateway_response || 'Approved',
-          paidAt: data.paid_at || nowIso,
-          updatedAt: nowIso,
-        });
-
-        if (flowType === 'subscription' && businessId) {
-          const durationDays = Number(metadata.durationDays) || (metadata.billingCycle === 'annual' ? 365 : 30);
-          const resolvedPlan = normalizeServerPlanTier(planId, metadata.planId);
-          const activatedSubscription = await activateSubscriptionFromPayment({
-            reference: ref,
-            provider: adapter.providerName,
-            businessId,
-            planId: resolvedPlan,
-            billingCycle: metadata.billingCycle === 'annual' ? 'annual' : 'monthly',
-            durationDays,
-            amountKes,
-            channel,
-            paidAt: data.paid_at || nowIso,
-            telemetrySessionPrefix: 'webhook',
-          });
-
-          const currentIntent = paymentIntents.get(ref);
-          if (currentIntent) {
-            currentIntent.planId = resolvedPlan;
-            if (activatedSubscription) {
-              currentIntent.activatedSubscription = activatedSubscription;
-            }
-            paymentIntents.set(ref, currentIntent);
-          }
-        } else if (flowType === 'pos_sale' && transactionId) {
-          await patchFirestoreDoc(
-            'transactions',
-            transactionId,
-            {
-              paymentStatus: 'paid',
-              paymentReference: ref,
-              paymentProvider: adapter.providerName,
-              paidAt: data.paid_at || nowIso,
-            },
-            ['paymentStatus', 'paymentReference', 'paymentProvider', 'paidAt']
-          );
-        }
-      } else if (eventName === 'charge.failed' && data.reference) {
-        paymentIntents.set(ref, {
-          reference: ref,
-          provider: adapter.providerName,
-          flowType,
-          channel,
-          amountKes,
-          status: 'failed',
-          businessId,
-          planId,
-          gatewayResponse: data.gateway_response || 'Payment failed',
-          createdAt: existing?.createdAt || nowIso,
-        });
-
-        await patchFirestoreDoc('payment_records', ref, {
-          reference: ref,
-          provider: adapter.providerName,
-          event: eventName,
-          flowType,
-          channel,
-          amountKes,
-          status: 'failed',
-          businessId: businessId || '',
-          gatewayResponse: data.gateway_response || 'Payment failed',
-          updatedAt: nowIso,
-        });
-
-        if (flowType === 'pos_sale' && transactionId) {
-          await patchFirestoreDoc(
-            'transactions',
-            transactionId,
-            {
-              paymentStatus: 'failed',
-              paymentReference: ref,
-            },
-            ['paymentStatus', 'paymentReference']
-          );
-        }
-      } else if (
-        eventName === 'subscription.payment_failed' ||
-        eventName === 'invoice.payment_failed' ||
-        eventName === 'subscription.disable'
-      ) {
-        const nextSubStatus = eventName === 'subscription.disable' ? 'expired' : 'past_due';
-
-        await patchFirestoreDoc('payment_records', ref, {
-          reference: ref,
-          provider: adapter.providerName,
-          event: eventName,
-          flowType: 'subscription',
-          status: 'failed',
-          businessId: businessId || '',
-          customerEmail: data.customer?.email || '',
-          gatewayResponse: data.gateway_response || eventName,
-          updatedAt: nowIso,
-        });
-
-        if (businessId) {
-          await patchFirestoreDoc(
-            'businesses',
-            businessId,
-            {
-              subscription: {
-                status: nextSubStatus,
-                lastFailureAt: nowIso,
-                lastFailureReason: data.gateway_response || eventName,
-                paymentProvider: adapter.providerName,
-              },
-            },
-            ['subscription.status', 'subscription.lastFailureAt', 'subscription.lastFailureReason', 'subscription.paymentProvider']
-          );
-        }
-      } else if (eventName === 'subscription.create' && businessId) {
-        await patchFirestoreDoc(
-          'businesses',
-          businessId,
-          {
-            subscription: {
-              status: 'active',
-              paystackSubscriptionCode: data.subscription_code || '',
-              paymentProvider: adapter.providerName,
-            },
-          },
-          ['subscription.status', 'subscription.paystackSubscriptionCode', 'subscription.paymentProvider']
-        );
-      }
-
-      return res.status(200).json({ received: true, event: eventName });
-    } catch (err: any) {
-      console.error('Error in /api/payments/webhook:', err);
-      return res.status(500).json({ error: 'Webhook processing failed' });
-    }
-  });
-
   // -------------------------------------------------------------
   // Platform-Owner First-Party Traffic & Telemetry Engine
-  // Cookie-free daily rollups persisted locally & synced to Firestore
+  // Cookie-free daily rollups persisted locally & synced to R2/Firestore
   // -------------------------------------------------------------
   const TRAFFIC_FILE = path.join(DATA_DIR, 'platform_traffic.json');
 
@@ -11113,7 +12241,7 @@ Extract:
     subscriptionCheckouts: number;
     subscriptionActivations: number;
     subscriptionRevenueKes: number;
-    subaccountVerifications: number;
+    darajaVerifications: number;
     utmSources: Record<string, number>;
     utmCampaigns: Record<string, number>;
     referrers: Record<string, number>;
@@ -11171,7 +12299,7 @@ Extract:
       subscriptionCheckouts: 0,
       subscriptionActivations: 0,
       subscriptionRevenueKes: 0,
-      subaccountVerifications: 0,
+      darajaVerifications: 0,
       utmSources: {},
       utmCampaigns: {},
       referrers: {},
@@ -11221,8 +12349,10 @@ Extract:
 
   const trafficStore: TrafficStoreState = loadTrafficStore();
   const dirtyRollupDates = new Set<string>();
-  const pendingEventsForFirestore: StoredTrafficMilestone[] = [];
+  const pendingEventsForR2: StoredTrafficMilestone[] = [];
   let flushTimer: NodeJS.Timeout | null = null;
+  let telemetryMigrationPromise: Promise<{ migratedFromFirestoreAt?: string | null } | null> | null = null;
+  let cachedTelemetryMigrationState: { migratedFromFirestoreAt?: string | null } | null = null;
 
   function sanitizeMapKey(raw: unknown, fallback = 'unknown'): string {
     const cleaned = String(raw || '')
@@ -11246,66 +12376,189 @@ Extract:
     );
   }
 
-  async function flushTelemetryToFirestore(preferredBearerToken?: string): Promise<boolean> {
-    if (dirtyRollupDates.size === 0 && pendingEventsForFirestore.length === 0) {
-      return false;
+  async function flushTelemetryToR2(): Promise<boolean> {
+    if (!getR2ConfigStatus().configured) return false;
+    if (dirtyRollupDates.size === 0 && pendingEventsForR2.length === 0) {
+      return true;
     }
-    const tokens = await resolveFirestoreCandidateTokens(preferredBearerToken);
-    if (tokens.length === 0) return false;
 
     let anySaved = false;
     const datesToFlush = Array.from(dirtyRollupDates);
+    const byMonth = new Map<string, string[]>();
     for (const dateKey of datesToFlush) {
-      const rollup = trafficStore.daily[dateKey];
-      if (!rollup) continue;
-      const ok = await patchFirestoreDoc(
-        'platform_traffic_daily',
-        dateKey,
-        rollup,
-        Object.keys(rollup),
-        preferredBearerToken
-      );
-      if (ok) {
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(dateKey)) {
         dirtyRollupDates.delete(dateKey);
+        continue;
+      }
+      const monthKey = dateKey.slice(0, 7);
+      const list = byMonth.get(monthKey) || [];
+      list.push(dateKey);
+      byMonth.set(monthKey, list);
+    }
+
+    for (const [monthKey, monthDates] of byMonth.entries()) {
+      try {
+        const objKey = buildTelemetryMonthObjectKey(monthKey);
+        const existingMonth =
+          (await getJsonFromR2<{ monthKey: string; days?: Record<string, StoredDailyTrafficRollup>; updatedAt?: string }>(
+            objKey
+          ).catch(() => null)) || { monthKey, days: {} };
+        const mergedDays: Record<string, StoredDailyTrafficRollup> = {
+          ...(existingMonth.days && typeof existingMonth.days === 'object' ? existingMonth.days : {}),
+        };
+        for (const dateKey of monthDates) {
+          const localDoc = trafficStore.daily[dateKey];
+          if (!localDoc) continue;
+          const merged = mergeRollupPair(localDoc, mergedDays[dateKey], dateKey);
+          mergedDays[dateKey] = merged;
+          trafficStore.daily[dateKey] = merged;
+        }
+        await putJsonToR2({
+          objectKey: objKey,
+          data: {
+            monthKey,
+            days: mergedDays,
+            updatedAt: new Date().toISOString(),
+          },
+        });
+        for (const dateKey of monthDates) {
+          dirtyRollupDates.delete(dateKey);
+        }
         anySaved = true;
+      } catch (err: any) {
+        console.warn(`R2 telemetry monthly flush notice (${monthKey}):`, err?.message || err);
       }
     }
 
-    const eventsToFlush = pendingEventsForFirestore.splice(0, 25);
-    for (const evt of eventsToFlush) {
-      const ok = await patchFirestoreDoc(
-        'platform_traffic_events',
-        evt.id,
-        evt,
-        Object.keys(evt),
-        preferredBearerToken
-      );
-      if (ok) {
-        anySaved = true;
-      } else {
-        // Re-queue bounded events if ADC wasn't authorized yet
-        pendingEventsForFirestore.unshift(evt);
-        if (pendingEventsForFirestore.length > 50) {
-          pendingEventsForFirestore.length = 50;
+    if (pendingEventsForR2.length > 0) {
+      const batch = pendingEventsForR2.splice(0, 50);
+      try {
+        const existingMilestones =
+          (await getJsonFromR2<{ recentEvents?: StoredTrafficMilestone[] }>(
+            PLATFORM_TELEMETRY_MILESTONES_KEY
+          ).catch(() => null)) || { recentEvents: [] };
+        const evtMap = new Map<string, StoredTrafficMilestone>();
+        for (const evt of [
+          ...batch,
+          ...(Array.isArray(existingMilestones.recentEvents) ? existingMilestones.recentEvents : []),
+        ]) {
+          if (evt?.id && !evtMap.has(evt.id)) {
+            evtMap.set(evt.id, evt);
+          }
         }
-        break;
+        const combined = Array.from(evtMap.values())
+          .sort((a, b) => String(b.timestamp || '').localeCompare(String(a.timestamp || '')))
+          .slice(0, 150);
+
+        await putJsonToR2({
+          objectKey: PLATFORM_TELEMETRY_MILESTONES_KEY,
+          data: {
+            recentEvents: combined,
+            updatedAt: new Date().toISOString(),
+          },
+        });
+        anySaved = true;
+      } catch (err: any) {
+        console.warn('R2 telemetry milestones flush notice:', err?.message || err);
+        pendingEventsForR2.unshift(...batch);
+        if (pendingEventsForR2.length > 100) {
+          pendingEventsForR2.length = 100;
+        }
       }
     }
+
+    if (anySaved) {
+      saveTrafficStore(trafficStore);
+    }
     return anySaved;
+  }
+
+  async function ensureTelemetryImportedFromFirestore(
+    bearerToken: string
+  ): Promise<{ migratedFromFirestoreAt?: string | null } | null> {
+    if (!getR2ConfigStatus().configured) return null;
+    if (cachedTelemetryMigrationState?.migratedFromFirestoreAt) {
+      return cachedTelemetryMigrationState;
+    }
+    if (telemetryMigrationPromise) {
+      return telemetryMigrationPromise;
+    }
+
+    telemetryMigrationPromise = (async () => {
+      try {
+        const existingMarker = await getJsonFromR2<{
+          migratedFromFirestoreAt?: string;
+          importedDays?: number;
+          importedEvents?: number;
+        }>(PLATFORM_TELEMETRY_MIGRATION_KEY).catch(() => null);
+        if (existingMarker?.migratedFromFirestoreAt) {
+          cachedTelemetryMigrationState = existingMarker;
+          return existingMarker;
+        }
+
+        const [legacyDailyDocs, legacyEvents] = await Promise.all([
+          listFirestoreDocs('platform_traffic_daily', 180, bearerToken).catch(() => []),
+          listFirestoreDocs('platform_traffic_events', 150, bearerToken).catch(() => []),
+        ]);
+
+        let importedDays = 0;
+        if (Array.isArray(legacyDailyDocs)) {
+          for (const doc of legacyDailyDocs) {
+            const dateKey = String(doc?.dateKey || doc?.id || '');
+            if (!/^\d{4}-\d{2}-\d{2}$/.test(dateKey)) continue;
+            trafficStore.daily[dateKey] = mergeRollupPair(trafficStore.daily[dateKey], doc, dateKey);
+            dirtyRollupDates.add(dateKey);
+            importedDays++;
+          }
+        }
+
+        let importedEvents = 0;
+        if (Array.isArray(legacyEvents) && legacyEvents.length > 0) {
+          for (const evt of legacyEvents) {
+            if (evt?.id) {
+              pendingEventsForR2.push(evt as StoredTrafficMilestone);
+              importedEvents++;
+            }
+          }
+        }
+
+        saveTrafficStore(trafficStore);
+        await flushTelemetryToR2();
+
+        const marker = {
+          migratedFromFirestoreAt: new Date().toISOString(),
+          importedDays,
+          importedEvents,
+        };
+        await putJsonToR2({
+          objectKey: PLATFORM_TELEMETRY_MIGRATION_KEY,
+          data: marker,
+        });
+        cachedTelemetryMigrationState = marker;
+        return marker;
+      } catch (err: any) {
+        console.warn('One-time telemetry Firestore-to-R2 import notice:', err?.message || err);
+        return null;
+      } finally {
+        telemetryMigrationPromise = null;
+      }
+    })();
+
+    return telemetryMigrationPromise;
   }
 
   function scheduleTelemetryFlush() {
     if (flushTimer) return;
     flushTimer = setTimeout(() => {
       flushTimer = null;
-      flushTelemetryToFirestore().catch(() => {});
+      flushTelemetryToR2().catch(() => {});
     }, 5000);
   }
 
   const MILESTONE_EVENT_TYPES = new Set([
     'signup_complete',
     'demo_start',
-    'subaccount_verified',
+    'daraja_verified',
     'subscription_activated',
     'pos_checkout',
   ]);
@@ -11453,8 +12706,8 @@ Extract:
         }
         break;
       }
-      case 'subaccount_verified':
-        day.subaccountVerifications += 1;
+      case 'daraja_verified':
+        day.darajaVerifications += 1;
         break;
       case 'subscription_modal_open':
         day.subscriptionModalOpens += 1;
@@ -11513,7 +12766,7 @@ Extract:
       if (trafficStore.recentEvents.length > 150) {
         trafficStore.recentEvents.length = 150;
       }
-      pendingEventsForFirestore.push(milestone);
+      pendingEventsForR2.push(milestone);
     }
 
     dirtyRollupDates.add(dateKey);
@@ -11587,7 +12840,7 @@ Extract:
       subscriptionCheckouts: maxNum('subscriptionCheckouts'),
       subscriptionActivations: maxNum('subscriptionActivations'),
       subscriptionRevenueKes: maxNum('subscriptionRevenueKes'),
-      subaccountVerifications: maxNum('subaccountVerifications'),
+      darajaVerifications: maxNum('darajaVerifications'),
       utmSources: mergeMap(l.utmSources, r.utmSources),
       utmCampaigns: mergeMap(l.utmCampaigns, r.utmCampaigns),
       referrers: mergeMap(l.referrers, r.referrers),
@@ -11693,6 +12946,9 @@ Extract:
       excludeDemo,
       generatedAt: new Date().toISOString(),
       firestoreSynced: false,
+      r2Synced: false,
+      storageBackend: 'local',
+      migratedFromFirestoreAt: null,
       totals: {
         pageViews: 0,
         uniqueSessions: 0,
@@ -11706,7 +12962,7 @@ Extract:
         activeStoresInRange: 0,
         totalRegisteredStores: 0,
         paidStoresCount: 0,
-        verifiedSubaccountsCount: 0,
+        verifiedDarajaStoresCount: 0,
         posCheckouts: 0,
         posGmvKes: 0,
         subscriptionModalOpens: 0,
@@ -11739,6 +12995,7 @@ Extract:
     dailyDocs: any[];
     events: any[];
     businesses: any[];
+    migratedFromFirestoreAt?: string | null;
     fetchedAt: number;
   } | null = null;
 
@@ -11757,6 +13014,11 @@ Extract:
         return res.status(403).json({ error: 'Super Admin authentication required for platform traffic telemetry.' });
       }
 
+      const r2Configured = getR2ConfigStatus().configured;
+      const migrationInfo = r2Configured
+        ? await ensureTelemetryImportedFromFirestore(bearerToken).catch(() => null)
+        : null;
+
       let safeDailyDocs: any[] = [];
       let safeEvents: any[] = [];
       let safeBusinesses: any[] = [];
@@ -11766,20 +13028,42 @@ Extract:
         safeEvents = cachedTelemetryRemote.events;
         safeBusinesses = cachedTelemetryRemote.businesses;
       } else {
-        // Fetch Firestore daily rollups, milestone feed, and businesses in parallel; fall back to [] if empty or unreachable
-        const [remoteDailyDocs, remoteEvents, remoteBusinesses] = await Promise.all([
-          listFirestoreDocs('platform_traffic_daily', 120, bearerToken).catch(() => []),
-          listFirestoreDocs('platform_traffic_events', 150, bearerToken).catch(() => []),
+        const monthKeys = Array.from(new Set(dateKeys.map((dk) => dk.slice(0, 7))));
+        const [monthPayloads, milestonesPayload, remoteBusinesses] = await Promise.all([
+          r2Configured
+            ? Promise.all(
+                monthKeys.map((mk) =>
+                  getJsonFromR2<{ days?: Record<string, StoredDailyTrafficRollup> }>(
+                    buildTelemetryMonthObjectKey(mk)
+                  ).catch(() => null)
+                )
+              )
+            : Promise.resolve([]),
+          r2Configured
+            ? getJsonFromR2<{ recentEvents?: StoredTrafficMilestone[] }>(
+                PLATFORM_TELEMETRY_MILESTONES_KEY
+              ).catch(() => null)
+            : Promise.resolve(null),
           listFirestoreDocs('businesses', 500, bearerToken).catch(() => []),
         ]);
 
-        safeDailyDocs = Array.isArray(remoteDailyDocs) ? remoteDailyDocs : [];
-        safeEvents = Array.isArray(remoteEvents) ? remoteEvents : [];
+        const r2DailyList: StoredDailyTrafficRollup[] = [];
+        for (const mp of monthPayloads) {
+          if (mp?.days && typeof mp.days === 'object') {
+            for (const dayDoc of Object.values(mp.days) as StoredDailyTrafficRollup[]) {
+              if (dayDoc?.dateKey) r2DailyList.push(dayDoc);
+            }
+          }
+        }
+
+        safeDailyDocs = r2DailyList;
+        safeEvents = Array.isArray(milestonesPayload?.recentEvents) ? milestonesPayload.recentEvents : [];
         safeBusinesses = Array.isArray(remoteBusinesses) ? remoteBusinesses : [];
         cachedTelemetryRemote = {
           dailyDocs: safeDailyDocs,
           events: safeEvents,
           businesses: safeBusinesses,
+          migratedFromFirestoreAt: migrationInfo?.migratedFromFirestoreAt || null,
           fetchedAt: Date.now(),
         };
       }
@@ -11790,18 +13074,18 @@ Extract:
         if (key) remoteDailyMap.set(key, doc);
       }
 
-      // Merge local store and Firestore store per dateKey
+      // Merge local store and R2 monthly telemetry store per dateKey
       for (const key of new Set([...Object.keys(trafficStore.daily || {}), ...Array.from(remoteDailyMap.keys())])) {
         const merged = mergeRollupPair(trafficStore.daily[key], remoteDailyMap.get(key), key);
         trafficStore.daily[key] = merged;
-        if (dirtyRollupDates.has(key) || !remoteDailyMap.has(key)) {
+        if (r2Configured && !remoteDailyMap.has(key)) {
           dirtyRollupDates.add(key);
         }
       }
       saveTrafficStore(trafficStore);
 
-      // Flush local buffered rollups/events up to Firestore with Super Admin's token
-      const firestoreSynced = await flushTelemetryToFirestore(bearerToken).catch(() => false);
+      // Flush any buffered local telemetry rollups/events up to Cloudflare R2
+      const r2Synced = r2Configured ? await flushTelemetryToR2().catch(() => false) : false;
 
       // Aggregate range metrics
       const utmSourceTotals: Record<string, number> = {};
@@ -11950,8 +13234,8 @@ Extract:
       const paidStoresCount = registeredStores.filter(
         (b) => b.status === 'active' && b.plan && b.plan !== 'free'
       ).length;
-      const verifiedSubaccountsCount = registeredStores.filter(
-        (b) => b.paystackSubaccountStatus === 'verified'
+      const verifiedDarajaStoresCount = registeredStores.filter(
+        (b) => b.darajaConfig?.status === 'verified'
       ).length;
 
       const topStores = Object.values(storeTotals)
@@ -11964,7 +13248,7 @@ Extract:
             businessName: meta?.name || st.businessName,
             plan: String(meta?.plan || 'starter'),
             status: String(meta?.status || 'active'),
-            paystackVerified: meta?.paystackSubaccountStatus === 'verified',
+            darajaVerified: meta?.darajaConfig?.status === 'verified',
             posSessions: st.sessions,
             posCheckouts: st.checkouts,
             posGmvKes: Math.round(st.gmvKes),
@@ -12011,7 +13295,13 @@ Extract:
         rangeDays,
         excludeDemo,
         generatedAt: new Date().toISOString(),
-        firestoreSynced,
+        firestoreSynced: r2Synced,
+        r2Synced,
+        storageBackend: r2Configured ? 'r2' : 'local',
+        migratedFromFirestoreAt:
+          migrationInfo?.migratedFromFirestoreAt ||
+          cachedTelemetryRemote?.migratedFromFirestoreAt ||
+          null,
         totals: {
           pageViews,
           uniqueSessions,
@@ -12025,7 +13315,7 @@ Extract:
           activeStoresInRange: activeStoreSet.size,
           totalRegisteredStores: registeredStores.length,
           paidStoresCount,
-          verifiedSubaccountsCount,
+          verifiedDarajaStoresCount,
           posCheckouts,
           posGmvKes: Math.round(posGmvKes),
           subscriptionModalOpens,
@@ -12323,6 +13613,321 @@ Extract:
     }
   });
 
+  // Private Tenant BI Annual Rollup Archives ({businessId}/analytics/rollups-{YYYY}.json)
+  app.get('/api/storage/bi-archive', r2StorageLimiter, async (req, res) => {
+    try {
+      const caller = await requireVerifiedCaller(req, res);
+      if (!caller) return;
+
+      const businessId = String(req.query?.businessId || '').trim();
+      try {
+        sanitizeBusinessIdForR2(businessId);
+      } catch (err: any) {
+        return res.status(400).json({ ok: false, error: err?.message || 'Invalid businessId.' });
+      }
+
+      const access = await verifyTenantCallerAccess(caller, businessId, false);
+      if (!access.allowed) {
+        return res.status(403).json({ ok: false, error: 'Not authorized to access BI archives for this store.' });
+      }
+
+      const r2Config = getR2ConfigStatus();
+      if (!r2Config.configured) {
+        return res.json({ ok: true, configured: false, archivesByYear: {}, rollups: [] });
+      }
+
+      const currentYear = new Date().getUTCFullYear();
+      const rawYears = String(req.query?.years || '').trim();
+      const targetYears = rawYears
+        ? rawYears
+            .split(',')
+            .map((y) => y.trim())
+            .filter((y) => /^\d{4}$/.test(y))
+            .slice(0, 6)
+        : [0, 1, 2, 3, 4].map((offset) => String(currentYear - offset));
+
+      const archivesByYear: Record<string, any[]> = {};
+      const rollups: any[] = [];
+
+      await Promise.all(
+        targetYears.map(async (year) => {
+          const safeYear = sanitizeArchiveYear(year);
+          const key = buildBiArchiveObjectKey(businessId, safeYear);
+          const payload = await getJsonFromR2<{ rollups?: any[] }>(key).catch(() => null);
+          const rows = Array.isArray(payload?.rollups)
+            ? payload.rollups.filter((r) => r && r.businessId === businessId)
+            : [];
+          if (rows.length > 0) {
+            archivesByYear[safeYear] = rows;
+            rollups.push(...rows);
+          }
+        })
+      );
+
+      return res.json({
+        ok: true,
+        configured: true,
+        archivesByYear,
+        rollups,
+      });
+    } catch (err: any) {
+      return res.status(500).json({
+        ok: false,
+        error: err?.message || 'Failed to read BI archive bundles from Cloudflare R2.',
+      });
+    }
+  });
+
+  app.post('/api/storage/bi-archive/compact', r2StorageLimiter, async (req, res) => {
+    try {
+      const caller = await requireVerifiedCaller(req, res);
+      if (!caller) return;
+
+      const r2Config = getR2ConfigStatus();
+      if (!r2Config.configured) {
+        return res.status(503).json({
+          ok: false,
+          code: 'R2_NOT_CONFIGURED',
+          error: `Cloudflare R2 storage is not configured (${r2Config.missingVars.join(', ')}).`,
+        });
+      }
+
+      const businessId = String(req.body?.businessId || '').trim();
+      try {
+        sanitizeBusinessIdForR2(businessId);
+      } catch (err: any) {
+        return res.status(400).json({ ok: false, error: err?.message || 'Invalid businessId.' });
+      }
+
+      const access = await verifyTenantCallerAccess(caller, businessId, true, [
+        'business_owner',
+        'manager',
+        'super_admin',
+      ]);
+      if (!access.allowed) {
+        return res.status(403).json({ ok: false, error: 'Only store owners or managers can compact BI archives.' });
+      }
+
+      const incoming = Array.isArray(req.body?.rollups) ? req.body.rollups : [];
+      const byYear = new Map<string, any[]>();
+      for (const r of incoming) {
+        if (!r || typeof r !== 'object') continue;
+        const dateKey = String(r.dateKey || '').trim();
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(dateKey) || !r.id) continue;
+        if (String(r.businessId || businessId) !== businessId) continue;
+        const year = dateKey.slice(0, 4);
+        const list = byYear.get(year) || [];
+        list.push({ ...r, businessId });
+        byYear.set(year, list);
+      }
+
+      if (byYear.size === 0) {
+        return res.json({ ok: true, compactedIds: [], yearsUpdated: [], totalArchivedCount: 0 });
+      }
+
+      const compactedIds: string[] = [];
+      const yearsUpdated: string[] = [];
+      let totalArchivedCount = 0;
+
+      for (const [year, rows] of byYear.entries()) {
+        const safeYear = sanitizeArchiveYear(year);
+        const key = buildBiArchiveObjectKey(businessId, safeYear);
+        const existing = await getJsonFromR2<{ rollups?: any[] }>(key).catch(() => null);
+        const map = new Map<string, any>();
+
+        if (Array.isArray(existing?.rollups)) {
+          for (const prev of existing.rollups) {
+            if (prev?.id && prev?.businessId === businessId) {
+              map.set(String(prev.id), prev);
+            }
+          }
+        }
+
+        for (const nextRow of rows) {
+          const prevRow = map.get(String(nextRow.id));
+          const shouldOverwrite =
+            !prevRow ||
+            String(nextRow.updatedAt || '') >= String(prevRow.updatedAt || '') ||
+            Number(nextRow.transactionCount || 0) > Number(prevRow.transactionCount || 0);
+          if (shouldOverwrite) {
+            map.set(String(nextRow.id), nextRow);
+          }
+          compactedIds.push(String(nextRow.id));
+        }
+
+        const mergedRows = Array.from(map.values()).sort((a, b) =>
+          String(b.dateKey || '').localeCompare(String(a.dateKey || ''))
+        );
+        await putJsonToR2({
+          objectKey: key,
+          data: {
+            businessId,
+            year: safeYear,
+            updatedAt: new Date().toISOString(),
+            rollups: mergedRows,
+          },
+          metadata: {
+            scope: 'bi_archive',
+            businessid: sanitizeBusinessIdForR2(businessId),
+            year: safeYear,
+          },
+        });
+        yearsUpdated.push(safeYear);
+        totalArchivedCount += mergedRows.length;
+      }
+
+      return res.json({
+        ok: true,
+        compactedIds,
+        yearsUpdated,
+        totalArchivedCount,
+      });
+    } catch (err: any) {
+      return res.status(500).json({
+        ok: false,
+        error: err?.message || 'Failed to compact BI rollups into Cloudflare R2.',
+      });
+    }
+  });
+
+  // Private Tenant Purged Sales Backups ({businessId}/backups/{backupId}.json + index.json)
+  app.get('/api/storage/sales-backup', r2StorageLimiter, async (req, res) => {
+    try {
+      const caller = await requireVerifiedCaller(req, res);
+      if (!caller) return;
+
+      const businessId = String(req.query?.businessId || '').trim();
+      try {
+        sanitizeBusinessIdForR2(businessId);
+      } catch (err: any) {
+        return res.status(400).json({ ok: false, error: err?.message || 'Invalid businessId.' });
+      }
+
+      const access = await verifyTenantCallerAccess(caller, businessId, false);
+      if (!access.allowed) {
+        return res.status(403).json({ ok: false, error: 'Not authorized to access sales backups for this store.' });
+      }
+
+      const r2Config = getR2ConfigStatus();
+      if (!r2Config.configured) {
+        return res.json({ ok: true, configured: false, backups: [], backup: null });
+      }
+
+      const backupId = String(req.query?.backupId || '').trim();
+      if (backupId) {
+        const safeBackupId = sanitizeBackupIdForR2(backupId);
+        const payload = await getJsonFromR2<Record<string, any>>(
+          buildSalesBackupObjectKey(businessId, safeBackupId)
+        ).catch(() => null);
+        if (!payload) {
+          return res.status(404).json({ ok: false, error: 'Sales backup archive not found in R2.' });
+        }
+        return res.json({ ok: true, configured: true, backup: payload });
+      }
+
+      const indexDoc = await getJsonFromR2<{ backups?: any[] }>(
+        buildSalesBackupIndexKey(businessId)
+      ).catch(() => null);
+      const backups = Array.isArray(indexDoc?.backups) ? indexDoc.backups : [];
+      return res.json({ ok: true, configured: true, backups });
+    } catch (err: any) {
+      return res.status(500).json({
+        ok: false,
+        error: err?.message || 'Failed to retrieve sales backups from Cloudflare R2.',
+      });
+    }
+  });
+
+  app.post('/api/storage/sales-backup', r2StorageLimiter, async (req, res) => {
+    try {
+      const caller = await requireVerifiedCaller(req, res);
+      if (!caller) return;
+
+      const r2Config = getR2ConfigStatus();
+      if (!r2Config.configured) {
+        return res.status(503).json({
+          ok: false,
+          code: 'R2_NOT_CONFIGURED',
+          error: `Cloudflare R2 storage is not configured (${r2Config.missingVars.join(', ')}).`,
+        });
+      }
+
+      const backup = req.body?.backup && typeof req.body.backup === 'object' ? req.body.backup : null;
+      const businessId = String(req.body?.businessId || backup?.businessId || '').trim();
+      const backupId = String(backup?.id || '').trim();
+
+      try {
+        sanitizeBusinessIdForR2(businessId);
+        sanitizeBackupIdForR2(backupId);
+      } catch (err: any) {
+        return res.status(400).json({ ok: false, error: err?.message || 'Invalid businessId or backupId.' });
+      }
+
+      const access = await verifyTenantCallerAccess(caller, businessId, true, [
+        'business_owner',
+        'manager',
+        'super_admin',
+      ]);
+      if (!access.allowed) {
+        return res.status(403).json({ ok: false, error: 'Only store owners, managers, or Super Admin can archive purged sales backups.' });
+      }
+
+      const cleanBackup = { ...backup, id: backupId, businessId };
+      const objResult = await putJsonToR2({
+        objectKey: buildSalesBackupObjectKey(businessId, backupId),
+        data: cleanBackup,
+        metadata: {
+          scope: 'sales_backup',
+          businessid: sanitizeBusinessIdForR2(businessId),
+          backupid: sanitizeBackupIdForR2(backupId),
+        },
+      });
+
+      const indexKey = buildSalesBackupIndexKey(businessId);
+      const existingIndex = await getJsonFromR2<{ backups?: any[] }>(indexKey).catch(() => null);
+      const summaryEntry = {
+        id: backupId,
+        businessId,
+        businessName: cleanBackup.businessName,
+        createdAt: cleanBackup.createdAt || new Date().toISOString(),
+        purgedByEmail: cleanBackup.purgedByEmail,
+        purgedByName: cleanBackup.purgedByName,
+        purgedByRole: cleanBackup.purgedByRole,
+        transactionCount: Number(cleanBackup.transactionCount || 0),
+        grossSales: Number(cleanBackup.grossSales || 0),
+        totalRefunded: Number(cleanBackup.totalRefunded || 0),
+        netSales: Number(cleanBackup.netSales || 0),
+        currency: cleanBackup.currency || 'KES',
+        metadata: cleanBackup.metadata || {},
+        r2ObjectKey: objResult.objectKey,
+        storageBackend: 'r2',
+      };
+      const prevList = Array.isArray(existingIndex?.backups) ? existingIndex.backups : [];
+      const nextList = [summaryEntry, ...prevList.filter((item) => item?.id !== backupId)].slice(0, 100);
+
+      await putJsonToR2({
+        objectKey: indexKey,
+        data: {
+          businessId,
+          updatedAt: new Date().toISOString(),
+          backups: nextList,
+        },
+      });
+
+      return res.json({
+        ok: true,
+        objectKey: objResult.objectKey,
+        bytes: objResult.bytes,
+        summary: summaryEntry,
+      });
+    } catch (err: any) {
+      return res.status(500).json({
+        ok: false,
+        error: err?.message || 'Failed to store purged sales backup in Cloudflare R2.',
+      });
+    }
+  });
+
   // Serve public assets (og-image.jpg, robots.txt, sitemap.xml, icons, audio)
   app.use(express.static(path.join(process.cwd(), 'public')));
 
@@ -12408,11 +14013,6 @@ Extract:
       const firstVal = processedAffiliateRefs.values().next().value;
       if (!firstVal) break;
       processedAffiliateRefs.delete(firstVal);
-    }
-    while (verifiedSubaccountCache.size > 1000) {
-      const firstKey = verifiedSubaccountCache.keys().next().value;
-      if (!firstKey) break;
-      verifiedSubaccountCache.delete(firstKey);
     }
   }, 10 * 60 * 1000);
   cachePruneInterval.unref();

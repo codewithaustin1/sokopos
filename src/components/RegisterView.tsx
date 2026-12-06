@@ -33,15 +33,18 @@ import {
   Wallet,
   Lock,
   Award,
+  Inbox,
 } from 'lucide-react';
 import { usePos } from '../context/PosContext';
-import { CartItem, PaymentMethod } from '../types';
+import { CartItem, DarajaC2BReceipt, PaymentMethod } from '../types';
 import { ItemDiscountModal } from './ItemDiscountModal';
 import { VoidModal } from './VoidModal';
 import { CustomerSelectModal } from './CustomerSelectModal';
 import { CartLineItem } from './CartLineItem';
 import { ShiftInitializationCard } from './shift/ShiftInitializationCard';
 import { SetupChecklistCard } from './common/SetupChecklistCard';
+import { LiveC2BBanner } from './pos/LiveC2BBanner';
+import { SharedC2BInboxDrawer } from './pos/SharedC2BInboxDrawer';
 import { AnimatePresence, motion } from 'framer-motion';
 import { Haptics } from '../utils/haptics';
 import { roundCashHalfUp, hasCents } from '../utils/cashRounding';
@@ -114,6 +117,16 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
     entitlements,
     requireCapability,
     loyaltySettings,
+    currentUser,
+    isDemoSession,
+    openBusinessSettings,
+    c2bReceipts,
+    c2bStreamStatus,
+    dismissedC2BIds,
+    dismissBannerC2BReceipt,
+    refreshC2BInbox,
+    settleCartWithC2BReceipt,
+    setPendingCheckoutC2BReceipt,
     showToast,
     t,
   } = usePos();
@@ -130,11 +143,46 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
   const [selectedDiscountItem, setSelectedDiscountItem] = useState<CartItem | null>(null);
   const [isDiscountModalOpen, setIsDiscountModalOpen] = useState<boolean>(false);
   const [isCustomerSelectOpen, setIsCustomerSelectOpen] = useState<boolean>(false);
+  const [isC2BInboxOpen, setIsC2BInboxOpen] = useState<boolean>(false);
 
   const [isQuickActionsOpen, setIsQuickActionsOpen] = useState<boolean>(false);
   const [isHeldOrdersOpen, setIsHeldOrdersOpen] = useState<boolean>(false);
   const [isBreakdownOpen, setIsBreakdownOpen] = useState<boolean>(false);
   const [isPaceBannerDismissed, setIsPaceBannerDismissed] = useState<boolean>(false);
+
+  const hasZeroStockInCart = useMemo(
+    () =>
+      (cart || []).some((ci) => {
+        const prod = (products || []).find((p) => p.id === ci.productId);
+        const stock = prod ? (prod.stockByLocation?.[currentLocation.id] ?? 0) : 0;
+        return stock <= 0;
+      }),
+    [cart, products, currentLocation.id]
+  );
+
+  const effectiveDarajaConfig = useMemo(() => {
+    const branchCfg =
+      currentLocation?.darajaConfig && currentLocation.darajaConfig.overrideEnabled !== false
+        ? currentLocation.darajaConfig
+        : undefined;
+    return branchCfg?.status === 'verified' ? branchCfg : currentBusiness?.darajaConfig;
+  }, [currentLocation?.darajaConfig, currentBusiness?.darajaConfig]);
+
+  const isDarajaVerified = effectiveDarajaConfig?.status === 'verified';
+  const isC2BRegistered = Boolean(effectiveDarajaConfig?.c2bRegisteredAt);
+  const canConfigureC2B =
+    !isSellingMode &&
+    Boolean(isSuperAdmin || currentUser?.role === 'business_owner' || currentUser?.role === 'manager');
+  const availableC2BCount = useMemo(
+    () => c2bReceipts.filter((r) => r.status === 'available').length,
+    [c2bReceipts]
+  );
+
+  const handleApplyC2BToCheckout = (receipt: DarajaC2BReceipt) => {
+    setPendingCheckoutC2BReceipt(receipt);
+    const suggestedMethod: PaymentMethod = receipt.transAmount < cartTotal - 0.5 ? 'split' : 'mpesa';
+    onProceedToPayment(suggestedMethod);
+  };
 
   const REGISTER_VIEW_MODE_KEY = 'sokopos_register_view_mode';
   const [catalogViewMode, setCatalogViewMode] = useState<'cards' | 'table'>(() => {
@@ -572,6 +620,21 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
         }`}
       >
         <SetupChecklistCard onNavigateTab={onNavigateTab} className="shrink-0" />
+
+        {!isDemoSession && (
+          <LiveC2BBanner
+            receipts={c2bReceipts}
+            dismissedIds={dismissedC2BIds}
+            currency={currentLocation.currency}
+            cartTotal={cartTotal}
+            cartItemCount={cart.length}
+            hasZeroStock={hasZeroStockInCart}
+            onSettleExact={settleCartWithC2BReceipt}
+            onApplyToCheckout={handleApplyC2BToCheckout}
+            onOpenInbox={() => setIsC2BInboxOpen(true)}
+            onDismiss={dismissBannerC2BReceipt}
+          />
+        )}
 
         {/* Prominent Walk-in Customer Selector Bar */}
         <div className="shrink-0">
@@ -1516,6 +1579,29 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
                 <span>Returns</span>
               </button>
             )}
+
+            {!isDemoSession && (isDarajaVerified || c2bReceipts.length > 0) && (
+              <button
+                id="register-c2b-inbox-btn"
+                type="button"
+                onClick={() => setIsC2BInboxOpen(true)}
+                className={`min-h-[40px] px-2.5 py-1.5 border text-xs font-bold rounded-lg transition-colors duration-150 flex items-center gap-1.5 cursor-pointer whitespace-nowrap ${
+                  availableC2BCount > 0
+                    ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-300 dark:border-emerald-700 text-emerald-800 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-900/50'
+                    : 'bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 border-slate-300 dark:border-slate-700 text-slate-900 dark:text-slate-100'
+                }`}
+                title="Shared Branch Live M-Pesa C2B Inbox"
+              >
+                {c2bStreamStatus === 'connected' ? (
+                  <span className="w-2 h-2 rounded-full bg-emerald-500 shrink-0" />
+                ) : (
+                  <Inbox className="w-3.5 h-3.5 text-slate-600 dark:text-slate-300 shrink-0" />
+                )}
+                <span className="font-mono tabular-nums">
+                  {availableC2BCount > 0 ? `M-Pesa (${availableC2BCount})` : 'M-Pesa Inbox'}
+                </span>
+              </button>
+            )}
           </div>
 
           <button
@@ -1748,14 +1834,14 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
                 </span>
               </button>
 
-              {/* 4. Card (PDQ / Online Card) */}
+              {/* 4. Card (External Bank PDQ Terminal) */}
               <button
                 id="register-card-btn"
                 type="button"
                 disabled={cart.length === 0}
                 onClick={() => onProceedToPayment('card')}
                 className="bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 active:scale-[0.98] border border-slate-300 dark:border-slate-700 disabled:opacity-45 disabled:bg-slate-100 dark:disabled:bg-slate-800 disabled:text-slate-500 text-slate-900 dark:text-slate-100 font-bold min-h-[44px] px-2.5 py-2 rounded-xl transition-all duration-150 text-xs flex items-center justify-between gap-1.5 cursor-pointer disabled:cursor-not-allowed focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#1d4ed8]"
-                title="Card checkout via PDQ terminal or Paystack (F3)"
+                title="Card checkout via External Bank PDQ Terminal (F3)"
               >
                 <span className="flex items-center gap-1.5 min-w-0">
                   <CreditCard className="w-4 h-4 text-[#1d4ed8] dark:text-blue-400 shrink-0" />
@@ -1867,6 +1953,25 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
         isOpen={isCustomerSelectOpen}
         onClose={() => setIsCustomerSelectOpen(false)}
         onSelectCustomer={(c) => setSelectedCustomer(c)}
+      />
+
+      {/* Shared Branch Live M-Pesa C2B Inbox Drawer */}
+      <SharedC2BInboxDrawer
+        isOpen={isC2BInboxOpen}
+        onClose={() => setIsC2BInboxOpen(false)}
+        receipts={c2bReceipts}
+        streamStatus={c2bStreamStatus}
+        currency={currentLocation.currency}
+        cartTotal={cartTotal}
+        cartItemCount={cart.length}
+        hasZeroStock={hasZeroStockInCart}
+        isDarajaVerified={isDarajaVerified}
+        isC2BRegistered={isC2BRegistered}
+        canConfigureSettings={canConfigureC2B}
+        onRefresh={refreshC2BInbox}
+        onSettleExact={settleCartWithC2BReceipt}
+        onApplyToCheckout={handleApplyC2BToCheckout}
+        onOpenSettings={() => openBusinessSettings('settlement')}
       />
 
       {/* Mobile Sticky Quick Checkout Strip (Flush above bottom nav, or flush to bottom in Selling Mode) */}

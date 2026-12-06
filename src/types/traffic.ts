@@ -7,7 +7,7 @@ export type PlatformTrafficEventType =
   | 'pos_session_start'
   | 'pos_tab_view'
   | 'pos_checkout'
-  | 'subaccount_verified'
+  | 'daraja_verified'
   | 'subscription_modal_open'
   | 'subscription_checkout_start'
   | 'subscription_activated';
@@ -97,7 +97,7 @@ export interface TrafficTenantActivityRow {
   businessName: string;
   plan: string;
   status: string;
-  paystackVerified: boolean;
+  darajaVerified: boolean;
   posSessions: number;
   posCheckouts: number;
   posGmvKes: number;
@@ -109,6 +109,9 @@ export interface PlatformTrafficOverviewResponse {
   excludeDemo: boolean;
   generatedAt: string;
   firestoreSynced: boolean;
+  r2Synced?: boolean;
+  storageBackend?: 'r2' | 'local' | 'firestore';
+  migratedFromFirestoreAt?: string | null;
   totals: {
     pageViews: number;
     uniqueSessions: number;
@@ -122,7 +125,7 @@ export interface PlatformTrafficOverviewResponse {
     activeStoresInRange: number;
     totalRegisteredStores: number;
     paidStoresCount: number;
-    verifiedSubaccountsCount: number;
+    verifiedDarajaStoresCount: number;
     posCheckouts: number;
     posGmvKes: number;
     subscriptionModalOpens: number;

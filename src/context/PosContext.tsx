@@ -56,6 +56,7 @@ import {
   DEFAULT_ROLE_PERMISSIONS,
   IndustrySolutionId,
   BrandingSlotId,
+  DarajaC2BReceipt,
 } from '../types';
 import { normalizePricingTiersArray } from '../types/pricing';
 import { digitaxService, DigitaxApiError } from '../services/digitaxService';
@@ -128,7 +129,6 @@ import {
   saveLocationToFirestore,
   saveCashierToFirestore,
   getTenantCashiersFromFirestore,
-  saveSyncLogToFirestore,
   savePurgedSalesBackupToFirestore,
   purgeTenantTransactionsFromFirestore,
   saveBusinessToFirestore,
@@ -173,6 +173,7 @@ import {
   PaymentRecordSnapshot,
   getTenantAnalyticsRollupsFromFirestore,
   upsertAnalyticsDailyRollupsBatch,
+  deleteAnalyticsDailyRollupsBatch,
   getTenantAnalyticsTargetsFromFirestore,
   getTenantAnalyticsSavedViewsFromFirestore,
   flushOutboxMutationToFirestore,
@@ -185,10 +186,14 @@ import {
   R2StorageHealthResult,
   checkR2StorageHealth,
   clearAllBrandingAssetCaches,
+  compactTenantBiRollupsToR2,
   deleteR2Object,
   evictBrandingAssetCache,
   evictProductPhotoCache,
   extractR2KeyFromUrl,
+  fetchSingleSalesBackupFromR2,
+  fetchTenantBiArchiveFromR2,
+  fetchTenantSalesBackupIndexFromR2,
   industryIdToSlotId,
   isCdnHttpsUrl,
   isLegacyDataUri,
@@ -198,6 +203,7 @@ import {
   resolveBrandingAssetForDisplay,
   sanitizeBrandingUrlForRead,
   uploadPlatformSlotToR2,
+  uploadSalesBackupToR2,
   uploadTenantLogoToR2,
   verifyBrandingSlotHealth,
   warmBrandingAssetCache,
@@ -294,6 +300,12 @@ import {
   savePendingSubscriptionCheckout,
   loadPendingSubscriptionCheckout,
   clearPendingSubscriptionCheckout,
+  C2BStreamConnectionStatus,
+  fetchDarajaC2BInbox,
+  claimDarajaC2BReceipt,
+  attachSaleToDarajaC2BReceipt,
+  releaseDarajaC2BReceipt,
+  subscribeDarajaC2BStream,
 } from '../lib/paymentService';
 import firebaseConfig from '../../firebase-applet-config.json';
 
@@ -357,6 +369,7 @@ interface PosContextType {
     aspectRatio: string;
   }) => Promise<BusinessBrandingSettings>;
   applyBusinessLocalUpdate: (businessId: string, updates: Partial<Business>, syncToFirestore?: boolean) => void;
+  applyLocationLocalUpdate: (locationId: string, updates: Partial<Location>) => void;
   updateBusinessStatus: (businessId: string, status: 'active' | 'suspended') => Promise<void>;
   performSystemCleanup: () => Promise<{ removedCount: number; removedBusinesses: string[] }>;
   refreshAllBusinessesForSuperAdmin: (force?: boolean) => Promise<Business[]>;
@@ -447,7 +460,8 @@ interface PosContextType {
   // Store Clean Zero & Sales Purge
   storeSalesBackups: StoreSalesBackup[];
   resetStoreSalesToZero: (businessId: string, reason?: string) => Promise<{ success: boolean; backup?: StoreSalesBackup; purgedCount: number; error?: string }>;
-  downloadSalesBackup: (backupId: string) => void;
+  downloadSalesBackup: (backupId: string) => Promise<void>;
+  refreshTenantSalesBackups: (force?: boolean) => Promise<void>;
   canResetStore: (businessId: string) => { allowed: boolean; reason?: string };
 
   // Display & Dark Theme for Dim Retail Environments
@@ -721,8 +735,20 @@ interface PosContextType {
   isBiSyncing: boolean;
   isBiDataLoading: boolean;
   biLastSyncedAt: string | null;
+  biArchiveStats: {
+    liveCount: number;
+    archivedCount: number;
+    years: string[];
+    r2Configured: boolean;
+  };
   refreshTenantBiData: (force?: boolean) => Promise<void>;
   syncAnalyticsRollups: (silent?: boolean) => Promise<number>;
+  compactBiArchivesNow: () => Promise<{
+    compactedCount: number;
+    deletedFromFirestore: number;
+    yearsUpdated: string[];
+    error?: string;
+  }>;
   saveAnalyticsTarget: (params: {
     locationId: string;
     periodKey: string;
@@ -756,6 +782,7 @@ interface PosContextType {
       cashChange?: number;
       cardLast4?: string;
       cardNetwork?: string;
+      cardAuthCode?: string;
       roundingDifference?: number;
       storeCreditUsed?: number;
       loyaltyPointsRedeemed?: number;
@@ -769,6 +796,19 @@ interface PosContextType {
     }
   ) => Transaction;
   settleExactCash: () => boolean;
+  c2bReceipts: DarajaC2BReceipt[];
+  c2bStreamStatus: C2BStreamConnectionStatus;
+  dismissedC2BIds: string[];
+  pendingCheckoutC2BReceipt: DarajaC2BReceipt | null;
+  setPendingCheckoutC2BReceipt: (receipt: DarajaC2BReceipt | null) => void;
+  dismissBannerC2BReceipt: (transId: string) => void;
+  refreshC2BInbox: () => Promise<void>;
+  claimC2BReceiptForCheckout: (
+    receipt: DarajaC2BReceipt
+  ) => Promise<{ success: boolean; conflict?: boolean; receipt?: DarajaC2BReceipt; error?: string }>;
+  attachSaleToC2BReceipt: (transId: string, tx: Transaction) => Promise<boolean>;
+  releaseClaimedC2BReceipt: (transId: string) => Promise<boolean>;
+  settleCartWithC2BReceipt: (receipt: DarajaC2BReceipt) => Promise<boolean>;
   processRefund: (params: {
     transactionId: string;
     refundMethod: 'original' | 'cash' | 'mpesa' | 'card' | 'store_credit';
@@ -3076,7 +3116,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
             setBrandingUploadProgress({
               slotId,
               percent: pct,
-              stage: pct >= 99 ? 'Saving URL & key to Firestore...' : 'Uploading to Cloudflare R2...',
+              stage: pct >= 99 ? 'Publishing R2 config manifest...' : 'Uploading to Cloudflare R2...',
             });
           },
         });
@@ -3122,10 +3162,10 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       }
 
       applyFetchedPlatformSettings(settings);
-      showToast('Platform branding URLs synced from Firestore', 'success');
+      showToast('Platform branding synced from R2 manifest', 'success');
       return true;
     } catch {
-      showToast('Could not refresh platform branding from Firestore.', 'warning');
+      showToast('Could not refresh platform branding.', 'warning');
       return false;
     }
   }, [applyFetchedPlatformSettings, showToast]);
@@ -6725,14 +6765,19 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     return allShifts.filter((s) => s.businessId === activeBusinessId);
   }, [allShifts, activeBusinessId]);
 
-  // 11.75 Executive Business Intelligence Suite (Daily Rollups, Period Targets, Saved Views - persisted in IndexedDB)
+  // 11.75 Executive Business Intelligence Suite (30d live Firestore + >30d R2 Annual Archives)
+  const getBiLiveCutoffDateKey = () =>
+    new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
+
   const [allAnalyticsRollups, setAllAnalyticsRollups] = useState<AnalyticsDailyRollup[]>([]);
   const [allAnalyticsTargets, setAllAnalyticsTargets] = useState<AnalyticsTarget[]>([]);
   const [allAnalyticsSavedViews, setAllAnalyticsSavedViews] = useState<AnalyticsSavedView[]>([]);
   const [isBiSyncing, setIsBiSyncing] = useState(false);
   const [isBiDataLoading, setIsBiDataLoading] = useState(false);
   const [biLastSyncedAt, setBiLastSyncedAt] = useState<string | null>(null);
+  const [biR2ConfiguredByBiz, setBiR2ConfiguredByBiz] = useState<Record<string, boolean>>({});
   const lastBiFetchRef = useRef<Record<string, number>>({});
+  const firestoreKnownRollupIdsRef = useRef<Record<string, Map<string, string>>>({});
 
   useEffect(() => {
     if (!isIdbHydratedRef.current) return;
@@ -6759,6 +6804,31 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     () => allAnalyticsRollups.filter((r) => r.businessId === activeBusinessId),
     [allAnalyticsRollups, activeBusinessId]
   );
+
+  const biArchiveStats = useMemo(() => {
+    const cutoff30d = getBiLiveCutoffDateKey();
+    let liveCount = 0;
+    let archivedCount = 0;
+    const yearsSet = new Set<string>();
+    for (const r of analyticsRollups) {
+      if (!r?.dateKey) continue;
+      if (r.dateKey >= cutoff30d) {
+        liveCount += 1;
+      } else {
+        archivedCount += 1;
+        if (/^\d{4}/.test(r.dateKey)) {
+          yearsSet.add(r.dateKey.slice(0, 4));
+        }
+      }
+    }
+    return {
+      liveCount,
+      archivedCount,
+      years: Array.from(yearsSet).sort((a, b) => b.localeCompare(a)),
+      r2Configured: biR2ConfiguredByBiz[activeBusinessId] ?? true,
+    };
+  }, [analyticsRollups, biR2ConfiguredByBiz, activeBusinessId]);
+
   const analyticsTargets = useMemo(
     () => allAnalyticsTargets.filter((t) => t.businessId === activeBusinessId),
     [allAnalyticsTargets, activeBusinessId]
@@ -6769,6 +6839,66 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         .filter((v) => v.businessId === activeBusinessId)
         .sort((a, b) => Number(b.isPinned) - Number(a.isPinned) || (b.updatedAt || '').localeCompare(a.updatedAt || '')),
     [allAnalyticsSavedViews, activeBusinessId]
+  );
+
+  const compactHistoricalRollupsAndPruneFirestore = useCallback(
+    async (
+      businessId: string,
+      olderRollups: AnalyticsDailyRollup[],
+      options?: { deleteAllCompactedIds?: boolean }
+    ): Promise<{
+      ok: boolean;
+      compactedCount: number;
+      deletedFromFirestore: number;
+      yearsUpdated: string[];
+      error?: string;
+    }> => {
+      if (
+        !businessId ||
+        isDemoBusinessId(businessId) ||
+        olderRollups.length === 0 ||
+        !isOnline ||
+        !auth.currentUser
+      ) {
+        return { ok: false, compactedCount: 0, deletedFromFirestore: 0, yearsUpdated: [] };
+      }
+
+      const res = await compactTenantBiRollupsToR2(businessId, olderRollups);
+      if (!res.ok) {
+        return {
+          ok: false,
+          compactedCount: 0,
+          deletedFromFirestore: 0,
+          yearsUpdated: [],
+          error: res.error,
+        };
+      }
+
+      setBiR2ConfiguredByBiz((prev) => ({ ...prev, [businessId]: true }));
+
+      const knownMap = firestoreKnownRollupIdsRef.current[businessId];
+      const idsToDelete = options?.deleteAllCompactedIds
+        ? res.compactedIds
+        : res.compactedIds.filter((id) => knownMap?.has(id));
+
+      let deletedFromFirestore = 0;
+      if (idsToDelete.length > 0 && !isFirestoreQuotaCooldownActive()) {
+        deletedFromFirestore = await deleteAnalyticsDailyRollupsBatch(businessId, idsToDelete).catch(
+          () => 0
+        );
+        if (knownMap && deletedFromFirestore > 0) {
+          idsToDelete.forEach((id) => knownMap.delete(id));
+        }
+      }
+
+      return {
+        ok: true,
+        compactedCount: res.compactedIds.length,
+        deletedFromFirestore,
+        yearsUpdated: res.yearsUpdated,
+      };
+    },
+    [isOnline]
   );
 
   const syncAnalyticsRollups = useCallback(
@@ -6797,6 +6927,10 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         const nowIso = new Date().toISOString();
         setBiLastSyncedAt(nowIso);
 
+        const cutoff30d = getBiLiveCutoffDateKey();
+        const liveComputed = computed.filter((r) => r.dateKey >= cutoff30d);
+        const olderComputed = computed.filter((r) => r.dateKey < cutoff30d);
+
         const enqueueRollupOutbox = (rows: AnalyticsDailyRollup[]) => {
           if (isDemoBusinessId(activeBusinessId) || rows.length === 0) return;
           const entries = rows.map((r) =>
@@ -6816,48 +6950,183 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
           void enqueueOutboxMutations(entries);
         };
 
+        let r2Compacted = 0;
+        if (
+          olderComputed.length > 0 &&
+          isOnline &&
+          auth.currentUser &&
+          !isDemoBusinessId(activeBusinessId)
+        ) {
+          const compactRes = await compactHistoricalRollupsAndPruneFirestore(
+            activeBusinessId,
+            olderComputed
+          );
+          r2Compacted = compactRes.compactedCount;
+        }
+
         if (
           isOnline &&
           auth.currentUser &&
           !isFirestoreQuotaCooldownActive() &&
           !isDemoBusinessId(activeBusinessId) &&
-          computed.length > 0
+          liveComputed.length > 0
         ) {
           try {
-            const committed = await upsertAnalyticsDailyRollupsBatch(computed);
+            const committed = await upsertAnalyticsDailyRollupsBatch(liveComputed);
+            if (!firestoreKnownRollupIdsRef.current[activeBusinessId]) {
+              firestoreKnownRollupIdsRef.current[activeBusinessId] = new Map();
+            }
+            liveComputed.forEach((r) =>
+              firestoreKnownRollupIdsRef.current[activeBusinessId].set(r.id, r.dateKey)
+            );
             if (!silent) {
               showToast(
-                `Synced ${committed} daily BI rollup snapshot${committed === 1 ? '' : 's'} to Firestore.`,
+                r2Compacted > 0
+                  ? `Synced ${committed} recent BI day(s) & archived ${r2Compacted} historical day(s) to R2.`
+                  : `Synced ${committed} daily BI rollup snapshot${committed === 1 ? '' : 's'} (30d live window).`,
                 'success'
               );
             }
-            return committed;
+            return committed + r2Compacted;
           } catch (batchErr) {
-            enqueueRollupOutbox(computed);
+            enqueueRollupOutbox(liveComputed);
             throw batchErr;
           }
         }
 
-        enqueueRollupOutbox(computed);
+        enqueueRollupOutbox(liveComputed);
         if (!silent) {
           showToast(
-            `Computed ${computed.length} daily BI snapshot${computed.length === 1 ? '' : 's'} locally & queued for cloud sync.`,
+            `Computed ${liveComputed.length} recent BI snapshot${liveComputed.length === 1 ? '' : 's'} locally${r2Compacted > 0 ? ` & archived ${r2Compacted} historical day(s) to R2` : ''}.`,
             'info'
           );
         }
-        return computed.length;
+        return liveComputed.length + r2Compacted;
       } catch (err) {
         console.warn('BI rollup synchronization notice:', err);
         if (!silent) {
-          showToast('Queued daily BI rollups locally; will sync to Firestore when ready.', 'warning');
+          showToast('Queued daily BI rollups locally; will sync when ready.', 'warning');
         }
         return 0;
       } finally {
         setIsBiSyncing(false);
       }
     },
-    [activeBusinessId, allTransactions, allProducts, allShifts, allLocations, isOnline, showToast]
+    [
+      activeBusinessId,
+      allTransactions,
+      allProducts,
+      allShifts,
+      allLocations,
+      isOnline,
+      showToast,
+      compactHistoricalRollupsAndPruneFirestore,
+    ]
   );
+
+  const compactBiArchivesNow = useCallback(async (): Promise<{
+    compactedCount: number;
+    deletedFromFirestore: number;
+    yearsUpdated: string[];
+    error?: string;
+  }> => {
+    if (!activeBusinessId || isDemoBusinessId(activeBusinessId)) {
+      return { compactedCount: 0, deletedFromFirestore: 0, yearsUpdated: [] };
+    }
+    if (!isOnline || !auth.currentUser) {
+      const msg = 'Online authenticated session required to compact BI archives to R2.';
+      showToast(msg, 'warning');
+      return { compactedCount: 0, deletedFromFirestore: 0, yearsUpdated: [], error: msg };
+    }
+
+    setIsBiSyncing(true);
+    try {
+      const cutoff30d = getBiLiveCutoffDateKey();
+      const localOlder = allAnalyticsRollups.filter(
+        (r) => r.businessId === activeBusinessId && r.dateKey < cutoff30d
+      );
+
+      let legacyCloudOlder: AnalyticsDailyRollup[] = [];
+      if (!isFirestoreQuotaCooldownActive()) {
+        const fetched = await getTenantAnalyticsRollupsFromFirestore(activeBusinessId, {
+          endDateKey: cutoff30d,
+          maxDocs: 2000,
+        }).catch(() => []);
+        legacyCloudOlder = fetched.filter((r) => r.dateKey < cutoff30d);
+      }
+
+      const mergedMap = new Map<string, AnalyticsDailyRollup>();
+      localOlder.forEach((r) => mergedMap.set(r.id, r));
+      legacyCloudOlder.forEach((r) => {
+        const existing = mergedMap.get(r.id);
+        if (!existing || (r.updatedAt || '') >= (existing.updatedAt || '')) {
+          mergedMap.set(r.id, r);
+        }
+      });
+
+      const toCompact = Array.from(mergedMap.values());
+      if (toCompact.length === 0) {
+        showToast('All historical BI rollups (>30d) are already compacted in R2.', 'info');
+        return { compactedCount: 0, deletedFromFirestore: 0, yearsUpdated: [] };
+      }
+
+      const res = await compactHistoricalRollupsAndPruneFirestore(activeBusinessId, toCompact, {
+        deleteAllCompactedIds: legacyCloudOlder.length > 0,
+      });
+
+      if (!res.ok) {
+        showToast(res.error || 'Could not compact BI archives to R2.', 'warning');
+        return {
+          compactedCount: 0,
+          deletedFromFirestore: 0,
+          yearsUpdated: [],
+          error: res.error,
+        };
+      }
+
+      if (typeof window !== 'undefined') {
+        try {
+          localStorage.setItem(
+            `sokopos_bi_legacy_compacted_v1:${activeBusinessId}`,
+            new Date().toISOString()
+          );
+        } catch {
+          // ignore storage errors
+        }
+      }
+
+      setAllAnalyticsRollups((prev) => {
+        const other = prev.filter((r) => r.businessId !== activeBusinessId);
+        const map = new Map<string, AnalyticsDailyRollup>();
+        prev
+          .filter((r) => r.businessId === activeBusinessId)
+          .forEach((r) => map.set(r.id, r));
+        toCompact.forEach((r) => map.set(r.id, r));
+        return [...Array.from(map.values()), ...other];
+      });
+      setBiLastSyncedAt(new Date().toISOString());
+
+      showToast(
+        `Compacted ${res.compactedCount} historical BI day(s) into R2 (${res.yearsUpdated.join(', ')})${
+          res.deletedFromFirestore > 0 ? ` and freed ${res.deletedFromFirestore} Firestore docs` : ''
+        }.`,
+        'success'
+      );
+      return {
+        compactedCount: res.compactedCount,
+        deletedFromFirestore: res.deletedFromFirestore,
+        yearsUpdated: res.yearsUpdated,
+      };
+    } finally {
+      setIsBiSyncing(false);
+    }
+  }, [
+    activeBusinessId,
+    allAnalyticsRollups,
+    compactHistoricalRollupsAndPruneFirestore,
+    isOnline,
+    showToast,
+  ]);
 
   const syncRollupForTransactions = useCallback(
     (nextTxs: Transaction[], nextShifts?: ShiftSession[]) => {
@@ -6887,8 +7156,9 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       });
       setBiLastSyncedAt(new Date().toISOString());
 
-      const latestSlice = computed.slice(0, 7);
-      if (isDemoBusinessId(activeBusinessId)) return;
+      const cutoff30d = getBiLiveCutoffDateKey();
+      const latestSlice = computed.filter((r) => r.dateKey >= cutoff30d).slice(0, 7);
+      if (isDemoBusinessId(activeBusinessId) || latestSlice.length === 0) return;
 
       const queueLatestRollups = () => {
         const entries = latestSlice.map((r) =>
@@ -6909,7 +7179,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       };
 
       if (isOnline && auth.currentUser && !isFirestoreQuotaCooldownActive()) {
-        // Persist latest 7 active daily rollups silently in background
+        // Persist latest 7 active daily rollups (within trailing 30d window) silently in background
         upsertAnalyticsDailyRollupsBatch(latestSlice).catch(() => {
           queueLatestRollups();
         });
@@ -7269,18 +7539,43 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         },
       };
 
-      // 2. Persist backup in state and local storage
-      setStoreSalesBackups((prev) => [backupPayload, ...prev]);
+      // 2. Persist backup & purge: R2 primary archive with Firestore fallback
+      let persistedBackup: StoreSalesBackup = {
+        ...backupPayload,
+        storageBackend: 'local',
+      };
 
-      // 3. Persist backup & purge in Firestore if online
-      if (isOnline) {
+      if (isOnline && auth.currentUser && !isDemoBusinessId(businessId)) {
+        const r2Res = await uploadSalesBackupToR2(businessId, backupPayload).catch(() => ({
+          ok: false as const,
+          error: 'R2 upload unavailable.',
+        }));
+        if (r2Res.ok) {
+          persistedBackup = {
+            ...backupPayload,
+            storageBackend: 'r2',
+            ...('objectKey' in r2Res && r2Res.objectKey ? { r2ObjectKey: r2Res.objectKey } : {}),
+          };
+        } else {
+          try {
+            await savePurgedSalesBackupToFirestore(backupPayload);
+            persistedBackup = { ...backupPayload, storageBackend: 'firestore' };
+          } catch (err) {
+            console.warn('Firestore backup fallback notice:', err);
+          }
+        }
+
         try {
-          await savePurgedSalesBackupToFirestore(backupPayload);
           await purgeTenantTransactionsFromFirestore(businessId);
         } catch (err) {
-          console.warn('Firestore purge/backup notice:', err);
+          console.warn('Firestore transaction purge notice:', err);
         }
       }
+
+      setStoreSalesBackups((prev) => [
+        persistedBackup,
+        ...prev.filter((b) => b.id !== persistedBackup.id),
+      ]);
 
       // 4. Update in-memory state: strip all transactions for this tenant
       setAllTransactions((prev) => prev.filter((tx) => tx.businessId !== businessId));
@@ -7299,7 +7594,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         'transaction',
         backupId,
         'delete',
-        `Reset Store to Clean Zero: Purged ${purgedCount} test sales (${targetBiz?.currency || 'KES'} ${grossSales.toLocaleString()}) for tenant "${targetBiz?.name}". Automated backup archive saved [${backupId}]. Performed by ${currentUser?.name} (${currentUser?.email}).`,
+        `Reset Store to Clean Zero: Purged ${purgedCount} test sales (${targetBiz?.currency || 'KES'} ${grossSales.toLocaleString()}) for tenant "${targetBiz?.name}". Automated backup archive saved [${backupId}] (${persistedBackup.storageBackend?.toUpperCase() || 'LOCAL'}). Performed by ${currentUser?.name} (${currentUser?.email}).`,
         {
           transactionCount: purgedCount,
           grossSales,
@@ -7316,7 +7611,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         }
       );
 
-      // 7. Record in Sync Logs
+      // 7. Record strictly local Sync Log (zero Firestore writes)
       const syncLogEvent: SyncLogEvent = {
         id: `sync-reset-${Date.now()}`,
         businessId,
@@ -7326,19 +7621,16 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         type: 'sale_sync',
         recordsAffected: purgedCount,
         status: 'success',
-        details: `Store reset to clean zero. ${purgedCount} test sales archived to ${backupId} and purged by ${currentUser?.name}.`,
+        details: `Store reset to clean zero. ${purgedCount} test sales archived to ${backupId} (${persistedBackup.storageBackend || 'local'}) by ${currentUser?.name}.`,
       };
-      setAllSyncLogs((prev) => [syncLogEvent, ...prev]);
-      if (isOnline) {
-        saveSyncLogToFirestore(syncLogEvent).catch((err) => console.warn('Sync log save:', err));
-      }
+      setAllSyncLogs((prev) => [syncLogEvent, ...prev].slice(0, 400));
 
       soundFx.playBeep(440, 0.15);
       showToast(`Store reset to clean zero. ${purgedCount} test sales archived.`, 'success');
 
       return {
         success: true,
-        backup: backupPayload,
+        backup: persistedBackup,
         purgedCount,
       };
     },
@@ -7358,13 +7650,88 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     ]
   );
 
+  const lastBackupsFetchRef = useRef<Record<string, number>>({});
+
+  const refreshTenantSalesBackups = useCallback(
+    async (force = false) => {
+      if (!activeBusinessId || isDemoBusinessId(activeBusinessId) || !isOnline || !auth.currentUser) {
+        return;
+      }
+      const lastFetched = lastBackupsFetchRef.current[activeBusinessId] || 0;
+      if (!force && Date.now() - lastFetched < ON_DEMAND_CACHE_TTL_MS) {
+        return;
+      }
+      const res = await fetchTenantSalesBackupIndexFromR2(activeBusinessId);
+      lastBackupsFetchRef.current[activeBusinessId] = Date.now();
+      if (!res.ok || res.backups.length === 0) return;
+
+      setStoreSalesBackups((prev) => {
+        const map = new Map<string, StoreSalesBackup>();
+        prev.forEach((b) => map.set(b.id, b));
+        res.backups.forEach((summary) => {
+          if (!summary.id) return;
+          const existing = map.get(summary.id);
+          const merged: StoreSalesBackup = {
+            id: summary.id,
+            businessId: summary.businessId || activeBusinessId,
+            businessName: summary.businessName || existing?.businessName || activeBusinessId,
+            createdAt: summary.createdAt || existing?.createdAt || new Date().toISOString(),
+            purgedByEmail: summary.purgedByEmail || existing?.purgedByEmail || '',
+            purgedByName: summary.purgedByName || existing?.purgedByName || '',
+            purgedByRole: summary.purgedByRole || existing?.purgedByRole || 'business_owner',
+            transactionCount: Number(summary.transactionCount ?? existing?.transactionCount ?? 0),
+            grossSales: Number(summary.grossSales ?? existing?.grossSales ?? 0),
+            totalRefunded: Number(summary.totalRefunded ?? existing?.totalRefunded ?? 0),
+            netSales: Number(summary.netSales ?? existing?.netSales ?? 0),
+            currency: summary.currency || existing?.currency || 'KES',
+            transactions: Array.isArray(existing?.transactions) ? existing.transactions : [],
+            metadata: summary.metadata || existing?.metadata,
+            r2ObjectKey: summary.r2ObjectKey || existing?.r2ObjectKey,
+            storageBackend: (summary.storageBackend as StoreSalesBackup['storageBackend']) || existing?.storageBackend || 'r2',
+          };
+          map.set(summary.id, merged);
+        });
+        return Array.from(map.values()).sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+      });
+    },
+    [activeBusinessId, isOnline]
+  );
+
+  useEffect(() => {
+    if (!isIdbHydratedRef.current || !isOnline || !auth.currentUser || !activeBusinessId || isDemoBusinessId(activeBusinessId)) {
+      return;
+    }
+    void refreshTenantSalesBackups(false);
+  }, [activeBusinessId, isOnline, firebaseUid, refreshTenantSalesBackups]);
+
   const downloadSalesBackup = useCallback(
-    (backupId: string) => {
-      const backup = storeSalesBackups.find((b) => b.id === backupId);
+    async (backupId: string) => {
+      let backup = storeSalesBackups.find((b) => b.id === backupId);
       if (!backup) {
         showToast('Backup archive not found', 'error');
         return;
       }
+
+      const needsR2Hydration =
+        backup.transactionCount > 0 &&
+        (!Array.isArray(backup.transactions) || backup.transactions.length === 0);
+
+      if (needsR2Hydration) {
+        const fetched = await fetchSingleSalesBackupFromR2(
+          backup.businessId || activeBusinessId,
+          backupId
+        );
+        if (fetched) {
+          backup = { ...fetched, storageBackend: 'r2' };
+          setStoreSalesBackups((prev) =>
+            prev.map((item) => (item.id === backupId ? backup! : item))
+          );
+        } else {
+          showToast('Could not retrieve full backup archive from Cloudflare R2.', 'warning');
+          return;
+        }
+      }
+
       const jsonStr = JSON.stringify(backup, null, 2);
       const blob = new Blob([jsonStr], { type: 'application/json' });
       const url = URL.createObjectURL(blob);
@@ -7377,7 +7744,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       URL.revokeObjectURL(url);
       showToast(`Downloaded backup (${backup.transactionCount} transactions)`, 'success');
     },
-    [storeSalesBackups, showToast]
+    [storeSalesBackups, activeBusinessId, showToast]
   );
 
   // Clear cart when tenant switches
@@ -8929,6 +9296,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       cashChange?: number;
       cardLast4?: string;
       cardNetwork?: string;
+      cardAuthCode?: string;
       roundingDifference?: number;
       storeCreditUsed?: number;
       loyaltyPointsRedeemed?: number;
@@ -9426,6 +9794,310 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       return false;
     }
   }, [cart, allProducts, currentLocation, cartTotal, processPayment, showToast, activeShift, setIsShiftModalOpen]);
+
+  // Live Daraja C2B v2 Shared Branch Inbox & SSE Stream
+  const [c2bReceipts, setC2bReceipts] = useState<DarajaC2BReceipt[]>([]);
+  const [c2bStreamStatus, setC2bStreamStatus] = useState<C2BStreamConnectionStatus>('idle');
+  const [dismissedC2BIds, setDismissedC2BIds] = useState<string[]>([]);
+  const [pendingCheckoutC2BReceipt, setPendingCheckoutC2BReceipt] = useState<DarajaC2BReceipt | null>(null);
+
+  const hasVerifiedDarajaForTenant = useMemo(() => {
+    if (!activeBusinessId || isDemoBusinessId(activeBusinessId)) return false;
+    if (currentBusiness?.darajaConfig?.status === 'verified') return true;
+    if (currentLocation?.darajaConfig?.status === 'verified') return true;
+    return locations.some((loc) => loc.darajaConfig?.status === 'verified');
+  }, [activeBusinessId, currentBusiness?.darajaConfig?.status, currentLocation?.darajaConfig?.status, locations]);
+
+  const getC2BAuthToken = useCallback(async (): Promise<string | null> => {
+    if (auth.currentUser) {
+      try {
+        const tk = await auth.currentUser.getIdToken();
+        if (tk) return tk;
+      } catch {
+        // fallback below
+      }
+    }
+    return getStaffTerminalToken() || currentUser?.idToken || null;
+  }, [currentUser?.idToken]);
+
+  const mergeC2BReceiptUpdate = useCallback((incoming: DarajaC2BReceipt) => {
+    setC2bReceipts((prev) => {
+      const idx = prev.findIndex((r) => r.transId === incoming.transId);
+      if (idx === -1) {
+        return [incoming, ...prev].slice(0, 120);
+      }
+      const next = [...prev];
+      next[idx] = incoming;
+      return next;
+    });
+  }, []);
+
+  const refreshC2BInbox = useCallback(async () => {
+    if (!activeBusinessId || isDemoBusinessId(activeBusinessId) || !currentUser) {
+      setC2bReceipts([]);
+      return;
+    }
+    const token = await getC2BAuthToken();
+    if (!token) return;
+    const res = await fetchDarajaC2BInbox(activeBusinessId, token, currentLocation.id);
+    if (res.success) {
+      setC2bReceipts(res.receipts);
+    }
+  }, [activeBusinessId, currentLocation.id, currentUser, getC2BAuthToken]);
+
+  useEffect(() => {
+    if (!currentUser || !activeBusinessId || isDemoBusinessId(activeBusinessId) || !hasVerifiedDarajaForTenant) {
+      setC2bReceipts([]);
+      setC2bStreamStatus('idle');
+      setDismissedC2BIds([]);
+      setPendingCheckoutC2BReceipt(null);
+      return;
+    }
+
+    const controller = new AbortController();
+    void subscribeDarajaC2BStream({
+      businessId: activeBusinessId,
+      locationId: currentLocation.id,
+      getToken: getC2BAuthToken,
+      onSnapshot: (receipts) => {
+        setC2bReceipts(receipts);
+      },
+      onEvent: (eventType, receipt) => {
+        if (eventType === 'c2b_received' && receipt.status === 'available') {
+          setC2bReceipts((prev) => {
+            const exists = prev.some((r) => r.transId === receipt.transId);
+            if (!exists) {
+              soundFx.playSuccess();
+            }
+            const filtered = prev.filter((r) => r.transId !== receipt.transId);
+            return [receipt, ...filtered].slice(0, 120);
+          });
+          setDismissedC2BIds((prev) => prev.filter((id) => id !== receipt.transId));
+        } else {
+          mergeC2BReceiptUpdate(receipt);
+        }
+      },
+      onStatusChange: setC2bStreamStatus,
+      signal: controller.signal,
+    });
+
+    return () => {
+      controller.abort();
+    };
+  }, [
+    currentUser?.id,
+    activeBusinessId,
+    currentLocation.id,
+    hasVerifiedDarajaForTenant,
+    getC2BAuthToken,
+    mergeC2BReceiptUpdate,
+  ]);
+
+  const dismissBannerC2BReceipt = useCallback((transId: string) => {
+    setDismissedC2BIds((prev) => (prev.includes(transId) ? prev : [...prev, transId]));
+  }, []);
+
+  const claimC2BReceiptForCheckout = useCallback(
+    async (
+      receipt: DarajaC2BReceipt
+    ): Promise<{ success: boolean; conflict?: boolean; receipt?: DarajaC2BReceipt; error?: string }> => {
+      if (!activeBusinessId || isDemoBusinessId(activeBusinessId)) {
+        return { success: false, error: 'Live C2B claims are unavailable in Demo mode.' };
+      }
+      const token = await getC2BAuthToken();
+      if (!token) {
+        return { success: false, error: 'Authentication token required to claim M-Pesa receipt.' };
+      }
+      const res = await claimDarajaC2BReceipt(
+        {
+          businessId: activeBusinessId,
+          transId: receipt.transId,
+          cashierId: currentCashier.id,
+          cashierName: currentCashier.name,
+          terminalName: currentLocation.terminalName || currentLocation.name || 'POS Terminal',
+          locationId: currentLocation.id,
+        },
+        token
+      );
+      if (res.receipt) {
+        mergeC2BReceiptUpdate(res.receipt);
+      }
+      return res;
+    },
+    [
+      activeBusinessId,
+      currentCashier.id,
+      currentCashier.name,
+      currentLocation.id,
+      currentLocation.name,
+      currentLocation.terminalName,
+      getC2BAuthToken,
+      mergeC2BReceiptUpdate,
+    ]
+  );
+
+  const attachSaleToC2BReceipt = useCallback(
+    async (transId: string, tx: Transaction): Promise<boolean> => {
+      if (!activeBusinessId || isDemoBusinessId(activeBusinessId)) return false;
+      const token = await getC2BAuthToken();
+      if (!token) return false;
+      const ok = await attachSaleToDarajaC2BReceipt(
+        {
+          businessId: activeBusinessId,
+          transId,
+          transactionId: tx.id,
+          receiptNumber: tx.receiptNumber,
+        },
+        token
+      );
+      if (ok) {
+        setC2bReceipts((prev) =>
+          prev.map((r) =>
+            r.transId === transId
+              ? { ...r, claimedTransactionId: tx.id, claimedReceiptNumber: tx.receiptNumber }
+              : r
+          )
+        );
+      }
+      return ok;
+    },
+    [activeBusinessId, getC2BAuthToken]
+  );
+
+  const releaseClaimedC2BReceipt = useCallback(
+    async (transId: string): Promise<boolean> => {
+      if (!activeBusinessId || isDemoBusinessId(activeBusinessId)) return false;
+      const token = await getC2BAuthToken();
+      if (!token) return false;
+      const ok = await releaseDarajaC2BReceipt(
+        {
+          businessId: activeBusinessId,
+          transId,
+          cashierId: currentCashier.id,
+        },
+        token
+      );
+      if (ok) {
+        setC2bReceipts((prev) =>
+          prev.map((r) =>
+            r.transId === transId
+              ? {
+                  ...r,
+                  status: 'available',
+                  claimedAt: undefined,
+                  claimedByCashierId: undefined,
+                  claimedByCashierName: undefined,
+                  claimedByTerminal: undefined,
+                  claimedLocationId: undefined,
+                  claimedTransactionId: undefined,
+                  claimedReceiptNumber: undefined,
+                }
+              : r
+          )
+        );
+      }
+      return ok;
+    },
+    [activeBusinessId, currentCashier.id, getC2BAuthToken]
+  );
+
+  const settleCartWithC2BReceipt = useCallback(
+    async (receipt: DarajaC2BReceipt): Promise<boolean> => {
+      if (!activeShift || activeShift.status !== 'open') {
+        soundFx.playError();
+        showToast(
+          'Checkout Blocked: Open an active shift session before settling M-Pesa payments.',
+          'error'
+        );
+        setIsShiftModalOpen(true);
+        return false;
+      }
+
+      if (cart.length === 0) {
+        soundFx.playError();
+        showToast('Cart is empty. Add items or use Apply / Split in checkout.', 'warning');
+        return false;
+      }
+
+      for (const cartItem of cart) {
+        const prod = allProducts.find((p) => p.id === cartItem.productId);
+        const stock = prod ? (prod.stockByLocation[currentLocation.id] ?? 0) : 0;
+        if (stock <= 0) {
+          soundFx.playError();
+          showToast(
+            `Cannot settle: "${cartItem.productName}" is out of stock at ${currentLocation.name}.`,
+            'error'
+          );
+          return false;
+        }
+        if (cartItem.quantity > stock) {
+          soundFx.playError();
+          showToast(
+            `Cannot settle: Cart quantity (${cartItem.quantity}) exceeds stock (${stock}) for "${cartItem.productName}".`,
+            'error'
+          );
+          return false;
+        }
+      }
+
+      if (Math.abs(receipt.transAmount - cartTotal) > 0.5) {
+        soundFx.playError();
+        showToast(
+          `M-Pesa amount (${currentLocation.currency} ${receipt.transAmount.toFixed(2)}) differs from cart (${currentLocation.currency} ${cartTotal.toFixed(2)}). Use Apply / Split instead.`,
+          'warning'
+        );
+        return false;
+      }
+
+      const claimRes = await claimC2BReceiptForCheckout(receipt);
+      if (!claimRes.success) {
+        soundFx.playError();
+        showToast(
+          claimRes.error || 'This M-Pesa payment was already claimed by another counter.',
+          'error'
+        );
+        return false;
+      }
+
+      try {
+        const tx = processPayment('mpesa', {
+          mpesaPhone: receipt.payerPhoneMasked || receipt.payerDisplayName || 'M-Pesa C2B',
+          mpesaCode: receipt.transId,
+          mpesaMode: 'c2b_live',
+          mpesaType: receipt.transactionType.toLowerCase().includes('pay') ? 'paybill' : 'buy_goods',
+          mpesaTarget: `${receipt.transactionType} ${receipt.shortCode}`,
+          paymentProvider: 'daraja',
+          paymentReference: receipt.id,
+          roundingDifference: 0,
+        });
+        void attachSaleToC2BReceipt(receipt.transId, tx);
+        setPendingCheckoutC2BReceipt((prev) => (prev?.transId === receipt.transId ? null : prev));
+        safeConfetti({
+          particleCount: 50,
+          spread: 60,
+          origin: { y: 0.7 },
+        });
+        return true;
+      } catch (err) {
+        console.error('1-tap C2B settlement failed:', err);
+        void releaseClaimedC2BReceipt(receipt.transId);
+        return false;
+      }
+    },
+    [
+      activeShift,
+      allProducts,
+      attachSaleToC2BReceipt,
+      cart,
+      cartTotal,
+      claimC2BReceiptForCheckout,
+      currentLocation,
+      processPayment,
+      releaseClaimedC2BReceipt,
+      setIsShiftModalOpen,
+      showToast,
+    ]
+  );
 
   // 12.5 Returns & Refunds Processing
   const processRefund = useCallback(
@@ -10258,35 +10930,20 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       }).catch(() => null);
 
       const logId = `${eventType}-${updatedShift.id}-${Date.now()}`;
-      const logPayload = {
+      const logPayload: SyncLogEvent = {
         id: logId,
         businessId: targetBizId,
         timestamp: new Date().toISOString(),
         locationId: updatedShift.locationId || currentLocation.id,
         locationName: currentLocation.name || 'Main Branch',
-        type: 'heartbeat' as const,
+        type: 'heartbeat',
         recordsAffected: 1,
-        status: isOnlineRef.current ? ('success' as const) : ('queued' as const),
+        status: isOnlineRef.current ? 'success' : 'queued',
         details,
-        shiftSnapshot: updatedShift,
       };
-      const outboxEntry = buildOutboxEntry({
-        businessId: targetBizId,
-        collectionName: 'sync_logs',
-        docId: logId,
-        operation: 'upsert',
-        payload: logPayload,
-        label: `Shift #${updatedShift.shiftNumber} ${updatedShift.status}`,
-      });
+      setAllSyncLogs((prev) => [logPayload, ...prev].slice(0, 400));
 
-      await Promise.all([
-        withTimeout(opfsPromise, 1200, null),
-        enqueueOutboxMutations([outboxEntry]).catch(() => {}),
-      ]);
-
-      if (isOnlineRef.current && (auth.currentUser || getStaffTerminalToken())) {
-        await withTimeout(dispatchOutboxEntryImmediately(outboxEntry), 1500, undefined);
-      }
+      await withTimeout(opfsPromise, 1200, null);
     },
     [
       activeBusinessId,
@@ -10304,7 +10961,6 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       currentBusiness?.name,
       currentLocation.id,
       currentLocation.name,
-      dispatchOutboxEntryImmediately,
       outboxItems,
     ]
   );
@@ -11616,8 +12272,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         !isOnline ||
         !auth.currentUser ||
         !activeBusinessId ||
-        isDemoBusinessId(activeBusinessId) ||
-        isFirestoreQuotaCooldownActive()
+        isDemoBusinessId(activeBusinessId)
       ) {
         return;
       }
@@ -11627,12 +12282,53 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       }
       setIsBiDataLoading(true);
       try {
-        const [remoteRollups, remoteTargets, remoteViews] = await Promise.all([
-          getTenantAnalyticsRollupsFromFirestore(activeBusinessId, { maxDocs: 6000 }),
-          getTenantAnalyticsTargetsFromFirestore(activeBusinessId),
-          getTenantAnalyticsSavedViewsFromFirestore(activeBusinessId),
+        const cutoff30d = getBiLiveCutoffDateKey();
+        const quotaPaused = isFirestoreQuotaCooldownActive();
+
+        const [remoteLiveRollups, r2ArchiveRes, remoteTargets, remoteViews] = await Promise.all([
+          quotaPaused
+            ? Promise.resolve([] as AnalyticsDailyRollup[])
+            : getTenantAnalyticsRollupsFromFirestore(activeBusinessId, {
+                startDateKey: cutoff30d,
+                maxDocs: 500,
+              }),
+          fetchTenantBiArchiveFromR2(activeBusinessId),
+          quotaPaused
+            ? Promise.resolve([] as AnalyticsTarget[])
+            : getTenantAnalyticsTargetsFromFirestore(activeBusinessId),
+          quotaPaused
+            ? Promise.resolve([] as AnalyticsSavedView[])
+            : getTenantAnalyticsSavedViewsFromFirestore(activeBusinessId),
         ]);
+
         lastBiFetchRef.current[activeBusinessId] = Date.now();
+        setBiR2ConfiguredByBiz((prev) => ({
+          ...prev,
+          [activeBusinessId]: Boolean(r2ArchiveRes.configured),
+        }));
+
+        if (!firestoreKnownRollupIdsRef.current[activeBusinessId]) {
+          firestoreKnownRollupIdsRef.current[activeBusinessId] = new Map();
+        }
+        remoteLiveRollups.forEach((r) =>
+          firestoreKnownRollupIdsRef.current[activeBusinessId].set(r.id, r.dateKey)
+        );
+
+        const upsertRollupMap = (
+          map: Map<string, AnalyticsDailyRollup>,
+          rows: AnalyticsDailyRollup[]
+        ) => {
+          rows.forEach((r) => {
+            const existing = map.get(r.id);
+            if (
+              !existing ||
+              (r.updatedAt || '') >= (existing.updatedAt || '') ||
+              Number(r.transactionCount || 0) > Number(existing.transactionCount || 0)
+            ) {
+              map.set(r.id, r);
+            }
+          });
+        };
 
         setAllAnalyticsRollups((prev) => {
           const other = prev.filter((r) => r.businessId !== activeBusinessId);
@@ -11640,7 +12336,8 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
           prev
             .filter((r) => r.businessId === activeBusinessId)
             .forEach((r) => map.set(r.id, r));
-          remoteRollups.forEach((r) => map.set(r.id, r));
+          upsertRollupMap(map, r2ArchiveRes.rollups || []);
+          upsertRollupMap(map, remoteLiveRollups);
           return [...Array.from(map.values()), ...other];
         });
 
@@ -11665,13 +12362,52 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         });
 
         setBiLastSyncedAt(new Date().toISOString());
+
+        // One-time background compaction of legacy >30d Firestore rollups into R2 annual bundles
+        const legacyMarkerKey = `sokopos_bi_legacy_compacted_v1:${activeBusinessId}`;
+        const alreadyCompacted =
+          typeof window !== 'undefined' && Boolean(localStorage.getItem(legacyMarkerKey));
+        if (r2ArchiveRes.configured && !alreadyCompacted && !quotaPaused) {
+          void (async () => {
+            try {
+              const legacyRows = await getTenantAnalyticsRollupsFromFirestore(activeBusinessId, {
+                endDateKey: cutoff30d,
+                maxDocs: 2000,
+              });
+              const olderRows = legacyRows.filter((r) => r.dateKey < cutoff30d);
+              if (olderRows.length > 0) {
+                const compactRes = await compactHistoricalRollupsAndPruneFirestore(
+                  activeBusinessId,
+                  olderRows,
+                  { deleteAllCompactedIds: true }
+                );
+                if (compactRes.ok) {
+                  setAllAnalyticsRollups((prev) => {
+                    const other = prev.filter((r) => r.businessId !== activeBusinessId);
+                    const map = new Map<string, AnalyticsDailyRollup>();
+                    prev
+                      .filter((r) => r.businessId === activeBusinessId)
+                      .forEach((r) => map.set(r.id, r));
+                    upsertRollupMap(map, olderRows);
+                    return [...Array.from(map.values()), ...other];
+                  });
+                }
+              }
+              if (typeof window !== 'undefined') {
+                localStorage.setItem(legacyMarkerKey, new Date().toISOString());
+              }
+            } catch {
+              // Non-blocking background migration
+            }
+          })();
+        }
       } catch (err) {
         console.warn('On-demand BI fetch notice:', err);
       } finally {
         setIsBiDataLoading(false);
       }
     },
-    [activeBusinessId, isOnline]
+    [activeBusinessId, isOnline, compactHistoricalRollupsAndPruneFirestore]
   );
 
   // Test Firestore Connection once per signed-in user identity and load scoped business profile (no full-collection scan)
@@ -14009,6 +14745,13 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     }
   };
 
+  const applyLocationLocalUpdate = (locationId: string, updates: Partial<Location>) => {
+    if (!locationId) return;
+    setAllLocations((prev) =>
+      prev.map((loc) => (loc.id === locationId ? { ...loc, ...updates } : loc))
+    );
+  };
+
   const updateBusinessProfile = (updates: Partial<Business>) => {
     if (!currentBusiness) return;
 
@@ -14418,7 +15161,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     reason?: string
   ): Promise<void> => {
     if (!isSuperAdmin) {
-      showToast('Access denied: Only verified Paystack checkout or Authorized Platform Support can change subscription tiers.', 'error');
+      showToast('Access denied: Only verified M-Pesa subscription checkout or Authorized Platform Support can change subscription tiers.', 'error');
       return;
     }
     const targetBiz = businesses.find((b) => b.id === businessId);
@@ -14828,7 +15571,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       const normalizedTier = normalizePlanTier(plan);
       const now = new Date().toISOString();
 
-      // Super-Admin override: direct administrative provisioning without Paystack checkout
+      // Super-Admin override: direct administrative provisioning without payment gateway checkout
       if (isSuperAdmin && (!paymentReference || !paymentReference.startsWith('SOKO-'))) {
         const nextSubscription = {
           status: 'active' as const,
@@ -14847,8 +15590,8 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       }
 
       if (!paymentReference || !paymentReference.trim()) {
-        showToast('A verified Paystack payment reference is required to activate a subscription.', 'error');
-        return { success: false, message: 'Verified Paystack payment reference is required.' };
+        showToast('A verified M-Pesa payment reference is required to activate a subscription.', 'error');
+        return { success: false, message: 'Verified M-Pesa payment reference is required.' };
       }
 
       const idToken = await auth.currentUser?.getIdToken().catch(() => undefined);
@@ -14867,7 +15610,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         activatedAt: verifyRes.paidAt || now,
         expiresAt: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString(),
         lastPaymentReference: verifyRes.reference || paymentReference,
-        paymentProvider: verifyRes.provider || 'paystack',
+        paymentProvider: verifyRes.provider || 'daraja',
       };
 
       // Update local state authoritatively; server /api/payments/verify handles Firestore write
@@ -15407,6 +16150,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         saveBusinessBrandingLogo,
         uploadBusinessBrandingLogoBlob,
         applyBusinessLocalUpdate,
+        applyLocationLocalUpdate,
         updateBusinessStatus,
         performSystemCleanup,
         refreshAllBusinessesForSuperAdmin,
@@ -15637,14 +16381,17 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         isBiSyncing,
         isBiDataLoading,
         biLastSyncedAt,
+        biArchiveStats,
         refreshTenantBiData,
         syncAnalyticsRollups,
+        compactBiArchivesNow,
         saveAnalyticsTarget,
         saveAnalyticsSavedView,
         deleteAnalyticsSavedView,
         storeSalesBackups,
         resetStoreSalesToZero,
         downloadSalesBackup,
+        refreshTenantSalesBackups,
         canResetStore,
         activeReceipt,
         setActiveReceipt,
@@ -15652,6 +16399,17 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         setActiveRefundReceipt,
         processPayment,
         settleExactCash,
+        c2bReceipts,
+        c2bStreamStatus,
+        dismissedC2BIds,
+        pendingCheckoutC2BReceipt,
+        setPendingCheckoutC2BReceipt,
+        dismissBannerC2BReceipt,
+        refreshC2BInbox,
+        claimC2BReceiptForCheckout,
+        attachSaleToC2BReceipt,
+        releaseClaimedC2BReceipt,
+        settleCartWithC2BReceipt,
         processRefund,
         retryTransactionEtims,
         retryRefundCreditNote,

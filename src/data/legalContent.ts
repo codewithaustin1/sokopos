@@ -58,7 +58,7 @@ export const TERMS_SECTIONS: LegalClauseSection[] = [
     number: '5',
     title: 'Payment Integrations & Non-Custodial Role',
     paragraphs: [
-      'When enabling M-Pesa STK Push, Buy Goods Till numbers, Paybill channels, Paystack, or external PDQ card terminals, the Merchant agrees to comply with telecommunications operator terms, payment processor agreements, Anti-Money Laundering (AML) laws, and Central Bank of Kenya directives.',
+      'When enabling Safaricom Daraja M-Pesa STK Push, Buy Goods Till numbers, Paybill channels, or external bank PDQ card terminals, the Merchant agrees to comply with telecommunications operator terms, payment processor agreements, Anti-Money Laundering (AML) laws, and Central Bank of Kenya directives.',
       'Sokoplus Horizon acts strictly as a technical software interface and is NOT a bank, licensed Payment Service Provider (PSP), money transmitter, or custodian of merchant funds. All settlement timing, transaction fees, chargebacks, and customer reversals occur strictly between the Merchant and its chosen telecom or payment provider.',
     ],
   },
@@ -108,8 +108,8 @@ export const TERMS_SECTIONS: LegalClauseSection[] = [
         text: 'SokoPoS™ supplies electronic receipt formatting, VAT categorization (standard 16%, zero-rated, exempt), and eTIMS integration workflows solely as administrative productivity tools. Sokoplus Horizon does not provide tax, accounting, or legal advice. The Merchant bears sole responsibility for KRA taxpayer registration, verifying successful eTIMS CU/QR transmission, reconciling VAT filings, and settling any tax assessments or penalties.',
       },
       {
-        label: 'M-Pesa, Paystack & Payment Rails',
-        text: 'Safaricom Daraja STK Push prompts, Till/Paybill notifications, and Paystack checkouts depend on external telecommunications networks and payment gateways. Sokoplus Horizon is not liable for delayed callbacks, carrier downtime, SMS verification failures, or unauthorized mobile money reversals. Cashiers should verify settlement alerts before releasing high-value merchandise.',
+        label: 'M-Pesa, Bank PDQ & Payment Rails',
+        text: 'Safaricom Daraja STK Push prompts, C2B Till/Paybill notifications, and external bank PDQ card terminals depend on external telecommunications networks and acquiring banks. Sokoplus Horizon is not liable for delayed callbacks, carrier downtime, SMS verification failures, or unauthorized mobile money reversals. Cashiers should verify settlement alerts before releasing high-value merchandise.',
       },
       {
         label: 'Offline Storage & Sync Skew',
@@ -174,7 +174,7 @@ export const OWNERSHIP_IP_SECTIONS: LegalClauseSection[] = [
     title: 'Trademarks, Third-Party Marks & Brand Attribution',
     paragraphs: [
       '“Sokoplus Horizon”, “SokoPoS”, and associated logos are proprietary marks of Sokoplus Horizon. Unauthorized registration of confusingly similar domain names, social handles, WhatsApp business profiles, or app listings impersonating SokoPoS™ is strictly prohibited.',
-      'Third-party names referenced for hardware or payment interoperability—including Safaricom M-Pesa®, KRA eTIMS®, Paystack®, Google Cloud®, and hardware OEM brands—remain the trademarks of their respective owners and do not imply endorsement or joint venture unless expressly stated.',
+      'Third-party names referenced for hardware or payment interoperability—including Safaricom M-Pesa®, KRA eTIMS®, Google Cloud®, and hardware OEM brands—remain the trademarks of their respective owners and do not imply endorsement or joint venture unless expressly stated.',
     ],
   },
   {

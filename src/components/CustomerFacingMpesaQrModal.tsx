@@ -34,21 +34,97 @@ export const CustomerFacingMpesaQrModal: React.FC<CustomerFacingMpesaQrModalProp
 
   const amount = customAmount !== undefined ? customAmount : cartTotal;
 
+  const branchDaraja =
+    currentLocation?.darajaConfig && currentLocation.darajaConfig.overrideEnabled !== false
+      ? currentLocation.darajaConfig
+      : undefined;
+  const effectiveDaraja =
+    branchDaraja?.status === 'verified' ? branchDaraja : currentBusiness?.darajaConfig;
+
   // Mode: 'buy_goods' | 'paybill'
   const [mpesaType, setMpesaType] = useState<'buy_goods' | 'paybill'>(
-    currentLocation.mpesaType || 'buy_goods'
+    currentLocation.mpesaType ||
+      (effectiveDaraja?.transactionType === 'CustomerPayBillOnline' ? 'paybill' : 'buy_goods')
   );
 
   // Till or Paybill credentials
   const [tillNumber, setTillNumber] = useState(
-    currentLocation.mpesaTill || '882910'
+    (currentLocation.mpesaTill && currentLocation.mpesaTill !== '882910'
+      ? currentLocation.mpesaTill
+      : undefined) ||
+      (effectiveDaraja?.transactionType === 'CustomerBuyGoodsOnline'
+        ? effectiveDaraja.partyB || effectiveDaraja.shortCode
+        : '') ||
+      currentLocation.mpesaTill ||
+      '882910'
   );
   const [paybillNumber, setPaybillNumber] = useState(
-    currentLocation.mpesaPaybill || '522522'
+    (currentLocation.mpesaPaybill && currentLocation.mpesaPaybill !== '522522'
+      ? currentLocation.mpesaPaybill
+      : undefined) ||
+      (effectiveDaraja?.transactionType === 'CustomerPayBillOnline'
+        ? effectiveDaraja.shortCode
+        : '') ||
+      currentLocation.mpesaPaybill ||
+      '522522'
   );
   const [accountNumber, setAccountNumber] = useState(
-    currentLocation.mpesaAccount || `${currentLocation.code || 'SOKO'}-CART`
+    currentLocation.mpesaAccount ||
+      effectiveDaraja?.accountReferencePrefix ||
+      `${currentLocation.code || 'SOKO'}-CART`
   );
+
+  useEffect(() => {
+    if (!isOpen) return;
+    const customTill =
+      currentLocation.mpesaTill && currentLocation.mpesaTill !== '882910'
+        ? currentLocation.mpesaTill
+        : undefined;
+    const customPaybill =
+      currentLocation.mpesaPaybill && currentLocation.mpesaPaybill !== '522522'
+        ? currentLocation.mpesaPaybill
+        : undefined;
+
+    if (effectiveDaraja?.status === 'verified') {
+      const darajaIsPaybill = effectiveDaraja.transactionType === 'CustomerPayBillOnline';
+      setMpesaType(
+        darajaIsPaybill && !customTill
+          ? 'paybill'
+          : !darajaIsPaybill && !customPaybill
+          ? 'buy_goods'
+          : currentLocation.mpesaType || (darajaIsPaybill ? 'paybill' : 'buy_goods')
+      );
+      setTillNumber(
+        customTill ||
+          (effectiveDaraja.transactionType === 'CustomerBuyGoodsOnline'
+            ? effectiveDaraja.partyB || effectiveDaraja.shortCode
+            : '') ||
+          currentLocation.mpesaTill ||
+          '882910'
+      );
+      setPaybillNumber(
+        customPaybill ||
+          (effectiveDaraja.transactionType === 'CustomerPayBillOnline'
+            ? effectiveDaraja.shortCode
+            : '') ||
+          currentLocation.mpesaPaybill ||
+          '522522'
+      );
+      setAccountNumber(
+        currentLocation.mpesaAccount ||
+          effectiveDaraja.accountReferencePrefix ||
+          `${currentLocation.code || 'SOKO'}-CART`
+      );
+    }
+  }, [
+    isOpen,
+    effectiveDaraja,
+    currentLocation.mpesaType,
+    currentLocation.mpesaTill,
+    currentLocation.mpesaPaybill,
+    currentLocation.mpesaAccount,
+    currentLocation.code,
+  ]);
 
   // QR rendering state
   const [qrDataUrl, setQrDataUrl] = useState<string>('');

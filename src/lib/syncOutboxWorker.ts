@@ -92,7 +92,12 @@ export async function flushSyncOutbox(params: {
       return a.createdAt.localeCompare(b.createdAt);
     });
 
-  if (dueEntries.length === 0) {
+  const localOnlySyncLogIds = dueEntries
+    .filter((entry) => entry.collectionName === 'sync_logs')
+    .map((entry) => entry.id);
+  const remoteDueEntries = dueEntries.filter((entry) => entry.collectionName !== 'sync_logs');
+
+  if (remoteDueEntries.length === 0 && localOnlySyncLogIds.length === 0) {
     return {
       ackedCount: 0,
       retriedCount: 0,
@@ -102,7 +107,7 @@ export async function flushSyncOutbox(params: {
     };
   }
 
-  const ackedIds: string[] = [];
+  const ackedIds: string[] = [...localOnlySyncLogIds];
   const updatedEntries: OutboxMutationEntry[] = [];
   let retriedCount = 0;
   let deadLetteredCount = 0;
@@ -137,7 +142,7 @@ export async function flushSyncOutbox(params: {
   };
 
   if (canUseStaffRelay) {
-    const dataEntries = dueEntries.filter((e) => !isEtimsOutboxCollection(e.collectionName));
+    const dataEntries = remoteDueEntries.filter((e) => !isEtimsOutboxCollection(e.collectionName));
     if (dataEntries.length > 0) {
       for (let i = 0; i < dataEntries.length; i += 40) {
         const batch = dataEntries.slice(i, i + 40);
@@ -173,7 +178,7 @@ export async function flushSyncOutbox(params: {
       }
     }
   } else {
-    for (const entry of dueEntries) {
+    for (const entry of remoteDueEntries) {
       const isEtims = isEtimsOutboxCollection(entry.collectionName);
 
       if (!isEtims && (firestoreQuotaHit || isFirestoreQuotaCooldownActive())) {

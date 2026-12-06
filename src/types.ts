@@ -202,6 +202,61 @@ export interface BusinessLegalConsent {
   acceptedByName?: string;
 }
 
+export type DarajaEnvironment = 'sandbox' | 'production';
+export type DarajaTransactionType = 'CustomerBuyGoodsOnline' | 'CustomerPayBillOnline';
+export type DarajaConfigStatus = 'unconfigured' | 'verified' | 'error';
+export type DarajaC2BResponseType = 'Completed' | 'Cancelled';
+export type DarajaC2BStatus = 'available' | 'claimed';
+
+export interface DarajaC2BReceipt {
+  id: string;
+  businessId: string;
+  locationId?: string;
+  shortCode: string;
+  transactionType: string;
+  transId: string;
+  transAmount: number;
+  transTime: string;
+  receivedAt: string;
+  billRefNumber?: string;
+  invoiceNumber?: string;
+  payerDisplayName?: string;
+  payerPhoneMasked?: string;
+  isSimulated?: boolean;
+  source: 'daraja_webhook' | 'sandbox_simulator';
+  status: DarajaC2BStatus;
+  claimedAt?: string;
+  claimedByCashierId?: string;
+  claimedByCashierName?: string;
+  claimedByTerminal?: string;
+  claimedLocationId?: string;
+  claimedTransactionId?: string;
+  claimedReceiptNumber?: string;
+}
+
+export interface DarajaMerchantConfig {
+  status: DarajaConfigStatus;
+  environment: DarajaEnvironment;
+  transactionType: DarajaTransactionType;
+  shortCode: string;
+  partyB?: string;
+  accountReferencePrefix?: string;
+  consumerKeyMasked?: string;
+  consumerSecretMasked?: string;
+  passkeyMasked?: string;
+  hasCredentials: boolean;
+  overrideEnabled?: boolean;
+  verifiedAt?: string;
+  updatedAt?: string;
+  updatedBy?: string;
+  lastError?: string;
+  c2bRegisteredAt?: string;
+  c2bResponseType?: DarajaC2BResponseType;
+  c2bValidationUrl?: string;
+  c2bConfirmationUrl?: string;
+  c2bLastError?: string;
+}
+
 export interface Business {
   id: string;
   name: string;
@@ -227,12 +282,7 @@ export interface Business {
   referredByAffiliateId?: string; // Referring affiliate ID (UID/doc ID) captured on signup
   referredByCode?: string; // Affiliate referral code captured on signup
   referredAt?: string; // ISO timestamp of referral attribution
-  paystackSubaccountCode?: string; // Verified Paystack subaccount code (ACCT_...)
-  paystackSettlementBank?: string; // Settlement bank or mobile money provider name
-  paystackSettlementAccountMask?: string; // Masked payout destination (e.g. ****4821)
-  paystackSubaccountStatus?: 'verified' | 'unconfigured' | 'inactive';
-  paystackSubaccountVerifiedAt?: string; // ISO timestamp of last live Paystack verification
-  paystackFeeBearer?: 'subaccount'; // Business subaccount pays Paystack processing fees
+  darajaConfig?: DarajaMerchantConfig;
   subscription?: {
     status?: 'active' | 'expired' | 'trial' | 'grace_period';
     expiresAt?: string;
@@ -313,6 +363,7 @@ export interface Location {
   digitaxKeyMasked?: string;
   digitaxKeyUpdatedAt?: string;
   digitaxOverrideEnabled?: boolean;
+  darajaConfig?: DarajaMerchantConfig;
 }
 
 export interface Category {
@@ -486,6 +537,7 @@ export interface SplitPaymentTender {
   mpesaType?: 'buy_goods' | 'paybill';
   cardLast4?: string;
   cardNetwork?: string;
+  cardAuthCode?: string;
   loyaltyPointsRedeemed?: number;
   notes?: string;
 }
@@ -531,6 +583,7 @@ export interface Transaction {
     cashChange?: number;
     cardLast4?: string;
     cardNetwork?: string;
+    cardAuthCode?: string;
     roundingDifference?: number;
     notes?: string;
     storeCreditUsed?: number;
@@ -684,6 +737,8 @@ export interface StoreSalesBackup {
     reason?: string;
     timestamp?: number;
   };
+  r2ObjectKey?: string;
+  storageBackend?: 'r2' | 'firestore' | 'local';
 }
 
 export type ExpenseCategory =

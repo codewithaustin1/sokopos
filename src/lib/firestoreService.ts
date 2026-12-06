@@ -48,8 +48,10 @@ import {
 import { normalizePricingTiersArray } from '../types/pricing';
 import {
   extractR2KeyFromUrl,
+  fetchPublicPlatformConfigManifest,
   isCdnHttpsUrl,
   isLegacyDataUri,
+  publishPlatformManifestToR2,
   sanitizeBrandingUrlForRead,
   syncCachedBrandingFromPlatformSettings,
 } from './r2StorageService';
@@ -266,6 +268,7 @@ const PROTECTED_BUSINESS_FIELD_KEYS = [
   'paystackSubaccountStatus',
   'paystackSubaccountVerifiedAt',
   'paystackFeeBearer',
+  'darajaConfig',
 ] as const;
 
 export function stripProtectedBusinessFields<T extends Record<string, any>>(payload: T): Partial<T> {
@@ -472,18 +475,7 @@ export async function ensureBusinessDocInFirestore(
     const docRef = doc(db, 'businesses', biz.id);
     const nowIso = new Date().toISOString();
 
-    const {
-      plan: _omitPlan,
-      status: _omitStatus,
-      subscription: _omitSub,
-      paystackSubaccountCode: _omitPsCode,
-      paystackSettlementBank: _omitPsBank,
-      paystackSettlementAccountMask: _omitPsMask,
-      paystackSubaccountStatus: _omitPsStatus,
-      paystackSubaccountVerifiedAt: _omitPsVerifiedAt,
-      paystackFeeBearer: _omitPsBearer,
-      ...safeProfile
-    } = biz;
+    const safeProfile = stripProtectedBusinessFields(biz as Record<string, any>) as typeof biz;
 
     const normalizedReferralFields: Record<string, string> = {};
     if (biz.referredByAffiliateId && String(biz.referredByAffiliateId).trim()) {
@@ -1393,7 +1385,8 @@ export async function saveLocationToFirestore(loc: Location): Promise<void> {
   if (!db || !auth.currentUser || isDemoBusinessId(loc.businessId) || isDemoRecordId(loc.id)) return;
   const path = `locations/${loc.id}`;
   try {
-    await setDoc(doc(db, 'locations', loc.id), sanitizeForFirestore(loc));
+    const { darajaConfig: _omitDarajaConfig, ...safeLocation } = loc;
+    await setDoc(doc(db, 'locations', loc.id), sanitizeForFirestore(safeLocation), { merge: true });
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
   }
@@ -2118,16 +2111,66 @@ export async function getPlatformSettingsFromFirestore(forceRefresh = false): Pr
     }
   }
 
-  if (!db) return forceRefresh ? null : readStalePlatformSettingsCache();
-  if (isFirestoreQuotaCooldownActive()) {
-    return forceRefresh ? null : readStalePlatformSettingsCache();
-  }
   if (!forceRefresh && inFlightPlatformSettingsPromise) {
     return inFlightPlatformSettingsPromise;
   }
 
   const fetchPromise = (async (): Promise<PlatformSettings | null> => {
     try {
+      // 1. Primary read: Cloudflare R2 public config manifest (0 Firestore reads)
+      const r2ManifestRes = await fetchPublicPlatformConfigManifest(forceRefresh).catch(() => null);
+      if (r2ManifestRes?.found && r2ManifestRes.manifest) {
+        const rawManifest = r2ManifestRes.manifest;
+        const cleanIndustry: PlatformSettings['industryImages'] = {};
+        if (rawManifest.industryImages && typeof rawManifest.industryImages === 'object') {
+          (['retail', 'bars', 'supermarkets', 'pharmacies'] as IndustrySolutionId[]).forEach((indId) => {
+            const entry = rawManifest.industryImages?.[indId];
+            if (!entry) return;
+            const cleanUrl = sanitizeBrandingUrlForRead(entry.url);
+            cleanIndustry[indId] = {
+              url: cleanUrl,
+              name: cleanUrl ? entry.name : undefined,
+              r2ObjectKey: cleanUrl ? (entry.r2ObjectKey ?? extractR2KeyFromUrl(cleanUrl)) : null,
+            };
+          });
+        }
+        const cleanLogo = sanitizeBrandingUrlForRead(rawManifest.platformLogo);
+        const cleanFavicon = sanitizeBrandingUrlForRead(rawManifest.platformFavicon);
+        const cleanHero = sanitizeBrandingUrlForRead(rawManifest.loginBgGraphic);
+
+        const normalizedManifest: PlatformSettings = {
+          ...rawManifest,
+          platformLogo: cleanLogo,
+          platformLogoName: cleanLogo ? rawManifest.platformLogoName || '' : '',
+          platformLogoR2Key: cleanLogo ? (rawManifest.platformLogoR2Key ?? extractR2KeyFromUrl(cleanLogo)) : null,
+          platformFavicon: cleanFavicon,
+          platformFaviconName: cleanFavicon ? rawManifest.platformFaviconName || '' : '',
+          platformFaviconR2Key: cleanFavicon ? (rawManifest.platformFaviconR2Key ?? extractR2KeyFromUrl(cleanFavicon)) : null,
+          loginBgGraphic: cleanHero,
+          loginBgGraphicName: cleanHero ? rawManifest.loginBgGraphicName || '' : '',
+          loginBgGraphicR2Key: cleanHero ? (rawManifest.loginBgGraphicR2Key ?? extractR2KeyFromUrl(cleanHero)) : null,
+          industryImages: cleanIndustry,
+        };
+
+        syncCachedBrandingFromPlatformSettings(normalizedManifest);
+        if (typeof window !== 'undefined') {
+          try {
+            localStorage.setItem(
+              PLATFORM_SETTINGS_CACHE_KEY,
+              JSON.stringify({ data: normalizedManifest, fetchedAt: Date.now() })
+            );
+          } catch {
+            // ignore storage quota errors
+          }
+        }
+        return normalizedManifest;
+      }
+
+      if (!db) return forceRefresh ? null : readStalePlatformSettingsCache();
+      if (isFirestoreQuotaCooldownActive()) {
+        return forceRefresh ? null : readStalePlatformSettingsCache();
+      }
+
       const [globalRes, ...slotResults] = await Promise.all([
         getGlobalPlatformDoc(),
         ...ALL_BRANDING_SLOTS.map((slotId) => getBrandingSlotDoc(slotId)),
@@ -2287,6 +2330,12 @@ export async function getPlatformSettingsFromFirestore(forceRefresh = false): Pr
           // ignore quota error
         }
       }
+
+      // One-time silent R2 backfill when Super Admin reads legacy Firestore config and R2 manifest didn't exist yet
+      if (auth.currentUser && isCurrentUserSuperAdmin() && !anyReadError) {
+        void publishPlatformManifestToR2({ settings: merged }).catch(() => {});
+      }
+
       return merged;
     } catch (error) {
       if (isFirestoreQuotaError(error)) {
@@ -2309,9 +2358,6 @@ export async function getPlatformSettingsFromFirestore(forceRefresh = false): Pr
 export async function saveBrandingSlotToFirestore(
   slotAsset: BrandingSlotAsset
 ): Promise<{ ok: boolean; error?: string }> {
-  if (!db) {
-    return { ok: false, error: 'Database client is not initialized.' };
-  }
   if (!auth.currentUser) {
     return { ok: false, error: 'Sign in with a verified Platform Support Google account to sync branding to cloud.' };
   }
@@ -2338,46 +2384,98 @@ export async function saveBrandingSlotToFirestore(
   const resolvedR2Key = normalizedUrl
     ? (slotAsset.r2ObjectKey ?? extractR2KeyFromUrl(normalizedUrl))
     : null;
+  const actor = (slotAsset.updatedBy || auth.currentUser.email || 'super_admin').slice(0, 160);
+  const assetName = normalizedUrl ? (slotAsset.assetName || '').slice(0, 160) : '';
 
-  try {
-    await setDoc(
-      doc(db, 'platform_settings', docId),
-      sanitizeForFirestore({
-        slotId: slotAsset.slotId,
-        assetUrl: normalizedUrl,
-        r2ObjectKey: resolvedR2Key,
-        assetName: normalizedUrl ? (slotAsset.assetName || '').slice(0, 160) : '',
-        width: normalizedUrl ? slotAsset.width : null,
-        height: normalizedUrl ? slotAsset.height : null,
-        format: normalizedUrl ? (slotAsset.format || '').slice(0, 32) : null,
-        updatedAt: nowIso,
-        updatedBy: (slotAsset.updatedBy || auth.currentUser.email || 'super_admin').slice(0, 160),
-      }),
-      { merge: true }
-    );
-
-    // Keep global doc slim by clearing legacy base64 blobs once per-slot doc is authoritative
-    if (slotAsset.slotId === 'logo' || slotAsset.slotId === 'favicon' || slotAsset.slotId === 'hero') {
-      const legacyClear: Partial<PlatformSettings> = {
-        updatedAt: nowIso,
-        updatedBy: (slotAsset.updatedBy || auth.currentUser.email || 'super_admin').slice(0, 160),
+  // 1. Primary write: Publish slot change into Cloudflare R2 public manifest
+  const manifestPatch: Partial<PlatformSettings> = {
+    updatedAt: nowIso,
+    updatedBy: actor,
+  };
+  if (slotAsset.slotId === 'logo') {
+    manifestPatch.platformLogo = normalizedUrl;
+    manifestPatch.platformLogoName = assetName;
+    manifestPatch.platformLogoR2Key = resolvedR2Key;
+  } else if (slotAsset.slotId === 'favicon') {
+    manifestPatch.platformFavicon = normalizedUrl;
+    manifestPatch.platformFaviconName = assetName;
+    manifestPatch.platformFaviconR2Key = resolvedR2Key;
+  } else if (slotAsset.slotId === 'hero') {
+    manifestPatch.loginBgGraphic = normalizedUrl;
+    manifestPatch.loginBgGraphicName = assetName;
+    manifestPatch.loginBgGraphicR2Key = resolvedR2Key;
+  } else {
+    const slotToIndustry: Partial<Record<BrandingSlotId, IndustrySolutionId>> = {
+      industry_retail: 'retail',
+      industry_bars: 'bars',
+      industry_supermarkets: 'supermarkets',
+      industry_pharmacies: 'pharmacies',
+    };
+    const indId = slotToIndustry[slotAsset.slotId];
+    if (indId) {
+      manifestPatch.industryImages = {
+        [indId]: normalizedUrl
+          ? { url: normalizedUrl, name: assetName || undefined, r2ObjectKey: resolvedR2Key }
+          : { url: null, r2ObjectKey: null },
       };
-      if (slotAsset.slotId === 'logo') {
-        legacyClear.platformLogo = null;
-        legacyClear.platformLogoName = '';
-        legacyClear.platformLogoR2Key = null;
-      } else if (slotAsset.slotId === 'favicon') {
-        legacyClear.platformFavicon = null;
-        legacyClear.platformFaviconName = '';
-        legacyClear.platformFaviconR2Key = null;
-      } else if (slotAsset.slotId === 'hero') {
-        legacyClear.loginBgGraphic = null;
-        legacyClear.loginBgGraphicName = '';
-        legacyClear.loginBgGraphicR2Key = null;
-      }
-      await setDoc(doc(db, 'platform_settings', 'global'), sanitizeForFirestore(legacyClear), { merge: true }).catch(() => undefined);
     }
+  }
 
+  const r2Result = await publishPlatformManifestToR2({ settings: manifestPatch }).catch(() => ({
+    ok: false,
+    error: 'R2 manifest publish unavailable.',
+  }));
+
+  // 2. Backup write: Mirror slot metadata into Firestore platform_settings
+  let firestoreOk = false;
+  let firestoreError: string | undefined;
+
+  if (db) {
+    try {
+      await setDoc(
+        doc(db, 'platform_settings', docId),
+        sanitizeForFirestore({
+          slotId: slotAsset.slotId,
+          assetUrl: normalizedUrl,
+          r2ObjectKey: resolvedR2Key,
+          assetName,
+          width: normalizedUrl ? slotAsset.width : null,
+          height: normalizedUrl ? slotAsset.height : null,
+          format: normalizedUrl ? (slotAsset.format || '').slice(0, 32) : null,
+          updatedAt: nowIso,
+          updatedBy: actor,
+        }),
+        { merge: true }
+      );
+
+      if (slotAsset.slotId === 'logo' || slotAsset.slotId === 'favicon' || slotAsset.slotId === 'hero') {
+        const legacyClear: Partial<PlatformSettings> = {
+          updatedAt: nowIso,
+          updatedBy: actor,
+        };
+        if (slotAsset.slotId === 'logo') {
+          legacyClear.platformLogo = null;
+          legacyClear.platformLogoName = '';
+          legacyClear.platformLogoR2Key = null;
+        } else if (slotAsset.slotId === 'favicon') {
+          legacyClear.platformFavicon = null;
+          legacyClear.platformFaviconName = '';
+          legacyClear.platformFaviconR2Key = null;
+        } else if (slotAsset.slotId === 'hero') {
+          legacyClear.loginBgGraphic = null;
+          legacyClear.loginBgGraphicName = '';
+          legacyClear.loginBgGraphicR2Key = null;
+        }
+        await setDoc(doc(db, 'platform_settings', 'global'), sanitizeForFirestore(legacyClear), { merge: true }).catch(() => undefined);
+      }
+      firestoreOk = true;
+    } catch (error: any) {
+      logFirestoreErrorInfo(error, OperationType.WRITE, `platform_settings/${docId}`);
+      firestoreError = error?.message || 'Failed to persist branding backup to Firestore.';
+    }
+  }
+
+  if (r2Result.ok || firestoreOk) {
     if (typeof window !== 'undefined') {
       try {
         localStorage.removeItem(PLATFORM_SETTINGS_CACHE_KEY);
@@ -2386,19 +2484,17 @@ export async function saveBrandingSlotToFirestore(
       }
     }
     return { ok: true };
-  } catch (error: any) {
-    logFirestoreErrorInfo(error, OperationType.WRITE, `platform_settings/${docId}`);
-    const message = error?.message || 'Failed to persist branding slot URL to Firestore.';
-    return { ok: false, error: message };
   }
+
+  return {
+    ok: false,
+    error: r2Result.error || firestoreError || 'Failed to sync branding slot to R2 or Firestore.',
+  };
 }
 
 export async function clearAllBrandingSlotsInFirestore(
   updatedBy?: string
 ): Promise<{ ok: boolean; error?: string }> {
-  if (!db) {
-    return { ok: false, error: 'Database client is not initialized.' };
-  }
   if (!auth.currentUser) {
     return { ok: false, error: 'Sign in with a verified Platform Support Google account to reset cloud branding.' };
   }
@@ -2406,46 +2502,67 @@ export async function clearAllBrandingSlotsInFirestore(
   const nowIso = new Date().toISOString();
   const actor = (updatedBy || auth.currentUser.email || 'super_admin').slice(0, 160);
 
-  try {
-    const batch = writeBatch(db);
-    batch.set(
-      doc(db, 'platform_settings', 'global'),
-      sanitizeForFirestore({
-        loginBgGraphic: null,
-        loginBgGraphicName: '',
-        loginBgGraphicR2Key: null,
-        platformLogo: null,
-        platformLogoName: '',
-        platformLogoR2Key: null,
-        platformFavicon: null,
-        platformFaviconName: '',
-        platformFaviconR2Key: null,
-        updatedAt: nowIso,
-        updatedBy: actor,
-      }),
-      { merge: true }
-    );
+  // 1. Primary write: Clear slots inside Cloudflare R2 public manifest
+  const r2Result = await publishPlatformManifestToR2({
+    clearAllSlots: true,
+    settings: {
+      updatedAt: nowIso,
+      updatedBy: actor,
+    },
+  }).catch(() => ({ ok: false, error: 'R2 manifest clear unavailable.' }));
 
-    for (const slotId of ALL_BRANDING_SLOTS) {
+  // 2. Backup write: Reset Firestore platform_settings docs
+  let firestoreOk = false;
+  let firestoreError: string | undefined;
+
+  if (db) {
+    try {
+      const batch = writeBatch(db);
       batch.set(
-        doc(db, 'platform_settings', BRANDING_SLOT_DOC_MAP[slotId]),
+        doc(db, 'platform_settings', 'global'),
         sanitizeForFirestore({
-          slotId,
-          assetUrl: null,
-          r2ObjectKey: null,
-          assetName: '',
-          width: null,
-          height: null,
-          format: null,
+          loginBgGraphic: null,
+          loginBgGraphicName: '',
+          loginBgGraphicR2Key: null,
+          platformLogo: null,
+          platformLogoName: '',
+          platformLogoR2Key: null,
+          platformFavicon: null,
+          platformFaviconName: '',
+          platformFaviconR2Key: null,
           updatedAt: nowIso,
           updatedBy: actor,
         }),
         { merge: true }
       );
+
+      for (const slotId of ALL_BRANDING_SLOTS) {
+        batch.set(
+          doc(db, 'platform_settings', BRANDING_SLOT_DOC_MAP[slotId]),
+          sanitizeForFirestore({
+            slotId,
+            assetUrl: null,
+            r2ObjectKey: null,
+            assetName: '',
+            width: null,
+            height: null,
+            format: null,
+            updatedAt: nowIso,
+            updatedBy: actor,
+          }),
+          { merge: true }
+        );
+      }
+
+      await batch.commit();
+      firestoreOk = true;
+    } catch (error: any) {
+      logFirestoreErrorInfo(error, OperationType.WRITE, 'platform_settings');
+      firestoreError = error?.message || 'Failed to reset platform branding slots in Firestore.';
     }
+  }
 
-    await batch.commit();
-
+  if (r2Result.ok || firestoreOk) {
     if (typeof window !== 'undefined') {
       try {
         localStorage.removeItem(PLATFORM_SETTINGS_CACHE_KEY);
@@ -2454,15 +2571,16 @@ export async function clearAllBrandingSlotsInFirestore(
       }
     }
     return { ok: true };
-  } catch (error: any) {
-    logFirestoreErrorInfo(error, OperationType.WRITE, 'platform_settings');
-    const message = error?.message || 'Failed to reset platform branding slots in Firestore.';
-    return { ok: false, error: message };
   }
+
+  return {
+    ok: false,
+    error: r2Result.error || firestoreError || 'Failed to reset platform branding in R2 or Firestore.',
+  };
 }
 
 // -------------------------------------------------------------
-// Global Pricing Tiers (platform_settings/pricing_tiers, 24h On-Demand Cache)
+// Global Pricing Tiers (R2 Manifest Primary + Firestore Backup, 24h Client Cache)
 // -------------------------------------------------------------
 const PRICING_TIERS_DOC_ID = 'pricing_tiers';
 const PRICING_TIERS_CACHE_KEY = 'sokopos_pricing_tiers_cache_v2';
@@ -2499,13 +2617,36 @@ export async function getPricingTiersFromFirestore(forceRefresh = false): Promis
     }
   }
 
-  if (!db || isFirestoreQuotaCooldownActive()) return null;
   if (!forceRefresh && inFlightPricingTiersPromise) {
     return inFlightPricingTiersPromise;
   }
 
   const fetchPromise = (async () => {
     try {
+      // 1. Primary read: Cloudflare R2 public config manifest (0 Firestore reads)
+      const r2Res = await fetchPublicPlatformConfigManifest(forceRefresh).catch(() => null);
+      const r2Tiers = r2Res?.found ? normalizePricingTiersArray(r2Res.manifest?.tiers) : null;
+      if (r2Tiers && r2Tiers.length > 0) {
+        const payload = {
+          tiers: r2Tiers,
+          updatedAt: r2Res?.manifest?.updatedAt,
+          updatedBy: r2Res?.manifest?.updatedBy,
+        };
+        if (typeof window !== 'undefined') {
+          try {
+            localStorage.setItem(
+              PRICING_TIERS_CACHE_KEY,
+              JSON.stringify({ payload, fetchedAt: Date.now() })
+            );
+          } catch {
+            // ignore storage quota errors
+          }
+        }
+        return payload;
+      }
+
+      // 2. Fallback read: Firestore backup doc (when R2 manifest is unseeded/unavailable)
+      if (!db || isFirestoreQuotaCooldownActive()) return null;
       const snap = await getDoc(doc(db, 'platform_settings', PRICING_TIERS_DOC_ID));
       if (!snap.exists()) return null;
       const data = snap.data() as Partial<PlatformPricingConfig>;
@@ -2526,13 +2667,23 @@ export async function getPricingTiersFromFirestore(forceRefresh = false): Promis
           // ignore storage quota errors
         }
       }
+      // One-time silent R2 backfill when Super Admin loads legacy Firestore pricing
+      if (auth.currentUser && isCurrentUserSuperAdmin()) {
+        void publishPlatformManifestToR2({
+          tiers: normalized,
+          settings: {
+            updatedAt: data?.updatedAt,
+            updatedBy: data?.updatedBy,
+          },
+        }).catch(() => {});
+      }
       return payload;
     } catch (error) {
       if (isFirestoreQuotaError(error)) {
         markFirestoreQuotaExceeded();
         return null;
       }
-      console.warn('Failed to fetch global pricing tiers from Firestore:', error);
+      console.warn('Failed to fetch global pricing tiers:', error);
       return null;
     } finally {
       inFlightPricingTiersPromise = null;
@@ -2549,26 +2700,46 @@ export async function savePricingTiersToFirestore(
   tiers: PricingTier[],
   updatedBy?: string
 ): Promise<{ ok: boolean; error?: string }> {
-  if (!db) {
-    return { ok: false, error: 'Database client is not initialized.' };
-  }
   if (!auth.currentUser) {
     return { ok: false, error: 'Sign in with a verified Platform Support Google account to sync pricing globally.' };
   }
 
   const nowIso = new Date().toISOString();
   const actor = updatedBy || auth.currentUser.email || 'super_admin';
-  try {
-    await setDoc(
-      doc(db, 'platform_settings', PRICING_TIERS_DOC_ID),
-      sanitizeForFirestore({
-        id: PRICING_TIERS_DOC_ID,
-        tiers,
-        updatedAt: nowIso,
-        updatedBy: actor,
-      }),
-      { merge: true }
-    );
+
+  // 1. Primary write: Publish pricing tiers to Cloudflare R2 manifest
+  const r2Result = await publishPlatformManifestToR2({
+    tiers,
+    settings: {
+      updatedAt: nowIso,
+      updatedBy: actor,
+    },
+  }).catch(() => ({ ok: false, error: 'R2 pricing manifest publish unavailable.' }));
+
+  // 2. Backup write: Mirror into Firestore platform_settings/pricing_tiers
+  let firestoreOk = false;
+  let firestoreError: string | undefined;
+
+  if (db) {
+    try {
+      await setDoc(
+        doc(db, 'platform_settings', PRICING_TIERS_DOC_ID),
+        sanitizeForFirestore({
+          id: PRICING_TIERS_DOC_ID,
+          tiers,
+          updatedAt: nowIso,
+          updatedBy: actor,
+        }),
+        { merge: true }
+      );
+      firestoreOk = true;
+    } catch (error: any) {
+      logFirestoreErrorInfo(error, OperationType.WRITE, `platform_settings/${PRICING_TIERS_DOC_ID}`);
+      firestoreError = error?.message || 'Failed to persist global pricing tiers to Firestore.';
+    }
+  }
+
+  if (r2Result.ok || firestoreOk) {
     if (typeof window !== 'undefined') {
       try {
         localStorage.setItem(
@@ -2583,11 +2754,12 @@ export async function savePricingTiersToFirestore(
       }
     }
     return { ok: true };
-  } catch (error: any) {
-    logFirestoreErrorInfo(error, OperationType.WRITE, `platform_settings/${PRICING_TIERS_DOC_ID}`);
-    const message = error?.message || 'Failed to persist global pricing tiers to Firestore.';
-    return { ok: false, error: message };
   }
+
+  return {
+    ok: false,
+    error: r2Result.error || firestoreError || 'Failed to persist global pricing tiers to R2 or Firestore.',
+  };
 }
 
 // -------------------------------------------------------------
@@ -2691,7 +2863,7 @@ export function subscribeToPaymentRecord(
       const data = snap.data() as Record<string, any>;
       onUpdate({
         reference: String(data.reference || snap.id),
-        provider: data.provider === 'daraja' ? 'daraja' : 'paystack',
+        provider: data.provider === 'paystack' ? 'paystack' : 'daraja',
         flowType: data.flowType === 'pos_sale' ? 'pos_sale' : 'subscription',
         channel: data.channel === 'card' ? 'card' : 'mpesa_stk',
         amountKes: Number(data.amountKes || 0),
@@ -2850,6 +3022,39 @@ export async function upsertAnalyticsDailyRollupsBatch(
   return committed;
 }
 
+export async function deleteAnalyticsDailyRollupsBatch(
+  businessId: string,
+  rollupIds: string[]
+): Promise<number> {
+  if (
+    !db ||
+    !auth.currentUser ||
+    !businessId ||
+    isDemoBusinessId(businessId) ||
+    !rollupIds ||
+    rollupIds.length === 0 ||
+    isFirestoreQuotaCooldownActive()
+  ) {
+    return 0;
+  }
+
+  const refs = Array.from(new Set(rollupIds.filter(Boolean)))
+    .filter((id) => !isDemoRecordId(id))
+    .map((id) => doc(db!, 'analytics_daily_rollups', id));
+  if (refs.length === 0) return 0;
+
+  try {
+    return await commitBatchDeletes(refs);
+  } catch (error) {
+    if (isFirestoreQuotaError(error)) {
+      markFirestoreQuotaExceeded();
+      return 0;
+    }
+    console.warn('Non-blocking BI rollup cleanup notice:', error);
+    return 0;
+  }
+}
+
 export async function getTenantAnalyticsTargetsFromFirestore(
   businessId: string
 ): Promise<AnalyticsTarget[]> {
@@ -2916,6 +3121,10 @@ export async function flushOutboxMutationToFirestore(entry: {
   payload: Record<string, any>;
   scopedFields?: Record<string, any>;
 }): Promise<OutboxDispatchResult> {
+  if (entry.collectionName === 'sync_logs') {
+    // Sync logs are retained locally in IndexedDB/OPFS and never shipped to Firestore
+    return { status: 'acked' };
+  }
   if (!db || !auth.currentUser) {
     return { status: 'skipped_offline_or_quota', reason: 'Unauthenticated or offline' };
   }

@@ -21,7 +21,7 @@ import {
   TrendingUp,
   Tag,
   Sliders,
-  Landmark,
+  Smartphone,
   Activity,
   ShieldCheck,
   Receipt,
@@ -30,7 +30,7 @@ import {
 } from 'lucide-react';
 import { usePos } from '../context/PosContext';
 import { triggerCsvDownload } from '../utils/inventoryCsv';
-import { PaystackSubaccountPanel } from './common/PaystackSubaccountPanel';
+import { MerchantDarajaSettingsPanel } from './common/MerchantDarajaSettingsPanel';
 import { TenantDigitaxCredentialsPanel } from './common/TenantDigitaxCredentialsPanel';
 import { SettingsSectionHeader } from './common/SettingsSectionHeader';
 import { FlipList, FlipItem, ModalOverlay } from './common/MotionPrimitives';
@@ -170,17 +170,17 @@ export const SuperAdminDashboardModal: React.FC<SuperAdminDashboardModalProps> =
   const [overrideReason, setOverrideReason] = useState('');
   const [overrideError, setOverrideError] = useState<string | null>(null);
   const [isSavingOverride, setIsSavingOverride] = useState(false);
-  const [selectedSubaccountBizId, setSelectedSubaccountBizId] = useState<string | null>(null);
-  const selectedSubaccountBiz = selectedSubaccountBizId
-    ? businesses.find((b) => b.id === selectedSubaccountBizId) || null
+  const [selectedDarajaBizId, setSelectedDarajaBizId] = useState<string | null>(null);
+  const selectedDarajaBiz = selectedDarajaBizId
+    ? businesses.find((b) => b.id === selectedDarajaBizId) || null
     : null;
   const [selectedDigitaxBizId, setSelectedDigitaxBizId] = useState<string | null>(null);
   const selectedDigitaxBiz = selectedDigitaxBizId
     ? businesses.find((b) => b.id === selectedDigitaxBizId) || null
     : null;
-  const lastSubaccountBizRef = React.useRef<typeof selectedSubaccountBiz>(selectedSubaccountBiz);
-  if (selectedSubaccountBiz) lastSubaccountBizRef.current = selectedSubaccountBiz;
-  const activeSubaccountBiz = selectedSubaccountBiz || lastSubaccountBizRef.current;
+  const lastDarajaBizRef = React.useRef<typeof selectedDarajaBiz>(selectedDarajaBiz);
+  if (selectedDarajaBiz) lastDarajaBizRef.current = selectedDarajaBiz;
+  const activeDarajaBiz = selectedDarajaBiz || lastDarajaBizRef.current;
 
   const lastDigitaxBizRef = React.useRef<typeof selectedDigitaxBiz>(selectedDigitaxBiz);
   if (selectedDigitaxBiz) lastDigitaxBizRef.current = selectedDigitaxBiz;
@@ -382,8 +382,8 @@ export const SuperAdminDashboardModal: React.FC<SuperAdminDashboardModalProps> =
       'Tax PIN (KRA)',
       'Phone',
       'Currency',
-      'Paystack Subaccount',
-      'Paystack Status',
+      'Daraja M-Pesa Shortcode',
+      'Daraja Status',
       'Subscription Status',
       'Subscription Expires At',
       'Created At',
@@ -407,8 +407,8 @@ export const SuperAdminDashboardModal: React.FC<SuperAdminDashboardModalProps> =
         biz.taxNumber,
         biz.phone || '',
         biz.currency || 'KES',
-        biz.paystackSubaccountCode || '',
-        biz.paystackSubaccountStatus || 'unconfigured',
+        biz.darajaConfig?.partyB || biz.darajaConfig?.shortCode || '',
+        biz.darajaConfig?.status || 'unconfigured',
         biz.subscription?.status || '',
         biz.subscription?.expiresAt || '',
         biz.createdAt || '',
@@ -852,26 +852,22 @@ export const SuperAdminDashboardModal: React.FC<SuperAdminDashboardModalProps> =
 
                           <div className="flex items-center justify-between pt-2.5 mt-1 border-t border-slate-100 dark:border-slate-800 gap-2">
                             <div className="text-xs text-slate-600 dark:text-slate-400 flex items-center gap-1.5 min-w-0">
-                              <Landmark className="w-3.5 h-3.5 text-slate-400 dark:text-slate-500 shrink-0" />
-                              {biz.paystackSubaccountCode?.startsWith('ACCT_') ? (
+                              <Smartphone className="w-3.5 h-3.5 text-slate-400 dark:text-slate-500 shrink-0" />
+                              {biz.darajaConfig?.status === 'verified' ? (
                                 <span className="truncate">
                                   <span className="font-mono font-medium text-slate-800 dark:text-slate-200">
-                                    {biz.paystackSubaccountCode}
+                                    {biz.darajaConfig.transactionType === 'CustomerBuyGoodsOnline'
+                                      ? `Till ${biz.darajaConfig.partyB || biz.darajaConfig.shortCode}`
+                                      : `Paybill ${biz.darajaConfig.shortCode}`}
                                   </span>
                                   <span className="text-slate-300 dark:text-slate-700 mx-1">·</span>
-                                  <span
-                                    className={
-                                      biz.paystackSubaccountStatus === 'verified'
-                                        ? 'text-emerald-600 dark:text-emerald-400 font-medium'
-                                        : 'text-amber-600 dark:text-amber-400 font-medium'
-                                    }
-                                  >
-                                    {biz.paystackSubaccountStatus === 'verified' ? 'Verified' : 'Inactive'}
+                                  <span className="text-emerald-600 dark:text-emerald-400 font-medium">
+                                    {biz.darajaConfig.environment === 'production' ? 'Daraja Live' : 'Daraja Sandbox'}
                                   </span>
                                 </span>
                               ) : (
                                 <span className="text-slate-400 dark:text-slate-500">
-                                  Paystack settlement not configured
+                                  Daraja M-Pesa not configured
                                 </span>
                               )}
                             </div>
@@ -888,10 +884,10 @@ export const SuperAdminDashboardModal: React.FC<SuperAdminDashboardModalProps> =
                                 </button>
                                 <button
                                   type="button"
-                                  onClick={() => setSelectedSubaccountBizId(biz.id)}
+                                  onClick={() => setSelectedDarajaBizId(biz.id)}
                                   className="text-xs font-medium text-blue-600 dark:text-blue-400 hover:underline shrink-0 cursor-pointer whitespace-nowrap"
                                 >
-                                  Manage Subaccount
+                                  Manage M-Pesa
                                 </button>
                               </div>
                             )}
@@ -2282,30 +2278,30 @@ export const SuperAdminDashboardModal: React.FC<SuperAdminDashboardModalProps> =
         </div>
       </div>
 
-      {/* Paystack Settlement Modal */}
+      {/* M-Pesa Daraja Checkout Modal */}
       <ModalOverlay
-        isOpen={Boolean(selectedSubaccountBiz && activeSubaccountBiz)}
-        onBackdropClick={() => setSelectedSubaccountBizId(null)}
+        isOpen={Boolean(selectedDarajaBiz && activeDarajaBiz)}
+        onBackdropClick={() => setSelectedDarajaBizId(null)}
       >
-        {activeSubaccountBiz && (
+        {activeDarajaBiz && (
           <div className="bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-xl shadow-xl w-full max-w-2xl max-h-[90vh] flex flex-col overflow-hidden">
             <div className="px-5 py-3.5 bg-white dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
               <div>
                 <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                  Paystack Settlement · {activeSubaccountBiz.name}
+                  M-Pesa Daraja Checkout · {activeDarajaBiz.name}
                 </h3>
-                <p className="text-xs text-slate-500 dark:text-slate-400 font-mono">{activeSubaccountBiz.id}</p>
+                <p className="text-xs text-slate-500 dark:text-slate-400 font-mono">{activeDarajaBiz.id}</p>
               </div>
               <button
                 type="button"
-                onClick={() => setSelectedSubaccountBizId(null)}
+                onClick={() => setSelectedDarajaBizId(null)}
                 className="p-1.5 rounded-lg text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
             <div className="p-5 overflow-y-auto modal-scrollbar">
-              <PaystackSubaccountPanel targetBusiness={activeSubaccountBiz} />
+              <MerchantDarajaSettingsPanel targetBusiness={activeDarajaBiz} />
             </div>
           </div>
         )}

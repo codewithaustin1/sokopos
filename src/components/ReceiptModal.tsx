@@ -447,7 +447,20 @@ export const ReceiptModal: React.FC = () => {
                   ? 'STORE CREDIT'
                   : displayReceipt.paymentMethod}
                 {displayReceipt.paymentDetails.mpesaCode && ` (${displayReceipt.paymentDetails.mpesaCode})`}
-                {displayReceipt.paymentDetails.cardLast4 && ` (*${displayReceipt.paymentDetails.cardLast4})`}
+                {(() => {
+                  const cardParts = [
+                    displayReceipt.paymentMethod === 'card' ||
+                    displayReceipt.paymentDetails.cardLast4 ||
+                    displayReceipt.paymentDetails.cardAuthCode
+                      ? displayReceipt.paymentDetails.cardNetwork
+                      : undefined,
+                    displayReceipt.paymentDetails.cardLast4
+                      ? `*${displayReceipt.paymentDetails.cardLast4}`
+                      : undefined,
+                    displayReceipt.paymentDetails.cardAuthCode,
+                  ].filter(Boolean);
+                  return cardParts.length > 0 ? ` (${cardParts.join(' · ')})` : '';
+                })()}
               </span>
             </div>
 
@@ -683,7 +696,18 @@ export const ReceiptModal: React.FC = () => {
                             : b.method}
                         </span>
                         {b.mpesaCode && <span className="text-[9px] font-mono text-emerald-700">({b.mpesaCode})</span>}
-                        {b.cardLast4 && <span className="text-[9px] font-mono text-purple-700">(*{b.cardLast4})</span>}
+                        {b.method === 'card' && (() => {
+                          const parts = [
+                            b.cardNetwork,
+                            b.cardLast4 ? `*${b.cardLast4}` : undefined,
+                            b.cardAuthCode,
+                          ].filter(Boolean);
+                          return parts.length > 0 ? (
+                            <span className="text-[9px] font-mono text-purple-700">
+                              ({parts.join(' · ')})
+                            </span>
+                          ) : null;
+                        })()}
                         {b.loyaltyPointsRedeemed && (
                           <span className="text-[9px] font-mono text-pink-700">(-{b.loyaltyPointsRedeemed} pts)</span>
                         )}

@@ -46,4 +46,8 @@ Non-super-admin users cannot list, read, create, update, or delete records belon
 8. **HTTP Security Headers & Edge CORS**:
    - Express sets `X-Content-Type-Options: nosniff`, `Referrer-Policy`, `Permissions-Policy`, `X-Permitted-Cross-Domain-Policies`, HSTS (over HTTPS), and `Content-Security-Policy` with scoped `frame-ancestors` (zero `x-powered-by` leakage).
    - Cloudflare Pages Edge adapter replaces wildcard `Access-Control-Allow-Origin: *` with explicit origin allowlist matching and Firebase token verification.
+9. **Per-Tenant & Multi-Branch Safaricom Daraja Credential Isolation**:
+   - Merchant Daraja `Consumer Key`, `Consumer Secret`, and `Passkey` are encrypted server-side using AES-256-GCM (`DARAJA_CREDENTIALS_MASTER_KEY`) and persisted strictly inside private Cloudflare R2 objects (`{businessId}/secrets/daraja.json` and optional `{businessId}/secrets/daraja-{locationId}.json`), never inside browser-readable Firestore collections.
+   - `/businesses/{businessId}` and `/locations/{locationId}` expose only non-secret `darajaConfig` status metadata (`status`, `environment`, `transactionType`, `shortCode`, `partyB`, `consumerKeyMasked`, `hasCredentials`, `overrideEnabled`, `verifiedAt`), reject any plaintext secret keys (`consumerKey`, `consumerSecret`, `passkey`), and restrict `darajaConfig` writes strictly to the verified Business Owner or Super Admin (`isOwnerOrBusinessOwnerRole`).
+   - `/api/merchants/daraja/*` endpoints require verified Firebase ID tokens + Owner/Super-Admin authorization, validate Sandbox/Production OAuth health before saving, and validate signed Daraja STK callbacks bound to the initiating intent's `(businessId, locationId)`.
 

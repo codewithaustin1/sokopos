@@ -4,24 +4,23 @@ export type ClientPaymentChannel = 'mpesa_stk' | 'card';
 export type ClientPaymentFlowType = 'pos_sale' | 'subscription';
 
 export interface PaymentConfigResponse {
-  provider: 'paystack' | 'daraja';
+  provider: 'daraja';
   configured: boolean;
-  subscriptionMpesaProvider?: 'paystack' | 'daraja';
-  cardProvider?: 'paystack';
+  subscriptionMpesaProvider?: 'daraja';
   darajaConfigured?: boolean;
   darajaEnv?: 'sandbox' | 'production';
-  paystackConfigured?: boolean;
   firestoreAdminConfigured?: boolean;
   channels: ClientPaymentChannel[];
 }
 
 export interface InitiatePaymentRequest {
   flowType: ClientPaymentFlowType;
-  channel: ClientPaymentChannel;
+  channel: 'mpesa_stk';
   amountKes: number;
   phone?: string;
   email?: string;
   businessId?: string;
+  locationId?: string;
   planId?: string;
   metadata?: Record<string, any>;
 }
@@ -81,7 +80,7 @@ export interface InitiatePaymentResponse {
   success: boolean;
   code?: string;
   reason?: string;
-  provider?: 'paystack' | 'daraja';
+  provider?: 'daraja';
   mode?: 'redirect' | 'stk_push';
   reference?: string;
   checkoutRequestId?: string;
@@ -91,42 +90,6 @@ export interface InitiatePaymentResponse {
   authorizationUrl?: string;
   accessCode?: string;
   existingIntent?: ExistingPendingIntent;
-  error?: string;
-}
-
-export interface SettlementBankOption {
-  name: string;
-  code: string;
-  type: string;
-  currency: string;
-  active: boolean;
-}
-
-export interface PaystackSettlementInfo {
-  paystackSubaccountCode: string;
-  paystackSettlementBank: string;
-  paystackSettlementAccountMask: string;
-  paystackSubaccountStatus: 'verified' | 'unconfigured' | 'inactive';
-  paystackSubaccountVerifiedAt: string;
-  paystackFeeBearer: 'subaccount';
-}
-
-export interface ManageSubaccountRequest {
-  action: 'verify_existing' | 'create' | 'unlink';
-  businessId: string;
-  subaccountCode?: string;
-  businessName?: string;
-  settlementBankCode?: string;
-  settlementBankName?: string;
-  accountNumber?: string;
-  primaryContactEmail?: string;
-  primaryContactPhone?: string;
-}
-
-export interface ManageSubaccountResponse {
-  success: boolean;
-  persistedToFirestore?: boolean;
-  settlement?: PaystackSettlementInfo;
   error?: string;
 }
 
@@ -282,38 +245,11 @@ export async function getPaymentGatewayConfig(): Promise<PaymentConfigResponse> 
     console.warn('Could not fetch payment gateway config:', err);
   }
   return {
-    provider: 'paystack',
+    provider: 'daraja',
     configured: false,
-    channels: ['mpesa_stk', 'card'],
+    subscriptionMpesaProvider: 'daraja',
+    channels: ['mpesa_stk'],
   };
-}
-
-export async function fetchPaystackSettlementBanks(): Promise<{
-  success: boolean;
-  banks: SettlementBankOption[];
-  error?: string;
-}> {
-  try {
-    const resp = await fetch(resolveApiUrl('/api/payments/banks'));
-    const data = await resp.json().catch(() => ({}));
-    if (!resp.ok || !data?.success) {
-      return {
-        success: false,
-        banks: [],
-        error: data?.error || `Failed to load Kenyan settlement banks (${resp.status})`,
-      };
-    }
-    return {
-      success: true,
-      banks: Array.isArray(data.banks) ? data.banks : [],
-    };
-  } catch (err: any) {
-    return {
-      success: false,
-      banks: [],
-      error: err?.message || 'Unable to load settlement banks.',
-    };
-  }
 }
 
 async function readJsonSafe(resp: Response): Promise<Record<string, any> | null> {
@@ -323,39 +259,6 @@ async function readJsonSafe(resp: Response): Promise<Record<string, any> | null>
     return JSON.parse(raw);
   } catch {
     return null;
-  }
-}
-
-export async function manageBusinessPaystackSubaccount(
-  payload: ManageSubaccountRequest,
-  idToken: string
-): Promise<ManageSubaccountResponse> {
-  try {
-    const resp = await fetch(resolveApiUrl('/api/payments/subaccounts'), {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${idToken}`,
-      },
-      body: JSON.stringify(payload),
-    });
-    const data = await readJsonSafe(resp);
-    if (!resp.ok || !data?.success) {
-      return {
-        success: false,
-        error:
-          data?.error ||
-          (resp.status === 403 || resp.status === 401
-            ? 'Authorization check failed. Please sign in with your verified Business Owner Google account and retry.'
-            : `Subaccount update failed (${resp.status})`),
-      };
-    }
-    return data as ManageSubaccountResponse;
-  } catch (err: any) {
-    return {
-      success: false,
-      error: err?.message || 'Unable to reach settlement configuration server.',
-    };
   }
 }
 
@@ -542,8 +445,8 @@ export interface PollPaymentOptions {
 }
 
 /**
- * Periodically polls `/api/payments/verify/:reference` (which triggers Daraja STK Query
- * or Paystack verification) until a terminal `'success'`, `'failed'`, or `'abandoned'`
+ * Periodically polls `/api/payments/verify/:reference` (which triggers Daraja STK Query)
+ * until a terminal `'success'`, `'failed'`, or `'abandoned'`
  * status is reached, or polling is aborted / hits `maxAttempts`.
  */
 export async function pollSubscriptionPaymentStatus(
@@ -737,4 +640,533 @@ export async function reconcileAdminPayment(
     };
   }
 }
+
+export interface MerchantDarajaConfigFetchResponse {
+  success: boolean;
+  businessId?: string;
+  defaultConfig?: import('../types').DarajaMerchantConfig | null;
+  branchOverrides?: Record<string, import('../types').DarajaMerchantConfig>;
+  c2bUrls?: {
+    default: { validationUrl: string; confirmationUrl: string };
+    branches: Record<string, { validationUrl: string; confirmationUrl: string }>;
+  };
+  r2VaultConfigured?: boolean;
+  error?: string;
+}
+
+export interface MerchantDarajaTestRequest {
+  businessId: string;
+  locationId?: string;
+  environment: import('../types').DarajaEnvironment;
+  transactionType: import('../types').DarajaTransactionType;
+  shortCode: string;
+  partyB?: string;
+  consumerKey?: string;
+  consumerSecret?: string;
+  passkey?: string;
+}
+
+export interface MerchantDarajaSaveRequest extends MerchantDarajaTestRequest {
+  action?: 'save' | 'disconnect' | 'remove_override' | 'toggle_override';
+  accountReferencePrefix?: string;
+  overrideEnabled?: boolean;
+}
+
+export async function fetchMerchantDarajaConfig(
+  businessId: string,
+  idToken: string,
+  locationIds?: string[]
+): Promise<MerchantDarajaConfigFetchResponse> {
+  try {
+    const qs = new URLSearchParams({ businessId });
+    if (locationIds && locationIds.length > 0) {
+      qs.set('locationIds', locationIds.join(','));
+    }
+    const resp = await fetch(resolveApiUrl(`/api/merchants/daraja/config?${qs.toString()}`), {
+      headers: {
+        Accept: 'application/json',
+        Authorization: `Bearer ${idToken}`,
+      },
+    });
+    const data = await readJsonSafe(resp);
+    if (!resp.ok || !data?.success) {
+      return {
+        success: false,
+        error: data?.error || `Failed to load store M-Pesa Daraja config (${resp.status})`,
+      };
+    }
+    return data as MerchantDarajaConfigFetchResponse;
+  } catch (err: any) {
+    return {
+      success: false,
+      error: err?.message || 'Unable to reach M-Pesa Daraja settings server.',
+    };
+  }
+}
+
+export async function testMerchantDarajaConnection(
+  payload: MerchantDarajaTestRequest,
+  idToken: string
+): Promise<{
+  success: boolean;
+  environment?: 'sandbox' | 'production';
+  expiresInSec?: number;
+  message?: string;
+  error?: string;
+}> {
+  try {
+    const resp = await fetch(resolveApiUrl('/api/merchants/daraja/test'), {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${idToken}`,
+      },
+      body: JSON.stringify(payload),
+    });
+    const data = await readJsonSafe(resp);
+    if (!resp.ok || !data?.success) {
+      return {
+        success: false,
+        environment: data?.environment,
+        error: data?.error || `Daraja connection test failed (${resp.status})`,
+      };
+    }
+    return data as {
+      success: boolean;
+      environment?: 'sandbox' | 'production';
+      expiresInSec?: number;
+      message?: string;
+    };
+  } catch (err: any) {
+    return {
+      success: false,
+      error: err?.message || 'Unable to reach Daraja connection test endpoint.',
+    };
+  }
+}
+
+export async function saveMerchantDarajaConfig(
+  payload: MerchantDarajaSaveRequest,
+  idToken: string
+): Promise<{
+  success: boolean;
+  code?: string;
+  disconnected?: boolean;
+  persistedToFirestore?: boolean;
+  storageBackend?: 'r2_and_local' | 'local_only';
+  expiresInSec?: number;
+  darajaConfig?: import('../types').DarajaMerchantConfig | null;
+  error?: string;
+}> {
+  try {
+    const resp = await fetch(resolveApiUrl('/api/merchants/daraja/config'), {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${idToken}`,
+      },
+      body: JSON.stringify(payload),
+    });
+    const data = await readJsonSafe(resp);
+    if (!resp.ok || !data?.success) {
+      return {
+        success: false,
+        code: data?.code,
+        error:
+          data?.error ||
+          (resp.status === 401 || resp.status === 403
+            ? 'Authorization failed. Sign in as the verified Business Owner and try again.'
+            : `Could not save Daraja configuration (${resp.status})`),
+      };
+    }
+    return {
+      success: true,
+      code: data.code,
+      disconnected: data.disconnected,
+      persistedToFirestore: data.persistedToFirestore,
+      storageBackend: data.storageBackend,
+      expiresInSec: data.expiresInSec,
+      darajaConfig: data.darajaConfig,
+      error: data.error,
+    };
+  } catch (err: any) {
+    return {
+      success: false,
+      error: err?.message || 'Unable to reach Daraja settings server.',
+    };
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Daraja C2B v2 Live Counter Client APIs & Authenticated SSE Stream
+// ---------------------------------------------------------------------------
+export type C2BStreamConnectionStatus =
+  | 'idle'
+  | 'connecting'
+  | 'connected'
+  | 'reconnecting'
+  | 'offline';
+
+export async function registerMerchantDarajaC2BUrls(
+  payload: {
+    businessId: string;
+    locationId?: string;
+    responseType?: import('../types').DarajaC2BResponseType;
+  },
+  idToken: string
+): Promise<{
+  success: boolean;
+  validationUrl?: string;
+  confirmationUrl?: string;
+  responseDescription?: string;
+  darajaConfig?: import('../types').DarajaMerchantConfig | null;
+  error?: string;
+}> {
+  try {
+    const resp = await fetch(resolveApiUrl('/api/merchants/daraja/c2b/register'), {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${idToken}`,
+      },
+      body: JSON.stringify(payload),
+    });
+    const data = await readJsonSafe(resp);
+    if (!resp.ok || !data?.success) {
+      return {
+        success: false,
+        validationUrl: data?.validationUrl,
+        confirmationUrl: data?.confirmationUrl,
+        error: data?.error || `C2B URL registration failed (${resp.status})`,
+      };
+    }
+    return data as {
+      success: boolean;
+      validationUrl?: string;
+      confirmationUrl?: string;
+      responseDescription?: string;
+      darajaConfig?: import('../types').DarajaMerchantConfig | null;
+    };
+  } catch (err: any) {
+    return {
+      success: false,
+      error: err?.message || 'Unable to reach C2B URL registration endpoint.',
+    };
+  }
+}
+
+export async function simulateMerchantDarajaC2B(
+  payload: {
+    businessId: string;
+    locationId?: string;
+    amountKes: number;
+    msisdn?: string;
+    billRefNumber?: string;
+    customerName?: string;
+    commandId?: 'CustomerPayBillOnline' | 'CustomerBuyGoodsOnline';
+    mode?: 'direct_webhook' | 'safaricom_sandbox';
+  },
+  idToken: string
+): Promise<{
+  success: boolean;
+  mode?: 'direct_webhook' | 'safaricom_sandbox';
+  receipt?: import('../types').DarajaC2BReceipt;
+  responseDescription?: string;
+  error?: string;
+}> {
+  try {
+    const resp = await fetch(resolveApiUrl('/api/merchants/daraja/c2b/simulate'), {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${idToken}`,
+      },
+      body: JSON.stringify(payload),
+    });
+    const data = await readJsonSafe(resp);
+    if (!resp.ok || !data?.success) {
+      return {
+        success: false,
+        error: data?.error || `Sandbox C2B simulation failed (${resp.status})`,
+      };
+    }
+    return data as {
+      success: boolean;
+      mode?: 'direct_webhook' | 'safaricom_sandbox';
+      receipt?: import('../types').DarajaC2BReceipt;
+      responseDescription?: string;
+    };
+  } catch (err: any) {
+    return {
+      success: false,
+      error: err?.message || 'Unable to trigger C2B simulation.',
+    };
+  }
+}
+
+export async function fetchDarajaC2BInbox(
+  businessId: string,
+  token: string,
+  locationId?: string
+): Promise<{
+  success: boolean;
+  receipts: import('../types').DarajaC2BReceipt[];
+  error?: string;
+}> {
+  try {
+    const qs = new URLSearchParams({ businessId });
+    if (locationId) qs.set('locationId', locationId);
+    const resp = await fetch(resolveApiUrl(`/api/merchants/daraja/c2b/inbox?${qs.toString()}`), {
+      headers: {
+        Accept: 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+    });
+    const data = await readJsonSafe(resp);
+    if (!resp.ok || !data?.success) {
+      return {
+        success: false,
+        receipts: [],
+        error: data?.error || `Failed to load C2B inbox (${resp.status})`,
+      };
+    }
+    return {
+      success: true,
+      receipts: Array.isArray(data.receipts) ? data.receipts : [],
+    };
+  } catch (err: any) {
+    return {
+      success: false,
+      receipts: [],
+      error: err?.message || 'Unable to load C2B inbox.',
+    };
+  }
+}
+
+export async function claimDarajaC2BReceipt(
+  payload: {
+    businessId: string;
+    transId: string;
+    cashierId: string;
+    cashierName: string;
+    terminalName: string;
+    locationId?: string;
+  },
+  token: string
+): Promise<{
+  success: boolean;
+  conflict?: boolean;
+  receipt?: import('../types').DarajaC2BReceipt;
+  error?: string;
+}> {
+  try {
+    const resp = await fetch(resolveApiUrl('/api/merchants/daraja/c2b/claim'), {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify(payload),
+    });
+    const data = await readJsonSafe(resp);
+    if (resp.status === 409) {
+      return {
+        success: false,
+        conflict: true,
+        receipt: data?.receipt,
+        error: data?.error || 'This M-Pesa payment was just claimed by another counter.',
+      };
+    }
+    if (!resp.ok || !data?.success) {
+      return {
+        success: false,
+        error: data?.error || `Could not lock C2B receipt (${resp.status})`,
+      };
+    }
+    return {
+      success: true,
+      receipt: data.receipt,
+    };
+  } catch (err: any) {
+    return {
+      success: false,
+      error: err?.message || 'Unable to lock C2B receipt on server.',
+    };
+  }
+}
+
+export async function attachSaleToDarajaC2BReceipt(
+  payload: {
+    businessId: string;
+    transId: string;
+    transactionId: string;
+    receiptNumber: string;
+  },
+  token: string
+): Promise<boolean> {
+  try {
+    const resp = await fetch(resolveApiUrl('/api/merchants/daraja/c2b/attach-sale'), {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify(payload),
+    });
+    return resp.ok;
+  } catch {
+    return false;
+  }
+}
+
+export async function releaseDarajaC2BReceipt(
+  payload: {
+    businessId: string;
+    transId: string;
+    cashierId?: string;
+  },
+  token: string
+): Promise<boolean> {
+  try {
+    const resp = await fetch(resolveApiUrl('/api/merchants/daraja/c2b/release'), {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify(payload),
+    });
+    return resp.ok;
+  } catch {
+    return false;
+  }
+}
+
+export interface SubscribeDarajaC2BStreamOptions {
+  businessId: string;
+  locationId?: string;
+  getToken: () => Promise<string | null>;
+  onSnapshot: (receipts: import('../types').DarajaC2BReceipt[]) => void;
+  onEvent: (
+    eventType: 'c2b_received' | 'c2b_claimed' | 'c2b_released',
+    receipt: import('../types').DarajaC2BReceipt
+  ) => void;
+  onStatusChange?: (status: C2BStreamConnectionStatus) => void;
+  signal: AbortSignal;
+}
+
+/**
+ * Streams live Daraja C2B v2 events over authenticated fetch() SSE so Bearer
+ * tokens are never placed in URL query strings.
+ */
+export async function subscribeDarajaC2BStream(
+  options: SubscribeDarajaC2BStreamOptions
+): Promise<void> {
+  const { businessId, locationId, getToken, onSnapshot, onEvent, onStatusChange, signal } = options;
+  let retryDelayMs = 1500;
+
+  while (!signal.aborted) {
+    onStatusChange?.(retryDelayMs > 1500 ? 'reconnecting' : 'connecting');
+    try {
+      const token = await getToken();
+      if (signal.aborted) return;
+      if (!token) {
+        onStatusChange?.('offline');
+        await new Promise<void>((resolve) => {
+          const t = setTimeout(resolve, 4000);
+          signal.addEventListener('abort', () => { clearTimeout(t); resolve(); }, { once: true });
+        });
+        continue;
+      }
+
+      const qs = new URLSearchParams({ businessId });
+      if (locationId) qs.set('locationId', locationId);
+
+      const resp = await fetch(resolveApiUrl(`/api/merchants/daraja/c2b/stream?${qs.toString()}`), {
+        method: 'GET',
+        headers: {
+          Accept: 'text/event-stream',
+          Authorization: `Bearer ${token}`,
+        },
+        signal,
+      });
+
+      if (!resp.ok || !resp.body) {
+        onStatusChange?.(resp.status === 401 || resp.status === 403 ? 'offline' : 'reconnecting');
+        throw new Error(`SSE HTTP ${resp.status}`);
+      }
+
+      retryDelayMs = 1500;
+      onStatusChange?.('connected');
+
+      const reader = resp.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+      let currentEvent = 'message';
+      let currentDataLines: string[] = [];
+
+      const flushFrame = () => {
+        if (currentDataLines.length === 0) {
+          currentEvent = 'message';
+          return;
+        }
+        const rawJson = currentDataLines.join('\n');
+        currentDataLines = [];
+        const evtName = currentEvent;
+        currentEvent = 'message';
+        try {
+          const parsed = JSON.parse(rawJson);
+          if (evtName === 'snapshot' && Array.isArray(parsed?.receipts)) {
+            onSnapshot(parsed.receipts);
+          } else if (
+            (evtName === 'c2b_received' || evtName === 'c2b_claimed' || evtName === 'c2b_released') &&
+            parsed?.receipt
+          ) {
+            onEvent(evtName, parsed.receipt);
+          }
+        } catch {
+          // Ignore malformed event chunk
+        }
+      };
+
+      while (!signal.aborted) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+
+        let newlineIdx = buffer.indexOf('\n');
+        while (newlineIdx !== -1) {
+          const line = buffer.slice(0, newlineIdx).replace(/\r$/, '');
+          buffer = buffer.slice(newlineIdx + 1);
+
+          if (line === '') {
+            flushFrame();
+          } else if (line.startsWith(':')) {
+            // heartbeat comment
+          } else if (line.startsWith('event:')) {
+            currentEvent = line.slice(6).trim() || 'message';
+          } else if (line.startsWith('data:')) {
+            currentDataLines.push(line.slice(5).trimStart());
+          }
+
+          newlineIdx = buffer.indexOf('\n');
+        }
+      }
+    } catch {
+      if (signal.aborted) return;
+      onStatusChange?.('reconnecting');
+    }
+
+    if (signal.aborted) return;
+    await new Promise<void>((resolve) => {
+      const t = setTimeout(resolve, retryDelayMs);
+      signal.addEventListener('abort', () => { clearTimeout(t); resolve(); }, { once: true });
+    });
+    retryDelayMs = Math.min(retryDelayMs * 2, 15_000);
+  }
+
+  onStatusChange?.('idle');
+}
+
+
 

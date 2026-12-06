@@ -23,15 +23,14 @@ import {
   Plus,
   Trash2,
   RefreshCw,
-  Landmark,
   Award,
+  Radio,
 } from 'lucide-react';
-import PaystackPop from '@paystack/inline-js';
 import { safeConfetti } from '../utils/confetti';
 import QRCode from 'qrcode';
-import { PaymentMethod, SplitPaymentTender } from '../types';
+import { DarajaC2BReceipt, PaymentMethod, SplitPaymentTender } from '../types';
 import { usePos } from '../context/PosContext';
-import { maskPhoneNumber, maskEmailAddress } from '../utils/privacyAndKraSecurity';
+import { maskPhoneNumber } from '../utils/privacyAndKraSecurity';
 import { auth } from '../lib/firebase';
 import { calculatePaymentGuardrails, roundCashHalfUp } from '../utils/cashRounding';
 import { CustomerFacingMpesaQrModal } from './CustomerFacingMpesaQrModal';
@@ -74,6 +73,14 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
     loyaltySettings,
     can,
     isSellingMode,
+    c2bReceipts,
+    c2bStreamStatus,
+    refreshC2BInbox,
+    pendingCheckoutC2BReceipt,
+    setPendingCheckoutC2BReceipt,
+    claimC2BReceiptForCheckout,
+    attachSaleToC2BReceipt,
+    releaseClaimedC2BReceipt,
   } = usePos();
 
   const canUseStoreCredit = isSuperAdmin || entitlements.capabilities.loyaltyAndStoreCredit;
@@ -85,9 +92,17 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
     currentBusiness?.id === 'biz-demo'
   );
 
-  const isPaystackSubaccountVerified = Boolean(
-    currentBusiness?.paystackSubaccountCode?.startsWith('ACCT_') &&
-    currentBusiness?.paystackSubaccountStatus === 'verified'
+  const branchDarajaOverride =
+    currentLocation?.darajaConfig && currentLocation.darajaConfig.overrideEnabled !== false
+      ? currentLocation.darajaConfig
+      : undefined;
+  const effectiveDarajaConfig =
+    branchDarajaOverride?.status === 'verified'
+      ? branchDarajaOverride
+      : currentBusiness?.darajaConfig;
+  const isDarajaVerified = effectiveDarajaConfig?.status === 'verified';
+  const isUsingBranchDarajaOverride = Boolean(
+    branchDarajaOverride?.status === 'verified' && effectiveDarajaConfig === branchDarajaOverride
   );
 
   const canConfigureSettlement =
@@ -100,6 +115,13 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
 
   const [selectedMethod, setSelectedMethod] = useState<PaymentMethod>(initialMethod || 'cash');
   const [isCustomerSelectOpen, setIsCustomerSelectOpen] = useState(false);
+  const [selectedC2BReceipt, setSelectedC2BReceipt] = useState<DarajaC2BReceipt | null>(null);
+  const appliedC2BOnOpenRef = useRef(false);
+
+  const availableC2BReceipts = useMemo(
+    () => (c2bReceipts || []).filter((r) => r.status === 'available'),
+    [c2bReceipts]
+  );
 
   // Split payment state
   interface SplitRowState {
@@ -110,6 +132,7 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
     mpesaCode?: string;
     cardLast4?: string;
     cardNetwork?: string;
+    cardAuthCode?: string;
     notes?: string;
   }
 
@@ -252,13 +275,46 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
     availableLoyaltyPoints,
   ]);
 
-  // Synchronize initialMethod, default cash tendered, and assigned customer M-Pesa phone on open
+  // Synchronize initialMethod, default cash tendered, pending C2B receipt, and assigned customer M-Pesa phone on open
   useEffect(() => {
     if (isOpen) {
-      setSelectedMethod(initialMethod || 'cash');
-      setCashTendered(cashPayable.toString());
-      if (initialMethod === 'split') {
-        initializeSplitRows(cartTotal);
+      if (pendingCheckoutC2BReceipt) {
+        appliedC2BOnOpenRef.current = true;
+        const rec = pendingCheckoutC2BReceipt;
+        setSelectedC2BReceipt(rec);
+        if (rec.transAmount < cartTotal - 0.5) {
+          const mpesaAmt = Number(rec.transAmount.toFixed(2));
+          const remAmt = Number(Math.max(0, cartTotal - mpesaAmt).toFixed(2));
+          setSelectedMethod('split');
+          setSplitRows([
+            {
+              id: 'split-c2b-1',
+              method: 'mpesa',
+              amount: mpesaAmt.toString(),
+              mpesaCode: rec.transId,
+            },
+            {
+              id: 'split-cash-2',
+              method: 'cash',
+              amount: remAmt.toString(),
+              cashTendered: remAmt.toString(),
+            },
+          ]);
+        } else {
+          setSelectedMethod('mpesa');
+          setMpesaSubMode('qr');
+          setMpesaQrType(
+            rec.transactionType.toLowerCase().includes('pay') ? 'paybill' : 'buy_goods'
+          );
+          setManualMpesaCode(rec.transId);
+        }
+        setPendingCheckoutC2BReceipt(null);
+      } else if (!appliedC2BOnOpenRef.current) {
+        setSelectedMethod(initialMethod || 'cash');
+        setCashTendered(cashPayable.toString());
+        if (initialMethod === 'split') {
+          initializeSplitRows(cartTotal);
+        }
       }
 
       if (selectedCustomer?.phone) {
@@ -274,8 +330,74 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
       } else {
         setMpesaPhone('712 345 678');
       }
+
+      const customTill =
+        currentLocation.mpesaTill && currentLocation.mpesaTill !== '882910'
+          ? currentLocation.mpesaTill
+          : undefined;
+      const customPaybill =
+        currentLocation.mpesaPaybill && currentLocation.mpesaPaybill !== '522522'
+          ? currentLocation.mpesaPaybill
+          : undefined;
+
+      if (effectiveDarajaConfig?.status === 'verified') {
+        const darajaIsPaybill =
+          effectiveDarajaConfig.transactionType === 'CustomerPayBillOnline';
+        if (!pendingCheckoutC2BReceipt && !appliedC2BOnOpenRef.current) {
+          setMpesaQrType(
+            darajaIsPaybill && !customTill
+              ? 'paybill'
+              : !darajaIsPaybill && !customPaybill
+              ? 'buy_goods'
+              : currentLocation.mpesaType || (darajaIsPaybill ? 'paybill' : 'buy_goods')
+          );
+        }
+        setTillNumber(
+          customTill ||
+            (effectiveDarajaConfig.transactionType === 'CustomerBuyGoodsOnline'
+              ? effectiveDarajaConfig.partyB || effectiveDarajaConfig.shortCode
+              : '') ||
+            currentLocation.mpesaTill ||
+            '882910'
+        );
+        setPaybillNumber(
+          customPaybill ||
+            (effectiveDarajaConfig.transactionType === 'CustomerPayBillOnline'
+              ? effectiveDarajaConfig.shortCode
+              : '') ||
+            currentLocation.mpesaPaybill ||
+            '522522'
+        );
+        setAccountNumber(
+          currentLocation.mpesaAccount ||
+            effectiveDarajaConfig.accountReferencePrefix ||
+            `${currentLocation.code || 'SOKO'}-CART`
+        );
+      } else {
+        if (!pendingCheckoutC2BReceipt && !appliedC2BOnOpenRef.current) {
+          setMpesaQrType(currentLocation.mpesaType || 'buy_goods');
+        }
+        setTillNumber(currentLocation.mpesaTill || '882910');
+        setPaybillNumber(currentLocation.mpesaPaybill || '522522');
+        setAccountNumber(currentLocation.mpesaAccount || `${currentLocation.code || 'SOKO'}-CART`);
+      }
     }
-  }, [isOpen, initialMethod, cartTotal, cashPayable, initializeSplitRows, selectedCustomer?.phone]);
+  }, [
+    isOpen,
+    initialMethod,
+    cartTotal,
+    cashPayable,
+    initializeSplitRows,
+    pendingCheckoutC2BReceipt,
+    setPendingCheckoutC2BReceipt,
+    selectedCustomer?.phone,
+    effectiveDarajaConfig,
+    currentLocation.mpesaType,
+    currentLocation.mpesaTill,
+    currentLocation.mpesaPaybill,
+    currentLocation.mpesaAccount,
+    currentLocation.code,
+  ]);
 
   const handleSelectMethod = (method: PaymentMethod) => {
     if (method === 'store_credit' && !requireCapability('loyaltyAndStoreCredit')) {
@@ -312,13 +434,27 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
   const [mpesaSubMode, setMpesaSubMode] = useState<'qr' | 'stk'>('qr');
   const [isCustomerQrModalOpen, setIsCustomerQrModalOpen] = useState(false);
   const [mpesaQrType, setMpesaQrType] = useState<'buy_goods' | 'paybill'>(
-    currentLocation.mpesaType || 'buy_goods'
+    currentLocation.mpesaType ||
+      (effectiveDarajaConfig?.transactionType === 'CustomerPayBillOnline' ? 'paybill' : 'buy_goods')
   );
-  const [tillNumber, setTillNumber] = useState(currentLocation.mpesaTill || '882910');
-  const [paybillNumber, setPaybillNumber] = useState(currentLocation.mpesaPaybill || '522522');
+  const [tillNumber, setTillNumber] = useState(
+    currentLocation.mpesaTill ||
+      (effectiveDarajaConfig?.transactionType === 'CustomerBuyGoodsOnline'
+        ? effectiveDarajaConfig.partyB || effectiveDarajaConfig.shortCode
+        : '') ||
+      '882910'
+  );
+  const [paybillNumber, setPaybillNumber] = useState(
+    currentLocation.mpesaPaybill ||
+      (effectiveDarajaConfig?.transactionType === 'CustomerPayBillOnline'
+        ? effectiveDarajaConfig.shortCode
+        : '') ||
+      '522522'
+  );
   const [accountNumber, setAccountNumber] = useState(
     currentLocation.mpesaAccount || `${currentLocation.code || 'SOKO'}-CART`
   );
+  const [manualMpesaCode, setManualMpesaCode] = useState('');
   const [inlineQrUrl, setInlineQrUrl] = useState('');
   const [isGeneratingInlineQr, setIsGeneratingInlineQr] = useState(false);
   const [isCopiedQrPayload, setIsCopiedQrPayload] = useState(false);
@@ -373,20 +509,14 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
     currentLocation.name,
   ]);
 
-  // Card state
-  const [cardLast4, setCardLast4] = useState('4192');
+  // External Bank PDQ Card state
+  const [cardLast4, setCardLast4] = useState('');
   const [cardNetwork, setCardNetwork] = useState('Visa');
-  const [cardCustomerEmail, setCardCustomerEmail] = useState('');
-  const [cardGatewayRef, setCardGatewayRef] = useState<string | null>(null);
-  const [cardAccessCode, setCardAccessCode] = useState<string | null>(null);
-  const [cardGatewayStatus, setCardGatewayStatus] = useState<'idle' | 'pending' | 'verified' | 'failed'>('idle');
-  const [cardGatewayError, setCardGatewayError] = useState<string | null>(null);
-  const [isInitializingCard, setIsInitializingCard] = useState(false);
-  const [isVerifyingCard, setIsVerifyingCard] = useState(false);
+  const [cardAuthCode, setCardAuthCode] = useState('');
 
   // Live M-Pesa STK Gateway state
   const [gatewayStkRef, setGatewayStkRef] = useState<string | null>(null);
-  const [gatewayStkProvider, setGatewayStkProvider] = useState<'paystack' | 'daraja' | null>(null);
+  const [gatewayStkProvider, setGatewayStkProvider] = useState<'daraja' | null>(null);
   const [gatewayStkReceipt, setGatewayStkReceipt] = useState<string | null>(null);
   const [gatewayStkStatus, setGatewayStkStatus] = useState<'idle' | 'pending' | 'verified' | 'failed'>('idle');
   const [gatewayStkError, setGatewayStkError] = useState<string | null>(null);
@@ -396,16 +526,17 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
   useEffect(() => {
     if (!isOpen) {
       stkFinalizedRef.current = false;
+      appliedC2BOnOpenRef.current = false;
+      setSelectedC2BReceipt(null);
       setGatewayStkRef(null);
       setGatewayStkProvider(null);
       setGatewayStkReceipt(null);
       setGatewayStkStatus('idle');
       setGatewayStkError(null);
       setMpesaPromptSent(false);
-      setCardGatewayRef(null);
-      setCardAccessCode(null);
-      setCardGatewayStatus('idle');
-      setCardGatewayError(null);
+      setManualMpesaCode('');
+      setCardLast4('');
+      setCardAuthCode('');
     }
   }, [isOpen]);
 
@@ -425,7 +556,7 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
   }, [cashPayable, roundedUp100, roundedUp500, roundedUp1000]);
 
   const finalizeConfirmedStkTransaction = useCallback(
-    (confirmedRef: string, mpesaReceipt?: string, provider?: 'paystack' | 'daraja') => {
+    (confirmedRef: string, mpesaReceipt?: string, provider?: 'daraja') => {
       if (stkFinalizedRef.current) return;
       stkFinalizedRef.current = true;
 
@@ -497,7 +628,7 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
           finalizeConfirmedStkTransaction(
             check.reference || ref,
             check.mpesaReceiptNumber,
-            check.provider
+            check.provider === 'daraja' ? 'daraja' : undefined
           );
         } else if (check.status === 'failed' || check.status === 'abandoned') {
           setGatewayStkStatus('failed');
@@ -525,10 +656,10 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
       return;
     }
 
-    if (!isPaystackSubaccountVerified) {
+    if (!isDarajaVerified) {
       setGatewayStkStatus('failed');
       setGatewayStkError(
-        'Live M-Pesa STK Push requires a verified Paystack subaccount (ACCT_...). Configure it in Business Settings → Paystack Settlement.'
+        'Live M-Pesa STK Push requires verified Safaricom Daraja credentials. Configure them in Store Settings → M-Pesa Live Checkout.'
       );
       return;
     }
@@ -545,8 +676,10 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
           phone: mpesaPhone.startsWith('+') || mpesaPhone.startsWith('254') ? mpesaPhone : `+254 ${mpesaPhone}`,
           email: selectedCustomer?.email || currentUser?.email || `receipts+${currentBusiness?.id || 'pos'}@sokopos.co.ke`,
           businessId: currentBusiness?.id,
+          locationId: currentLocation.id,
           metadata: {
             locationId: currentLocation.id,
+            storeName: currentBusiness?.name || currentLocation.name,
             tillNumber,
           },
         },
@@ -561,116 +694,20 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
       }
 
       setGatewayStkRef(res.reference);
-      if (res.provider) setGatewayStkProvider(res.provider);
+      if (res.provider === 'daraja') setGatewayStkProvider('daraja');
       setMpesaPromptSent(true);
 
       if (res.status === 'success') {
-        finalizeConfirmedStkTransaction(res.reference, undefined, res.provider);
+        finalizeConfirmedStkTransaction(
+          res.reference,
+          undefined,
+          res.provider === 'daraja' ? 'daraja' : undefined
+        );
       } else {
         showToast(res.displayText || `STK prompt sent to +254 ${mpesaPhone}`, 'info');
       }
     } finally {
       setIsSendingMpesaPrompt(false);
-    }
-  };
-
-  const handleVerifyCardPayment = useCallback(
-    async (refOverride?: string, silent = false) => {
-      const ref = refOverride || cardGatewayRef;
-      if (!ref) return;
-      if (!silent) setIsVerifyingCard(true);
-      if (!silent) setCardGatewayError(null);
-      try {
-        const idToken = auth.currentUser
-          ? await auth.currentUser.getIdToken().catch(() => undefined)
-          : undefined;
-        const check = await verifyServerPayment(ref, idToken);
-        if (check.verified && check.status === 'success') {
-          setCardGatewayStatus('verified');
-          soundFx?.playSuccess?.();
-          showToast(`Card payment verified (${ref})`, 'success');
-        } else if (check.status === 'failed' || check.status === 'abandoned') {
-          setCardGatewayStatus('failed');
-          setCardGatewayError(check.error || check.gatewayResponse || 'Card payment was not completed.');
-        } else if (!silent) {
-          showToast('Card checkout is still pending completion.', 'info');
-        }
-      } finally {
-        if (!silent) setIsVerifyingCard(false);
-      }
-    },
-    [cardGatewayRef, soundFx, showToast]
-  );
-
-  const openPaystackPopup = useCallback(
-    (accessCode: string, reference: string) => {
-      try {
-        const popup = new PaystackPop();
-        popup.resumeTransaction(accessCode, {
-          onSuccess: () => {
-            handleVerifyCardPayment(reference);
-          },
-          onCancel: () => {
-            showToast('Card checkout popup closed. Reopen or click Verify if completed.', 'info');
-          },
-          onError: (err: any) => {
-            setCardGatewayError(err?.message || 'Paystack card popup encountered an error.');
-          },
-        });
-      } catch (err: any) {
-        setCardGatewayError(err?.message || 'Unable to launch Paystack Card modal.');
-      }
-    },
-    [handleVerifyCardPayment, showToast]
-  );
-
-  const handleInitCardCheckout = async () => {
-    setCardGatewayError(null);
-    if (!isPaystackSubaccountVerified) {
-      setCardGatewayStatus('failed');
-      setCardGatewayError(
-        'Live Paystack Card checkout requires a verified Paystack subaccount (ACCT_...). Configure it in Business Settings → Paystack Settlement.'
-      );
-      return;
-    }
-    setIsInitializingCard(true);
-    try {
-      const idToken = auth.currentUser ? await auth.currentUser.getIdToken().catch(() => undefined) : undefined;
-      const email =
-        cardCustomerEmail.trim() ||
-        selectedCustomer?.email ||
-        currentUser?.email ||
-        `receipts+${currentBusiness?.id || 'pos'}@sokopos.co.ke`;
-      const res = await initiateServerPayment(
-        {
-          flowType: 'pos_sale',
-          channel: 'card',
-          amountKes: cartTotal,
-          email,
-          businessId: currentBusiness?.id,
-          metadata: {
-            locationId: currentLocation.id,
-          },
-        },
-        idToken
-      );
-
-      if (!res.success || !res.reference) {
-        setCardGatewayStatus('failed');
-        setCardGatewayError(res.error || 'Failed to initialize card checkout.');
-        return;
-      }
-      setCardGatewayRef(res.reference);
-      setCardAccessCode(res.accessCode || null);
-      setCardGatewayStatus('pending');
-
-      if (res.accessCode) {
-        openPaystackPopup(res.accessCode, res.reference);
-      } else {
-        setCardGatewayError('Paystack access code missing. Please verify or retry checkout.');
-      }
-    } finally {
-      setIsInitializingCard(false);
     }
   };
 
@@ -695,28 +732,6 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
     }, 3000);
     return () => window.clearInterval(timer);
   }, [isOpen, isDemoMode, gatewayStkRef, gatewayStkStatus, handleVerifyStkStatus]);
-
-  // Automatic verification polling every 3s for active Paystack Card Checkout
-  useEffect(() => {
-    if (!isOpen || isDemoMode || !cardGatewayRef || cardGatewayStatus !== 'pending') return;
-    let attempts = 0;
-    let inFlight = false;
-    const timer = window.setInterval(async () => {
-      if (inFlight) return;
-      attempts += 1;
-      if (attempts > 30) {
-        window.clearInterval(timer);
-        return;
-      }
-      inFlight = true;
-      try {
-        await handleVerifyCardPayment(cardGatewayRef, true);
-      } finally {
-        inFlight = false;
-      }
-    }, 3000);
-    return () => window.clearInterval(timer);
-  }, [isOpen, isDemoMode, cardGatewayRef, cardGatewayStatus, handleVerifyCardPayment]);
 
   const handleCompletePayment = useCallback(async () => {
     if (isProcessing) return;
@@ -779,27 +794,75 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
       }
     }
 
+    const matchedMpesaCode =
+      selectedMethod === 'mpesa'
+        ? manualMpesaCode.trim().toUpperCase()
+        : selectedMethod === 'split'
+        ? (
+            splitRows.find((r) => {
+              if (r.method !== 'mpesa') return false;
+              const code = (r.mpesaCode || '').trim().toUpperCase();
+              if (!code) return false;
+              return (
+                selectedC2BReceipt?.transId === code ||
+                availableC2BReceipts.some((avail) => avail.transId === code)
+              );
+            })?.mpesaCode || ''
+          )
+            .trim()
+            .toUpperCase()
+        : '';
+
+    const c2bReceiptToClaim =
+      !isDemoMode && matchedMpesaCode
+        ? (selectedC2BReceipt?.transId === matchedMpesaCode
+            ? selectedC2BReceipt
+            : availableC2BReceipts.find((r) => r.transId === matchedMpesaCode)) || null
+        : null;
+
     setIsProcessing(true);
 
-    await new Promise((res) => setTimeout(res, 400));
+    if (c2bReceiptToClaim) {
+      const claimRes = await claimC2BReceiptForCheckout(c2bReceiptToClaim);
+      if (!claimRes.success) {
+        soundFx?.playError?.();
+        showToast(
+          claimRes.error || 'This M-Pesa payment was already claimed by another counter.',
+          'error'
+        );
+        setSelectedC2BReceipt(null);
+        setIsProcessing(false);
+        return;
+      }
+    } else {
+      await new Promise((res) => setTimeout(res, 250));
+    }
 
     let details: any = {};
 
     if (selectedMethod === 'mpesa') {
+      const manualReceipt = mpesaSubMode === 'qr' ? manualMpesaCode.trim().toUpperCase() : '';
       const generatedCode =
+        manualReceipt ||
         gatewayStkReceipt ||
         gatewayStkRef ||
         `QX${Math.floor(1000 + Math.random() * 9000)}${String.fromCharCode(
           65 + Math.floor(Math.random() * 26)
         )}${Math.floor(10 + Math.random() * 90)}`;
       details = {
-        mpesaPhone: mpesaSubMode === 'stk' ? `+254 ${mpesaPhone}` : 'Customer QR Scan',
+        mpesaPhone: c2bReceiptToClaim
+          ? c2bReceiptToClaim.payerPhoneMasked || c2bReceiptToClaim.payerDisplayName || 'M-Pesa C2B'
+          : mpesaSubMode === 'stk'
+          ? `+254 ${mpesaPhone}`
+          : 'Customer QR Scan',
         mpesaCode: generatedCode,
-        mpesaMode: mpesaSubMode,
+        mpesaMode: c2bReceiptToClaim ? 'c2b_live' : mpesaSubMode,
         mpesaType: mpesaQrType,
         mpesaTarget: mpesaQrType === 'buy_goods' ? `Till ${tillNumber}` : `Paybill ${paybillNumber} / Acc ${accountNumber}`,
-        paymentReference: gatewayStkRef || undefined,
-        paymentProvider: gatewayStkProvider || (gatewayStkRef ? 'paystack' : undefined),
+        paymentReference: c2bReceiptToClaim ? c2bReceiptToClaim.id : gatewayStkRef || undefined,
+        paymentProvider: c2bReceiptToClaim
+          ? 'daraja'
+          : gatewayStkProvider || (gatewayStkRef ? 'daraja' : undefined),
         roundingDifference: 0,
       };
     } else if (selectedMethod === 'cash') {
@@ -810,10 +873,9 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
       };
     } else if (selectedMethod === 'card') {
       details = {
-        cardLast4,
+        cardLast4: cardLast4.trim() || undefined,
         cardNetwork,
-        paymentReference: cardGatewayRef || undefined,
-        paymentProvider: cardGatewayRef ? 'paystack' : undefined,
+        cardAuthCode: cardAuthCode.trim() ? cardAuthCode.trim().toUpperCase() : undefined,
         roundingDifference: 0,
       };
     } else if (selectedMethod === 'store_credit') {
@@ -862,16 +924,24 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
             method: 'mpesa',
             amount: amt,
             mpesaCode: r.mpesaCode || generatedMpesaCode,
-            mpesaPhone: `+254 ${mpesaPhone}`,
+            mpesaPhone:
+              c2bReceiptToClaim &&
+              (r.mpesaCode || '').trim().toUpperCase() === c2bReceiptToClaim.transId
+                ? c2bReceiptToClaim.payerPhoneMasked ||
+                  c2bReceiptToClaim.payerDisplayName ||
+                  'M-Pesa C2B'
+                : `+254 ${mpesaPhone}`,
           };
         }
         if (r.method === 'card') {
+          const cleanLast4 = (r.cardLast4 || '').trim();
           return {
             id: r.id,
             method: 'card',
             amount: amt,
-            cardLast4: r.cardLast4 || cardLast4,
+            cardLast4: cleanLast4 || undefined,
             cardNetwork: r.cardNetwork || cardNetwork,
+            cardAuthCode: r.cardAuthCode?.trim() ? r.cardAuthCode.trim().toUpperCase() : undefined,
           };
         }
         if (r.method === 'loyalty_points') {
@@ -903,15 +973,31 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
         cashTendered: cashRow ? cTendered : undefined,
         cashChange: cashRow ? Number(cChange.toFixed(2)) : undefined,
         mpesaCode: mpesaRow ? (mpesaRow.mpesaCode || generatedMpesaCode) : undefined,
-        cardLast4: cardRow?.cardLast4 || (cardRow ? cardLast4 : undefined),
+        cardLast4: cardRow?.cardLast4?.trim() ? cardRow.cardLast4.trim() : undefined,
         cardNetwork: cardRow?.cardNetwork || (cardRow ? cardNetwork : undefined),
+        cardAuthCode: cardRow?.cardAuthCode?.trim() ? cardRow.cardAuthCode.trim().toUpperCase() : undefined,
         storeCreditUsed: creditRow ? parseFloat(creditRow.amount) || 0 : undefined,
         loyaltyPointsRedeemed: totalSplitLoyaltyPts,
+        paymentReference: c2bReceiptToClaim ? c2bReceiptToClaim.id : undefined,
+        paymentProvider: c2bReceiptToClaim ? 'daraja' : undefined,
         roundingDifference: 0,
       };
     }
 
-    processPayment(selectedMethod, details);
+    let completedTx;
+    try {
+      completedTx = processPayment(selectedMethod, details);
+    } catch (err) {
+      if (c2bReceiptToClaim) {
+        void releaseClaimedC2BReceipt(c2bReceiptToClaim.transId);
+      }
+      setIsProcessing(false);
+      throw err;
+    }
+
+    if (c2bReceiptToClaim && completedTx) {
+      void attachSaleToC2BReceipt(c2bReceiptToClaim.transId, completedTx);
+    }
 
     // Fire subtle celebratory confetti
     safeConfetti({
@@ -925,6 +1011,7 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
   }, [
     isProcessing,
     hasZeroStock,
+    isDemoMode,
     selectedMethod,
     tenderedAmount,
     currentGuardrail.payableAmount,
@@ -935,9 +1022,11 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
     tillNumber,
     paybillNumber,
     accountNumber,
+    manualMpesaCode,
     cashChange,
     cardLast4,
     cardNetwork,
+    cardAuthCode,
     processPayment,
     onClose,
     activeShift,
@@ -958,7 +1047,11 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
     gatewayStkReceipt,
     gatewayStkRef,
     gatewayStkProvider,
-    cardGatewayRef,
+    selectedC2BReceipt,
+    availableC2BReceipts,
+    claimC2BReceiptForCheckout,
+    attachSaleToC2BReceipt,
+    releaseClaimedC2BReceipt,
   ]);
 
   // Modal keyboard shortcuts: Esc to close, F1 Cash, F2 M-Pesa, F3 Card, F4 Store Credit, F5 Split, F6 Loyalty Points, Enter to Complete
@@ -1309,6 +1402,180 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
                     </button>
                   </div>
 
+                  {/* Live Incoming Branch Till/Paybill Receipts */}
+                  {!isDemoMode && availableC2BReceipts.length > 0 && (
+                    <div className="bg-white dark:bg-slate-900 border border-emerald-200 dark:border-emerald-800/80 rounded-xl p-3 space-y-2">
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-2 min-w-0">
+                          <Radio className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                          <span className="text-xs font-semibold text-slate-900 dark:text-slate-100 truncate">
+                            Incoming Till &amp; Paybill Payments ({availableC2BReceipts.length})
+                          </span>
+                          {c2bStreamStatus === 'connected' && (
+                            <span className="inline-flex items-center gap-1 text-[10px] font-medium text-emerald-600 dark:text-emerald-400 shrink-0">
+                              <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
+                              Live
+                            </span>
+                          )}
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => void refreshC2BInbox()}
+                          className="text-[11px] font-medium text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 inline-flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0"
+                        >
+                          <RefreshCw className="w-3 h-3" />
+                          <span>Refresh</span>
+                        </button>
+                      </div>
+
+                      <div className="divide-y divide-slate-100 dark:divide-slate-800">
+                        {availableC2BReceipts.slice(0, 4).map((rec) => {
+                          const isSelected = selectedC2BReceipt?.transId === rec.transId;
+                          const isPartial = rec.transAmount < cartTotal - 0.5;
+                          const diff = Math.abs(rec.transAmount - cartTotal);
+                          return (
+                            <div
+                              key={rec.transId}
+                              className="py-2 first:pt-0.5 last:pb-0.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs"
+                            >
+                              <div className="min-w-0">
+                                <div className="flex items-center gap-1.5 flex-wrap">
+                                  <span className="font-mono tabular-nums font-bold text-slate-900 dark:text-slate-100">
+                                    {currentLocation.currency} {rec.transAmount.toFixed(2)}
+                                  </span>
+                                  <span aria-hidden="true" className="text-slate-300 dark:text-slate-600">·</span>
+                                  <span className="font-mono tabular-nums font-semibold text-emerald-700 dark:text-emerald-400">
+                                    {rec.transId}
+                                  </span>
+                                  {rec.payerDisplayName && (
+                                    <>
+                                      <span aria-hidden="true" className="text-slate-300 dark:text-slate-600">·</span>
+                                      <span className="text-slate-700 dark:text-slate-300 truncate max-w-[140px]">
+                                        {rec.payerDisplayName}
+                                      </span>
+                                    </>
+                                  )}
+                                </div>
+                                <div className="text-[11px] text-slate-500 dark:text-slate-400 flex items-center gap-1.5 flex-wrap">
+                                  {rec.payerPhoneMasked && (
+                                    <span className="font-mono tabular-nums">{rec.payerPhoneMasked}</span>
+                                  )}
+                                  {rec.billRefNumber && (
+                                    <>
+                                      {rec.payerPhoneMasked && <span aria-hidden="true">·</span>}
+                                      <span className="font-mono">{rec.billRefNumber}</span>
+                                    </>
+                                  )}
+                                  {isPartial && (
+                                    <span className="text-amber-700 dark:text-amber-400 font-medium">
+                                      · Short by {currentLocation.currency} {diff.toFixed(2)}
+                                    </span>
+                                  )}
+                                </div>
+                              </div>
+
+                              <div className="flex items-center gap-1.5 shrink-0">
+                                {isSelected ? (
+                                  <>
+                                    <span className="text-[11px] font-semibold text-emerald-700 dark:text-emerald-400 whitespace-nowrap">
+                                      Selected ✓
+                                    </span>
+                                    {isPartial && (
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          const mpesaAmt = Number(rec.transAmount.toFixed(2));
+                                          const remAmt = Number(Math.max(0, cartTotal - mpesaAmt).toFixed(2));
+                                          setSelectedMethod('split');
+                                          setSplitRows([
+                                            {
+                                              id: 'split-c2b-1',
+                                              method: 'mpesa',
+                                              amount: mpesaAmt.toString(),
+                                              mpesaCode: rec.transId,
+                                            },
+                                            {
+                                              id: 'split-cash-2',
+                                              method: 'cash',
+                                              amount: remAmt.toString(),
+                                              cashTendered: remAmt.toString(),
+                                            },
+                                          ]);
+                                        }}
+                                        className="px-2.5 py-1 rounded-md bg-amber-600 hover:bg-amber-700 text-white text-[11px] font-semibold transition cursor-pointer whitespace-nowrap"
+                                      >
+                                        Split Remaining
+                                      </button>
+                                    )}
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setSelectedC2BReceipt(null);
+                                        if (manualMpesaCode.trim().toUpperCase() === rec.transId) {
+                                          setManualMpesaCode('');
+                                        }
+                                      }}
+                                      className="px-2 py-1 rounded-md border border-slate-200 dark:border-slate-700 text-[11px] font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer whitespace-nowrap"
+                                    >
+                                      Clear
+                                    </button>
+                                  </>
+                                ) : (
+                                  <>
+                                    {isPartial && (
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          setSelectedC2BReceipt(rec);
+                                          const mpesaAmt = Number(rec.transAmount.toFixed(2));
+                                          const remAmt = Number(Math.max(0, cartTotal - mpesaAmt).toFixed(2));
+                                          setSelectedMethod('split');
+                                          setSplitRows([
+                                            {
+                                              id: 'split-c2b-1',
+                                              method: 'mpesa',
+                                              amount: mpesaAmt.toString(),
+                                              mpesaCode: rec.transId,
+                                            },
+                                            {
+                                              id: 'split-cash-2',
+                                              method: 'cash',
+                                              amount: remAmt.toString(),
+                                              cashTendered: remAmt.toString(),
+                                            },
+                                          ]);
+                                        }}
+                                        className="px-2.5 py-1 rounded-md border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300 hover:bg-amber-100 dark:hover:bg-amber-900/50 text-[11px] font-semibold transition cursor-pointer whitespace-nowrap"
+                                      >
+                                        Split
+                                      </button>
+                                    )}
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setSelectedC2BReceipt(rec);
+                                        setMpesaSubMode('qr');
+                                        setMpesaQrType(
+                                          rec.transactionType.toLowerCase().includes('pay')
+                                            ? 'paybill'
+                                            : 'buy_goods'
+                                        );
+                                        setManualMpesaCode(rec.transId);
+                                      }}
+                                      className="px-2.5 py-1 rounded-md bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-semibold transition cursor-pointer whitespace-nowrap"
+                                    >
+                                      Apply Code
+                                    </button>
+                                  </>
+                                )}
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+
                   {/* SUB-VIEW 1: DYNAMIC QR CODE */}
                   {mpesaSubMode === 'qr' ? (
                     <div className="space-y-3">
@@ -1449,6 +1716,30 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
                           </div>
                         </div>
                       </div>
+
+                      {/* Optional Manual M-Pesa SMS Receipt Entry */}
+                      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                        <div className="text-left">
+                          <label
+                            htmlFor="manual-mpesa-code-input"
+                            className="block text-xs font-semibold text-slate-700 dark:text-slate-200"
+                          >
+                            M-Pesa Confirmation Code (Optional)
+                          </label>
+                          <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                            Enter SMS receipt code after customer pays by QR/Till, or leave blank.
+                          </p>
+                        </div>
+                        <input
+                          id="manual-mpesa-code-input"
+                          type="text"
+                          value={manualMpesaCode}
+                          onChange={(e) => setManualMpesaCode(e.target.value.toUpperCase())}
+                          placeholder="e.g. UA91X04Q2Z"
+                          maxLength={16}
+                          className="w-full sm:w-44 min-h-[38px] bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg px-3 py-1.5 font-mono uppercase tabular-nums font-semibold text-slate-900 dark:text-slate-100 text-xs focus:outline-hidden focus:border-emerald-500"
+                        />
+                      </div>
                     </div>
                   ) : (
                     /* SUB-VIEW 2: STK PUSH */
@@ -1461,7 +1752,13 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
                           </h4>
                         </div>
                         <div className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
-                          {isDemoMode ? 'Sandbox · ' : ''}Till {tillNumber}
+                          {isDemoMode
+                            ? `Sandbox · Till ${tillNumber}`
+                            : effectiveDarajaConfig
+                            ? `${effectiveDarajaConfig.environment === 'production' ? 'Daraja Live' : 'Daraja Sandbox'} · ${
+                                effectiveDarajaConfig.transactionType === 'CustomerPayBillOnline' ? 'Paybill' : 'Till'
+                              } ${effectiveDarajaConfig.partyB || effectiveDarajaConfig.shortCode}`
+                            : `Till ${tillNumber}`}
                         </div>
                       </div>
 
@@ -1481,15 +1778,14 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
                         />
                       </div>
 
-                      {!isDemoMode && !isPaystackSubaccountVerified && (
+                      {!isDemoMode && !isDarajaVerified && (
                         <div className="p-3 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-900/70 rounded-lg space-y-2 text-xs text-amber-950 dark:text-amber-100">
                           <div className="flex items-start gap-2">
-                            <Landmark className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+                            <Smartphone className="w-4 h-4 text-amber-700 dark:text-amber-400 shrink-0 mt-0.5" />
                             <div className="space-y-0.5">
-                              <div className="font-bold">Paystack Subaccount Not Verified</div>
-                              <p className="text-[11px] text-amber-800 leading-snug">
-                                Live M-Pesa STK Push is locked until this store links a verified{' '}
-                                <span className="font-mono font-semibold">ACCT_</span> subaccount. You can still use Dynamic QR Scan or Cash.
+                              <div className="font-bold">M-Pesa Daraja Not Configured</div>
+                              <p className="text-[11px] text-amber-800 dark:text-amber-200 leading-snug">
+                                Direct Safaricom STK Push is disabled until this store or branch links verified Daraja API credentials. Dynamic QR Scan and Cash remain active.
                               </p>
                             </div>
                           </div>
@@ -1500,25 +1796,32 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
                                 onClose();
                                 openBusinessSettings('settlement');
                               }}
-                              className="px-2.5 py-1 rounded-md bg-white hover:bg-amber-100 border border-amber-300 text-amber-900 font-semibold text-[11px] transition cursor-pointer"
+                              className="px-2.5 py-1 rounded-md bg-white dark:bg-slate-900 hover:bg-amber-100 dark:hover:bg-amber-900/50 border border-amber-300 dark:border-amber-800 text-amber-900 dark:text-amber-200 font-semibold text-[11px] transition cursor-pointer"
                             >
-                              Configure Settlement
+                              Configure M-Pesa Daraja
                             </button>
                           )}
                         </div>
                       )}
 
-                      {!isDemoMode && isPaystackSubaccountVerified && (
-                        <div className="text-[11px] text-slate-600 flex items-center justify-between bg-white border border-slate-200 rounded-lg px-2.5 py-1.5">
+                      {!isDemoMode && isDarajaVerified && effectiveDarajaConfig && (
+                        <div className="text-[11px] text-slate-600 dark:text-slate-300 flex items-center justify-between bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg px-2.5 py-1.5">
                           <span className="flex items-center gap-1.5">
-                            <Landmark className="w-3.5 h-3.5 text-emerald-600" />
+                            <Smartphone className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
                             <span>
-                              Settles 100% to{' '}
-                              <strong className="font-mono text-slate-800">{currentBusiness?.paystackSubaccountCode}</strong>
+                              Safaricom Daraja{' '}
+                              <strong className="text-slate-900 dark:text-slate-100">
+                                {effectiveDarajaConfig.environment === 'production' ? 'Live' : 'Sandbox'}
+                              </strong>
+                              {' · '}
+                              <span className="font-mono font-semibold text-slate-800 dark:text-slate-200">
+                                {effectiveDarajaConfig.transactionType === 'CustomerPayBillOnline' ? 'Paybill' : 'Till'}{' '}
+                                {effectiveDarajaConfig.partyB || effectiveDarajaConfig.shortCode}
+                              </span>
                             </span>
                           </span>
-                          <span className="text-slate-400 truncate max-w-[160px]">
-                            {currentBusiness?.paystackSettlementBank}
+                          <span className="text-slate-500 dark:text-slate-400 truncate max-w-[140px]">
+                            {isUsingBranchDarajaOverride ? 'Branch Override' : 'Store Default'}
                           </span>
                         </div>
                       )}
@@ -1527,13 +1830,13 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
                         <button
                           type="button"
                           onClick={handleMpesaStkPush}
-                          disabled={isSendingMpesaPrompt || (!isDemoMode && !isPaystackSubaccountVerified)}
+                          disabled={isSendingMpesaPrompt || (!isDemoMode && !isDarajaVerified)}
                           className="w-full min-h-[44px] bg-emerald-600 hover:bg-emerald-700 text-white font-semibold py-2.5 rounded-lg text-xs transition flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                         >
                           {isSendingMpesaPrompt ? (
                             <>
                               <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                              <span>{isDemoMode ? 'Simulating Safaricom Sandbox...' : 'Sending STK Push via Paystack...'}</span>
+                              <span>{isDemoMode ? 'Simulating Safaricom Sandbox...' : 'Sending STK Push via Safaricom Daraja...'}</span>
                             </>
                           ) : (
                             <>
@@ -1561,8 +1864,8 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
                                   {isDemoMode
                                     ? 'Simulated PIN approval ready. Finalize payment below to complete.'
                                     : gatewayStkStatus === 'verified'
-                                    ? `Payment verified via ${gatewayStkProvider === 'daraja' ? 'Daraja STK Query' : 'Payment Gateway'}. Transaction completed.`
-                                    : `Ref: ${gatewayStkRef || 'Pending'} · Auto-verifying every 3s via STK Query while customer enters PIN.`}
+                                    ? 'Payment verified via Daraja STK Query. Transaction completed.'
+                                    : `Ref: ${gatewayStkRef || 'Pending'} · Auto-verifying every 3s via Daraja STK Query while customer enters PIN.`}
                                 </div>
                               </div>
                             </div>
@@ -1681,179 +1984,86 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
                 </div>
               )}
 
-              {/* Card Panel */}
+              {/* External Bank PDQ Card Panel */}
               {selectedMethod === 'card' && (
                 <div className="space-y-4">
                   <div className="flex justify-between items-center">
-                    <h4 className="font-bold text-xs text-slate-800">Payment Card Terminal (POS)</h4>
-                    <span className="text-[11px] text-purple-700 font-medium">
-                      Contactless · EMV
+                    <h4 className="font-bold text-xs text-slate-800 dark:text-slate-100">External Bank PDQ Terminal</h4>
+                    <span className="text-[11px] text-purple-700 dark:text-purple-400 font-medium">
+                      Contactless · EMV · Chip &amp; PIN
                     </span>
                   </div>
 
                   {/* Electronic Guardrail for Card */}
                   {currentGuardrail.hasCents && (
-                    <div className="p-2.5 bg-purple-50 border border-purple-200 rounded-lg flex items-center justify-between text-xs text-purple-900">
+                    <div className="p-2.5 bg-purple-50 dark:bg-purple-950/30 border border-purple-200 dark:border-purple-900/70 rounded-lg flex items-center justify-between text-xs text-purple-900 dark:text-purple-200">
                       <div className="flex items-center gap-1.5">
-                        <CreditCard className="w-3.5 h-3.5 text-purple-600 shrink-0" />
+                        <CreditCard className="w-3.5 h-3.5 text-purple-600 dark:text-purple-400 shrink-0" />
                         <span>Electronic Payment Guardrail: Exact amount charged.</span>
                       </div>
-                      <span className="font-mono font-black text-purple-800">
+                      <span className="font-mono font-black text-purple-800 dark:text-purple-300 tabular-nums">
                         {currentLocation.currency} {cartTotal.toFixed(2)}
                       </span>
                     </div>
                   )}
 
-                  <div className="grid grid-cols-2 gap-3">
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                     <div>
-                      <label className="block text-xs font-semibold text-slate-600 mb-1">
+                      <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">
                         Card Network
                       </label>
                       <select
                         value={cardNetwork}
                         onChange={(e) => setCardNetwork(e.target.value)}
-                        className="w-full bg-white border border-slate-300 font-semibold text-slate-800 rounded-lg px-3 py-2 text-xs"
+                        className="w-full min-h-[40px] bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 font-semibold text-slate-800 dark:text-slate-100 rounded-lg px-3 py-2 text-xs focus:outline-hidden focus:border-blue-600"
                       >
                         <option value="Visa">Visa</option>
                         <option value="Mastercard">Mastercard</option>
                         <option value="Amex">American Express</option>
+                        <option value="Other">Other</option>
                       </select>
                     </div>
 
                     <div>
-                      <label className="block text-xs font-semibold text-slate-600 mb-1">
-                        Card Last 4 Digits
+                      <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                        Card Last 4 Digits (Optional)
                       </label>
                       <input
                         type="text"
+                        inputMode="numeric"
                         maxLength={4}
                         value={cardLast4}
-                        onChange={(e) => setCardLast4(e.target.value)}
-                        className="w-full bg-white border border-slate-300 font-mono font-bold text-slate-800 rounded-lg px-3 py-2 text-xs"
+                        onChange={(e) => setCardLast4(e.target.value.replace(/\D/g, '').slice(0, 4))}
+                        placeholder="e.g. 4821"
+                        className="w-full min-h-[40px] bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 font-mono tabular-nums font-bold text-slate-800 dark:text-slate-100 rounded-lg px-3 py-2 text-xs focus:outline-hidden focus:border-blue-600"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                        PDQ Auth / RRN Code (Optional)
+                      </label>
+                      <input
+                        type="text"
+                        maxLength={24}
+                        value={cardAuthCode}
+                        onChange={(e) => setCardAuthCode(e.target.value.toUpperCase())}
+                        placeholder="e.g. APP123456"
+                        className="w-full min-h-[40px] bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 font-mono uppercase tabular-nums font-bold text-slate-800 dark:text-slate-100 rounded-lg px-3 py-2 text-xs focus:outline-hidden focus:border-blue-600"
                       />
                     </div>
                   </div>
 
-                  {!isDemoMode && (
-                    <div className="p-3 bg-white border border-slate-200 rounded-xl space-y-2.5">
-                      <div className="flex items-center justify-between">
-                        <span className="text-xs font-bold text-slate-800">Online Card Checkout (Paystack)</span>
-                        <span className="text-[10px] font-semibold text-blue-700">Visa · Mastercard</span>
+                  <div className="p-3 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl flex items-start gap-2.5 text-xs text-slate-600 dark:text-slate-300">
+                    <CreditCard className="w-4 h-4 text-purple-600 dark:text-purple-400 shrink-0 mt-0.5" />
+                    <div className="space-y-0.5">
+                      <div className="font-semibold text-slate-800 dark:text-slate-100">
+                        Standalone PDQ Terminal Reconciliation
                       </div>
-
-                      {!isPaystackSubaccountVerified ? (
-                        <div className="p-2.5 bg-amber-50 border border-amber-200 rounded-lg space-y-2 text-xs text-amber-950">
-                          <div className="flex items-start gap-2">
-                            <Landmark className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
-                            <div className="space-y-0.5">
-                              <div className="font-bold">Paystack Subaccount Not Verified</div>
-                              <p className="text-[11px] text-amber-800 leading-snug">
-                                Live Paystack card checkout is blocked until a verified{' '}
-                                <span className="font-mono font-semibold">ACCT_</span> subaccount is configured for this store.
-                              </p>
-                            </div>
-                          </div>
-                          {canConfigureSettlement && (
-                            <button
-                              type="button"
-                              onClick={() => {
-                                onClose();
-                                openBusinessSettings('settlement');
-                              }}
-                              className="px-2.5 py-1 rounded-md bg-white hover:bg-amber-100 border border-amber-300 text-amber-900 font-semibold text-[11px] transition cursor-pointer"
-                            >
-                              Configure Settlement
-                            </button>
-                          )}
-                        </div>
-                      ) : (
-                        <div className="text-[11px] text-slate-600 flex items-center justify-between bg-slate-50 border border-slate-200 rounded-lg px-2.5 py-1.5">
-                          <span>
-                            Settles 100% to{' '}
-                            <strong className="font-mono text-slate-800">{currentBusiness?.paystackSubaccountCode}</strong>
-                          </span>
-                          <span className="text-slate-400">Subaccount pays fees</span>
-                        </div>
-                      )}
-
-                      <div>
-                        <label className="block text-[11px] font-semibold text-slate-600 mb-1">
-                          Customer Email (for Card Receipt)
-                        </label>
-                        <input
-                          type="email"
-                          value={cardCustomerEmail}
-                          onChange={(e) => setCardCustomerEmail(e.target.value)}
-                          placeholder={selectedCustomer?.email ? maskEmailAddress(selectedCustomer.email) : 'customer@email.com'}
-                          className="w-full bg-slate-50 border border-slate-300 text-slate-800 rounded-lg px-3 py-1.5 text-xs focus:outline-hidden focus:border-blue-500"
-                        />
-                      </div>
-
-                      {cardGatewayStatus === 'idle' || cardGatewayStatus === 'failed' ? (
-                        <button
-                          type="button"
-                          onClick={handleInitCardCheckout}
-                          disabled={isInitializingCard || !isPaystackSubaccountVerified}
-                          className="w-full py-2 px-3 rounded-lg bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
-                        >
-                          {isInitializingCard ? (
-                            <>
-                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                              <span>Initializing Paystack Checkout...</span>
-                            </>
-                          ) : (
-                            <>
-                              <CreditCard className="w-3.5 h-3.5" />
-                              <span>Launch Card Checkout ({currentLocation.currency} {cartTotal.toFixed(2)})</span>
-                            </>
-                          )}
-                        </button>
-                      ) : cardGatewayStatus === 'verified' ? (
-                        <div className="p-2.5 bg-emerald-50 border border-emerald-200 rounded-lg text-xs text-emerald-800 font-bold flex items-center gap-2">
-                          <CheckCircle className="w-4 h-4 text-emerald-600 shrink-0" />
-                          <span>Card Payment Verified ({cardGatewayRef})</span>
-                        </div>
-                      ) : (
-                        <div className="space-y-2">
-                          <div className="flex items-center gap-2">
-                            {cardAccessCode && cardGatewayRef && (
-                              <button
-                                type="button"
-                                onClick={() => openPaystackPopup(cardAccessCode, cardGatewayRef)}
-                                className="flex-1 py-2 px-3 rounded-lg bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs flex items-center justify-center gap-1.5 cursor-pointer"
-                              >
-                                <CreditCard className="w-3.5 h-3.5" />
-                                <span>Reopen Card Popup</span>
-                              </button>
-                            )}
-                            <button
-                              type="button"
-                              onClick={() => handleVerifyCardPayment()}
-                              disabled={isVerifyingCard}
-                              className="flex-1 py-2 px-3 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-60"
-                            >
-                              <RefreshCw className={`w-3.5 h-3.5 ${isVerifyingCard ? 'animate-spin' : ''}`} />
-                              <span>{isVerifyingCard ? 'Verifying...' : 'Verify Card Payment'}</span>
-                            </button>
-                          </div>
-                          <p className="text-[10px] text-slate-500 text-center">
-                            Auto-verifying payment status every 3 seconds · Ref: <span className="font-mono">{cardGatewayRef}</span>
-                          </p>
-                        </div>
-                      )}
-
-                      {cardGatewayError && (
-                        <div className="p-2 bg-red-50 border border-red-200 rounded-lg text-[11px] text-red-700 flex items-start gap-1.5">
-                          <AlertCircle className="w-3.5 h-3.5 text-red-600 shrink-0 mt-0.5" />
-                          <span>{cardGatewayError}</span>
-                        </div>
-                      )}
+                      <p className="text-[11px] leading-relaxed text-slate-500 dark:text-slate-400">
+                        Process <span className="font-mono font-semibold tabular-nums">{currentLocation.currency} {cartTotal.toFixed(2)}</span> on your physical bank PDQ machine (KCB, Equity, Absa, DPO, etc.), then click Complete Sale — optionally enter the last 4 digits or approval code above for slip reconciliation.
+                      </p>
                     </div>
-                  )}
-
-                  <div className="p-3 bg-purple-50 border border-purple-200 rounded-lg flex items-center gap-2 text-xs text-purple-800">
-                    <CreditCard className="w-4 h-4 text-purple-600 shrink-0" />
-                    <span>Or record physical PDQ card terminal authorization above.</span>
                   </div>
                 </div>
               )}
@@ -2215,7 +2425,7 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
                             const rest = Number((cartTotal - half).toFixed(2));
                             setSplitRows([
                               { id: 'split-1', method: 'cash', amount: half.toString(), cashTendered: half.toString() },
-                              { id: 'split-2', method: 'card', amount: rest.toString(), cardLast4: '4192', cardNetwork: 'Visa' },
+                              { id: 'split-2', method: 'card', amount: rest.toString(), cardLast4: '', cardNetwork: 'Visa' },
                             ]);
                           }}
                           className="min-h-[36px] px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 font-semibold text-[11px] transition cursor-pointer whitespace-nowrap"
@@ -2312,7 +2522,7 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
                                                 ? r.mpesaCode ||
                                                   `QX${Math.floor(1000 + Math.random() * 9000)}K`
                                                 : undefined,
-                                            cardLast4: newMethod === 'card' ? r.cardLast4 || '4192' : undefined,
+                                            cardLast4: newMethod === 'card' ? r.cardLast4 || '' : undefined,
                                             cardNetwork: newMethod === 'card' ? r.cardNetwork || 'Visa' : undefined,
                                           }
                                         : r
@@ -2476,11 +2686,53 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
                                       Auto-Gen
                                     </button>
                                   </div>
+                                  {!isDemoMode && availableC2BReceipts.length > 0 && (
+                                    <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                                      <span className="text-[10px] font-medium text-slate-500">
+                                        Live C2B:
+                                      </span>
+                                      {availableC2BReceipts.slice(0, 3).map((rec) => {
+                                        const isAttached =
+                                          (row.mpesaCode || '').trim().toUpperCase() === rec.transId;
+                                        return (
+                                          <button
+                                            key={rec.transId}
+                                            type="button"
+                                            onClick={() => {
+                                              setSelectedC2BReceipt(rec);
+                                              const applyAmt =
+                                                cartTotal > 0
+                                                  ? Number(Math.min(rec.transAmount, cartTotal).toFixed(2))
+                                                  : rec.transAmount;
+                                              setSplitRows((prev) =>
+                                                prev.map((r) =>
+                                                  r.id === row.id
+                                                    ? {
+                                                        ...r,
+                                                        mpesaCode: rec.transId,
+                                                        amount: applyAmt.toString(),
+                                                      }
+                                                    : r
+                                                )
+                                              );
+                                            }}
+                                            className={`px-2 py-1 rounded-md border text-[10px] font-mono tabular-nums font-semibold transition cursor-pointer whitespace-nowrap ${
+                                              isAttached
+                                                ? 'border-emerald-600 bg-emerald-600 text-white'
+                                                : 'border-emerald-200 bg-emerald-50 text-emerald-800 hover:bg-emerald-100'
+                                            }`}
+                                          >
+                                            {rec.transId} · {currentLocation.currency} {rec.transAmount.toFixed(0)}
+                                          </button>
+                                        );
+                                      })}
+                                    </div>
+                                  )}
                                 </div>
                               )}
 
                               {row.method === 'card' && (
-                                <div className="grid grid-cols-2 gap-1.5">
+                                <div className="grid grid-cols-3 gap-1.5">
                                   <div>
                                     <label className="block text-[11px] font-medium text-slate-600 mb-1">
                                       Network
@@ -2498,24 +2750,44 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
                                       <option value="Visa">Visa</option>
                                       <option value="Mastercard">Mastercard</option>
                                       <option value="Amex">Amex</option>
+                                      <option value="Other">Other</option>
                                     </select>
                                   </div>
                                   <div>
                                     <label className="block text-[11px] font-medium text-slate-600 mb-1">
-                                      Last 4 digits
+                                      Last 4 (Opt.)
                                     </label>
                                     <input
                                       type="text"
+                                      inputMode="numeric"
                                       maxLength={4}
-                                      value={row.cardLast4 || '4192'}
+                                      value={row.cardLast4 || ''}
                                       onChange={(e) => {
-                                        const val = e.target.value;
+                                        const val = e.target.value.replace(/\D/g, '').slice(0, 4);
                                         setSplitRows((prev) =>
                                           prev.map((r) => (r.id === row.id ? { ...r, cardLast4: val } : r))
                                         );
                                       }}
-                                      placeholder="4192"
+                                      placeholder="Optional"
                                       className="w-full min-h-[40px] bg-slate-50 border border-slate-300 font-mono tabular-nums font-bold text-slate-800 rounded-lg px-2 py-2 text-xs focus:outline-hidden"
+                                    />
+                                  </div>
+                                  <div>
+                                    <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                                      PDQ Auth (Opt.)
+                                    </label>
+                                    <input
+                                      type="text"
+                                      maxLength={24}
+                                      value={row.cardAuthCode || ''}
+                                      onChange={(e) => {
+                                        const val = e.target.value.toUpperCase();
+                                        setSplitRows((prev) =>
+                                          prev.map((r) => (r.id === row.id ? { ...r, cardAuthCode: val } : r))
+                                        );
+                                      }}
+                                      placeholder="Optional"
+                                      className="w-full min-h-[40px] bg-slate-50 border border-slate-300 font-mono uppercase tabular-nums font-bold text-slate-800 rounded-lg px-2 py-2 text-xs focus:outline-hidden"
                                     />
                                   </div>
                                 </div>
@@ -2615,7 +2887,7 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
                             amount: rem > 0 ? rem.toString() : '',
                             cashTendered: nextMethod === 'cash' && rem > 0 ? rem.toString() : undefined,
                             mpesaCode: nextMethod === 'mpesa' ? `QX${Math.floor(1000 + Math.random() * 9000)}K` : undefined,
-                            cardLast4: nextMethod === 'card' ? '4192' : undefined,
+                            cardLast4: nextMethod === 'card' ? '' : undefined,
                             cardNetwork: nextMethod === 'card' ? 'Visa' : undefined,
                           },
                         ]);

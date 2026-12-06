@@ -284,7 +284,7 @@ function PosAppContent() {
     showToast,
   ]);
 
-  // Verify subscription payment when returning from Paystack Hosted Checkout (?payment_ref=SOKO-SUB-...)
+  // Verify subscription payment when returning from a checkout deep link (?payment_ref=SOKO-SUB-...)
   useEffect(() => {
     if (!currentUser || typeof window === 'undefined') return;
 
@@ -334,8 +334,8 @@ function PosAppContent() {
           planId: (targetPlanId as any) || 'business',
           billingCycle: result.billingCycle || pendingMeta?.billingCycle || 'monthly',
           amountKes: Number(result.amountKes || pendingMeta?.amountKes || 0),
-          provider: result.provider || 'paystack',
-          channel: result.channel === 'mpesa_stk' ? 'mpesa_stk' : 'card',
+          provider: result.provider || 'daraja',
+          channel: result.channel === 'card' ? 'card' : 'mpesa_stk',
           initiatedAt: pendingMeta?.initiatedAt || new Date().toISOString(),
         });
 

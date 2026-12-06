@@ -1,12 +1,18 @@
 import crypto from 'crypto';
 import {
   DeleteObjectCommand,
+  GetObjectCommand,
   HeadBucketCommand,
   HeadObjectCommand,
   PutObjectCommand,
   S3Client,
 } from '@aws-sdk/client-s3';
 import type { BrandingSlotId } from '../types';
+
+export const PLATFORM_PUBLIC_MANIFEST_KEY = 'platform/config/public-manifest.json';
+export const PLATFORM_PRICING_TIERS_KEY = 'platform/config/pricing-tiers.json';
+export const PLATFORM_TELEMETRY_MIGRATION_KEY = 'platform/telemetry/migration-state.json';
+export const PLATFORM_TELEMETRY_MILESTONES_KEY = 'platform/telemetry/milestones.json';
 
 export const ALLOWED_PLATFORM_BRANDING_SLOTS: readonly BrandingSlotId[] = [
   'logo',
@@ -490,3 +496,168 @@ export async function checkR2BucketHealth(): Promise<{
     };
   }
 }
+
+export function getR2PublicConfigUrls(): {
+  configured: boolean;
+  manifestUrl: string | null;
+  pricingUrl: string | null;
+} {
+  const status = getR2ConfigStatus();
+  if (!status.configured || !status.publicBaseUrl) {
+    return { configured: false, manifestUrl: null, pricingUrl: null };
+  }
+  return {
+    configured: true,
+    manifestUrl: buildR2PublicUrl(status.publicBaseUrl, PLATFORM_PUBLIC_MANIFEST_KEY),
+    pricingUrl: buildR2PublicUrl(status.publicBaseUrl, PLATFORM_PRICING_TIERS_KEY),
+  };
+}
+
+export function sanitizeTelemetryMonthKey(raw: unknown): string {
+  const clean = String(raw || '').trim();
+  if (!/^\d{4}-\d{2}$/.test(clean)) {
+    throw new Error('Invalid telemetry month key (expected YYYY-MM).');
+  }
+  return clean;
+}
+
+export function buildTelemetryMonthObjectKey(monthKey: string): string {
+  const safeMonth = sanitizeTelemetryMonthKey(monthKey);
+  return `platform/telemetry/monthly/${safeMonth}.json`;
+}
+
+export function sanitizeArchiveYear(raw: unknown): string {
+  const clean = String(raw || '').trim();
+  if (!/^\d{4}$/.test(clean)) {
+    throw new Error('Invalid archive year (expected YYYY).');
+  }
+  return clean;
+}
+
+export function buildBiArchiveObjectKey(businessId: string, year: string): string {
+  const safeBizId = sanitizeBusinessIdForR2(businessId);
+  const safeYear = sanitizeArchiveYear(year);
+  return `${safeBizId}/analytics/rollups-${safeYear}.json`;
+}
+
+export function sanitizeBackupIdForR2(backupId: unknown): string {
+  const clean = String(backupId || '').trim();
+  if (!clean || clean.includes('..') || !/^[a-zA-Z0-9_-]{1,128}$/.test(clean)) {
+    throw new Error('Invalid purged sales backupId for R2 storage.');
+  }
+  return clean;
+}
+
+export function buildSalesBackupIndexKey(businessId: string): string {
+  const safeBizId = sanitizeBusinessIdForR2(businessId);
+  return `${safeBizId}/backups/index.json`;
+}
+
+export function buildSalesBackupObjectKey(businessId: string, backupId: string): string {
+  const safeBizId = sanitizeBusinessIdForR2(businessId);
+  const safeBackupId = sanitizeBackupIdForR2(backupId);
+  return `${safeBizId}/backups/${safeBackupId}.json`;
+}
+
+async function streamToUtf8String(body: any): Promise<string> {
+  if (!body) return '';
+  if (typeof body.transformToString === 'function') {
+    return body.transformToString('utf-8');
+  }
+  if (typeof body === 'string') return body;
+  if (Buffer.isBuffer(body)) return body.toString('utf-8');
+  const chunks: Buffer[] = [];
+  for await (const chunk of body as AsyncIterable<Uint8Array | string>) {
+    chunks.push(typeof chunk === 'string' ? Buffer.from(chunk, 'utf-8') : Buffer.from(chunk));
+  }
+  return Buffer.concat(chunks).toString('utf-8');
+}
+
+export async function putJsonToR2(params: {
+  objectKey: string;
+  data: unknown;
+  cacheControl?: string;
+  metadata?: Record<string, string>;
+}): Promise<{
+  objectKey: string;
+  publicUrl: string;
+  bytes: number;
+}> {
+  const cleanKey = String(params.objectKey || '').trim().replace(/^\/+/, '');
+  if (!cleanKey || cleanKey.includes('..') || cleanKey.includes('\\')) {
+    throw new Error('Invalid R2 JSON object key.');
+  }
+  const cfg = getResolvedR2Config();
+  const client = getR2S3Client(cfg);
+  const jsonText = JSON.stringify(params.data);
+  const buf = Buffer.from(jsonText, 'utf-8');
+
+  await client.send(
+    new PutObjectCommand({
+      Bucket: cfg.bucketName,
+      Key: cleanKey,
+      Body: buf,
+      ContentType: 'application/json; charset=utf-8',
+      CacheControl: params.cacheControl || 'private, no-store, max-age=0',
+      ...(params.metadata ? { Metadata: params.metadata } : {}),
+    })
+  );
+
+  return {
+    objectKey: cleanKey,
+    publicUrl: buildR2PublicUrl(cfg.publicBaseUrl, cleanKey),
+    bytes: buf.length,
+  };
+}
+
+export async function getJsonFromR2<T = any>(objectKey: string): Promise<T | null> {
+  const status = getR2ConfigStatus();
+  if (!status.configured) return null;
+
+  const cleanKey = String(objectKey || '').trim().replace(/^\/+/, '');
+  if (!cleanKey || cleanKey.includes('..') || cleanKey.includes('\\')) {
+    throw new Error('Invalid R2 JSON object key.');
+  }
+
+  try {
+    const cfg = getResolvedR2Config();
+    const client = getR2S3Client(cfg);
+    const resp = await client.send(
+      new GetObjectCommand({
+        Bucket: cfg.bucketName,
+        Key: cleanKey,
+      })
+    );
+    const raw = await streamToUtf8String(resp.Body);
+    if (!raw) return null;
+    return JSON.parse(raw) as T;
+  } catch (err: any) {
+    const statusCode = err?.$metadata?.httpStatusCode;
+    if (statusCode === 404 || err?.name === 'NoSuchKey' || err?.Code === 'NoSuchKey') {
+      return null;
+    }
+    throw err;
+  }
+}
+
+export async function deleteJsonFromR2(objectKey: string): Promise<{ deleted: boolean; objectKey: string }> {
+  const cleanKey = String(objectKey || '').trim().replace(/^\/+/, '');
+  if (!cleanKey || cleanKey.includes('..') || cleanKey.includes('\\')) {
+    throw new Error('Invalid R2 JSON object key.');
+  }
+  const status = getR2ConfigStatus();
+  if (!status.configured) {
+    return { deleted: false, objectKey: cleanKey };
+  }
+  const cfg = getResolvedR2Config();
+  const client = getR2S3Client(cfg);
+  await client.send(
+    new DeleteObjectCommand({
+      Bucket: cfg.bucketName,
+      Key: cleanKey,
+    })
+  );
+  return { deleted: true, objectKey: cleanKey };
+}
+
+

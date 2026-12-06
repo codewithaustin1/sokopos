@@ -7,7 +7,14 @@
 import { auth } from './firebase';
 import { resolveApiUrl } from './apiConfig';
 import { saveLargeKvAsset } from './localTerminalDb';
-import { BrandingSlotId, IndustrySolutionId, PlatformSettings } from '../types';
+import {
+  BrandingSlotId,
+  IndustrySolutionId,
+  PlatformSettings,
+  PricingTier,
+  StoreSalesBackup,
+} from '../types';
+import type { AnalyticsDailyRollup } from '../types/reporting';
 
 export const BRANDING_CACHE_API_NAME = 'sokopos-branding-cdn-v1';
 export const PRODUCT_PHOTOS_CACHE_API_NAME = 'sokopos-product-photos-v1';
@@ -1447,4 +1454,331 @@ export async function warmCatalogProductPhotoBatch(urls: Array<string | null | u
     await Promise.all(slice.map((u) => resolveProductPhotoForDisplay(u).catch(() => null)));
   }
 }
+
+// =========================================================================
+// TIER 1 R2 JSON MANIFESTS, PRIVATE BI ARCHIVES & PURGED SALES BACKUPS
+// =========================================================================
+
+const R2_PUBLIC_MANIFEST_URL_KEY = 'sokopos_r2_manifest_url_v1';
+
+export interface PublicPlatformConfigManifest extends PlatformSettings {
+  version?: number;
+  tiers?: PricingTier[];
+}
+
+export async function fetchPublicPlatformConfigManifest(
+  forceRefresh = false
+): Promise<{
+  found: boolean;
+  manifestUrl: string | null;
+  pricingUrl: string | null;
+  manifest: PublicPlatformConfigManifest | null;
+}> {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return { found: false, manifestUrl: null, pricingUrl: null, manifest: null };
+  }
+
+  let knownManifestUrl: string | null = null;
+  if (typeof window !== 'undefined' && window.localStorage) {
+    try {
+      const saved = window.localStorage.getItem(R2_PUBLIC_MANIFEST_URL_KEY);
+      if (saved && isCdnHttpsUrl(saved)) {
+        knownManifestUrl = saved;
+      }
+    } catch {
+      // ignore storage errors
+    }
+  }
+
+  // Try direct CDN manifest URL first when already discovered (0 backend hops, 0 Firestore reads)
+  if (knownManifestUrl) {
+    try {
+      const cdnTarget = forceRefresh
+        ? `${knownManifestUrl}${knownManifestUrl.includes('?') ? '&' : '?'}t=${Date.now()}`
+        : knownManifestUrl;
+      const cdnResp = await fetch(cdnTarget, {
+        method: 'GET',
+        mode: 'cors',
+        cache: forceRefresh ? 'no-store' : 'default',
+      });
+      if (cdnResp.ok) {
+        const data = (await cdnResp.json().catch(() => null)) as PublicPlatformConfigManifest | null;
+        if (data && typeof data === 'object') {
+          return {
+            found: true,
+            manifestUrl: knownManifestUrl,
+            pricingUrl: knownManifestUrl.replace(/public-manifest\.json$/i, 'pricing-tiers.json'),
+            manifest: data,
+          };
+        }
+      }
+    } catch {
+      // Fall back to /api/platform-config/public if CDN CORS or path misses
+    }
+  }
+
+  try {
+    const apiUrl = resolveApiUrl(
+      forceRefresh ? `/api/platform-config/public?t=${Date.now()}` : '/api/platform-config/public'
+    );
+    const resp = await fetch(apiUrl, {
+      method: 'GET',
+      headers: { Accept: 'application/json' },
+      cache: forceRefresh ? 'no-store' : 'default',
+    });
+    if (!resp.ok) {
+      return { found: false, manifestUrl: knownManifestUrl, pricingUrl: null, manifest: null };
+    }
+    const json = (await resp.json().catch(() => null)) as {
+      ok?: boolean;
+      found?: boolean;
+      manifestUrl?: string | null;
+      pricingUrl?: string | null;
+      manifest?: PublicPlatformConfigManifest | null;
+    } | null;
+
+    if (json?.manifestUrl && isCdnHttpsUrl(json.manifestUrl) && typeof window !== 'undefined') {
+      try {
+        window.localStorage.setItem(R2_PUBLIC_MANIFEST_URL_KEY, json.manifestUrl);
+      } catch {
+        // ignore storage errors
+      }
+    }
+
+    if (json?.ok && json?.found && json?.manifest && typeof json.manifest === 'object') {
+      return {
+        found: true,
+        manifestUrl: json.manifestUrl || null,
+        pricingUrl: json.pricingUrl || null,
+        manifest: json.manifest,
+      };
+    }
+
+    return {
+      found: false,
+      manifestUrl: json?.manifestUrl || null,
+      pricingUrl: json?.pricingUrl || null,
+      manifest: null,
+    };
+  } catch {
+    return { found: false, manifestUrl: knownManifestUrl, pricingUrl: null, manifest: null };
+  }
+}
+
+export async function publishPlatformManifestToR2(params: {
+  settings?: Partial<PlatformSettings>;
+  tiers?: PricingTier[];
+  clearAllSlots?: boolean;
+}): Promise<{
+  ok: boolean;
+  manifestUrl?: string | null;
+  pricingUrl?: string | null;
+  manifest?: PublicPlatformConfigManifest | null;
+  error?: string;
+}> {
+  if (!auth.currentUser) {
+    return { ok: false, error: 'Verified Platform Support sign-in required.' };
+  }
+  try {
+    const token = await auth.currentUser.getIdToken();
+    const resp = await fetch(resolveApiUrl('/api/admin/platform-manifest/publish'), {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify(params),
+    });
+    const json = (await resp.json().catch(() => ({}))) as any;
+    if (!resp.ok || !json?.ok) {
+      return { ok: false, error: json?.error || `Manifest publish failed (HTTP ${resp.status})` };
+    }
+    if (json?.manifestUrl && isCdnHttpsUrl(json.manifestUrl) && typeof window !== 'undefined') {
+      try {
+        window.localStorage.setItem(R2_PUBLIC_MANIFEST_URL_KEY, json.manifestUrl);
+      } catch {
+        // ignore storage error
+      }
+    }
+    return {
+      ok: true,
+      manifestUrl: json.manifestUrl || null,
+      pricingUrl: json.pricingUrl || null,
+      manifest: json.manifest || null,
+    };
+  } catch (err: any) {
+    return { ok: false, error: err?.message || 'Network error publishing platform manifest to R2.' };
+  }
+}
+
+export async function fetchTenantBiArchiveFromR2(
+  businessId: string,
+  years?: string[]
+): Promise<{
+  ok: boolean;
+  configured: boolean;
+  archivesByYear: Record<string, AnalyticsDailyRollup[]>;
+  rollups: AnalyticsDailyRollup[];
+}> {
+  if (!auth.currentUser || !businessId || businessId === 'biz-demo') {
+    return { ok: false, configured: false, archivesByYear: {}, rollups: [] };
+  }
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return { ok: false, configured: false, archivesByYear: {}, rollups: [] };
+  }
+
+  try {
+    const token = await auth.currentUser.getIdToken();
+    const qs = new URLSearchParams({ businessId });
+    if (years && years.length > 0) {
+      qs.set('years', years.join(','));
+    }
+    const resp = await fetch(resolveApiUrl(`/api/storage/bi-archive?${qs.toString()}`), {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        Accept: 'application/json',
+      },
+    });
+    const json = (await resp.json().catch(() => null)) as any;
+    if (!resp.ok || !json?.ok) {
+      return { ok: false, configured: false, archivesByYear: {}, rollups: [] };
+    }
+    return {
+      ok: true,
+      configured: Boolean(json.configured),
+      archivesByYear: json.archivesByYear || {},
+      rollups: Array.isArray(json.rollups) ? (json.rollups as AnalyticsDailyRollup[]) : [],
+    };
+  } catch {
+    return { ok: false, configured: false, archivesByYear: {}, rollups: [] };
+  }
+}
+
+export async function compactTenantBiRollupsToR2(
+  businessId: string,
+  rollups: AnalyticsDailyRollup[]
+): Promise<{
+  ok: boolean;
+  compactedIds: string[];
+  yearsUpdated: string[];
+  totalArchivedCount: number;
+  error?: string;
+}> {
+  if (!auth.currentUser || !businessId || businessId === 'biz-demo' || rollups.length === 0) {
+    return { ok: false, compactedIds: [], yearsUpdated: [], totalArchivedCount: 0 };
+  }
+  try {
+    const token = await auth.currentUser.getIdToken();
+    const resp = await fetch(resolveApiUrl('/api/storage/bi-archive/compact'), {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({ businessId, rollups }),
+    });
+    const json = (await resp.json().catch(() => ({}))) as any;
+    if (!resp.ok || !json?.ok) {
+      return {
+        ok: false,
+        compactedIds: [],
+        yearsUpdated: [],
+        totalArchivedCount: 0,
+        error: json?.error || `BI archive compaction failed (HTTP ${resp.status})`,
+      };
+    }
+    return {
+      ok: true,
+      compactedIds: Array.isArray(json.compactedIds) ? json.compactedIds : [],
+      yearsUpdated: Array.isArray(json.yearsUpdated) ? json.yearsUpdated : [],
+      totalArchivedCount: Number(json.totalArchivedCount || 0),
+    };
+  } catch (err: any) {
+    return {
+      ok: false,
+      compactedIds: [],
+      yearsUpdated: [],
+      totalArchivedCount: 0,
+      error: err?.message || 'Failed to compact BI rollups to R2.',
+    };
+  }
+}
+
+export async function uploadSalesBackupToR2(
+  businessId: string,
+  backup: StoreSalesBackup
+): Promise<{ ok: boolean; objectKey?: string; error?: string }> {
+  if (!auth.currentUser || !businessId || businessId === 'biz-demo') {
+    return { ok: false, error: 'Authenticated store session required for R2 backup.' };
+  }
+  try {
+    const token = await auth.currentUser.getIdToken();
+    const resp = await fetch(resolveApiUrl('/api/storage/sales-backup'), {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({ businessId, backup }),
+    });
+    const json = (await resp.json().catch(() => ({}))) as any;
+    if (!resp.ok || !json?.ok) {
+      return { ok: false, error: json?.error || `R2 backup upload failed (HTTP ${resp.status})` };
+    }
+    return { ok: true, objectKey: json.objectKey };
+  } catch (err: any) {
+    return { ok: false, error: err?.message || 'Failed to upload purged sales backup to R2.' };
+  }
+}
+
+export async function fetchTenantSalesBackupIndexFromR2(
+  businessId: string
+): Promise<{ ok: boolean; backups: Partial<StoreSalesBackup>[] }> {
+  if (!auth.currentUser || !businessId || businessId === 'biz-demo') {
+    return { ok: false, backups: [] };
+  }
+  try {
+    const token = await auth.currentUser.getIdToken();
+    const resp = await fetch(
+      resolveApiUrl(`/api/storage/sales-backup?businessId=${encodeURIComponent(businessId)}`),
+      {
+        method: 'GET',
+        headers: { Authorization: `Bearer ${token}`, Accept: 'application/json' },
+      }
+    );
+    const json = (await resp.json().catch(() => null)) as any;
+    if (!resp.ok || !json?.ok || !Array.isArray(json.backups)) {
+      return { ok: false, backups: [] };
+    }
+    return { ok: true, backups: json.backups };
+  } catch {
+    return { ok: false, backups: [] };
+  }
+}
+
+export async function fetchSingleSalesBackupFromR2(
+  businessId: string,
+  backupId: string
+): Promise<StoreSalesBackup | null> {
+  if (!auth.currentUser || !businessId || !backupId || businessId === 'biz-demo') {
+    return null;
+  }
+  try {
+    const token = await auth.currentUser.getIdToken();
+    const qs = new URLSearchParams({ businessId, backupId });
+    const resp = await fetch(resolveApiUrl(`/api/storage/sales-backup?${qs.toString()}`), {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${token}`, Accept: 'application/json' },
+    });
+    const json = (await resp.json().catch(() => null)) as any;
+    if (!resp.ok || !json?.ok || !json?.backup) {
+      return null;
+    }
+    return json.backup as StoreSalesBackup;
+  } catch {
+    return null;
+  }
+}
+
 

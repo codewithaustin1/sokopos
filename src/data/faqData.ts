@@ -130,11 +130,11 @@ export const FAQ_ITEMS: FaqItem[] = [
       'SokoPoS supports direct M-Pesa STK Push prompts to the customer phone, dynamic customer-facing M-Pesa QR codes, Buy Goods Till numbers, Paybill accounts with reference matching, and split payments combining Cash, M-Pesa, Card, and Store Credit.',
   },
   {
-    id: 'faq-paystack-subaccounts',
+    id: 'faq-daraja-pdq-payments',
     category: 'Payments & eTIMS',
-    question: 'How do Paystack Merchant Subaccounts and card payments work?',
+    question: 'How do direct Safaricom Daraja M-Pesa and Bank PDQ card payments work?',
     answer:
-      'Merchants connect and verify their Paystack Subaccount (ACCT_...) inside Settings. Once verified, live Paystack Card and M-Pesa checkouts route 100% of transaction revenue directly to your business settlement account, with standard Paystack processing fees borne by the merchant subaccount.',
+      'Merchants connect their own Safaricom Daraja API credentials (Till or Paybill) inside Store Settings to trigger instant STK Push prompts and live C2B v2 Till/QR receipt pop-ups with funds settling 100% directly to their M-Pesa account. Card payments run through your physical bank PDQ terminal (KCB, Equity, Absa, DPO, etc.) with optional last-4 digits and approval code tracking on receipts.',
   },
   {
     id: 'faq-kra-etims',

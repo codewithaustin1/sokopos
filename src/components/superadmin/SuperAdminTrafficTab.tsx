@@ -40,7 +40,7 @@ const EVENT_LABELS: Record<string, { label: string; category: FeedCategoryFilter
   signup_complete: { label: 'New Store Created', category: 'funnel', tone: 'text-emerald-700 dark:text-emerald-400' },
   pos_session_start: { label: 'POS Terminal Session', category: 'pos', tone: 'text-slate-700 dark:text-slate-300' },
   pos_checkout: { label: 'POS Checkout Completed', category: 'pos', tone: 'text-emerald-700 dark:text-emerald-400' },
-  subaccount_verified: { label: 'Paystack Subaccount Verified', category: 'billing', tone: 'text-blue-700 dark:text-blue-400' },
+  daraja_verified: { label: 'Daraja M-Pesa Connected', category: 'billing', tone: 'text-emerald-700 dark:text-emerald-400' },
   subscription_activated: { label: 'Paid Subscription Activated', category: 'billing', tone: 'text-emerald-700 dark:text-emerald-400' },
 };
 
@@ -192,6 +192,18 @@ export const SuperAdminTrafficTab: React.FC = () => {
         meta={
           <>
             <span>{totals?.botHitsBlocked ?? 0} bots filtered</span>
+            {overview?.storageBackend && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span className="font-medium text-slate-600 dark:text-slate-300">
+                  {overview.storageBackend === 'r2'
+                    ? 'R2 Monthly Buckets'
+                    : overview.storageBackend === 'local'
+                    ? 'Local Telemetry Buffer'
+                    : 'Firestore Rollups'}
+                </span>
+              </>
+            )}
             {overview?.generatedAt && (
               <>
                 <span aria-hidden="true">·</span>
@@ -335,7 +347,7 @@ export const SuperAdminTrafficTab: React.FC = () => {
           <p className="mt-1 text-xs text-slate-500 dark:text-slate-400 flex items-center gap-1.5 font-mono tabular-nums">
             <span>{(totals?.posSessions ?? 0).toLocaleString()} sessions</span>
             <span aria-hidden="true" className="text-slate-300 dark:text-slate-700">·</span>
-            <span>{totals?.verifiedSubaccountsCount ?? 0} Paystack</span>
+            <span>{totals?.verifiedDarajaStoresCount ?? 0} Daraja</span>
           </p>
         </div>
 
@@ -740,7 +752,7 @@ export const SuperAdminTrafficTab: React.FC = () => {
                 <tr>
                   <th className="py-2.5 px-4">Store Name</th>
                   <th className="py-2.5 px-3">Plan &amp; Status</th>
-                  <th className="py-2.5 px-3">Paystack</th>
+                  <th className="py-2.5 px-3">M-Pesa Daraja</th>
                   <th className="py-2.5 px-3 text-right">POS Sessions</th>
                   <th className="py-2.5 px-3 text-right">Checkouts</th>
                   <th className="py-2.5 px-3 text-right">GMV (KES)</th>
@@ -768,12 +780,12 @@ export const SuperAdminTrafficTab: React.FC = () => {
                     <td className="py-2.5 px-3">
                       <span
                         className={
-                          st.paystackVerified
+                          st.darajaVerified
                             ? 'text-emerald-600 dark:text-emerald-400 font-medium'
                             : 'text-slate-400 dark:text-slate-500'
                         }
                       >
-                        {st.paystackVerified ? 'Verified' : 'Unlinked'}
+                        {st.darajaVerified ? 'Connected' : 'Unconfigured'}
                       </span>
                     </td>
                     <td className="py-2.5 px-3 text-right font-mono tabular-nums">

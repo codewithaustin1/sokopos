@@ -431,6 +431,8 @@ export async function handleApiRequest(request: Request, env: WorkerEnv = {}): P
 
   if (
     pathname.startsWith('/api/payments/') ||
+    pathname.startsWith('/api/merchants/') ||
+    pathname.startsWith('/api/c2b/') ||
     pathname.startsWith('/api/auth/otp/') ||
     pathname.startsWith('/api/auth/password-reset/') ||
     pathname.startsWith('/api/affiliates/') ||
