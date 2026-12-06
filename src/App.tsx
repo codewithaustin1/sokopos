@@ -36,7 +36,6 @@ import { lazyWithRetry, SilentLazyBoundary } from './utils/lazyWithRetry';
 
 // Lazy-loaded POS Workspace Chrome & Feature Modules (split out of initial public landing TTI)
 const Header = lazyWithRetry(() => import('./components/Header').then((m) => ({ default: m.Header })));
-const SuperAdminBanner = lazyWithRetry(() => import('./components/SuperAdminBanner').then((m) => ({ default: m.SuperAdminBanner })));
 const SidebarNav = lazyWithRetry(() => import('./components/SidebarNav').then((m) => ({ default: m.SidebarNav })));
 const MobileBottomNav = lazyWithRetry(() => import('./components/MobileBottomNav').then((m) => ({ default: m.MobileBottomNav })));
 const PendingSubscriptionBanner = lazyWithRetry(() => import('./components/common/PendingSubscriptionBanner').then((m) => ({ default: m.PendingSubscriptionBanner })));
@@ -339,7 +338,7 @@ function PosAppContent() {
           initiatedAt: pendingMeta?.initiatedAt || new Date().toISOString(),
         });
 
-        const activation = await activateBusinessSubscription(targetBusinessId, targetPlanId, paymentRef);
+        const activation = await activateBusinessSubscription(targetBusinessId, targetPlanId, paymentRef, result);
         if (activation.success) {
           setIsSubscriptionModalOpen(true);
         } else {
@@ -864,19 +863,6 @@ function PosAppContent() {
     >
       {/* Framer Motion Toast Notification Stack */}
       <ToastContainer toasts={toasts} onDismiss={dismissToast} topOffsetClass="top-20" />
-
-      {/* Persistent Platform Support Banner (Hidden in Demo Sessions) */}
-      {!isDemoSession && (
-        <SilentLazyBoundary>
-          <Suspense fallback={null}>
-            <SuperAdminBanner
-              onOpenAuditLog={() => handleOpenSuperAdmin('audit')}
-              onOpenProvisionModal={() => handleOpenSuperAdmin('provision')}
-              onOpenBrandingModal={() => handleOpenSuperAdmin('branding')}
-            />
-          </Suspense>
-        </SilentLazyBoundary>
-      )}
 
       {/* Main Top Header */}
       <Suspense fallback={<div className="h-14 border-b border-slate-200 dark:border-slate-800 shrink-0" />}>

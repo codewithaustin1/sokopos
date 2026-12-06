@@ -45,7 +45,7 @@ import {
   AnalyticsTarget,
   AnalyticsSavedView,
 } from '../types/reporting';
-import { normalizePricingTiersArray } from '../types/pricing';
+import { hasLegacyTierPricing, normalizePricingTiersArray } from '../types/pricing';
 import {
   extractR2KeyFromUrl,
   fetchPublicPlatformConfigManifest,
@@ -2583,8 +2583,10 @@ export async function clearAllBrandingSlotsInFirestore(
 // Global Pricing Tiers (R2 Manifest Primary + Firestore Backup, 24h Client Cache)
 // -------------------------------------------------------------
 const PRICING_TIERS_DOC_ID = 'pricing_tiers';
-const PRICING_TIERS_CACHE_KEY = 'sokopos_pricing_tiers_cache_v2';
+const PRICING_TIERS_CACHE_KEY = 'sokopos_pricing_tiers_cache_v4';
+const LEGACY_PRICING_TIERS_CACHE_KEYS = ['sokopos_pricing_tiers_cache_v3', 'sokopos_pricing_tiers_cache_v2'];
 const PRICING_TIERS_TTL_MS = 24 * 60 * 60 * 1000;
+let pricingMigrationBackfillStarted = false;
 let inFlightPricingTiersPromise: Promise<{
   tiers: PricingTier[];
   updatedAt?: string;
@@ -2596,6 +2598,16 @@ export async function getPricingTiersFromFirestore(forceRefresh = false): Promis
   updatedAt?: string;
   updatedBy?: string;
 } | null> {
+  if (typeof window !== 'undefined') {
+    for (const oldKey of LEGACY_PRICING_TIERS_CACHE_KEYS) {
+      try {
+        localStorage.removeItem(oldKey);
+      } catch {
+        // ignore storage errors
+      }
+    }
+  }
+
   if (typeof window !== 'undefined' && !forceRefresh) {
     try {
       const raw = localStorage.getItem(PRICING_TIERS_CACHE_KEY);
@@ -2609,7 +2621,13 @@ export async function getPricingTiersFromFirestore(forceRefresh = false): Promis
           typeof parsed.fetchedAt === 'number' &&
           Date.now() - parsed.fetchedAt < PRICING_TIERS_TTL_MS
         ) {
-          return parsed.payload;
+          const normalizedCached = normalizePricingTiersArray(parsed.payload.tiers);
+          if (normalizedCached && normalizedCached.length > 0) {
+            return {
+              ...parsed.payload,
+              tiers: normalizedCached,
+            };
+          }
         }
       }
     } catch {
@@ -2625,6 +2643,7 @@ export async function getPricingTiersFromFirestore(forceRefresh = false): Promis
     try {
       // 1. Primary read: Cloudflare R2 public config manifest (0 Firestore reads)
       const r2Res = await fetchPublicPlatformConfigManifest(forceRefresh).catch(() => null);
+      const r2HasLegacyPricing = Boolean(r2Res?.legacyPricingDetected) || hasLegacyTierPricing(r2Res?.manifest?.tiers);
       const r2Tiers = r2Res?.found ? normalizePricingTiersArray(r2Res.manifest?.tiers) : null;
       if (r2Tiers && r2Tiers.length > 0) {
         const payload = {
@@ -2642,6 +2661,13 @@ export async function getPricingTiersFromFirestore(forceRefresh = false): Promis
             // ignore storage quota errors
           }
         }
+        if (r2HasLegacyPricing && !pricingMigrationBackfillStarted && auth.currentUser && isCurrentUserSuperAdmin()) {
+          pricingMigrationBackfillStarted = true;
+          void savePricingTiersToFirestore(
+            r2Tiers,
+            auth.currentUser.email || 'system_pricing_migration'
+          ).catch(() => {});
+        }
         return payload;
       }
 
@@ -2650,6 +2676,7 @@ export async function getPricingTiersFromFirestore(forceRefresh = false): Promis
       const snap = await getDoc(doc(db, 'platform_settings', PRICING_TIERS_DOC_ID));
       if (!snap.exists()) return null;
       const data = snap.data() as Partial<PlatformPricingConfig>;
+      const firestoreHasLegacyPricing = hasLegacyTierPricing(data?.tiers);
       const normalized = normalizePricingTiersArray(data?.tiers);
       if (!normalized) return null;
       const payload = {
@@ -2667,15 +2694,23 @@ export async function getPricingTiersFromFirestore(forceRefresh = false): Promis
           // ignore storage quota errors
         }
       }
-      // One-time silent R2 backfill when Super Admin loads legacy Firestore pricing
+      // Silent R2 + Firestore migration backfill when Super Admin loads legacy pricing
       if (auth.currentUser && isCurrentUserSuperAdmin()) {
-        void publishPlatformManifestToR2({
-          tiers: normalized,
-          settings: {
-            updatedAt: data?.updatedAt,
-            updatedBy: data?.updatedBy,
-          },
-        }).catch(() => {});
+        if (firestoreHasLegacyPricing && !pricingMigrationBackfillStarted) {
+          pricingMigrationBackfillStarted = true;
+          void savePricingTiersToFirestore(
+            normalized,
+            auth.currentUser.email || 'system_pricing_migration'
+          ).catch(() => {});
+        } else {
+          void publishPlatformManifestToR2({
+            tiers: normalized,
+            settings: {
+              updatedAt: data?.updatedAt,
+              updatedBy: data?.updatedBy,
+            },
+          }).catch(() => {});
+        }
       }
       return payload;
     } catch (error) {

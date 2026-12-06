@@ -9,6 +9,9 @@ export interface PaymentConfigResponse {
   subscriptionMpesaProvider?: 'daraja';
   darajaConfigured?: boolean;
   darajaEnv?: 'sandbox' | 'production';
+  transactionType?: 'CustomerPayBillOnline' | 'CustomerBuyGoodsOnline';
+  callbackReady?: boolean;
+  r2VaultConfigured?: boolean;
   firestoreAdminConfigured?: boolean;
   channels: ClientPaymentChannel[];
 }
@@ -80,6 +83,7 @@ export interface InitiatePaymentResponse {
   success: boolean;
   code?: string;
   reason?: string;
+  expectedAmountKes?: number;
   provider?: 'daraja';
   mode?: 'redirect' | 'stk_push';
   reference?: string;
@@ -112,6 +116,7 @@ export interface VerifyPaymentResponse {
   businessId?: string;
   planId?: string;
   activatedSubscription?: Record<string, any>;
+  firestoreSynced?: boolean;
   metadata?: Record<string, any>;
   error?: string;
 }
@@ -288,6 +293,8 @@ export async function initiateServerPayment(
         success: false,
         code: data?.code,
         reason: data?.reason,
+        expectedAmountKes:
+          typeof data?.expectedAmountKes === 'number' ? data.expectedAmountKes : undefined,
         existingIntent: data?.existingIntent,
         error: data?.error || proxyFallback,
       };
@@ -303,6 +310,51 @@ export async function initiateServerPayment(
     return {
       success: false,
       error: err?.message || 'Unable to reach payment server.',
+    };
+  }
+}
+
+export interface ServerSubscriptionStatusResponse {
+  success: boolean;
+  verifiedSubscription: {
+    businessId: string;
+    plan: string;
+    status: 'active';
+    subscription: Record<string, any>;
+    firestoreSynced?: boolean;
+    updatedAt: string;
+  } | null;
+  firestoreAdminConfigured?: boolean;
+  error?: string;
+}
+
+export async function fetchServerSubscriptionStatus(
+  businessId: string,
+  idToken?: string
+): Promise<ServerSubscriptionStatusResponse> {
+  try {
+    const headers: Record<string, string> = {};
+    if (idToken) {
+      headers.Authorization = `Bearer ${idToken}`;
+    }
+    const resp = await fetch(
+      resolveApiUrl(`/api/payments/subscription-status/${encodeURIComponent(businessId)}`),
+      { headers }
+    );
+    const data = await readJsonSafe(resp);
+    if (!resp.ok || !data?.success) {
+      return {
+        success: false,
+        verifiedSubscription: null,
+        error: data?.error || `Failed to load subscription status (${resp.status})`,
+      };
+    }
+    return data as ServerSubscriptionStatusResponse;
+  } catch (err: any) {
+    return {
+      success: false,
+      verifiedSubscription: null,
+      error: err?.message || 'Unable to reach subscription status endpoint.',
     };
   }
 }

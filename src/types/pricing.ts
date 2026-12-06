@@ -26,8 +26,8 @@ export interface PricingTier {
   badge?: string; // "Best Value", "Starter Choice", "Enterprise Scale", "1-on-1 Setup"
   bundleLabel?: string; // e.g. "Everything in Starter, plus:"
   isPopular?: boolean;
-  monthlyPrice: number; // e.g. 0, 399, 899, 1499
-  annualPrice: number; // e.g. 0, 3990, 8990, 14990
+  monthlyPrice: number; // e.g. 0, 999, 1999, 2999
+  annualPrice: number; // e.g. 0, 9990, 19990, 29990
   consultationFee?: number; // e.g. 1999 for free account
   consultationDescription?: string;
   currency: string; // "KES"
@@ -77,8 +77,8 @@ export const DEFAULT_PRICING_TIERS: PricingTier[] = [
     alias: 'Basic',
     badge: 'Starter Choice',
     isPopular: false,
-    monthlyPrice: 599,
-    annualPrice: 5990,
+    monthlyPrice: 999,
+    annualPrice: 9990,
     currency: 'KES',
     tagline: 'For solo shops, kiosks & single counters.',
     description: 'Fast barcode checkout, unlimited SKUs, thermal receipts, and daily shift cash audits.',
@@ -103,8 +103,8 @@ export const DEFAULT_PRICING_TIERS: PricingTier[] = [
     badge: 'Best Value',
     bundleLabel: 'Everything in Starter, plus:',
     isPopular: true,
-    monthlyPrice: 1299,
-    annualPrice: 12990,
+    monthlyPrice: 1999,
+    annualPrice: 19990,
     currency: 'KES',
     tagline: 'For busy mini-marts & multi-counter shops.',
     description: 'Multi-branch stock transfers, 15+ KRA reports, supplier POs, and customer loyalty.',
@@ -254,6 +254,19 @@ const LEGACY_DEFAULT_FEATURES = new Set([
   'dedicated account manager & 24/7 priority emergency support',
 ]);
 
+export function hasLegacyTierPricing(rawTiers: unknown): boolean {
+  if (!Array.isArray(rawTiers) || rawTiers.length === 0) return false;
+  for (const item of rawTiers) {
+    if (!item || typeof item !== 'object') continue;
+    const id = typeof (item as any).id === 'string' ? (item as any).id.toLowerCase() : '';
+    const m = Number((item as any).monthlyPrice);
+    const a = Number((item as any).annualPrice);
+    if (id === 'starter' && (m === 599 || a === 5990)) return true;
+    if (id === 'business' && (m === 1299 || a === 12990)) return true;
+  }
+  return false;
+}
+
 export function normalizePricingTiersArray(rawTiers: unknown): PricingTier[] | null {
   if (!Array.isArray(rawTiers) || rawTiers.length === 0) return null;
 
@@ -269,14 +282,23 @@ export function normalizePricingTiersArray(rawTiers: unknown): PricingTier[] | n
     const remote = byId.get(defTier.id.toLowerCase());
     if (!remote) return defTier;
 
-    const monthlyPrice =
+    let monthlyPrice =
       typeof remote.monthlyPrice === 'number' && Number.isFinite(remote.monthlyPrice) && remote.monthlyPrice >= 0
         ? remote.monthlyPrice
         : defTier.monthlyPrice;
-    const annualPrice =
+    let annualPrice =
       typeof remote.annualPrice === 'number' && Number.isFinite(remote.annualPrice) && remote.annualPrice >= 0
         ? remote.annualPrice
         : defTier.annualPrice;
+
+    if (defTier.id === 'starter') {
+      if (monthlyPrice === 599) monthlyPrice = 999;
+      if (annualPrice === 5990) annualPrice = 9990;
+    }
+    if (defTier.id === 'business') {
+      if (monthlyPrice === 1299) monthlyPrice = 1999;
+      if (annualPrice === 12990) annualPrice = 19990;
+    }
     const consultationFee =
       typeof remote.consultationFee === 'number' &&
       Number.isFinite(remote.consultationFee) &&

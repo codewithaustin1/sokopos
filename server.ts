@@ -32,6 +32,7 @@ import {
   uploadImageToR2,
 } from './src/server/r2Storage';
 import {
+  cleanDarajaEnvValue,
   DarajaAdapter,
   getActivePaymentAdapter,
   parseDarajaStkCallback,
@@ -45,6 +46,19 @@ import {
   DarajaSubscriptionPoller,
   PendingDarajaSubscriptionTask,
 } from './src/server/darajaPoller';
+import {
+  getSubscriptionIntentByCheckoutRequestId,
+  getSubscriptionIntentByRef,
+  getSubscriptionIntentByRefAsync,
+  getVerifiedBusinessSubscription,
+  getVerifiedBusinessSubscriptionAsync,
+  listPendingSubscriptionIntents,
+  listSubscriptionIntentsByBusinessAsync,
+  markSupersededSubscriptionIntentsAbandoned,
+  PersistedSubscriptionIntent,
+  saveSubscriptionIntent,
+  saveVerifiedBusinessSubscription,
+} from './src/server/subscriptionPaymentVault';
 import {
   decryptEnvelopeCredentials,
   deleteDarajaSecretEnvelope,
@@ -305,8 +319,8 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
 
   // Server-side HMAC key for signing Daraja callback URLs even when DARAJA_CALLBACK_SECRET is unset
   const DARAJA_CALLBACK_HMAC_KEY =
-    (process.env.DARAJA_CALLBACK_SECRET || '').trim() ||
-    (process.env.DARAJA_PASSKEY || '').trim() ||
+    cleanDarajaEnvValue(process.env.DARAJA_CALLBACK_SECRET) ||
+    cleanDarajaEnvValue(process.env.DARAJA_PASSKEY) ||
     crypto.randomBytes(32).toString('hex');
 
   function signDarajaCallbackRef(reference: string): string {
@@ -667,8 +681,8 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
     { monthlyPrice: number; annualPrice: number; consultationFee: number }
   > = {
     free: { monthlyPrice: 0, annualPrice: 0, consultationFee: 1999 },
-    starter: { monthlyPrice: 599, annualPrice: 5990, consultationFee: 0 },
-    business: { monthlyPrice: 1299, annualPrice: 12990, consultationFee: 0 },
+    starter: { monthlyPrice: 999, annualPrice: 9990, consultationFee: 0 },
+    business: { monthlyPrice: 1999, annualPrice: 19990, consultationFee: 0 },
     premium: { monthlyPrice: 2999, annualPrice: 29990, consultationFee: 0 },
   };
 
@@ -697,6 +711,93 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
 
   function invalidateServerPricingTiersCache(): void {
     cachedServerPricingCatalog = null;
+  }
+
+  function normalizeServerManifestTiersArray(rawTiers: unknown): { tiers: any[]; changed: boolean } {
+    if (!Array.isArray(rawTiers)) return { tiers: [], changed: false };
+    let changed = false;
+    const tiers = rawTiers.map((t) => {
+      if (!t || typeof t !== 'object') return t;
+      const id = normalizeServerPlanTier(t.id, null);
+      let mPrice = t.monthlyPrice;
+      let aPrice = t.annualPrice;
+      if (id === 'starter') {
+        if (Number(mPrice) === 599) {
+          mPrice = 999;
+          changed = true;
+        }
+        if (Number(aPrice) === 5990) {
+          aPrice = 9990;
+          changed = true;
+        }
+      }
+      if (id === 'business') {
+        if (Number(mPrice) === 1299) {
+          mPrice = 1999;
+          changed = true;
+        }
+        if (Number(aPrice) === 12990) {
+          aPrice = 19990;
+          changed = true;
+        }
+      }
+      if (mPrice === t.monthlyPrice && aPrice === t.annualPrice) {
+        return t;
+      }
+      return {
+        ...t,
+        monthlyPrice: mPrice,
+        annualPrice: aPrice,
+      };
+    });
+    return { tiers, changed };
+  }
+
+  let serverPricingR2SelfHealInFlight = false;
+  function triggerServerPricingR2SelfHeal(normalizedTiers: any[], existingManifest?: Record<string, any> | null): void {
+    if (serverPricingR2SelfHealInFlight || !getR2ConfigStatus().configured || normalizedTiers.length === 0) return;
+    serverPricingR2SelfHealInFlight = true;
+    void (async () => {
+      try {
+        const nowIso = new Date().toISOString();
+        await putJsonToR2({
+          objectKey: PLATFORM_PRICING_TIERS_KEY,
+          data: {
+            id: 'pricing_tiers',
+            tiers: normalizedTiers,
+            updatedAt: nowIso,
+            updatedBy: 'system_pricing_migration',
+          },
+          cacheControl: 'public, max-age=60, stale-while-revalidate=300',
+        });
+
+        const baseManifest =
+          existingManifest && typeof existingManifest === 'object'
+            ? existingManifest
+            : (await getJsonFromR2<Record<string, any>>(PLATFORM_PUBLIC_MANIFEST_KEY).catch(() => null)) || {};
+        const nextManifest = {
+          ...baseManifest,
+          tiers: normalizedTiers,
+          version: Number(baseManifest.version || 0) + 1,
+          updatedAt: nowIso,
+          updatedBy: 'system_pricing_migration',
+        };
+        await putJsonToR2({
+          objectKey: PLATFORM_PUBLIC_MANIFEST_KEY,
+          data: nextManifest,
+          cacheControl: 'public, max-age=60, stale-while-revalidate=300',
+        });
+        cachedPublicPlatformManifest = {
+          manifest: nextManifest,
+          fetchedAt: Date.now(),
+        };
+        invalidateServerPricingTiersCache();
+      } catch {
+        // Non-blocking background self-heal
+      } finally {
+        serverPricingR2SelfHealInFlight = false;
+      }
+    })();
   }
 
   async function getServerPricingCatalogMap(
@@ -737,14 +838,18 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
 
     try {
       let rawTiers: any[] = [];
+      let r2ManifestDoc: Record<string, any> | null = null;
+      let cameFromR2 = false;
       if (getR2ConfigStatus().configured) {
         const r2Pricing = await getJsonFromR2<{ tiers?: any[] }>(PLATFORM_PRICING_TIERS_KEY).catch(() => null);
         if (Array.isArray(r2Pricing?.tiers) && r2Pricing.tiers.length > 0) {
           rawTiers = r2Pricing.tiers;
+          cameFromR2 = true;
         } else {
-          const r2Manifest = await getJsonFromR2<{ tiers?: any[] }>(PLATFORM_PUBLIC_MANIFEST_KEY).catch(() => null);
-          if (Array.isArray(r2Manifest?.tiers) && r2Manifest.tiers.length > 0) {
-            rawTiers = r2Manifest.tiers;
+          r2ManifestDoc = await getJsonFromR2<Record<string, any>>(PLATFORM_PUBLIC_MANIFEST_KEY).catch(() => null);
+          if (Array.isArray(r2ManifestDoc?.tiers) && r2ManifestDoc.tiers.length > 0) {
+            rawTiers = r2ManifestDoc.tiers;
+            cameFromR2 = true;
           }
         }
       }
@@ -752,7 +857,13 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
         const doc = await getFirestoreDoc('platform_settings', 'pricing_tiers', preferredBearerToken);
         rawTiers = Array.isArray(doc?.tiers) ? doc.tiers : [];
       }
-      for (const t of rawTiers) {
+
+      const normalizedResult = normalizeServerManifestTiersArray(rawTiers);
+      if (normalizedResult.changed && cameFromR2) {
+        triggerServerPricingR2SelfHeal(normalizedResult.tiers, r2ManifestDoc);
+      }
+
+      for (const t of normalizedResult.tiers) {
         if (!t || typeof t !== 'object') continue;
         const id = normalizeServerPlanTier(t.id, null);
         if (!t.id) continue;
@@ -769,22 +880,25 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
               : defLim.maxStaffUsers,
           maxProducts: defLim.maxProducts,
         };
+        const mPrice =
+          typeof t.monthlyPrice === 'number' && Number.isFinite(t.monthlyPrice) && t.monthlyPrice >= 0
+            ? t.monthlyPrice
+            : defPrice.monthlyPrice;
+        const aPrice =
+          typeof t.annualPrice === 'number' && Number.isFinite(t.annualPrice) && t.annualPrice >= 0
+            ? t.annualPrice
+            : defPrice.annualPrice;
+
         nextPricing[id] = {
-          monthlyPrice:
-            typeof t.monthlyPrice === 'number' && Number.isFinite(t.monthlyPrice) && t.monthlyPrice >= 0
-              ? t.monthlyPrice
-              : defPrice.monthlyPrice,
-          annualPrice:
-            typeof t.annualPrice === 'number' && Number.isFinite(t.annualPrice) && t.annualPrice >= 0
-              ? t.annualPrice
-              : defPrice.annualPrice,
+          monthlyPrice: mPrice,
+          annualPrice: aPrice,
           consultationFee:
             typeof t.consultationFee === 'number' && Number.isFinite(t.consultationFee) && t.consultationFee >= 0
               ? t.consultationFee
               : defPrice.consultationFee,
         };
       }
-      if (rawTiers.length > 0) {
+      if (normalizedResult.tiers.length > 0) {
         cachedServerPricingCatalog = {
           limits: nextLimits,
           pricing: nextPricing,
@@ -2559,19 +2673,19 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
   const EMAIL_OTP_RESEND_COOLDOWN_MS = 60 * 1000; // 60 seconds
   const EMAIL_OTP_MAX_ATTEMPTS = 5;
   const EMAIL_OTP_HMAC_KEY =
-    (process.env.EMAIL_OTP_SECRET || '').trim() ||
-    (process.env.DARAJA_CALLBACK_SECRET || '').trim() ||
+    cleanDarajaEnvValue(process.env.EMAIL_OTP_SECRET) ||
+    cleanDarajaEnvValue(process.env.DARAJA_CALLBACK_SECRET) ||
     crypto.randomBytes(32).toString('hex');
 
   if (process.env.NODE_ENV === 'production') {
     const ephemeralWarnings: string[] = [];
-    if (!(process.env.STAFF_TERMINAL_TOKEN_SECRET || process.env.SESSION_SECRET || '').trim()) {
+    if (!cleanDarajaEnvValue(process.env.STAFF_TERMINAL_TOKEN_SECRET || process.env.SESSION_SECRET)) {
       ephemeralWarnings.push('STAFF_TERMINAL_TOKEN_SECRET/SESSION_SECRET');
     }
-    if (!(process.env.EMAIL_OTP_SECRET || process.env.DARAJA_CALLBACK_SECRET || '').trim()) {
+    if (!cleanDarajaEnvValue(process.env.EMAIL_OTP_SECRET) && !cleanDarajaEnvValue(process.env.DARAJA_CALLBACK_SECRET)) {
       ephemeralWarnings.push('EMAIL_OTP_SECRET');
     }
-    if (!(process.env.DARAJA_CALLBACK_SECRET || process.env.DARAJA_PASSKEY || '').trim()) {
+    if (!cleanDarajaEnvValue(process.env.DARAJA_CALLBACK_SECRET) && !cleanDarajaEnvValue(process.env.DARAJA_PASSKEY)) {
       ephemeralWarnings.push('DARAJA_CALLBACK_SECRET');
     }
     if (ephemeralWarnings.length > 0) {
@@ -7133,6 +7247,119 @@ Extract:
     return darajaAdapter;
   }
 
+  function syncIntentToSubscriptionVault(intent: StoredPaymentIntent): void {
+    if (intent.flowType !== 'subscription') return;
+    saveSubscriptionIntent({
+      reference: intent.reference,
+      provider: intent.provider,
+      flowType: 'subscription',
+      channel: intent.channel,
+      amountKes: intent.amountKes,
+      status: intent.status,
+      businessId: intent.businessId,
+      darajaEnv: intent.darajaEnv,
+      ownerEmail: intent.ownerEmail,
+      planId: intent.planId,
+      billingCycle: intent.billingCycle,
+      durationDays: intent.durationDays,
+      checkoutRequestId: intent.checkoutRequestId,
+      merchantRequestId: intent.merchantRequestId,
+      mpesaReceiptNumber: intent.mpesaReceiptNumber,
+      phone: intent.phone,
+      resolvedBy: intent.resolvedBy,
+      adminNote: intent.adminNote,
+      reconciledByEmail: intent.reconciledByEmail,
+      activatedSubscription: intent.activatedSubscription,
+      gatewayResponse: intent.gatewayResponse,
+      paidAt: intent.paidAt,
+      createdAt: intent.createdAt,
+      updatedAt: intent.updatedAt || new Date().toISOString(),
+    });
+  }
+
+  function resolveDarajaCallbackOriginInfo(req: express.Request): {
+    callbackBase: string;
+    originUrl: string;
+    isPublicHttps: boolean;
+  } {
+    const normalizeOriginUrl = (raw?: string): string => {
+      const cleaned = cleanDarajaEnvValue(raw).replace(/\/+$/, '');
+      if (!cleaned) return '';
+      const withScheme = /^https?:\/\//i.test(cleaned)
+        ? cleaned
+        : /^[a-z0-9.-]+\.[a-z]{2,}(?::\d+)?(?:\/.*)?$/i.test(cleaned)
+        ? `https://${cleaned}`
+        : '';
+      if (!withScheme) return '';
+      try {
+        return new URL(withScheme).origin;
+      } catch {
+        return '';
+      }
+    };
+
+    const forwardedProto = String(req.headers['x-forwarded-proto'] || req.protocol || 'https')
+      .split(',')[0]
+      .trim()
+      .toLowerCase();
+    const forwardedHost = String(req.headers['x-forwarded-host'] || '')
+      .split(',')[0]
+      .trim();
+    const reqHost = forwardedHost || req.get('host') || 'localhost:3000';
+    const isLocalHost =
+      reqHost.startsWith('localhost') ||
+      reqHost.startsWith('127.0.0.1') ||
+      reqHost.startsWith('[::1]');
+    const computedProto = isLocalHost ? forwardedProto || 'http' : 'https';
+
+    const appBaseUrl =
+      normalizeOriginUrl(process.env.APP_URL) ||
+      normalizeOriginUrl(process.env.RAILWAY_STATIC_URL || process.env.RAILWAY_PUBLIC_DOMAIN) ||
+      `${computedProto}://${reqHost}`.replace(/\/+$/, '');
+
+    const rawCustomCallback = cleanDarajaEnvValue(process.env.DARAJA_CALLBACK_URL).replace(/\/+$/, '');
+    let callbackBase = `${appBaseUrl}/api/payments/daraja/callback`;
+    if (rawCustomCallback) {
+      if (rawCustomCallback.startsWith('/')) {
+        callbackBase = `${appBaseUrl}${rawCustomCallback}`;
+      } else {
+        const candidate = /^https?:\/\//i.test(rawCustomCallback)
+          ? rawCustomCallback
+          : /^[a-z0-9.-]+\.[a-z]{2,}(?::\d+)?(?:\/.*)?$/i.test(rawCustomCallback)
+          ? `https://${rawCustomCallback}`
+          : '';
+        if (candidate) {
+          try {
+            const parsedCb = new URL(candidate);
+            callbackBase = `${parsedCb.origin}${parsedCb.pathname}${parsedCb.search}`.replace(/\/+$/, '');
+          } catch {
+            console.warn('[Daraja] Ignoring invalid DARAJA_CALLBACK_URL env var; falling back to appBaseUrl');
+          }
+        } else {
+          console.warn('[Daraja] Ignoring malformed DARAJA_CALLBACK_URL env var; falling back to appBaseUrl');
+        }
+      }
+    }
+
+    let originUrl = appBaseUrl;
+    let isPublicHttps = false;
+    try {
+      const parsedFinal = new URL(callbackBase);
+      originUrl = parsedFinal.origin;
+      const hostLower = parsedFinal.hostname.toLowerCase();
+      const isPrivateHost =
+        hostLower === 'localhost' ||
+        hostLower === '127.0.0.1' ||
+        hostLower === '::1' ||
+        hostLower.endsWith('.local');
+      isPublicHttps = parsedFinal.protocol === 'https:' && !isPrivateHost;
+    } catch {
+      isPublicHttps = false;
+    }
+
+    return { callbackBase, originUrl, isPublicHttps };
+  }
+
   async function activateSubscriptionFromPayment(params: {
     reference: string;
     provider: PaymentRecordProvider;
@@ -7152,15 +7379,26 @@ Extract:
     const cycle: 'monthly' | 'annual' = params.billingCycle === 'annual' ? 'annual' : 'monthly';
     const durationDays =
       Number(params.durationDays) || (cycle === 'annual' ? 365 : 30);
-    const cachedIntent = paymentIntents.get(params.reference);
+    const cachedIntent =
+      paymentIntents.get(params.reference) || getSubscriptionIntentByRef(params.reference) || undefined;
+    let verifiedVaultSub = getVerifiedBusinessSubscription(params.businessId);
+    if (!verifiedVaultSub) {
+      verifiedVaultSub = await getVerifiedBusinessSubscriptionAsync(params.businessId).catch(() => null);
+    }
+
     const alreadyActivatedInMem =
       processedSubscriptionRefs.has(params.reference) && cachedIntent?.activatedSubscription;
+    const alreadyActivatedInVault =
+      verifiedVaultSub?.subscription?.lastPaymentReference === params.reference &&
+      verifiedVaultSub?.subscription?.status === 'active';
 
     // Idempotency guard: if this payment reference has already activated the store,
     // never re-extend expiresAt or double-credit affiliate commission.
     // Still backfill late-arriving mpesaReceiptNumber if present.
-    let isAlreadyActivated = Boolean(alreadyActivatedInMem);
-    let existingSubscription: Record<string, any> | undefined = cachedIntent?.activatedSubscription;
+    let isAlreadyActivated = Boolean(alreadyActivatedInMem || alreadyActivatedInVault);
+    let existingSubscription: Record<string, any> | undefined =
+      cachedIntent?.activatedSubscription ||
+      (alreadyActivatedInVault ? verifiedVaultSub?.subscription : undefined);
     let existingBiz: Record<string, any> | null = null;
 
     if (!isAlreadyActivated) {
@@ -7178,42 +7416,60 @@ Extract:
     }
 
     if (isAlreadyActivated && existingSubscription) {
-      if (
+      const needsReceiptBackfill = Boolean(
         params.mpesaReceiptNumber &&
-        existingSubscription.mpesaReceiptNumber !== params.mpesaReceiptNumber
-      ) {
-        const mergedSub = {
-          ...existingSubscription,
-          mpesaReceiptNumber: params.mpesaReceiptNumber,
-          lastMpesaReceipt: params.mpesaReceiptNumber,
-        };
-        await patchFirestoreDoc(
+          existingSubscription.mpesaReceiptNumber !== params.mpesaReceiptNumber
+      );
+      const mergedSub = needsReceiptBackfill
+        ? {
+            ...existingSubscription,
+            mpesaReceiptNumber: params.mpesaReceiptNumber,
+            lastMpesaReceipt: params.mpesaReceiptNumber,
+          }
+        : existingSubscription;
+
+      if (needsReceiptBackfill || (verifiedVaultSub && !verifiedVaultSub.firestoreSynced && params.preferredBearerToken)) {
+        const syncedNow = await patchFirestoreDoc(
           'businesses',
           params.businessId,
           {
-            subscription: {
-              mpesaReceiptNumber: params.mpesaReceiptNumber,
-              lastMpesaReceipt: params.mpesaReceiptNumber,
-            },
+            status: 'active',
+            plan: resolvedPlan,
+            subscription: mergedSub,
           },
-          ['subscription.mpesaReceiptNumber', 'subscription.lastMpesaReceipt'],
+          ['status', 'plan', 'subscription'],
           params.preferredBearerToken
         );
-        return mergedSub;
+        saveVerifiedBusinessSubscription({
+          businessId: params.businessId,
+          plan: resolvedPlan,
+          status: 'active',
+          subscription: mergedSub,
+          firestoreSynced: syncedNow || Boolean(verifiedVaultSub?.firestoreSynced),
+          updatedAt: new Date().toISOString(),
+        });
       }
-      return existingSubscription;
+      return mergedSub;
     }
 
     const nowIso = params.paidAt || new Date().toISOString();
-    const existingExpMs = existingBiz?.subscription?.expiresAt
+    const firestoreExpMs = existingBiz?.subscription?.expiresAt
       ? new Date(String(existingBiz.subscription.expiresAt)).getTime()
       : 0;
+    const vaultExpMs =
+      verifiedVaultSub?.subscription?.status === 'active' &&
+      verifiedVaultSub?.subscription?.expiresAt
+        ? new Date(String(verifiedVaultSub.subscription.expiresAt)).getTime()
+        : 0;
+    const isCurrentlyActive =
+      existingBiz?.subscription?.status === 'active' ||
+      verifiedVaultSub?.subscription?.status === 'active';
+    const existingExpMs = Math.max(
+      Number.isFinite(firestoreExpMs) ? firestoreExpMs : 0,
+      Number.isFinite(vaultExpMs) ? vaultExpMs : 0
+    );
     const renewalBaseMs =
-      existingBiz?.subscription?.status === 'active' &&
-      Number.isFinite(existingExpMs) &&
-      existingExpMs > Date.now()
-        ? existingExpMs
-        : Date.now();
+      isCurrentlyActive && existingExpMs > Date.now() ? existingExpMs : Date.now();
     const expiresAt = new Date(renewalBaseMs + durationDays * 24 * 60 * 60 * 1000).toISOString();
     const activatedSubscription: Record<string, any> = {
       status: 'active',
@@ -7233,7 +7489,7 @@ Extract:
         : {}),
     };
 
-    await patchFirestoreDoc(
+    const firestoreSynced = await patchFirestoreDoc(
       'businesses',
       params.businessId,
       {
@@ -7244,6 +7500,15 @@ Extract:
       ['status', 'plan', 'subscription'],
       params.preferredBearerToken
     );
+
+    saveVerifiedBusinessSubscription({
+      businessId: params.businessId,
+      plan: resolvedPlan,
+      status: 'active',
+      subscription: activatedSubscription,
+      firestoreSynced,
+      updatedAt: nowIso,
+    });
 
     creditAffiliateCommissionOnPayment({
       paymentReference: params.reference,
@@ -7269,10 +7534,35 @@ Extract:
   }
 
   const darajaPoller = new DarajaSubscriptionPoller(darajaAdapter, {
-    getIntentStatus: (reference) => paymentIntents.get(reference)?.status,
+    getIntentStatus: (reference) =>
+      paymentIntents.get(reference)?.status || getSubscriptionIntentByRef(reference)?.status,
     fetchPendingFromStore: async () => {
-      const docs = await queryFirestoreDocs('payment_records', 'status', 'pending', 50);
-      const tasks: PendingDarajaSubscriptionTask[] = [];
+      const taskMap = new Map<string, PendingDarajaSubscriptionTask>();
+
+      const vaultPending = listPendingSubscriptionIntents();
+      for (const item of vaultPending) {
+        if (!item.reference || !item.checkoutRequestId) continue;
+        checkoutRequestToRef.set(item.checkoutRequestId, item.reference);
+        const createdAtMs = item.createdAt ? new Date(item.createdAt).getTime() : Date.now();
+        if (!paymentIntents.has(item.reference)) {
+          paymentIntents.set(item.reference, { ...item });
+        }
+        taskMap.set(item.reference, {
+          reference: item.reference,
+          checkoutRequestId: item.checkoutRequestId,
+          businessId: item.businessId,
+          planId: item.planId,
+          billingCycle: item.billingCycle === 'annual' ? 'annual' : 'monthly',
+          durationDays: item.durationDays,
+          amountKes: Number(item.amountKes || 0),
+          phone: item.phone,
+          createdAtMs: Number.isFinite(createdAtMs) ? createdAtMs : Date.now(),
+          pollAttempts: Number(item.pollAttempts || 0),
+          status: item.status === 'pay_offline' ? 'pay_offline' : 'pending',
+        });
+      }
+
+      const docs = await queryFirestoreDocs('payment_records', 'status', 'pending', 50).catch(() => []);
       for (const doc of docs) {
         if (
           doc.provider === 'daraja' &&
@@ -7282,6 +7572,10 @@ Extract:
         ) {
           const ref = String(doc.reference);
           const checkoutRequestId = String(doc.checkoutRequestId);
+          const vaultRecord = getSubscriptionIntentByRef(ref);
+          if (vaultRecord && vaultRecord.status !== 'pending' && vaultRecord.status !== 'pay_offline') {
+            continue;
+          }
           checkoutRequestToRef.set(checkoutRequestId, ref);
           const createdAtMs = doc.createdAt ? new Date(String(doc.createdAt)).getTime() : Date.now();
           if (!paymentIntents.has(ref)) {
@@ -7302,26 +7596,29 @@ Extract:
               createdAt: String(doc.createdAt || new Date().toISOString()),
             });
           }
-          tasks.push({
-            reference: ref,
-            checkoutRequestId,
-            businessId: doc.businessId ? String(doc.businessId) : undefined,
-            planId: doc.planId ? String(doc.planId) : undefined,
-            billingCycle: doc.billingCycle === 'annual' ? 'annual' : 'monthly',
-            durationDays: doc.durationDays ? Number(doc.durationDays) : undefined,
-            amountKes: Number(doc.amountKes || 0),
-            phone: doc.phone ? String(doc.phone) : undefined,
-            createdAtMs: Number.isFinite(createdAtMs) ? createdAtMs : Date.now(),
-            pollAttempts: Number(doc.pollAttempts || 0),
-            status: 'pending',
-          });
+          if (!taskMap.has(ref)) {
+            taskMap.set(ref, {
+              reference: ref,
+              checkoutRequestId,
+              businessId: doc.businessId ? String(doc.businessId) : undefined,
+              planId: doc.planId ? String(doc.planId) : undefined,
+              billingCycle: doc.billingCycle === 'annual' ? 'annual' : 'monthly',
+              durationDays: doc.durationDays ? Number(doc.durationDays) : undefined,
+              amountKes: Number(doc.amountKes || 0),
+              phone: doc.phone ? String(doc.phone) : undefined,
+              createdAtMs: Number.isFinite(createdAtMs) ? createdAtMs : Date.now(),
+              pollAttempts: Number(doc.pollAttempts || 0),
+              status: 'pending',
+            });
+          }
         }
       }
-      return tasks;
+      return Array.from(taskMap.values());
     },
     onResolvedSuccess: async (task, verification) => {
       const nowIso = verification.paidAt || new Date().toISOString();
-      const existing = paymentIntents.get(task.reference);
+      const existing =
+        paymentIntents.get(task.reference) || getSubscriptionIntentByRef(task.reference) || undefined;
       const updatedIntent: StoredPaymentIntent = {
         ...(existing || {
           reference: task.reference,
@@ -7338,8 +7635,10 @@ Extract:
           createdAt: new Date(task.createdAtMs).toISOString(),
         }),
         status: 'success',
+        resolvedBy: 'stk_query_poller',
         gatewayResponse: verification.gatewayResponse || 'Approved via Daraja STK Query',
         paidAt: nowIso,
+        updatedAt: new Date().toISOString(),
         ...(verification.mpesaReceiptNumber
           ? { mpesaReceiptNumber: verification.mpesaReceiptNumber }
           : {}),
@@ -7366,6 +7665,8 @@ Extract:
         }
       }
 
+      syncIntentToSubscriptionVault(updatedIntent);
+
       await patchFirestoreDoc('payment_records', task.reference, {
         reference: task.reference,
         provider: 'daraja',
@@ -7373,18 +7674,40 @@ Extract:
         gatewayResponse: updatedIntent.gatewayResponse,
         resolvedBy: 'stk_query_poller',
         pollAttempts: task.pollAttempts,
+        ...(updatedIntent.mpesaReceiptNumber
+          ? { mpesaReceiptNumber: updatedIntent.mpesaReceiptNumber }
+          : {}),
         paidAt: nowIso,
         updatedAt: nowIso,
       }).catch(() => {});
     },
     onResolvedFailed: async (task, terminalStatus, reason) => {
       const nowIso = new Date().toISOString();
-      const existing = paymentIntents.get(task.reference);
-      if (existing) {
-        existing.status = terminalStatus;
-        existing.gatewayResponse = reason;
-        paymentIntents.set(task.reference, existing);
-      }
+      const existing =
+        paymentIntents.get(task.reference) || getSubscriptionIntentByRef(task.reference) || undefined;
+      const failedIntent: StoredPaymentIntent = {
+        ...(existing || {
+          reference: task.reference,
+          provider: 'daraja',
+          flowType: 'subscription',
+          channel: 'mpesa_stk',
+          amountKes: task.amountKes,
+          businessId: task.businessId,
+          planId: task.planId,
+          billingCycle: task.billingCycle,
+          durationDays: task.durationDays,
+          checkoutRequestId: task.checkoutRequestId,
+          phone: task.phone,
+          createdAt: new Date(task.createdAtMs).toISOString(),
+        }),
+        status: terminalStatus,
+        resolvedBy: 'stk_query_poller',
+        gatewayResponse: reason,
+        updatedAt: nowIso,
+      };
+      paymentIntents.set(task.reference, failedIntent);
+      syncIntentToSubscriptionVault(failedIntent);
+
       await patchFirestoreDoc('payment_records', task.reference, {
         reference: task.reference,
         provider: 'daraja',
@@ -7398,14 +7721,19 @@ Extract:
   });
   darajaPoller.start();
 
-  app.get('/api/payments/config', (_req, res) => {
+  app.get('/api/payments/config', (req, res) => {
     const subscriptionMpesaAdapter = resolveAdapterForPayment();
+    const darajaEnv = darajaAdapter.getEnvironment();
+    const callbackInfo = resolveDarajaCallbackOriginInfo(req);
     return res.json({
       provider: subscriptionMpesaAdapter.providerName,
       configured: subscriptionMpesaAdapter.isConfigured(),
       subscriptionMpesaProvider: subscriptionMpesaAdapter.providerName,
       darajaConfigured: darajaAdapter.isConfigured(),
-      darajaEnv: darajaAdapter.getEnvironment(),
+      darajaEnv,
+      transactionType: darajaAdapter.getTransactionType(),
+      callbackReady: darajaEnv !== 'production' || callbackInfo.isPublicHttps,
+      r2VaultConfigured: getR2ConfigStatus().configured,
       firestoreAdminConfigured: hasServiceAccountCredentials(),
       channels: ['mpesa_stk'],
     });
@@ -7662,6 +7990,18 @@ Extract:
         cachedPublicPlatformManifest &&
         Date.now() - cachedPublicPlatformManifest.fetchedAt < PUBLIC_MANIFEST_SERVER_TTL_MS
       ) {
+        const cachedRaw = cachedPublicPlatformManifest.manifest;
+        const normalizedCached = Array.isArray(cachedRaw?.tiers)
+          ? normalizeServerManifestTiersArray(cachedRaw.tiers)
+          : { tiers: cachedRaw?.tiers, changed: false };
+        const safeCachedManifest =
+          normalizedCached.changed && cachedRaw
+            ? { ...cachedRaw, tiers: normalizedCached.tiers }
+            : cachedRaw;
+        if (normalizedCached.changed) {
+          cachedPublicPlatformManifest = { manifest: safeCachedManifest, fetchedAt: Date.now() };
+          triggerServerPricingR2SelfHeal(normalizedCached.tiers, safeCachedManifest);
+        }
         res.setHeader('Cache-Control', 'public, max-age=60, stale-while-revalidate=300');
         return res.json({
           ok: true,
@@ -7669,12 +8009,13 @@ Extract:
           found: true,
           manifestUrl: urls.manifestUrl,
           pricingUrl: urls.pricingUrl,
-          manifest: cachedPublicPlatformManifest.manifest,
+          manifest: safeCachedManifest,
+          legacyPricingDetected: normalizedCached.changed,
         });
       }
 
-      const manifest = await getJsonFromR2<Record<string, any>>(PLATFORM_PUBLIC_MANIFEST_KEY).catch(() => null);
-      if (!manifest || typeof manifest !== 'object') {
+      const rawManifest = await getJsonFromR2<Record<string, any>>(PLATFORM_PUBLIC_MANIFEST_KEY).catch(() => null);
+      if (!rawManifest || typeof rawManifest !== 'object') {
         return res.json({
           ok: true,
           configured: true,
@@ -7683,6 +8024,17 @@ Extract:
           pricingUrl: urls.pricingUrl,
           manifest: null,
         });
+      }
+
+      const normalizedManifestTiers = Array.isArray(rawManifest.tiers)
+        ? normalizeServerManifestTiersArray(rawManifest.tiers)
+        : { tiers: rawManifest.tiers, changed: false };
+      const manifest = normalizedManifestTiers.changed
+        ? { ...rawManifest, tiers: normalizedManifestTiers.tiers }
+        : rawManifest;
+
+      if (normalizedManifestTiers.changed) {
+        triggerServerPricingR2SelfHeal(normalizedManifestTiers.tiers, manifest);
       }
 
       cachedPublicPlatformManifest = {
@@ -7697,6 +8049,7 @@ Extract:
         manifestUrl: urls.manifestUrl,
         pricingUrl: urls.pricingUrl,
         manifest,
+        legacyPricingDetected: normalizedManifestTiers.changed,
       });
     } catch (err: any) {
       return res.status(500).json({
@@ -7777,18 +8130,25 @@ Extract:
       }
 
       if (incomingTiers) {
-        nextManifest.tiers = incomingTiers;
+        const sanitizedTiers = normalizeServerManifestTiersArray(incomingTiers).tiers;
+        nextManifest.tiers = sanitizedTiers;
         await putJsonToR2({
           objectKey: PLATFORM_PRICING_TIERS_KEY,
           data: {
             id: 'pricing_tiers',
-            tiers: incomingTiers,
+            tiers: sanitizedTiers,
             updatedAt: nowIso,
             updatedBy: actor,
           },
           cacheControl: 'public, max-age=60, stale-while-revalidate=300',
         });
         invalidateServerPricingTiersCache();
+      } else if (Array.isArray(nextManifest.tiers)) {
+        const existingNorm = normalizeServerManifestTiersArray(nextManifest.tiers);
+        if (existingNorm.changed) {
+          nextManifest.tiers = existingNorm.tiers;
+          invalidateServerPricingTiersCache();
+        }
       }
 
       const published = await putJsonToR2({
@@ -8146,6 +8506,7 @@ Extract:
         ...(activatedSubscription ? { activatedSubscription } : {}),
       };
       paymentIntents.set(cleanRef, updatedIntent);
+      syncIntentToSubscriptionVault(updatedIntent);
 
       const afterSnapshot = {
         status: targetStatus,
@@ -9489,88 +9850,146 @@ Extract:
       }
 
       let subscriptionOwnerEmail = verifiedCaller?.email || '';
-      if (resolvedFlow === 'subscription' && businessId && !metadata?.forceNew) {
+      if (resolvedFlow === 'subscription' && businessId) {
         const cleanSubBizId = String(businessId).trim();
         const bizDocForOwner = await getFirestoreDoc('businesses', cleanSubBizId, bearerToken).catch(() => null);
         if (bizDocForOwner?.ownerEmail) {
           subscriptionOwnerEmail = String(bizDocForOwner.ownerEmail).trim().toLowerCase();
         }
 
-        const PENDING_WINDOW_MS = 90_000;
-        const nowMs = Date.now();
-        let activePending: StoredPaymentIntent | undefined;
-
-        for (const candidate of paymentIntents.values()) {
-          if (
-            candidate.flowType === 'subscription' &&
-            candidate.businessId === cleanSubBizId &&
-            (candidate.status === 'pending' || candidate.status === 'pay_offline')
-          ) {
-            const ageMs = nowMs - new Date(candidate.createdAt).getTime();
-            if (Number.isFinite(ageMs) && ageMs >= 0 && ageMs <= PENDING_WINDOW_MS) {
-              activePending = candidate;
-              break;
+        if (metadata?.forceNew) {
+          const abandonedInVault = markSupersededSubscriptionIntentsAbandoned(cleanSubBizId);
+          const abandonedRefs = new Set(abandonedInVault.map((i) => i.reference));
+          for (const [memRef, candidate] of paymentIntents.entries()) {
+            if (
+              candidate.flowType === 'subscription' &&
+              candidate.businessId === cleanSubBizId &&
+              (candidate.status === 'pending' || candidate.status === 'pay_offline')
+            ) {
+              candidate.status = 'abandoned';
+              candidate.gatewayResponse = 'Superseded by a new subscription payment attempt.';
+              candidate.updatedAt = new Date().toISOString();
+              paymentIntents.set(memRef, candidate);
+              abandonedRefs.add(memRef);
             }
           }
-        }
+          for (const refToStop of abandonedRefs) {
+            darajaPoller.markResolved(refToStop);
+            patchFirestoreDoc(
+              'payment_records',
+              refToStop,
+              {
+                status: 'abandoned',
+                gatewayResponse: 'Superseded by a new subscription payment attempt.',
+                updatedAt: new Date().toISOString(),
+              },
+              ['status', 'gatewayResponse', 'updatedAt'],
+              bearerToken
+            ).catch(() => {});
+          }
+        } else {
+          const PENDING_WINDOW_MS = 90_000;
+          const nowMs = Date.now();
+          let activePending: StoredPaymentIntent | undefined;
 
-        if (!activePending) {
-          const recentDocs = await queryFirestoreDocs('payment_records', 'businessId', cleanSubBizId, 15).catch(() => []);
-          for (const doc of recentDocs) {
+          for (const candidate of paymentIntents.values()) {
             if (
-              doc.flowType === 'subscription' &&
-              (doc.status === 'pending' || doc.status === 'pay_offline') &&
-              doc.reference &&
-              doc.createdAt
+              candidate.flowType === 'subscription' &&
+              candidate.businessId === cleanSubBizId &&
+              (candidate.status === 'pending' || candidate.status === 'pay_offline')
             ) {
-              const ageMs = nowMs - new Date(String(doc.createdAt)).getTime();
+              const ageMs = nowMs - new Date(candidate.createdAt).getTime();
               if (Number.isFinite(ageMs) && ageMs >= 0 && ageMs <= PENDING_WINDOW_MS) {
-                activePending = {
-                  reference: String(doc.reference),
-                  provider: doc.provider === 'paystack' ? 'paystack' : 'daraja',
-                  flowType: 'subscription',
-                  channel: doc.channel === 'card' ? 'card' : 'mpesa_stk',
-                  amountKes: Number(doc.amountKes || 0),
-                  status: doc.status as StoredPaymentIntent['status'],
-                  businessId: cleanSubBizId,
-                  ownerEmail: doc.ownerEmail ? String(doc.ownerEmail) : subscriptionOwnerEmail,
-                  planId: doc.planId ? String(doc.planId) : undefined,
-                  billingCycle: doc.billingCycle === 'annual' ? 'annual' : 'monthly',
-                  durationDays: doc.durationDays ? Number(doc.durationDays) : undefined,
-                  checkoutRequestId: doc.checkoutRequestId ? String(doc.checkoutRequestId) : undefined,
-                  authorizationUrl: doc.authorizationUrl ? String(doc.authorizationUrl) : undefined,
-                  phone: doc.phone ? String(doc.phone) : undefined,
-                  createdAt: String(doc.createdAt),
-                };
-                paymentIntents.set(activePending.reference, activePending);
-                if (activePending.checkoutRequestId) {
-                  checkoutRequestToRef.set(activePending.checkoutRequestId, activePending.reference);
-                }
+                activePending = candidate;
                 break;
               }
             }
           }
-        }
 
-        if (activePending) {
-          return res.status(409).json({
-            success: false,
-            code: 'DUPLICATE_PENDING_PAYMENT',
-            error: `A subscription payment (${activePending.reference}) is already awaiting confirmation for this store. Resuming active verification to prevent double payment.`,
-            existingIntent: {
-              reference: activePending.reference,
-              provider: activePending.provider,
-              channel: activePending.channel,
-              planId: activePending.planId,
-              billingCycle: activePending.billingCycle || 'monthly',
-              amountKes: activePending.amountKes,
-              phone: activePending.phone,
-              status: activePending.status,
-              checkoutRequestId: activePending.checkoutRequestId,
-              authorizationUrl: activePending.authorizationUrl,
-              createdAt: activePending.createdAt,
-            },
-          });
+          if (!activePending) {
+            const vaultRecords = await listSubscriptionIntentsByBusinessAsync(cleanSubBizId).catch(() => []);
+            for (const rec of vaultRecords) {
+              if (rec.status === 'pending' || rec.status === 'pay_offline') {
+                const ageMs = nowMs - new Date(rec.createdAt).getTime();
+                if (Number.isFinite(ageMs) && ageMs >= 0 && ageMs <= PENDING_WINDOW_MS) {
+                  activePending = { ...rec };
+                  paymentIntents.set(activePending.reference, activePending);
+                  if (activePending.checkoutRequestId) {
+                    checkoutRequestToRef.set(activePending.checkoutRequestId, activePending.reference);
+                  }
+                  break;
+                }
+              }
+            }
+          }
+
+          if (!activePending) {
+            let recentDocs = await queryFirestoreDocs('payment_records', 'businessId', cleanSubBizId, 15).catch(() => []);
+            if (recentDocs.length === 0 && bearerToken) {
+              recentDocs = await queryFirestoreDocsWithToken(
+                'payment_records',
+                'businessId',
+                cleanSubBizId,
+                15,
+                bearerToken
+              ).catch(() => []);
+            }
+            for (const doc of recentDocs) {
+              if (
+                doc.flowType === 'subscription' &&
+                (doc.status === 'pending' || doc.status === 'pay_offline') &&
+                doc.reference &&
+                doc.createdAt
+              ) {
+                const ageMs = nowMs - new Date(String(doc.createdAt)).getTime();
+                if (Number.isFinite(ageMs) && ageMs >= 0 && ageMs <= PENDING_WINDOW_MS) {
+                  activePending = {
+                    reference: String(doc.reference),
+                    provider: doc.provider === 'paystack' ? 'paystack' : 'daraja',
+                    flowType: 'subscription',
+                    channel: doc.channel === 'card' ? 'card' : 'mpesa_stk',
+                    amountKes: Number(doc.amountKes || 0),
+                    status: doc.status as StoredPaymentIntent['status'],
+                    businessId: cleanSubBizId,
+                    ownerEmail: doc.ownerEmail ? String(doc.ownerEmail) : subscriptionOwnerEmail,
+                    planId: doc.planId ? String(doc.planId) : undefined,
+                    billingCycle: doc.billingCycle === 'annual' ? 'annual' : 'monthly',
+                    durationDays: doc.durationDays ? Number(doc.durationDays) : undefined,
+                    checkoutRequestId: doc.checkoutRequestId ? String(doc.checkoutRequestId) : undefined,
+                    authorizationUrl: doc.authorizationUrl ? String(doc.authorizationUrl) : undefined,
+                    phone: doc.phone ? String(doc.phone) : undefined,
+                    createdAt: String(doc.createdAt),
+                  };
+                  paymentIntents.set(activePending.reference, activePending);
+                  if (activePending.checkoutRequestId) {
+                    checkoutRequestToRef.set(activePending.checkoutRequestId, activePending.reference);
+                  }
+                  break;
+                }
+              }
+            }
+          }
+
+          if (activePending) {
+            return res.status(409).json({
+              success: false,
+              code: 'DUPLICATE_PENDING_PAYMENT',
+              error: `A subscription payment (${activePending.reference}) is already awaiting confirmation for this store. Resuming active verification to prevent double payment.`,
+              existingIntent: {
+                reference: activePending.reference,
+                provider: activePending.provider,
+                channel: activePending.channel,
+                planId: activePending.planId,
+                billingCycle: activePending.billingCycle || 'monthly',
+                amountKes: activePending.amountKes,
+                phone: activePending.phone,
+                status: activePending.status,
+                checkoutRequestId: activePending.checkoutRequestId,
+                authorizationUrl: activePending.authorizationUrl,
+                createdAt: activePending.createdAt,
+              },
+            });
+          }
         }
       }
 
@@ -9595,72 +10014,23 @@ Extract:
         ...(resolvedFlow === 'subscription' ? { billingCycle, durationDays } : {}),
       };
 
-      const cleanEnvUrl = (raw?: string): string => {
-        const trimmed = String(raw || '')
-          .trim()
-          .replace(/^['"]|['"]$/g, '')
-          .replace(/\/+$/, '');
-        if (!trimmed || /^MY_/i.test(trimmed)) return '';
-        return trimmed;
-      };
-
-      const normalizeOriginUrl = (raw?: string): string => {
-        const cleaned = cleanEnvUrl(raw);
-        if (!cleaned) return '';
-        const withScheme = /^https?:\/\//i.test(cleaned)
-          ? cleaned
-          : /^[a-z0-9.-]+\.[a-z]{2,}(?::\d+)?(?:\/.*)?$/i.test(cleaned)
-          ? `https://${cleaned}`
-          : '';
-        if (!withScheme) return '';
-        try {
-          const parsed = new URL(withScheme);
-          return parsed.origin;
-        } catch {
-          return '';
-        }
-      };
-
-      const forwardedProto = String(req.headers['x-forwarded-proto'] || req.protocol || 'https')
-        .split(',')[0]
-        .trim();
-      const forwardedHost = String(req.headers['x-forwarded-host'] || '')
-        .split(',')[0]
-        .trim();
-      const reqHost = forwardedHost || req.get('host') || 'localhost:3000';
-      const isLocalHost = reqHost.startsWith('localhost') || reqHost.startsWith('127.0.0.1');
-      const computedProto = isLocalHost ? forwardedProto : 'https';
-
-      const appBaseUrl =
-        normalizeOriginUrl(process.env.APP_URL) ||
-        normalizeOriginUrl(process.env.RAILWAY_STATIC_URL || process.env.RAILWAY_PUBLIC_DOMAIN) ||
-        `${computedProto}://${reqHost}`.replace(/\/+$/, '');
-
-      const darajaCallbackSecret = (process.env.DARAJA_CALLBACK_SECRET || '').trim();
-      const callbackSig = signDarajaCallbackRef(reference);
-      const rawCustomCallback = cleanEnvUrl(process.env.DARAJA_CALLBACK_URL);
-      let darajaCallbackBase = `${appBaseUrl}/api/payments/daraja/callback`;
-      if (rawCustomCallback) {
-        if (rawCustomCallback.startsWith('/')) {
-          darajaCallbackBase = `${appBaseUrl}${rawCustomCallback}`;
-        } else {
-          const candidate = /^https?:\/\//i.test(rawCustomCallback)
-            ? rawCustomCallback
-            : /^[a-z0-9.-]+\.[a-z]{2,}(?::\d+)?(?:\/.*)?$/i.test(rawCustomCallback)
-            ? `https://${rawCustomCallback}`
-            : '';
-          if (candidate) {
-            try {
-              const parsedCb = new URL(candidate);
-              darajaCallbackBase = `${parsedCb.origin}${parsedCb.pathname}${parsedCb.search}`.replace(/\/+$/, '');
-            } catch {
-              console.warn('[Daraja] Ignoring invalid DARAJA_CALLBACK_URL env var; falling back to appBaseUrl');
-            }
-          } else {
-            console.warn('[Daraja] Ignoring malformed DARAJA_CALLBACK_URL env var; falling back to appBaseUrl');
-          }
-        }
+      const callbackInfo = resolveDarajaCallbackOriginInfo(req);
+      if (
+        resolvedFlow === 'subscription' &&
+        darajaAdapter.getEnvironment() === 'production' &&
+        !callbackInfo.isPublicHttps
+      ) {
+        return res.status(422).json({
+          success: false,
+          code: 'CALLBACK_URL_INVALID',
+          error:
+            'Production Safaricom M-Pesa requires an HTTPS public callback URL. Configure APP_URL or DARAJA_CALLBACK_URL on the server.',
+        });
       }
+
+      const darajaCallbackSecret = cleanDarajaEnvValue(process.env.DARAJA_CALLBACK_SECRET);
+      const callbackSig = signDarajaCallbackRef(reference);
+      const darajaCallbackBase = callbackInfo.callbackBase;
       const callbackSep = darajaCallbackBase.includes('?') ? '&' : '?';
       const darajaCallbackUrl = `${darajaCallbackBase}${callbackSep}ref=${encodeURIComponent(reference)}&sig=${encodeURIComponent(callbackSig)}${
         darajaCallbackSecret ? `&token=${encodeURIComponent(darajaCallbackSecret)}` : ''
@@ -9710,7 +10080,11 @@ Extract:
         status: result.status,
         businessId,
         ...(resolvedPosLocationId ? { locationId: resolvedPosLocationId } : {}),
-        ...(resolvedPosDarajaEnv ? { darajaEnv: resolvedPosDarajaEnv } : {}),
+        ...(resolvedPosDarajaEnv
+          ? { darajaEnv: resolvedPosDarajaEnv }
+          : resolvedFlow === 'subscription'
+          ? { darajaEnv: darajaAdapter.getEnvironment() }
+          : {}),
         ownerEmail: subscriptionOwnerEmail || verifiedCaller?.email || payerEmail,
         planId: normalizedPlanId || planId,
         billingCycle: resolvedFlow === 'subscription' ? billingCycle : undefined,
@@ -9719,10 +10093,15 @@ Extract:
         merchantRequestId: result.merchantRequestId,
         phone: String(phone),
         createdAt: nowIso,
+        updatedAt: nowIso,
       };
       paymentIntents.set(result.reference, intentRecord);
       if (result.checkoutRequestId) {
         checkoutRequestToRef.set(result.checkoutRequestId, result.reference);
+      }
+
+      if (resolvedFlow === 'subscription') {
+        syncIntentToSubscriptionVault(intentRecord);
       }
 
       if (resolvedFlow === 'pos_sale' && businessId) {
@@ -9740,27 +10119,33 @@ Extract:
         });
       }
 
-      await patchFirestoreDoc('payment_records', result.reference, {
-        reference: result.reference,
-        provider: result.provider,
-        flowType: resolvedFlow,
-        channel: resolvedChannel,
-        amountKes: effectiveAmountKes,
-        status: result.status,
-        businessId: businessId || '',
-        ...(resolvedPosLocationId ? { locationId: resolvedPosLocationId } : {}),
-        ...(resolvedPosDarajaEnv ? { darajaEnv: resolvedPosDarajaEnv } : {}),
-        ownerEmail: subscriptionOwnerEmail || verifiedCaller?.email || payerEmail,
-        planId: normalizedPlanId || planId || '',
-        billingCycle: resolvedFlow === 'subscription' ? billingCycle : '',
-        durationDays: durationDays || 30,
-        checkoutRequestId: result.checkoutRequestId || '',
-        merchantRequestId: result.merchantRequestId || '',
-        phone: String(phone || ''),
-        customerEmail: payerEmail,
-        createdAt: nowIso,
-        updatedAt: nowIso,
-      }).catch(() => {});
+      await patchFirestoreDoc(
+        'payment_records',
+        result.reference,
+        {
+          reference: result.reference,
+          provider: result.provider,
+          flowType: resolvedFlow,
+          channel: resolvedChannel,
+          amountKes: effectiveAmountKes,
+          status: result.status,
+          businessId: businessId || '',
+          ...(resolvedPosLocationId ? { locationId: resolvedPosLocationId } : {}),
+          ...(intentRecord.darajaEnv ? { darajaEnv: intentRecord.darajaEnv } : {}),
+          ownerEmail: subscriptionOwnerEmail || verifiedCaller?.email || payerEmail,
+          planId: normalizedPlanId || planId || '',
+          billingCycle: resolvedFlow === 'subscription' ? billingCycle : '',
+          durationDays: durationDays || 30,
+          checkoutRequestId: result.checkoutRequestId || '',
+          merchantRequestId: result.merchantRequestId || '',
+          phone: String(phone || ''),
+          customerEmail: payerEmail,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        },
+        undefined,
+        bearerToken
+      ).catch(() => {});
 
       if (
         result.provider === 'daraja' &&
@@ -9794,7 +10179,7 @@ Extract:
 
   app.post('/api/payments/daraja/callback', async (req, res) => {
     try {
-      const configuredSecret = (process.env.DARAJA_CALLBACK_SECRET || '').trim();
+      const configuredSecret = cleanDarajaEnvValue(process.env.DARAJA_CALLBACK_SECRET);
       if (configuredSecret) {
         const providedToken = String(req.query?.token || '').trim();
         const expectedBuf = Buffer.from(configuredSecret);
@@ -9814,6 +10199,16 @@ Extract:
 
       let ref = checkoutRequestToRef.get(parsed.checkoutRequestId);
       let intent = ref ? paymentIntents.get(ref) : undefined;
+
+      if (!intent) {
+        const diskSubIntent = getSubscriptionIntentByCheckoutRequestId(parsed.checkoutRequestId);
+        if (diskSubIntent) {
+          ref = diskSubIntent.reference;
+          intent = { ...diskSubIntent };
+          checkoutRequestToRef.set(parsed.checkoutRequestId, ref);
+          paymentIntents.set(ref, intent);
+        }
+      }
 
       if (!intent) {
         const diskPosIntent = getPosStkIntentByCheckoutRequestId(parsed.checkoutRequestId);
@@ -9885,10 +10280,10 @@ Extract:
       }
 
       // If no DARAJA_CALLBACK_SECRET is configured, authenticate callback via our HMAC URL signature
-      // or by independently confirming success directly with Safaricom Daraja STK Query API.
+      // or by independently confirming status directly with Safaricom Daraja STK Query API.
       const providedSig = String(req.query?.sig || '').trim();
       const hasValidSig = Boolean(configuredSecret) || verifyDarajaCallbackSig(intent.reference, providedSig);
-      if (!hasValidSig && parsed.resultCode === 0) {
+      if (!hasValidSig) {
         let cbVerifyAdapter = darajaAdapter;
         if (intent.flowType === 'pos_sale' && intent.businessId) {
           const resolvedCreds = await resolveMerchantDarajaCredentials(intent.businessId, intent.locationId);
@@ -9897,12 +10292,14 @@ Extract:
           }
         }
         const liveCheck = await cbVerifyAdapter.verifyTransaction(parsed.checkoutRequestId);
-        if (!liveCheck.verified || liveCheck.status !== 'success') {
-          console.warn('[Daraja Callback] Rejected unverified ResultCode=0 callback for:', parsed.checkoutRequestId);
-          return res.status(401).json({ ResultCode: 1, ResultDesc: 'Callback authenticity verification failed' });
+        if (parsed.resultCode === 0) {
+          if (!liveCheck.verified || liveCheck.status !== 'success') {
+            console.warn('[Daraja Callback] Rejected unverified ResultCode=0 callback for:', parsed.checkoutRequestId);
+            return res.status(401).json({ ResultCode: 1, ResultDesc: 'Callback authenticity verification failed' });
+          }
+        } else if (liveCheck.status !== 'failed' && liveCheck.status !== 'abandoned') {
+          return res.status(401).json({ ResultCode: 1, ResultDesc: 'Invalid callback signature' });
         }
-      } else if (!hasValidSig) {
-        return res.status(401).json({ ResultCode: 1, ResultDesc: 'Invalid callback signature' });
       }
 
       const resolvedRef = intent.reference;
@@ -9918,7 +10315,9 @@ Extract:
           if (intent) {
             intent.status = 'failed';
             intent.gatewayResponse = mismatchMsg;
+            intent.updatedAt = nowIso;
             paymentIntents.set(resolvedRef, intent);
+            syncIntentToSubscriptionVault(intent);
             if (intent.flowType === 'pos_sale' && intent.businessId) {
               savePosStkIntent({
                 reference: resolvedRef,
@@ -9943,6 +10342,7 @@ Extract:
             gatewayResponse: mismatchMsg,
             updatedAt: nowIso,
           }).catch(() => {});
+          darajaPoller.markResolved(resolvedRef);
           return res.status(200).json({ ResultCode: 0, ResultDesc: 'Accepted' });
         }
 
@@ -9964,6 +10364,7 @@ Extract:
           resolvedBy: intent?.resolvedBy || 'daraja_callback',
           gatewayResponse: parsed.resultDesc,
           paidAt: resolvedPaidAt,
+          updatedAt: nowIso,
         };
         paymentIntents.set(resolvedRef, updatedIntent);
 
@@ -10006,6 +10407,8 @@ Extract:
           }
         }
 
+        syncIntentToSubscriptionVault(updatedIntent);
+
         await patchFirestoreDoc('payment_records', resolvedRef, {
           reference: resolvedRef,
           provider: 'daraja',
@@ -10039,7 +10442,9 @@ Extract:
       if (intent) {
         intent.status = failStatus;
         intent.gatewayResponse = parsed.resultDesc;
+        intent.updatedAt = nowIso;
         paymentIntents.set(resolvedRef, intent);
+        syncIntentToSubscriptionVault(intent);
         if (intent.flowType === 'pos_sale' && intent.businessId) {
           savePosStkIntent({
             reference: resolvedRef,
@@ -10087,6 +10492,16 @@ Extract:
       const bearerToken = extractBearerToken(req);
 
       let cached = paymentIntents.get(reference);
+      if (!cached && reference.startsWith('SOKO-SUB-')) {
+        const vaultSubIntent = await getSubscriptionIntentByRefAsync(reference).catch(() => null);
+        if (vaultSubIntent) {
+          cached = { ...vaultSubIntent };
+          paymentIntents.set(reference, cached);
+          if (cached.checkoutRequestId) {
+            checkoutRequestToRef.set(cached.checkoutRequestId, reference);
+          }
+        }
+      }
       if (!cached) {
         const diskPosIntent = getPosStkIntentByRef(reference);
         if (diskPosIntent) {
@@ -10117,7 +10532,7 @@ Extract:
       }
 
       if (!cached) {
-        const dbRecord = await getFirestoreDoc('payment_records', reference);
+        const dbRecord = await getFirestoreDoc('payment_records', reference, bearerToken);
         if (dbRecord && dbRecord.reference) {
           cached = {
             reference: String(dbRecord.reference),
@@ -10170,13 +10585,18 @@ Extract:
 
       if (cached && cached.status === 'success') {
         if (!cached.mpesaReceiptNumber) {
+          const freshSubDoc = cached.flowType === 'subscription' ? getSubscriptionIntentByRef(reference) : null;
           const freshDiskDoc = cached.flowType === 'pos_sale' ? getPosStkIntentByRef(reference) : null;
-          if (freshDiskDoc?.mpesaReceiptNumber) {
+          if (freshSubDoc?.mpesaReceiptNumber) {
+            cached.mpesaReceiptNumber = freshSubDoc.mpesaReceiptNumber;
+            if (freshSubDoc.resolvedBy) cached.resolvedBy = freshSubDoc.resolvedBy;
+            paymentIntents.set(reference, cached);
+          } else if (freshDiskDoc?.mpesaReceiptNumber) {
             cached.mpesaReceiptNumber = freshDiskDoc.mpesaReceiptNumber;
             if (freshDiskDoc.resolvedBy) cached.resolvedBy = freshDiskDoc.resolvedBy;
             paymentIntents.set(reference, cached);
           } else {
-            const freshDbDoc = await getFirestoreDoc('payment_records', reference).catch(() => null);
+            const freshDbDoc = await getFirestoreDoc('payment_records', reference, bearerToken).catch(() => null);
             if (freshDbDoc?.mpesaReceiptNumber) {
               cached.mpesaReceiptNumber = String(freshDbDoc.mpesaReceiptNumber);
               if (freshDbDoc.resolvedBy) cached.resolvedBy = String(freshDbDoc.resolvedBy);
@@ -10207,8 +10627,13 @@ Extract:
           if (cachedActivatedSub) {
             cached.activatedSubscription = cachedActivatedSub;
             paymentIntents.set(reference, cached);
+            syncIntentToSubscriptionVault(cached);
           }
         }
+        const vaultSyncState =
+          cached.flowType === 'subscription' && cached.businessId
+            ? getVerifiedBusinessSubscription(cached.businessId)?.firestoreSynced
+            : undefined;
         return res.json({
           verified: true,
           provider: cached.provider,
@@ -10225,6 +10650,7 @@ Extract:
           businessId: cached.businessId,
           planId: normalizedCachedPlan,
           ...(cachedActivatedSub ? { activatedSubscription: cachedActivatedSub } : {}),
+          ...(vaultSyncState !== undefined ? { firestoreSynced: vaultSyncState } : {}),
           gatewayResponse: cached.gatewayResponse || 'Approved',
           paidAt: cached.paidAt,
         });
@@ -10256,6 +10682,19 @@ Extract:
           gatewayResponse: 'Legacy Paystack gateway is retired. Historical record is read-only.',
           error:
             'Legacy Paystack gateway is retired. Please start a new Safaricom M-Pesa STK payment or ask support to reconcile.',
+        });
+      }
+
+      if (isSubscriptionRef && (!cached || !cached.checkoutRequestId)) {
+        return res.status(404).json({
+          verified: false,
+          code: 'PAYMENT_REFERENCE_NOT_FOUND',
+          provider: 'daraja',
+          reference,
+          status: 'failed',
+          flowType: 'subscription',
+          error:
+            'Subscription payment reference not found or missing its M-Pesa checkout session. Please start a new M-Pesa payment.',
         });
       }
 
@@ -10348,14 +10787,24 @@ Extract:
           telemetrySessionPrefix: `${verifyAdapter.providerName}-verify`,
         });
 
-        await patchFirestoreDoc('payment_records', clientReference, {
-          reference: clientReference,
-          provider: verification.provider || verifyAdapter.providerName,
-          status: 'success',
-          gatewayResponse: verification.gatewayResponse || 'Approved',
-          paidAt: verification.paidAt || new Date().toISOString(),
-          updatedAt: new Date().toISOString(),
-        }).catch(() => {});
+        await patchFirestoreDoc(
+          'payment_records',
+          clientReference,
+          {
+            reference: clientReference,
+            provider: verification.provider || verifyAdapter.providerName,
+            status: 'success',
+            resolvedBy: cached?.resolvedBy || 'daraja_stk_query',
+            ...(verification.mpesaReceiptNumber || cached?.mpesaReceiptNumber
+              ? { mpesaReceiptNumber: verification.mpesaReceiptNumber || cached?.mpesaReceiptNumber }
+              : {}),
+            gatewayResponse: verification.gatewayResponse || 'Approved',
+            paidAt: verification.paidAt || new Date().toISOString(),
+            updatedAt: new Date().toISOString(),
+          },
+          undefined,
+          bearerToken
+        ).catch(() => {});
         darajaPoller.markResolved(clientReference);
       } else if (verification.verified && verification.status === 'success' && resolvedFlowType === 'pos_sale') {
         await patchFirestoreDoc('payment_records', clientReference, {
@@ -10368,13 +10817,19 @@ Extract:
           updatedAt: new Date().toISOString(),
         }).catch(() => {});
       } else if (verification.status === 'failed' || verification.status === 'abandoned') {
-        await patchFirestoreDoc('payment_records', clientReference, {
-          reference: clientReference,
-          provider: verification.provider || verifyAdapter.providerName,
-          status: verification.status,
-          gatewayResponse: verification.gatewayResponse || verification.error || 'Payment failed',
-          updatedAt: new Date().toISOString(),
-        }).catch(() => {});
+        await patchFirestoreDoc(
+          'payment_records',
+          clientReference,
+          {
+            reference: clientReference,
+            provider: verification.provider || verifyAdapter.providerName,
+            status: verification.status,
+            gatewayResponse: verification.gatewayResponse || verification.error || 'Payment failed',
+            updatedAt: new Date().toISOString(),
+          },
+          undefined,
+          bearerToken
+        ).catch(() => {});
         darajaPoller.markResolved(clientReference);
       }
 
@@ -10382,10 +10837,15 @@ Extract:
         cached.status = verification.status;
         cached.gatewayResponse = verification.gatewayResponse;
         cached.paidAt = verification.paidAt;
+        cached.updatedAt = new Date().toISOString();
         if (verification.mpesaReceiptNumber) cached.mpesaReceiptNumber = verification.mpesaReceiptNumber;
         if (normalizedPlanId) cached.planId = normalizedPlanId;
         if (activatedSubscription) cached.activatedSubscription = activatedSubscription;
+        if (verification.verified && verification.status === 'success' && !cached.resolvedBy) {
+          cached.resolvedBy = 'daraja_stk_query';
+        }
         paymentIntents.set(clientReference, cached);
+        syncIntentToSubscriptionVault(cached);
         if (cached.flowType === 'pos_sale' && cached.businessId && verification.status !== 'pending') {
           savePosStkIntent({
             reference: clientReference,
@@ -10406,6 +10866,11 @@ Extract:
         }
       }
 
+      const liveVaultSync =
+        resolvedFlowType === 'subscription' && resolvedBusinessId
+          ? getVerifiedBusinessSubscription(resolvedBusinessId)?.firestoreSynced
+          : undefined;
+
       return res.json({
         ...verification,
         reference: clientReference,
@@ -10419,6 +10884,7 @@ Extract:
         businessId: resolvedBusinessId,
         planId: normalizedPlanId,
         ...(activatedSubscription ? { activatedSubscription } : {}),
+        ...(liveVaultSync !== undefined ? { firestoreSynced: liveVaultSync } : {}),
       });
     } catch (err: any) {
       console.error('Error in /api/payments/verify:', err);
@@ -10427,6 +10893,42 @@ Extract:
         reference: req.params.reference,
         status: 'failed',
         error: err?.message || 'Verification failed.',
+      });
+    }
+  });
+
+  app.get('/api/payments/subscription-status/:businessId', async (req, res) => {
+    try {
+      const cleanBusinessId = String(req.params.businessId || '').trim();
+      if (!cleanBusinessId) {
+        return res.status(400).json({ success: false, error: 'businessId is required.' });
+      }
+      const caller = await requireVerifiedCaller(req, res, { unverifiedStatus: 401 });
+      if (!caller) return;
+
+      const access = await verifyTenantCallerAccess(caller, cleanBusinessId, false);
+      if (!access.allowed) {
+        return res.status(422).json({
+          success: false,
+          code: 'TENANT_ACCESS_DENIED',
+          error: 'Access denied: you cannot view subscription status for another business.',
+        });
+      }
+
+      const verifiedSubscription =
+        getVerifiedBusinessSubscription(cleanBusinessId) ||
+        (await getVerifiedBusinessSubscriptionAsync(cleanBusinessId).catch(() => null));
+
+      return res.json({
+        success: true,
+        verifiedSubscription,
+        firestoreAdminConfigured: hasServiceAccountCredentials(),
+      });
+    } catch (err: any) {
+      console.error('Error in /api/payments/subscription-status:', err);
+      return res.status(500).json({
+        success: false,
+        error: err?.message || 'Failed to read subscription status.',
       });
     }
   });
@@ -10452,33 +10954,82 @@ Extract:
       }
 
       const flowFilter = String(req.query?.flow || 'subscription').trim();
-      const dbDocs = await queryFirestoreDocs('payment_records', 'businessId', cleanBusinessId, 100).catch(() => []);
+      const [vaultDocs, adminDbDocs] = await Promise.all([
+        flowFilter === 'all' || flowFilter === 'subscription'
+          ? listSubscriptionIntentsByBusinessAsync(cleanBusinessId).catch(() => [])
+          : Promise.resolve([]),
+        queryFirestoreDocs('payment_records', 'businessId', cleanBusinessId, 100).catch(() => []),
+      ]);
+
+      let dbDocs = adminDbDocs;
+      if (
+        dbDocs.length === 0 &&
+        (caller.isSuperAdmin ||
+          (access.bizDoc?.ownerEmail &&
+            String(access.bizDoc.ownerEmail).trim().toLowerCase() === caller.email))
+      ) {
+        dbDocs = await queryFirestoreDocsWithToken(
+          'payment_records',
+          'businessId',
+          cleanBusinessId,
+          100,
+          caller.bearerToken
+        ).catch(() => []);
+      }
+
       const mergedMap = new Map<string, Record<string, any>>();
+
+      for (const rec of vaultDocs) {
+        if (!rec.reference) continue;
+        mergedMap.set(rec.reference, {
+          reference: rec.reference,
+          provider: rec.provider,
+          flowType: rec.flowType,
+          channel: rec.channel,
+          amountKes: Number(rec.amountKes || 0),
+          status: rec.status || 'pending',
+          businessId: String(rec.businessId || cleanBusinessId),
+          planId: rec.planId,
+          billingCycle: rec.billingCycle === 'annual' ? 'annual' : 'monthly',
+          durationDays: rec.durationDays,
+          checkoutRequestId: rec.checkoutRequestId,
+          mpesaReceiptNumber: rec.mpesaReceiptNumber,
+          phone: rec.phone,
+          customerEmail: rec.customerEmail || rec.ownerEmail,
+          resolvedBy: rec.resolvedBy,
+          gatewayResponse: rec.gatewayResponse,
+          paidAt: rec.paidAt,
+          createdAt: rec.createdAt || '',
+          updatedAt: rec.updatedAt || rec.paidAt || rec.createdAt || '',
+        });
+      }
 
       for (const doc of dbDocs) {
         if (!doc.reference) continue;
         const ref = String(doc.reference);
         if (flowFilter !== 'all' && doc.flowType && doc.flowType !== flowFilter) continue;
+        const prev = mergedMap.get(ref);
         mergedMap.set(ref, {
+          ...(prev || {}),
           reference: ref,
           provider: doc.provider === 'paystack' ? 'paystack' : 'daraja',
-          flowType: doc.flowType || 'subscription',
+          flowType: doc.flowType || prev?.flowType || 'subscription',
           channel: doc.channel === 'card' ? 'card' : 'mpesa_stk',
-          amountKes: Number(doc.amountKes || 0),
-          status: doc.status || 'pending',
+          amountKes: Number(doc.amountKes || prev?.amountKes || 0),
+          status: doc.status || prev?.status || 'pending',
           businessId: String(doc.businessId || cleanBusinessId),
-          planId: doc.planId ? String(doc.planId) : undefined,
-          billingCycle: doc.billingCycle === 'annual' ? 'annual' : 'monthly',
-          durationDays: doc.durationDays ? Number(doc.durationDays) : undefined,
-          checkoutRequestId: doc.checkoutRequestId ? String(doc.checkoutRequestId) : undefined,
-          mpesaReceiptNumber: doc.mpesaReceiptNumber ? String(doc.mpesaReceiptNumber) : undefined,
-          phone: doc.phone ? String(doc.phone) : undefined,
-          customerEmail: doc.customerEmail ? String(doc.customerEmail) : undefined,
-          resolvedBy: doc.resolvedBy ? String(doc.resolvedBy) : undefined,
-          gatewayResponse: doc.gatewayResponse ? String(doc.gatewayResponse) : undefined,
-          paidAt: doc.paidAt ? String(doc.paidAt) : undefined,
-          createdAt: String(doc.createdAt || ''),
-          updatedAt: String(doc.updatedAt || doc.createdAt || ''),
+          planId: doc.planId ? String(doc.planId) : prev?.planId,
+          billingCycle: doc.billingCycle === 'annual' ? 'annual' : prev?.billingCycle || 'monthly',
+          durationDays: doc.durationDays ? Number(doc.durationDays) : prev?.durationDays,
+          checkoutRequestId: doc.checkoutRequestId ? String(doc.checkoutRequestId) : prev?.checkoutRequestId,
+          mpesaReceiptNumber: doc.mpesaReceiptNumber ? String(doc.mpesaReceiptNumber) : prev?.mpesaReceiptNumber,
+          phone: doc.phone ? String(doc.phone) : prev?.phone,
+          customerEmail: doc.customerEmail ? String(doc.customerEmail) : prev?.customerEmail,
+          resolvedBy: doc.resolvedBy ? String(doc.resolvedBy) : prev?.resolvedBy,
+          gatewayResponse: doc.gatewayResponse ? String(doc.gatewayResponse) : prev?.gatewayResponse,
+          paidAt: doc.paidAt ? String(doc.paidAt) : prev?.paidAt,
+          createdAt: String(doc.createdAt || prev?.createdAt || ''),
+          updatedAt: String(doc.updatedAt || doc.paidAt || doc.createdAt || prev?.updatedAt || ''),
         });
       }
 
@@ -10505,7 +11056,7 @@ Extract:
           gatewayResponse: intent.gatewayResponse || prev?.gatewayResponse,
           paidAt: intent.paidAt || prev?.paidAt,
           createdAt: intent.createdAt || prev?.createdAt || '',
-          updatedAt: prev?.updatedAt || intent.paidAt || intent.createdAt || '',
+          updatedAt: intent.updatedAt || prev?.updatedAt || intent.paidAt || intent.createdAt || '',
         });
       }
 

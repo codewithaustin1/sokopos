@@ -14,6 +14,7 @@ import {
   PricingTier,
   StoreSalesBackup,
 } from '../types';
+import { hasLegacyTierPricing, normalizePricingTiersArray } from '../types/pricing';
 import type { AnalyticsDailyRollup } from '../types/reporting';
 
 export const BRANDING_CACHE_API_NAME = 'sokopos-branding-cdn-v1';
@@ -1473,6 +1474,7 @@ export async function fetchPublicPlatformConfigManifest(
   manifestUrl: string | null;
   pricingUrl: string | null;
   manifest: PublicPlatformConfigManifest | null;
+  legacyPricingDetected?: boolean;
 }> {
   if (typeof navigator !== 'undefined' && navigator.onLine === false) {
     return { found: false, manifestUrl: null, pricingUrl: null, manifest: null };
@@ -1504,11 +1506,16 @@ export async function fetchPublicPlatformConfigManifest(
       if (cdnResp.ok) {
         const data = (await cdnResp.json().catch(() => null)) as PublicPlatformConfigManifest | null;
         if (data && typeof data === 'object') {
+          const legacyPricingDetected = hasLegacyTierPricing(data.tiers);
+          const normalizedTiers = Array.isArray(data.tiers)
+            ? normalizePricingTiersArray(data.tiers) || data.tiers
+            : data.tiers;
           return {
             found: true,
             manifestUrl: knownManifestUrl,
             pricingUrl: knownManifestUrl.replace(/public-manifest\.json$/i, 'pricing-tiers.json'),
-            manifest: data,
+            manifest: normalizedTiers ? { ...data, tiers: normalizedTiers } : data,
+            legacyPricingDetected,
           };
         }
       }
@@ -1535,6 +1542,7 @@ export async function fetchPublicPlatformConfigManifest(
       manifestUrl?: string | null;
       pricingUrl?: string | null;
       manifest?: PublicPlatformConfigManifest | null;
+      legacyPricingDetected?: boolean;
     } | null;
 
     if (json?.manifestUrl && isCdnHttpsUrl(json.manifestUrl) && typeof window !== 'undefined') {
@@ -1546,11 +1554,17 @@ export async function fetchPublicPlatformConfigManifest(
     }
 
     if (json?.ok && json?.found && json?.manifest && typeof json.manifest === 'object') {
+      const legacyPricingDetected =
+        Boolean(json.legacyPricingDetected) || hasLegacyTierPricing(json.manifest.tiers);
+      const normalizedTiers = Array.isArray(json.manifest.tiers)
+        ? normalizePricingTiersArray(json.manifest.tiers) || json.manifest.tiers
+        : json.manifest.tiers;
       return {
         found: true,
         manifestUrl: json.manifestUrl || null,
         pricingUrl: json.pricingUrl || null,
-        manifest: json.manifest,
+        manifest: normalizedTiers ? { ...json.manifest, tiers: normalizedTiers } : json.manifest,
+        legacyPricingDetected,
       };
     }
 

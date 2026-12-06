@@ -85,6 +85,7 @@ import {
 import { normalizePathname, resolveLegacyHashToPath } from '../utils/seoConfig';
 import {
   INITIAL_BUSINESSES,
+  INITIAL_DEMO_BUSINESS,
   INITIAL_CATEGORIES,
   INITIAL_LOCATIONS,
   INITIAL_PRODUCTS,
@@ -295,7 +296,9 @@ import {
   formatTierDisplayName,
 } from '../utils/subscriptionEntitlements';
 import {
+  fetchServerSubscriptionStatus,
   verifyServerPayment,
+  VerifyPaymentResponse,
   PendingSubscriptionCheckout,
   savePendingSubscriptionCheckout,
   loadPendingSubscriptionCheckout,
@@ -418,7 +421,12 @@ interface PosContextType {
     planName: string,
     amountKes: number
   ) => void;
-  activateBusinessSubscription: (businessId: string, plan: BusinessPlanTier, paymentReference?: string) => Promise<{ success: boolean; message: string }>;
+  activateBusinessSubscription: (
+    businessId: string,
+    plan: BusinessPlanTier,
+    paymentReference?: string,
+    preVerified?: VerifyPaymentResponse
+  ) => Promise<{ success: boolean; message: string }>;
   pendingSubscriptionCheckout: PendingSubscriptionCheckout | null;
   trackPendingSubscription: (pending: PendingSubscriptionCheckout) => void;
   clearPendingSubscription: () => void;
@@ -1278,8 +1286,8 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     };
   });
 
-  // 1. Multi-Tenant Business Registry (persisted in IndexedDB)
-  const [businesses, setBusinesses] = useState<Business[]>(INITIAL_BUSINESSES);
+  // 1. Multi-Tenant Business Registry (persisted in IndexedDB; starts scoped to sandbox until authenticated)
+  const [businesses, setBusinesses] = useState<Business[]>([INITIAL_DEMO_BUSINESS]);
 
   useEffect(() => {
     if (!isIdbHydratedRef.current) return;
@@ -1656,7 +1664,11 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     const conflictIds = new Set(uniqueConflicts.map((c) => c.id));
 
     // 3. Update React state: preserve winner (with updated lastLoginAt), remove all conflicts
+    // Non-super-admin sessions must NEVER retain biz-upfront or foreign tenants in memory
     setBusinesses((prev) => {
+      if (!isSuperAdminEmail) {
+        return [winner];
+      }
       const filtered = prev.filter(
         (b) => !conflictIds.has(b.id) && b.ownerEmail.toLowerCase() !== normalizedEmail
       );
@@ -1918,21 +1930,29 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
   const [activeBusinessIdState, setActiveBusinessIdState] = useState<string>(() => {
     const isExplicitlyLoggedOut = localStorage.getItem(STORAGE_KEYS.IS_LOGGED_OUT) === 'true';
     if (isExplicitlyLoggedOut) {
-      return INITIAL_BUSINESSES[0].id;
+      return INITIAL_DEMO_BUSINESS.id;
     }
     const saved = localStorage.getItem(STORAGE_KEYS.ACTIVE_BIZ_ID);
-    if (saved && saved !== 'biz-soko' && saved !== 'biz-quickmart') return saved;
-    return currentUser?.businessId || INITIAL_BUSINESSES[0].id;
+    if (saved && saved !== 'biz-soko' && saved !== 'biz-quickmart') {
+      if (saved === 'biz-upfront' && currentUser?.role !== 'super_admin') {
+        return currentUser?.businessId || INITIAL_DEMO_BUSINESS.id;
+      }
+      return saved;
+    }
+    return currentUser?.businessId || INITIAL_DEMO_BUSINESS.id;
   });
 
   // Automatic System Cleanup: Purge all accounts and data lacking a real Google account once IndexedDB finishes hydrating
   useEffect(() => {
     if (!isStorageHydrated) return;
 
+    const latestBusinesses = businessesRef.current;
+    const activeUser = currentUserRef.current;
+    const isSA = activeUser?.role === 'super_admin';
     const unverifiedIds = new Set<string>();
     const activeCredBizId =
-      currentUserRef.current?.authProvider === 'credentials' ? currentUserRef.current.businessId : null;
-    businesses.forEach((b) => {
+      activeUser?.authProvider === 'credentials' ? activeUser.businessId : null;
+    latestBusinesses.forEach((b) => {
       if (
         b.id !== 'biz-demo' &&
         b.id !== activeCredBizId &&
@@ -1944,16 +1964,40 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     unverifiedIds.add('biz-soko');
     unverifiedIds.add('biz-quickmart');
     unverifiedIds.delete('biz-demo');
+    unverifiedIds.delete('biz-upfront');
 
-    const validBusinesses = businesses.filter((b) => !unverifiedIds.has(b.id));
-    const nextBizs = validBusinesses.length > 0 ? validBusinesses : INITIAL_BUSINESSES;
+    const hasForbiddenUpfront =
+      Boolean(activeUser) && !isSA && latestBusinesses.some((b) => b.id === 'biz-upfront');
+    const validBusinesses = latestBusinesses.filter(
+      (b) => !unverifiedIds.has(b.id) && (isSA || !activeUser || b.id !== 'biz-upfront')
+    );
 
-    if (businesses.length !== validBusinesses.length || unverifiedIds.has(activeBusinessIdState)) {
-      setBusinesses(nextBizs);
+    if (
+      latestBusinesses.length !== validBusinesses.length ||
+      hasForbiddenUpfront ||
+      unverifiedIds.has(activeBusinessIdState) ||
+      (Boolean(activeUser) && !isSA && activeBusinessIdState === 'biz-upfront')
+    ) {
+      setBusinesses((prev) => {
+        const filtered = prev.filter(
+          (b) => !unverifiedIds.has(b.id) && (isSA || !activeUser || b.id !== 'biz-upfront')
+        );
+        if (filtered.length > 0) return filtered;
+        return isSA ? INITIAL_BUSINESSES : [INITIAL_DEMO_BUSINESS];
+      });
 
-      if (unverifiedIds.has(activeBusinessIdState)) {
-        setActiveBusinessIdState('biz-upfront');
-        localStorage.setItem(STORAGE_KEYS.ACTIVE_BIZ_ID, 'biz-upfront');
+      if (
+        unverifiedIds.has(activeBusinessIdState) ||
+        (Boolean(activeUser) && !isSA && activeBusinessIdState === 'biz-upfront')
+      ) {
+        const safeFallbackBizId =
+          activeUser?.businessId && activeUser.businessId !== 'biz-upfront'
+            ? activeUser.businessId
+            : isSA
+            ? 'biz-upfront'
+            : INITIAL_DEMO_BUSINESS.id;
+        setActiveBusinessIdState(safeFallbackBizId);
+        localStorage.setItem(STORAGE_KEYS.ACTIVE_BIZ_ID, safeFallbackBizId);
       }
 
       setAllSystemUsers((prev) => prev.filter((u) => !unverifiedIds.has(u.businessId)));
@@ -1979,16 +2023,45 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     if (!isSuperAdmin && currentUser?.businessId) {
       return currentUser.businessId;
     }
+    if (!isSuperAdmin && activeBusinessIdState === 'biz-upfront') {
+      return INITIAL_DEMO_BUSINESS.id;
+    }
     return activeBusinessIdState;
   }, [isSuperAdmin, currentUser?.businessId, activeBusinessIdState]);
 
   const currentBusiness = useMemo(() => {
-    return (
-      (Array.isArray(businesses) && businesses.find((b) => b.id === activeBusinessId)) ||
-      businesses[0] ||
-      INITIAL_BUSINESSES[0]
-    );
-  }, [businesses, activeBusinessId]);
+    const list = Array.isArray(businesses) ? businesses : [];
+    const matched = list.find((b) => b.id === activeBusinessId);
+    if (matched && (matched.id !== 'biz-upfront' || isSuperAdmin)) {
+      return matched;
+    }
+    if (Boolean(currentUser?.isDemoSession) || activeBusinessId === 'biz-demo') {
+      return list.find((b) => b.id === 'biz-demo') || INITIAL_DEMO_BUSINESS;
+    }
+    if (isSuperAdmin) {
+      return list.find((b) => b.id === 'biz-upfront') || list[0] || INITIAL_BUSINESSES[0];
+    }
+    if (currentUser && currentUser.businessId && currentUser.businessId !== 'biz-upfront') {
+      const emailPrefix = (currentUser.email || '').split('@')[0] || 'My Store';
+      const fallbackName =
+        currentUser.businessName && currentUser.businessName !== 'Upfront Retail Solutions'
+          ? currentUser.businessName
+          : `${currentUser.name || emailPrefix}'s Store`;
+      return {
+        id: currentUser.businessId,
+        name: fallbackName,
+        code: fallbackName.substring(0, 4).toUpperCase().replace(/\s+/g, '') || 'SHOP',
+        ownerEmail: currentUser.email,
+        ownerName: currentUser.name || 'Business Owner',
+        createdAt: currentUser.createdAt || new Date().toISOString(),
+        plan: 'free',
+        status: 'active',
+        currency: 'KES',
+        taxNumber: '',
+      } as Business;
+    }
+    return list.find((b) => b.id !== 'biz-upfront') || INITIAL_DEMO_BUSINESS;
+  }, [businesses, activeBusinessId, isSuperAdmin, currentUser]);
 
   // Primitive identity & memoized tenant authorization keys (prevents listener teardown on array/object updates)
   const businessesRef = useRef<Business[]>(businesses);
@@ -11172,6 +11245,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
           const normalizedBootPricing = normalizePricingTiersArray(hydrated.pricingTiers);
           if (normalizedBootPricing && normalizedBootPricing.length > 0) {
             setPricingTiers(normalizedBootPricing);
+            saveCollectionRecords('pricing_tiers', normalizedBootPricing).catch(() => {});
           }
           const cleanHero = sanitizeBrandingUrlForRead(hydrated.branding.loginBgGraphic);
           if (cleanHero) {
@@ -11226,8 +11300,25 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
             (b) => isValidBusinessOwnerEmail(b.ownerEmail) && b.id !== 'biz-soko' && b.id !== 'biz-quickmart'
           );
           if (cleaned.length > 0) {
-            const { uniqueBusinesses } = resolveBusinessUniquenessConflicts(cleaned);
-            setBusinesses(uniqueBusinesses.length > 0 ? uniqueBusinesses : cleaned);
+            setBusinesses((prev) => {
+              const activeUser = currentUserRef.current;
+              const isSA = activeUser?.role === 'super_admin';
+              if (activeUser && !isSA && activeUser.businessId) {
+                const ownPrev = prev.find((b) => b.id === activeUser.businessId);
+                const ownHydrated = cleaned.find((b) => b.id === activeUser.businessId);
+                const resolvedOwn = ownPrev || ownHydrated;
+                if (resolvedOwn) return [resolvedOwn];
+                const nonUpfrontPrev = prev.filter((b) => b.id !== 'biz-upfront');
+                return nonUpfrontPrev.length > 0 ? nonUpfrontPrev : [INITIAL_DEMO_BUSINESS];
+              }
+              const merged = [...cleaned, ...prev].filter(
+                (b) => isSA || b.id !== 'biz-upfront'
+              );
+              const { uniqueBusinesses } = resolveBusinessUniquenessConflicts(merged);
+              if (uniqueBusinesses.length > 0) return uniqueBusinesses;
+              const nonUpfrontCleaned = cleaned.filter((b) => isSA || b.id !== 'biz-upfront');
+              return nonUpfrontCleaned.length > 0 ? nonUpfrontCleaned : [INITIAL_DEMO_BUSINESS];
+            });
           }
         }
         if (hydrated.products && hydrated.products.length > 0) {
@@ -11262,6 +11353,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         const normalizedPricing = normalizePricingTiersArray(hydrated.pricingTiers);
         if (normalizedPricing && normalizedPricing.length > 0) {
           setPricingTiers(normalizedPricing);
+          saveCollectionRecords('pricing_tiers', normalizedPricing).catch(() => {});
         }
         if (hydrated.biRollups) setAllAnalyticsRollups(hydrated.biRollups);
         if (hydrated.biTargets) setAllAnalyticsTargets(hydrated.biTargets);
@@ -12461,7 +12553,14 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
           if (validRemote.length > 0) {
             setBusinesses((prev) => {
               const combined = [
-                ...prev.filter((b) => isValidBusinessOwnerEmail(b.ownerEmail) && b.id !== 'biz-soko' && b.id !== 'biz-quickmart'),
+                ...prev.filter(
+                  (b) =>
+                    b.id !== 'biz-upfront' &&
+                    isValidBusinessOwnerEmail(b.ownerEmail) &&
+                    b.id !== 'biz-soko' &&
+                    b.id !== 'biz-quickmart' &&
+                    b.ownerEmail.toLowerCase().trim() === userEmail
+                ),
                 ...validRemote,
               ];
               const { uniqueBusinesses } = resolveBusinessUniquenessConflicts(combined);
@@ -13666,6 +13765,9 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     const conflictIds = new Set(uniqueConflicts.map((c) => c.id));
 
     setBusinesses((prev) => {
+      if (normalizedEmail !== SUPER_ADMIN_EMAIL.toLowerCase()) {
+        return [matchedBiz];
+      }
       const base = options?.cachedBusinesses && options.cachedBusinesses.length > 0 ? options.cachedBusinesses : prev;
       const filtered = base.filter(
         (b) => !conflictIds.has(b.id) && b.ownerEmail.toLowerCase() !== normalizedEmail
@@ -14363,14 +14465,26 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     unverifiedIds.add('biz-quickmart');
     const removedNames = toRemove.map((b) => `${b.name} (${b.ownerEmail})`);
 
-    const validBusinesses = uniqueBusinesses.filter((b) => !unverifiedIds.has(b.id));
-    const nextBizs = validBusinesses.length > 0 ? validBusinesses : INITIAL_BUSINESSES;
+    const validBusinesses = uniqueBusinesses.filter(
+      (b) => !unverifiedIds.has(b.id) && (isSuperAdmin || b.id !== 'biz-upfront')
+    );
+    const nextBizs =
+      validBusinesses.length > 0
+        ? validBusinesses
+        : isSuperAdmin
+        ? INITIAL_BUSINESSES
+        : [INITIAL_DEMO_BUSINESS];
 
     setBusinesses(nextBizs);
 
-    if (unverifiedIds.has(activeBusinessIdState)) {
-      setActiveBusinessIdState('biz-upfront');
-      localStorage.setItem(STORAGE_KEYS.ACTIVE_BIZ_ID, 'biz-upfront');
+    if (unverifiedIds.has(activeBusinessIdState) || (!isSuperAdmin && activeBusinessIdState === 'biz-upfront')) {
+      const safeBizId = isSuperAdmin
+        ? 'biz-upfront'
+        : currentUser?.businessId && currentUser.businessId !== 'biz-upfront'
+        ? currentUser.businessId
+        : INITIAL_DEMO_BUSINESS.id;
+      setActiveBusinessIdState(safeBizId);
+      localStorage.setItem(STORAGE_KEYS.ACTIVE_BIZ_ID, safeBizId);
     }
 
     setAllSystemUsers((prev) => prev.filter((u) => !unverifiedIds.has(u.businessId)));
@@ -15563,7 +15677,8 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     async (
       businessId: string,
       plan: BusinessPlanTier,
-      paymentReference?: string
+      paymentReference?: string,
+      preVerified?: VerifyPaymentResponse
     ): Promise<{ success: boolean; message: string }> => {
       const targetId = businessId || currentBusiness?.id;
       if (!targetId) return { success: false, message: 'No target business tenant found' };
@@ -15594,8 +15709,20 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         return { success: false, message: 'Verified M-Pesa payment reference is required.' };
       }
 
-      const idToken = await auth.currentUser?.getIdToken().catch(() => undefined);
-      const verifyRes = await verifyServerPayment(paymentReference.trim(), idToken);
+      const cleanRef = paymentReference.trim();
+      let verifyRes: VerifyPaymentResponse;
+      if (
+        preVerified &&
+        preVerified.verified &&
+        preVerified.status === 'success' &&
+        (!preVerified.reference || preVerified.reference === cleanRef)
+      ) {
+        verifyRes = preVerified;
+      } else {
+        const idToken = await auth.currentUser?.getIdToken().catch(() => undefined);
+        verifyRes = await verifyServerPayment(cleanRef, idToken);
+      }
+
       if (!verifyRes.verified || verifyRes.status !== 'success') {
         const errMsg = verifyRes.error || verifyRes.gatewayResponse || 'Server payment verification failed.';
         showToast(errMsg, 'error');
@@ -15603,17 +15730,25 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       }
 
       const verifiedTier = normalizePlanTier(verifyRes.planId || normalizedTier);
+      const fallbackDays = verifyRes.billingCycle === 'annual' ? 365 : 30;
       const verifiedSubscription = verifyRes.activatedSubscription || {
         status: 'active' as const,
         plan: verifiedTier,
         planId: verifiedTier,
+        billingCycle: verifyRes.billingCycle || 'monthly',
         activatedAt: verifyRes.paidAt || now,
-        expiresAt: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString(),
-        lastPaymentReference: verifyRes.reference || paymentReference,
+        expiresAt: new Date(Date.now() + fallbackDays * 24 * 60 * 60 * 1000).toISOString(),
+        lastPaymentReference: verifyRes.reference || cleanRef,
         paymentProvider: verifyRes.provider || 'daraja',
+        ...(verifyRes.mpesaReceiptNumber
+          ? {
+              mpesaReceiptNumber: verifyRes.mpesaReceiptNumber,
+              lastMpesaReceipt: verifyRes.mpesaReceiptNumber,
+            }
+          : {}),
       };
 
-      // Update local state authoritatively; server /api/payments/verify handles Firestore write
+      // Update local state authoritatively; server /api/payments/verify handles Firestore & vault persistence
       applyBusinessLocalUpdate(
         targetId,
         {
@@ -15628,12 +15763,12 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         businessId: targetId,
         businessName: currentBusiness?.name,
         planId: verifiedTier,
-        dedupeKey: `sub-act-${targetId}-${verifyRes.reference || paymentReference}`,
+        dedupeKey: `sub-act-${targetId}-${verifyRes.reference || cleanRef}`,
         dedupeTtlMs: 600_000,
       });
 
       showToast(`Package "${formatTierDisplayName(verifiedTier)}" verified and activated!`, 'success');
-      return { success: true, message: verifyRes.reference || paymentReference };
+      return { success: true, message: verifyRes.reference || cleanRef };
     },
     [currentBusiness?.id, currentBusiness?.name, isSuperAdmin, applyBusinessLocalUpdate, updateBusinessProfile, showToast]
   );
@@ -15755,6 +15890,92 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     hasActiveTargetBusiness,
     isActiveTenantSubscriptionAuthorized,
     registerActiveListener,
+  ]);
+
+  // Reconcile verified subscription state from server vault once per store session
+  // so verified M-Pesa upgrades remain intact across refreshes even if Firestore Admin IAM is absent.
+  const reconciledServerSubBizRef = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    if (
+      !isOnline ||
+      isFirebaseAuthLoading ||
+      !firebaseUid ||
+      !auth.currentUser ||
+      !activeBusinessId ||
+      isDemoBusinessId(activeBusinessId) ||
+      !hasActiveTargetBusiness ||
+      !isActiveTenantSubscriptionAuthorized
+    ) {
+      return;
+    }
+
+    const bizId = activeBusinessId;
+    if (reconciledServerSubBizRef.current.has(bizId)) return;
+    reconciledServerSubBizRef.current.add(bizId);
+
+    let cancelled = false;
+    (async () => {
+      try {
+        const idToken = await auth.currentUser?.getIdToken().catch(() => undefined);
+        if (!idToken || cancelled) return;
+        const statusRes = await fetchServerSubscriptionStatus(bizId, idToken);
+        const vaultRecord = statusRes.verifiedSubscription;
+        if (!statusRes.success || !vaultRecord?.subscription || cancelled) return;
+
+        const vaultSub = vaultRecord.subscription;
+        const vaultPlan = normalizePlanTier(vaultRecord.plan || vaultSub.planId || vaultSub.plan);
+
+        setBusinesses((prev) => {
+          let changed = false;
+          const next = prev.map((b) => {
+            if (b.id !== bizId) return b;
+            const prevSub = b.subscription || {};
+            const vaultExpMs = vaultSub.expiresAt ? new Date(String(vaultSub.expiresAt)).getTime() : 0;
+            const localExpMs = prevSub.expiresAt ? new Date(String(prevSub.expiresAt)).getTime() : 0;
+            const hasNewerExpiry = Number.isFinite(vaultExpMs) && vaultExpMs > (Number.isFinite(localExpMs) ? localExpMs : 0);
+            const hasNewerRef =
+              Boolean(vaultSub.lastPaymentReference) &&
+              prevSub.lastPaymentReference !== vaultSub.lastPaymentReference &&
+              vaultExpMs >= (Number.isFinite(localExpMs) ? localExpMs : 0);
+            const needsReceiptBackfill =
+              Boolean(vaultSub.mpesaReceiptNumber) &&
+              prevSub.mpesaReceiptNumber !== vaultSub.mpesaReceiptNumber &&
+              prevSub.lastPaymentReference === vaultSub.lastPaymentReference;
+            const localNotActive = prevSub.status !== 'active' && vaultSub.status === 'active';
+
+            if (!hasNewerExpiry && !hasNewerRef && !needsReceiptBackfill && !localNotActive) {
+              return b;
+            }
+            changed = true;
+            return {
+              ...b,
+              plan: vaultPlan,
+              status: 'active' as const,
+              subscription: {
+                ...prevSub,
+                ...vaultSub,
+                plan: vaultPlan,
+                planId: vaultPlan,
+              },
+            };
+          });
+          return changed ? next : prev;
+        });
+      } catch {
+        // non-blocking background reconciliation
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    isOnline,
+    isFirebaseAuthLoading,
+    firebaseUid,
+    activeBusinessId,
+    hasActiveTargetBusiness,
+    isActiveTenantSubscriptionAuthorized,
   ]);
 
   // Real-time Firestore listener on the active pending payment_records/{reference}
@@ -15965,6 +16186,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         lastBiFetchRef.current = {};
         healedTenantsRef.current.clear();
         notifiedPaymentRefsRef.current.clear();
+        reconciledServerSubBizRef.current.clear();
 
         if (options?.signOutFirebase !== false) {
           await Promise.resolve();
@@ -15975,9 +16197,9 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
           }
         }
 
-        // Reset business selection & defaults
-        setActiveBusinessIdState(INITIAL_BUSINESSES[0].id);
-        setBusinesses(INITIAL_BUSINESSES);
+        // Reset business selection & defaults (never seed biz-upfront as the active default business)
+        setActiveBusinessIdState(INITIAL_DEMO_BUSINESS.id);
+        setBusinesses([INITIAL_DEMO_BUSINESS]);
         setCurrentLocationIdState(INITIAL_LOCATIONS[0].id);
         setCurrentCashier(INITIAL_SYSTEM_USERS[0]);
         setIsForeignOutboxDismissed(false);

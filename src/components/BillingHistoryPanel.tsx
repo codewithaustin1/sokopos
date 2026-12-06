@@ -109,7 +109,8 @@ export const BillingHistoryPanel: React.FC = () => {
         await activateBusinessSubscription(
           res.businessId || record.businessId || currentBusiness?.id || 'biz-default',
           tier as any,
-          res.reference || record.reference
+          res.reference || record.reference,
+          res
         );
         await loadHistory();
       } else if (res.status === 'failed' || res.status === 'abandoned') {

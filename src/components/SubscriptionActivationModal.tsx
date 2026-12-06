@@ -23,6 +23,7 @@ import {
   pollSubscriptionPaymentStatus,
   validateKenyanMpesaPhone,
   verifyServerPayment,
+  VerifyPaymentResponse,
   PaymentConfigResponse,
   PendingSubscriptionCheckout,
 } from '../lib/paymentService';
@@ -90,6 +91,7 @@ export const SubscriptionActivationModal: React.FC<SubscriptionActivationModalPr
 
   const [gatewayConfig, setGatewayConfig] = useState<PaymentConfigResponse | null>(null);
   const pollAbortControllerRef = useRef<AbortController | null>(null);
+  const forceNewNextAttemptRef = useRef<boolean>(false);
 
   const [phoneNumber, setPhoneNumber] = useState(() => currentLocation?.phone || '');
   const [phoneTouched, setPhoneTouched] = useState(false);
@@ -138,10 +140,12 @@ export const SubscriptionActivationModal: React.FC<SubscriptionActivationModalPr
         expiresAtOverride?: string;
         paidAtOverride?: string;
         amountOverride?: number;
+        preVerified?: VerifyPaymentResponse;
       }
     ) => {
       pollAbortControllerRef.current?.abort();
       pollAbortControllerRef.current = null;
+      forceNewNextAttemptRef.current = false;
 
       const resolvedPlan = options?.planOverride || selectedPlanId;
       if (receiptNo) {
@@ -163,7 +167,8 @@ export const SubscriptionActivationModal: React.FC<SubscriptionActivationModalPr
         await activateBusinessSubscription(
           currentBusiness?.id || 'biz-default',
           resolvedPlan as any,
-          verifiedRef
+          verifiedRef,
+          options?.preVerified
         );
       } else {
         await updateBusinessPlan(currentBusiness?.id || 'biz-default', resolvedPlan as any);
@@ -199,10 +204,12 @@ export const SubscriptionActivationModal: React.FC<SubscriptionActivationModalPr
           expiresAtOverride: finalCheck.activatedSubscription?.expiresAt,
           paidAtOverride: finalCheck.paidAt,
           amountOverride: finalCheck.amountKes,
+          preVerified: finalCheck,
         });
         return;
       }
       if (finalCheck.status === 'failed' || finalCheck.status === 'abandoned') {
+        forceNewNextAttemptRef.current = true;
         clearPendingSubscription();
         setPaymentError(
           finalCheck.error || finalCheck.gatewayResponse || 'Payment was declined or cancelled.'
@@ -225,6 +232,7 @@ export const SubscriptionActivationModal: React.FC<SubscriptionActivationModalPr
       setPaymentError(null);
       setAuthRecoveryCode(null);
       setCopiedReceipt(false);
+      forceNewNextAttemptRef.current = false;
       if (currentLocation?.phone) {
         setPhoneNumber((prev) => prev || currentLocation.phone || '');
       }
@@ -421,9 +429,11 @@ export const SubscriptionActivationModal: React.FC<SubscriptionActivationModalPr
           expiresAtOverride: check.activatedSubscription?.expiresAt,
           paidAtOverride: check.paidAt,
           amountOverride: check.amountKes,
+          preVerified: check,
         });
       } else if (check.status === 'failed' || check.status === 'abandoned') {
         pollAbortControllerRef.current?.abort();
+        forceNewNextAttemptRef.current = true;
         clearPendingSubscription();
         setPaymentError(check.error || check.gatewayResponse || 'Payment was not completed.');
         setIsProcessingPayment(false);
@@ -488,6 +498,7 @@ export const SubscriptionActivationModal: React.FC<SubscriptionActivationModalPr
         dedupeTtlMs: 10_000,
       });
 
+      const shouldForceNew = forceNewNextAttemptRef.current;
       const initRes = await initiateServerPayment(
         {
           flowType: 'subscription',
@@ -501,6 +512,7 @@ export const SubscriptionActivationModal: React.FC<SubscriptionActivationModalPr
             billingCycle,
             durationDays,
             businessName: currentBusiness?.name,
+            ...(shouldForceNew ? { forceNew: true } : {}),
           },
         },
         syncResult.idToken
@@ -509,6 +521,7 @@ export const SubscriptionActivationModal: React.FC<SubscriptionActivationModalPr
       if (!initRes.success || !initRes.reference) {
         // Duplicate pending payment guard: seamlessly resume existing checkout
         if (initRes.code === 'DUPLICATE_PENDING_PAYMENT' && initRes.existingIntent?.reference) {
+          forceNewNextAttemptRef.current = false;
           const existing = initRes.existingIntent;
           const resumedCheckout: PendingSubscriptionCheckout = {
             reference: existing.reference,
@@ -538,6 +551,18 @@ export const SubscriptionActivationModal: React.FC<SubscriptionActivationModalPr
           return;
         }
 
+        if (initRes.code === 'PRICE_MISMATCH') {
+          await refreshPricingTiers(true).catch(() => {});
+          setPaymentError(
+            initRes.expectedAmountKes
+              ? `Package pricing was updated to KES ${initRes.expectedAmountKes.toLocaleString()}. The latest rate is now loaded—click Pay below to send the M-Pesa prompt.`
+              : initRes.error || 'Package pricing changed on the server. The latest tariff has been loaded—please try again.'
+          );
+          setIsProcessingPayment(false);
+          setPaymentStep('select');
+          return;
+        }
+
         setPaymentError(
           initRes.error || 'Could not send Safaricom M-Pesa STK prompt.'
         );
@@ -553,6 +578,7 @@ export const SubscriptionActivationModal: React.FC<SubscriptionActivationModalPr
         return;
       }
 
+      forceNewNextAttemptRef.current = false;
       const pendingPayload: PendingSubscriptionCheckout = {
         reference: initRes.reference,
         businessId: currentBusiness?.id || 'biz-default',
@@ -733,6 +759,7 @@ export const SubscriptionActivationModal: React.FC<SubscriptionActivationModalPr
                   id="btn-modal-cancel-pending"
                   onClick={() => {
                     pollAbortControllerRef.current?.abort();
+                    forceNewNextAttemptRef.current = true;
                     clearPendingSubscription();
                     setIsProcessingPayment(false);
                     setPaymentStep('select');
@@ -984,9 +1011,18 @@ export const SubscriptionActivationModal: React.FC<SubscriptionActivationModalPr
 
               {/* Submit CTA */}
               <div className="space-y-2 pt-1">
+                {gatewayConfig && !gatewayConfig.configured && (
+                  <div className="p-2.5 rounded-xl bg-amber-50 border border-amber-200 text-amber-800 text-[11px] flex items-start gap-2">
+                    <AlertCircle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                    <span>
+                      Safaricom M-Pesa checkout credentials are not configured on the billing server yet. Please contact Platform Support.
+                    </span>
+                  </div>
+                )}
+
                 <button
                   type="submit"
-                  disabled={isProcessingPayment}
+                  disabled={isProcessingPayment || gatewayConfig?.configured === false}
                   className="w-full py-3.5 px-4 rounded-2xl bg-emerald-600 hover:bg-emerald-500 active:bg-emerald-700 text-white font-black text-sm transition shadow-lg shadow-emerald-600/30 flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60"
                 >
                   <Lock className="w-4 h-4" />

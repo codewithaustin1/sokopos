@@ -208,7 +208,7 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
       const biz = businesses.find((b) => b.id === found.businessId);
       return {
         ...found,
-        businessName: isDemoModeActive ? 'SokoPoS Demo Mart (Sandbox)' : (biz?.name || 'Upfront Retail Solutions'),
+        businessName: isDemoModeActive ? 'SokoPoS Demo Mart (Sandbox)' : (biz?.name || 'Assigned Store'),
       };
     }
 
@@ -224,7 +224,7 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
     if (isDemoModeActive && (withoutHash === '7000' || clean === 'cashier a')) {
       return {
         id: 'user-cashier-7000',
-        businessId: 'biz-upfront',
+        businessId: 'biz-demo',
         name: 'Cashier A',
         initials: 'CA',
         code: '#7000',

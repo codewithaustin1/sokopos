@@ -37,7 +37,7 @@ export const FAQ_ITEMS: FaqItem[] = [
     category: 'Plans & Getting Started',
     question: 'What pricing plans are available, including the Free Account?',
     answer:
-      'SokoPoS offers a lifetime Free Account (KES 0/month for 1 branch, 1 login, and up to 250 products, with an optional one-time KES 1,999 1-on-1 setup and catalog onboarding session). Paid plans scale with your business: Starter at KES 599/month (KES 5,990/year), Business at KES 1,299/month (KES 12,990/year, up to 3 branches and 10 staff), and Premium at KES 2,999/month (KES 29,990/year, unlimited branches and staff). Annual plans include 2 months free.',
+      'SokoPoS offers a lifetime Free Account (KES 0/month for 1 branch, 1 login, and up to 250 products, with an optional one-time KES 1,999 1-on-1 setup and catalog onboarding session). Paid plans scale with your business: Starter at KES 999/month (KES 9,990/year), Business at KES 1,999/month (KES 19,990/year, up to 3 branches and 10 staff), and Premium at KES 2,999/month (KES 29,990/year, unlimited branches and staff). Annual plans include 2 months free.',
   },
   {
     id: 'faq-demo-sandbox',

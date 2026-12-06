@@ -408,7 +408,7 @@ export const ZeroSetupTcoComparison: React.FC<ZeroSetupTcoComparisonProps> = ({
           </p>
           <h2 className="text-3xl sm:text-4xl lg:text-[2.45rem] font-extrabold tracking-tight leading-[1.1] text-[#090d16] text-balance">
             Legacy Local ERP: <span className="text-[#475569]">Ksh 80,000–125,000 Year 1</span>{' '}
-            vs. <span className="text-[#28a745]">SokoPoS Business: Ksh 12,990/yr</span>
+            vs. <span className="text-[#28a745]">SokoPoS Business: Ksh 19,990/yr</span>
           </h2>
           <p className="text-sm sm:text-base text-[#475569] leading-relaxed">
             Traditional Kenyan POS and ERP vendors charge Ksh 30,000 to Ksh 250,000 upfront before you ring up your first sale—plus extra fees for M-Pesa, offline sync, eTIMS, and extra branches. Start on SokoPoS with Ksh 0 setup fees.

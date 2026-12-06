@@ -64,7 +64,8 @@ export const PendingSubscriptionBanner: React.FC = () => {
         await activateBusinessSubscription(
           res.businessId || pendingSubscriptionCheckout.businessId,
           normalizePlanTier(res.planId || pendingSubscriptionCheckout.planId) as any,
-          res.reference || subRef
+          res.reference || subRef,
+          res
         );
         setIsSubscriptionModalOpen(true);
       } else if (res.status === 'failed' || res.status === 'abandoned') {

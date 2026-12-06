@@ -28,14 +28,14 @@ export const SYSTEM_SITEMAP_ENTRIES: SitemapEntry[] = [
   },
   {
     path: '/pricing',
-    title: 'SokoPoS Pricing Kenya – Plans from KES 599/mo',
+    title: 'SokoPoS Pricing Kenya – Plans from KES 999/mo',
     category: 'public_landing',
     priority: 0.9,
     changeFreq: 'weekly',
     authRequired: false,
     robotsDirective: 'index, follow',
     description:
-      'Transparent KES subscriptions for Kenyan shops: Free (Advisory) KES 0/mo, Starter KES 599/mo, Business KES 1,299/mo, and Premium KES 2,999/mo.',
+      'Transparent KES subscriptions for Kenyan shops: Free (Advisory) KES 0/mo, Starter KES 999/mo, Business KES 1,999/mo, and Premium KES 2,999/mo.',
   },
 
   // 2. Legal, FAQ & Merchant Compliance Pages

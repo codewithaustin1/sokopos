@@ -150,9 +150,23 @@ export interface DarajaCredentialsConfig {
   accountReferencePrefix?: string;
 }
 
+export function cleanDarajaEnvValue(raw?: string | null): string {
+  const trimmed = String(raw || '')
+    .trim()
+    .replace(/^['"]|['"]$/g, '')
+    .trim();
+  if (!trimmed || /^MY_/i.test(trimmed)) return '';
+  return trimmed;
+}
+
 export class DarajaAdapter implements PaymentProviderAdapter {
   readonly providerName: PaymentProviderName = 'daraja';
   private static readonly tokenCache = new Map<string, { token: string; expiresAt: number }>();
+  private static readonly stkQueryCache = new Map<
+    string,
+    { result: PaymentVerificationResult; fetchedAt: number }
+  >();
+  private static readonly stkQueryInFlight = new Map<string, Promise<PaymentVerificationResult>>();
   private readonly credentialsOverride?: DarajaCredentialsConfig;
 
   constructor(credentialsOverride?: DarajaCredentialsConfig) {
@@ -163,7 +177,7 @@ export class DarajaAdapter implements PaymentProviderAdapter {
     if (this.credentialsOverride) {
       return this.credentialsOverride.environment === 'production' ? 'production' : 'sandbox';
     }
-    const raw = (process.env.DARAJA_ENV || 'sandbox').trim().toLowerCase();
+    const raw = cleanDarajaEnvValue(process.env.DARAJA_ENV || 'sandbox').toLowerCase();
     return raw === 'production' || raw === 'live' ? 'production' : 'sandbox';
   }
 
@@ -175,36 +189,38 @@ export class DarajaAdapter implements PaymentProviderAdapter {
 
   private getCredentials(): DarajaCredentialsConfig {
     if (this.credentialsOverride) {
-      const shortCode = String(this.credentialsOverride.shortCode || '').trim();
+      const shortCode = cleanDarajaEnvValue(this.credentialsOverride.shortCode);
       const txType =
-        this.credentialsOverride.transactionType === 'CustomerBuyGoodsOnline'
+        cleanDarajaEnvValue(this.credentialsOverride.transactionType).toLowerCase() ===
+        'customerbuygoodsonline'
           ? 'CustomerBuyGoodsOnline'
           : 'CustomerPayBillOnline';
-      const partyB = String(this.credentialsOverride.partyB || '').trim() || shortCode;
+      const partyB = cleanDarajaEnvValue(this.credentialsOverride.partyB) || shortCode;
       return {
         environment: this.credentialsOverride.environment === 'production' ? 'production' : 'sandbox',
         transactionType: txType,
         shortCode,
         partyB,
-        passkey: String(this.credentialsOverride.passkey || '').trim(),
-        consumerKey: String(this.credentialsOverride.consumerKey || '').trim(),
-        consumerSecret: String(this.credentialsOverride.consumerSecret || '').trim(),
+        passkey: cleanDarajaEnvValue(this.credentialsOverride.passkey),
+        consumerKey: cleanDarajaEnvValue(this.credentialsOverride.consumerKey),
+        consumerSecret: cleanDarajaEnvValue(this.credentialsOverride.consumerSecret),
         accountReferencePrefix: this.credentialsOverride.accountReferencePrefix
-          ? String(this.credentialsOverride.accountReferencePrefix).trim()
+          ? cleanDarajaEnvValue(this.credentialsOverride.accountReferencePrefix)
           : undefined,
       };
     }
 
-    const shortCode = (process.env.DARAJA_SHORTCODE || '').trim();
+    const shortCode = cleanDarajaEnvValue(process.env.DARAJA_SHORTCODE);
+    const rawTxType = cleanDarajaEnvValue(process.env.DARAJA_TRANSACTION_TYPE).toLowerCase();
     return {
       environment: this.getEnvironment(),
-      consumerKey: (process.env.DARAJA_CONSUMER_KEY || '').trim(),
-      consumerSecret: (process.env.DARAJA_CONSUMER_SECRET || '').trim(),
+      consumerKey: cleanDarajaEnvValue(process.env.DARAJA_CONSUMER_KEY),
+      consumerSecret: cleanDarajaEnvValue(process.env.DARAJA_CONSUMER_SECRET),
       shortCode,
-      partyB: (process.env.DARAJA_PARTY_B || '').trim() || shortCode,
-      passkey: (process.env.DARAJA_PASSKEY || '').trim(),
+      partyB: cleanDarajaEnvValue(process.env.DARAJA_PARTY_B) || shortCode,
+      passkey: cleanDarajaEnvValue(process.env.DARAJA_PASSKEY),
       transactionType:
-        (process.env.DARAJA_TRANSACTION_TYPE || '').trim() === 'CustomerBuyGoodsOnline'
+        rawTxType === 'customerbuygoodsonline'
           ? 'CustomerBuyGoodsOnline'
           : 'CustomerPayBillOnline',
     };
@@ -222,6 +238,10 @@ export class DarajaAdapter implements PaymentProviderAdapter {
   isConfigured(): boolean {
     const { consumerKey, consumerSecret, shortCode, passkey } = this.getCredentials();
     return Boolean(consumerKey && consumerSecret && shortCode && passkey);
+  }
+
+  getTransactionType(): 'CustomerBuyGoodsOnline' | 'CustomerPayBillOnline' {
+    return this.getCredentials().transactionType;
   }
 
   private async fetchOAuthToken(forceRefresh = false): Promise<{ token: string; expiresInSec: number }> {
@@ -500,164 +520,211 @@ export class DarajaAdapter implements PaymentProviderAdapter {
       };
     }
 
-    try {
-      const { shortCode, passkey } = this.getCredentials();
-      const sendQuery = async (token: string) => {
-        const timestamp = formatDarajaTimestamp();
-        const password = this.buildPassword(shortCode, passkey, timestamp);
-        const controller = new AbortController();
-        const timeout = setTimeout(() => controller.abort(), 15_000);
-        try {
-          const resp = await fetch(`${this.getBaseUrl()}/mpesa/stkpushquery/v1/query`, {
-            method: 'POST',
-            headers: {
-              Authorization: `Bearer ${token}`,
-              'Content-Type': 'application/json',
-            },
-            body: JSON.stringify({
-              BusinessShortCode: shortCode,
-              Password: password,
-              Timestamp: timestamp,
-              CheckoutRequestID: checkoutRequestId,
-            }),
-            signal: controller.signal,
-          });
-          const data: any = await resp.json().catch(() => ({}));
-          return { resp, data };
-        } finally {
-          clearTimeout(timeout);
-        }
-      };
+    const cacheKey = `${this.getEnvironment()}:${checkoutRequestId}`;
+    const cached = DarajaAdapter.stkQueryCache.get(cacheKey);
+    const cacheTtlMs = cached?.result.status === 'pending' ? 4_000 : 30_000;
+    if (cached && Date.now() - cached.fetchedAt < cacheTtlMs) {
+      return cached.result;
+    }
 
-      let token = await this.getAccessToken();
-      let { resp, data } = await sendQuery(token);
-      if (resp.status === 401) {
-        token = await this.getAccessToken(true);
-        ({ resp, data } = await sendQuery(token));
-      }
+    const existingFlight = DarajaAdapter.stkQueryInFlight.get(cacheKey);
+    if (existingFlight) {
+      return existingFlight;
+    }
 
-      const errorCode = String(data?.errorCode || '');
-      const rawErrorMessage = String(data?.errorMessage || '').trim();
-      const errorMessageLower = rawErrorMessage.toLowerCase();
-
-      // Daraja uses 500.001.1001 for both "The transaction is being processed" and credential validation errors.
-      const isProcessing500 =
-        errorCode === '500.001.1001' &&
-        !errorMessageLower.includes('credential') &&
-        !errorMessageLower.includes('wrong') &&
-        !errorMessageLower.includes('invalid') &&
-        !errorMessageLower.includes('mismatch') &&
-        !errorMessageLower.includes('merchant') &&
-        !errorMessageLower.includes('not found');
-
-      if (
-        errorMessageLower.includes('being processed') ||
-        isProcessing500 ||
-        (resp.ok && data?.ResultCode === undefined && String(data?.ResponseCode) === '0')
-      ) {
-        return {
-          verified: false,
-          provider: this.providerName,
-          reference: checkoutRequestId,
-          status: 'pending',
-          gatewayResponse: rawErrorMessage || data?.ResponseDescription || 'Awaiting M-Pesa PIN confirmation',
+    const runVerification = async (): Promise<PaymentVerificationResult> => {
+      try {
+        const { shortCode, passkey } = this.getCredentials();
+        const sendQuery = async (token: string) => {
+          const timestamp = formatDarajaTimestamp();
+          const password = this.buildPassword(shortCode, passkey, timestamp);
+          const controller = new AbortController();
+          const timeout = setTimeout(() => controller.abort(), 15_000);
+          try {
+            const resp = await fetch(`${this.getBaseUrl()}/mpesa/stkpushquery/v1/query`, {
+              method: 'POST',
+              headers: {
+                Authorization: `Bearer ${token}`,
+                'Content-Type': 'application/json',
+              },
+              body: JSON.stringify({
+                BusinessShortCode: shortCode,
+                Password: password,
+                Timestamp: timestamp,
+                CheckoutRequestID: checkoutRequestId,
+              }),
+              signal: controller.signal,
+            });
+            const data: any = await resp.json().catch(() => ({}));
+            return { resp, data };
+          } finally {
+            clearTimeout(timeout);
+          }
         };
-      }
 
-      if (!resp.ok && data?.ResultCode === undefined) {
-        // Fail fast on explicit credential or validation errors rather than polling indefinitely
+        let token = await this.getAccessToken();
+        let { resp, data } = await sendQuery(token);
+        if (resp.status === 401) {
+          token = await this.getAccessToken(true);
+          ({ resp, data } = await sendQuery(token));
+        }
+
+        const errorCode = String(data?.errorCode || '');
+        const rawErrorMessage = String(data?.errorMessage || '').trim();
+        const errorMessageLower = rawErrorMessage.toLowerCase();
+
+        // Treat Safaricom rate-limit / SpikeArrest / 429 / 5xx as transient pending rather than failing live checkout
+        const isThrottled =
+          resp.status === 429 ||
+          resp.status >= 500 ||
+          errorMessageLower.includes('spike') ||
+          errorMessageLower.includes('quota') ||
+          errorMessageLower.includes('too many') ||
+          errorMessageLower.includes('rate limit');
+
+        // Daraja uses 500.001.1001 for both "The transaction is being processed" and credential validation errors.
+        const isProcessing500 =
+          errorCode === '500.001.1001' &&
+          !errorMessageLower.includes('credential') &&
+          !errorMessageLower.includes('wrong') &&
+          !errorMessageLower.includes('invalid') &&
+          !errorMessageLower.includes('mismatch') &&
+          !errorMessageLower.includes('merchant') &&
+          !errorMessageLower.includes('not found');
+
+        const hasExplicitResultCode =
+          data?.ResultCode !== undefined &&
+          data?.ResultCode !== null &&
+          String(data.ResultCode).trim() !== '';
+
         if (
-          errorMessageLower.includes('credential') ||
-          errorMessageLower.includes('wrong') ||
-          errorMessageLower.includes('invalid') ||
-          resp.status === 400 ||
-          resp.status === 403
+          isThrottled ||
+          errorMessageLower.includes('being processed') ||
+          errorMessageLower.includes('under processing') ||
+          isProcessing500 ||
+          (resp.ok && !hasExplicitResultCode && String(data?.ResponseCode) === '0')
         ) {
-          const errMsg = rawErrorMessage || `Daraja STK query failed (${resp.status}).`;
+          return {
+            verified: false,
+            provider: this.providerName,
+            reference: checkoutRequestId,
+            status: 'pending',
+            gatewayResponse:
+              rawErrorMessage || data?.ResponseDescription || 'Awaiting M-Pesa PIN confirmation',
+          };
+        }
+
+        if (!resp.ok && !hasExplicitResultCode) {
+          // Fail fast only on explicit credential or permanent validation errors
+          if (
+            resp.status === 400 ||
+            errorMessageLower.includes('credential') ||
+            errorMessageLower.includes('wrong') ||
+            errorMessageLower.includes('invalid') ||
+            errorMessageLower.includes('access token')
+          ) {
+            const errMsg = rawErrorMessage || `Daraja STK query failed (${resp.status}).`;
+            return {
+              verified: false,
+              provider: this.providerName,
+              reference: checkoutRequestId,
+              status: 'failed',
+              gatewayResponse: errMsg,
+              error: errMsg,
+            };
+          }
+          return {
+            verified: false,
+            provider: this.providerName,
+            reference: checkoutRequestId,
+            status: 'pending',
+            gatewayResponse: rawErrorMessage || `STK query returned ${resp.status}`,
+          };
+        }
+
+        const resultCode = hasExplicitResultCode ? Number(data.ResultCode) : NaN;
+        const resultDesc = String(data?.ResultDesc || data?.ResponseDescription || '').trim();
+
+        if (hasExplicitResultCode && resultCode === 0) {
+          return {
+            verified: true,
+            provider: this.providerName,
+            reference: checkoutRequestId,
+            status: 'success',
+            channel: 'mpesa_stk',
+            gatewayResponse: resultDesc || 'The service request is processed successfully.',
+            paidAt: new Date().toISOString(),
+          };
+        }
+
+        if (hasExplicitResultCode && resultCode === 1032) {
+          return {
+            verified: false,
+            provider: this.providerName,
+            reference: checkoutRequestId,
+            status: 'abandoned',
+            gatewayResponse: resultDesc || 'M-Pesa prompt was cancelled by the user.',
+            error: resultDesc || 'M-Pesa prompt was cancelled by the user.',
+          };
+        }
+
+        if (hasExplicitResultCode && resultCode === 1037) {
+          const timeoutMsg =
+            resultDesc || 'M-Pesa prompt timed out on phone. Unlock your phone and retry.';
           return {
             verified: false,
             provider: this.providerName,
             reference: checkoutRequestId,
             status: 'failed',
-            gatewayResponse: errMsg,
-            error: errMsg,
+            gatewayResponse: timeoutMsg,
+            error: timeoutMsg,
           };
         }
+
+        if (hasExplicitResultCode && Number.isFinite(resultCode)) {
+          return {
+            verified: false,
+            provider: this.providerName,
+            reference: checkoutRequestId,
+            status: 'failed',
+            gatewayResponse: resultDesc || `M-Pesa request declined (code ${resultCode}).`,
+            error: resultDesc || `M-Pesa request declined (code ${resultCode}).`,
+          };
+        }
+
         return {
           verified: false,
           provider: this.providerName,
           reference: checkoutRequestId,
           status: 'pending',
-          gatewayResponse: rawErrorMessage || `STK query returned ${resp.status}`,
+          gatewayResponse: resultDesc || 'Awaiting M-Pesa confirmation',
         };
-      }
-
-      const resultCode = Number(data?.ResultCode);
-      const resultDesc = String(data?.ResultDesc || data?.ResponseDescription || '').trim();
-
-      if (resultCode === 0) {
-        return {
-          verified: true,
-          provider: this.providerName,
-          reference: checkoutRequestId,
-          status: 'success',
-          channel: 'mpesa_stk',
-          gatewayResponse: resultDesc || 'The service request is processed successfully.',
-          paidAt: new Date().toISOString(),
-        };
-      }
-
-      if (resultCode === 1032) {
+      } catch (err: any) {
         return {
           verified: false,
           provider: this.providerName,
           reference: checkoutRequestId,
-          status: 'abandoned',
-          gatewayResponse: resultDesc || 'M-Pesa prompt was cancelled by the user.',
-          error: resultDesc || 'M-Pesa prompt was cancelled by the user.',
+          status: 'pending',
+          gatewayResponse: err?.message || 'Temporary network notice querying Daraja STK status.',
         };
       }
+    };
 
-      if (resultCode === 1037) {
-        const timeoutMsg =
-          resultDesc || 'M-Pesa prompt timed out on phone. Unlock your phone and retry.';
-        return {
-          verified: false,
-          provider: this.providerName,
-          reference: checkoutRequestId,
-          status: 'failed',
-          gatewayResponse: timeoutMsg,
-          error: timeoutMsg,
-        };
-      }
+    const promise = runVerification()
+      .then((res) => {
+        DarajaAdapter.stkQueryCache.set(cacheKey, { result: res, fetchedAt: Date.now() });
+        if (DarajaAdapter.stkQueryCache.size > 300) {
+          const oldestKey = DarajaAdapter.stkQueryCache.keys().next().value;
+          if (oldestKey) DarajaAdapter.stkQueryCache.delete(oldestKey);
+        }
+        return res;
+      })
+      .finally(() => {
+        DarajaAdapter.stkQueryInFlight.delete(cacheKey);
+      });
 
-      if (Number.isFinite(resultCode)) {
-        return {
-          verified: false,
-          provider: this.providerName,
-          reference: checkoutRequestId,
-          status: 'failed',
-          gatewayResponse: resultDesc || `M-Pesa request declined (code ${resultCode}).`,
-          error: resultDesc || `M-Pesa request declined (code ${resultCode}).`,
-        };
-      }
-
-      return {
-        verified: false,
-        provider: this.providerName,
-        reference: checkoutRequestId,
-        status: 'pending',
-        gatewayResponse: resultDesc || 'Awaiting M-Pesa confirmation',
-      };
-    } catch (err: any) {
-      return {
-        verified: false,
-        provider: this.providerName,
-        reference: checkoutRequestId,
-        status: 'pending',
-        gatewayResponse: err?.message || 'Temporary network notice querying Daraja STK status.',
-      };
-    }
+    DarajaAdapter.stkQueryInFlight.set(cacheKey, promise);
+    return promise;
   }
 
   verifyWebhookSignature(): boolean {

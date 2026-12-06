@@ -31,9 +31,9 @@ export const ROUTE_SEO_MAP: Record<string, RouteSeoMeta> = {
   '/pricing': {
     path: '/pricing',
     canonicalPath: '/pricing',
-    title: 'SokoPoS Pricing Kenya – Plans from KES 599/mo',
+    title: 'SokoPoS Pricing Kenya – Plans from KES 999/mo',
     description:
-      'Transparent KES POS pricing for Kenyan shops: Free setup tier, Starter KES 599/mo, Business KES 1,299/mo & Premium KES 2,999/mo with M-Pesa & eTIMS built in.',
+      'Transparent KES POS pricing for Kenyan shops: Free setup tier, Starter KES 999/mo, Business KES 1,999/mo & Premium KES 2,999/mo with M-Pesa & eTIMS built in.',
     keywords:
       'pos system price in kenya, sokopos pricing, mpesa pos subscription kes, supermarket pos software cost nairobi, affordable retail pos kenya',
     robots: 'index, follow',
@@ -297,7 +297,7 @@ export function buildRouteJsonLd(rawPath: string): Record<string, unknown> {
           {
             '@type': 'Offer',
             name: 'Starter Retail Plan',
-            price: '599',
+            price: '999',
             priceCurrency: 'KES',
             url: `${CANONICAL_ORIGIN}/pricing`,
             availability: 'https://schema.org/InStock',
@@ -305,7 +305,7 @@ export function buildRouteJsonLd(rawPath: string): Record<string, unknown> {
           {
             '@type': 'Offer',
             name: 'Business Pro Plan',
-            price: '1299',
+            price: '1999',
             priceCurrency: 'KES',
             url: `${CANONICAL_ORIGIN}/pricing`,
             availability: 'https://schema.org/InStock',
@@ -374,7 +374,7 @@ export function buildRouteJsonLd(rawPath: string): Record<string, unknown> {
           name: 'How much does SokoPoS cost per month in Kenya?',
           acceptedAnswer: {
             '@type': 'Answer',
-            text: 'SokoPoS offers a Free software tier (with optional KES 1,999 one-time setup advisory), Starter at KES 599/month, Business at KES 1,299/month, and Premium multi-branch at KES 2,999/month.',
+            text: 'SokoPoS offers a Free software tier (with optional KES 1,999 one-time setup advisory), Starter at KES 999/month, Business at KES 1,999/month, and Premium multi-branch at KES 2,999/month.',
           },
         },
       ],

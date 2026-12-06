@@ -346,7 +346,9 @@ export const Header: React.FC<HeaderProps> = ({
                   ? isDemoSession
                     ? 'Store Manager'
                     : 'Platform Support'
-                  : currentBusiness?.name || 'Authorized Staff'}
+                  : (currentBusiness?.id === currentUser?.businessId
+                      ? currentBusiness?.name
+                      : currentUser?.businessName) || 'Authorized Staff'}
               </div>
             </div>
             <div
@@ -386,7 +388,10 @@ export const Header: React.FC<HeaderProps> = ({
                         ? 'Store Manager'
                         : 'Platform Support'
                       : currentUser.role.replace('_', ' ')}{' '}
-                    · {currentBusiness?.name}
+                    ·{' '}
+                    {(isSuperAdmin || currentBusiness?.id === currentUser.businessId
+                      ? currentBusiness?.name
+                      : currentUser.businessName) || 'Business Account'}
                     {currentUser.firebaseUid ? ' · Verified' : ''}
                   </div>
                 </div>

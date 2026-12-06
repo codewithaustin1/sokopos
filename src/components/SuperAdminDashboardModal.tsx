@@ -260,7 +260,7 @@ export const SuperAdminDashboardModal: React.FC<SuperAdminDashboardModalProps> =
         : 'starter';
     const found = pricingTiers.find((t) => t.id === normalized);
     if (found) return found.monthlyPrice;
-    return normalized === 'premium' ? 2999 : normalized === 'business' ? 1299 : 599;
+    return normalized === 'premium' ? 2999 : normalized === 'business' ? 1999 : 999;
   };
 
   const totalEstMrr = businesses.reduce((sum, b) => {
@@ -1687,10 +1687,15 @@ export const SuperAdminDashboardModal: React.FC<SuperAdminDashboardModalProps> =
                         <div className="p-5 sm:p-6 space-y-6">
                           {/* Price Points & Billing Rates */}
                           <div>
-                            <h5 className="text-xs font-semibold text-slate-700 dark:text-slate-300 mb-3 flex items-center gap-1.5">
-                              <DollarSign className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
-                              <span>Subscription Price Points &amp; Billing</span>
-                            </h5>
+                            <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+                              <h5 className="text-xs font-semibold text-slate-700 dark:text-slate-300 flex items-center gap-1.5">
+                                <DollarSign className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
+                                <span>Subscription Price Points &amp; Billing</span>
+                              </h5>
+                              <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                                Active subscribers keep their paid term; new rates apply at renewal.
+                              </span>
+                            </div>
                             <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
                               <div>
                                 <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
