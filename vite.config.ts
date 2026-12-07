@@ -175,7 +175,6 @@ export default defineConfig(() => {
         'firebase/app',
         'firebase/auth',
         'firebase/firestore',
-        '@paystack/inline-js',
         '@zxing/library',
         'bcryptjs',
         'canvas-confetti',
