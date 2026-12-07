@@ -8,6 +8,16 @@ import type {
   DarajaMerchantConfig,
   DarajaTransactionType,
 } from '../types';
+import {
+  deleteCloudDoc,
+  getCachedSharedSecretKey,
+  getCloudDoc,
+  patchCloudDoc,
+  queryCloudDocs,
+  readLegacyJsonFileSafe,
+  resolveSharedSecretKey,
+  setCloudDoc,
+} from './cloudStateStore';
 import type { DarajaCredentialsConfig } from './paymentAdapter';
 import {
   deleteJsonFromR2,
@@ -84,48 +94,53 @@ export interface PersistedPosStkIntent {
 
 const DATA_DIR = path.resolve(process.cwd(), '.data');
 const SECRETS_DIR = path.join(DATA_DIR, 'daraja-secrets');
-const MASTER_KEY_FILE = path.join(DATA_DIR, '.daraja-vault.key');
-const POS_INTENTS_FILE = path.join(DATA_DIR, 'daraja-pos-intents.json');
+const LEGACY_MASTER_KEY_FILE = path.join(DATA_DIR, '.daraja-vault.key');
+const LEGACY_POS_INTENTS_FILE = path.join(DATA_DIR, 'daraja-pos-intents.json');
 
-let cachedMasterKey: Buffer | null = null;
+const DARAJA_CONFIG_INDEX_COLLECTION = 'tenant_daraja_configs';
+const SYSTEM_SECRETS_COLLECTION = 'system_secrets';
+const POS_INTENTS_COLLECTION = 'daraja_pos_intents';
+const POS_INTENT_TTL_MS = 24 * 60 * 60 * 1000;
 
-function ensureDir(dirPath: string): void {
-  if (!fs.existsSync(dirPath)) {
-    fs.mkdirSync(dirPath, { recursive: true });
-  }
+async function resolveDarajaMasterKeyAsync(): Promise<Buffer> {
+  const resolved = await resolveSharedSecretKey('daraja_vault_master', {
+    envCandidates: ['DARAJA_CREDENTIALS_MASTER_KEY'],
+    legacyLocalFiles: [LEGACY_MASTER_KEY_FILE],
+  });
+  return resolved.keyBuffer;
 }
 
-function resolveDarajaMasterKey(): Buffer {
-  if (cachedMasterKey) return cachedMasterKey;
-  const envSecret = (process.env.DARAJA_CREDENTIALS_MASTER_KEY || '').trim();
-  if (envSecret && !/^MY_/i.test(envSecret)) {
-    cachedMasterKey = crypto.createHash('sha256').update(envSecret).digest();
-    return cachedMasterKey;
-  }
+function getLegacyKeyCandidateSync(): Buffer | null {
   try {
-    ensureDir(DATA_DIR);
-    if (fs.existsSync(MASTER_KEY_FILE)) {
-      const storedHex = fs.readFileSync(MASTER_KEY_FILE, 'utf-8').trim();
-      if (/^[a-f0-9]{64}$/i.test(storedHex)) {
-        cachedMasterKey = Buffer.from(storedHex, 'hex');
-        return cachedMasterKey;
+    if (fs.existsSync(LEGACY_MASTER_KEY_FILE)) {
+      const hex = fs.readFileSync(LEGACY_MASTER_KEY_FILE, 'utf-8').trim();
+      if (/^[a-f0-9]{64}$/i.test(hex)) {
+        return Buffer.from(hex, 'hex');
+      }
+      if (hex) {
+        return crypto.createHash('sha256').update(hex).digest();
       }
     }
-    const generated = crypto.randomBytes(32);
-    fs.writeFileSync(MASTER_KEY_FILE, generated.toString('hex'), {
-      encoding: 'utf-8',
-      mode: 0o600,
-    });
-    cachedMasterKey = generated;
-    return cachedMasterKey;
   } catch {
-    cachedMasterKey = crypto.randomBytes(32);
-    return cachedMasterKey;
+    // ignore
   }
+  return null;
 }
 
-function encryptSecretValue(plaintext: string): EncryptedCipherBlock {
-  const key = resolveDarajaMasterKey();
+function resolveDarajaMasterKeySync(): Buffer | null {
+  const envSecret = (process.env.DARAJA_CREDENTIALS_MASTER_KEY || '').trim();
+  if (envSecret && !/^MY_/i.test(envSecret)) {
+    if (/^[a-f0-9]{64}$/i.test(envSecret)) {
+      return Buffer.from(envSecret, 'hex');
+    }
+    return crypto.createHash('sha256').update(envSecret).digest();
+  }
+  const cached = getCachedSharedSecretKey('daraja_vault_master');
+  if (cached) return cached.keyBuffer;
+  return getLegacyKeyCandidateSync();
+}
+
+function encryptWithKey(plaintext: string, key: Buffer): EncryptedCipherBlock {
   const iv = crypto.randomBytes(12);
   const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
   const encrypted = Buffer.concat([cipher.update(plaintext, 'utf8'), cipher.final()]);
@@ -137,10 +152,9 @@ function encryptSecretValue(plaintext: string): EncryptedCipherBlock {
   };
 }
 
-function decryptSecretValue(block?: EncryptedCipherBlock | null): string | null {
+function decryptWithKey(block: EncryptedCipherBlock | null | undefined, key: Buffer): string | null {
   if (!block?.ciphertext || !block?.iv || !block?.authTag) return null;
   try {
-    const key = resolveDarajaMasterKey();
     const iv = Buffer.from(block.iv, 'base64');
     const authTag = Buffer.from(block.authTag, 'base64');
     const ciphertext = Buffer.from(block.ciphertext, 'base64');
@@ -195,6 +209,15 @@ export function buildDarajaSecretR2Key(businessId: string, locationId?: string):
   return `${safeBizId}/secrets/daraja.json`;
 }
 
+function buildDarajaCloudDocId(businessId: string, locationId?: string): string {
+  const safeBizId = sanitizeBusinessIdForR2(businessId);
+  if (locationId && String(locationId).trim()) {
+    const safeLocId = sanitizeLocationIdForDaraja(locationId);
+    return `${safeBizId}__${safeLocId}`;
+  }
+  return `${safeBizId}__default`;
+}
+
 function buildLocalSecretPath(businessId: string, locationId?: string): string {
   const safeBizId = sanitizeBusinessIdForR2(businessId);
   if (locationId && String(locationId).trim()) {
@@ -233,17 +256,37 @@ export function toPublicDarajaMetadata(envelope: StoredDarajaSecretEnvelope): Da
   };
 }
 
+async function indexDarajaConfigInFirestore(envelope: StoredDarajaSecretEnvelope): Promise<void> {
+  const docId = buildDarajaCloudDocId(envelope.businessId, envelope.locationId);
+  await setCloudDoc(DARAJA_CONFIG_INDEX_COLLECTION, docId, {
+    id: docId,
+    businessId: envelope.businessId,
+    ...(envelope.locationId ? { locationId: envelope.locationId } : {}),
+    scope: envelope.scope,
+    status: envelope.status,
+    environment: envelope.environment,
+    transactionType: envelope.transactionType,
+    shortCode: envelope.shortCode,
+    ...(envelope.partyB ? { partyB: envelope.partyB } : {}),
+    ...(envelope.scope === 'branch'
+      ? { overrideEnabled: envelope.overrideEnabled !== false }
+      : {}),
+    updatedAt: envelope.updatedAt,
+  }).catch(() => {});
+}
+
 export async function readDarajaSecretEnvelope(
   businessId: string,
   locationId?: string
 ): Promise<StoredDarajaSecretEnvelope | null> {
-  const r2Key = buildDarajaSecretR2Key(businessId, locationId);
-  const localPath = buildLocalSecretPath(businessId, locationId);
+  const safeBizId = sanitizeBusinessIdForR2(businessId);
+  const r2Key = buildDarajaSecretR2Key(safeBizId, locationId);
+  const docId = buildDarajaCloudDocId(safeBizId, locationId);
 
   if (getR2ConfigStatus().configured) {
     try {
       const fromR2 = await getJsonFromR2<StoredDarajaSecretEnvelope>(r2Key);
-      if (fromR2 && fromR2.businessId === sanitizeBusinessIdForR2(businessId)) {
+      if (fromR2 && fromR2.businessId === safeBizId) {
         return fromR2;
       }
     } catch (err) {
@@ -251,15 +294,28 @@ export async function readDarajaSecretEnvelope(
     }
   }
 
-  try {
-    if (fs.existsSync(localPath)) {
-      const parsed = JSON.parse(fs.readFileSync(localPath, 'utf-8')) as StoredDarajaSecretEnvelope;
-      if (parsed && parsed.businessId === sanitizeBusinessIdForR2(businessId)) {
-        return parsed;
-      }
+  // Stateless Firestore fallback (when R2 is absent or unhydrated)
+  const fsEnvelopeDoc = await getCloudDoc(SYSTEM_SECRETS_COLLECTION, `daraja_env__${docId}`).catch(
+    () => null
+  );
+  if (fsEnvelopeDoc?.envelope && fsEnvelopeDoc.envelope.businessId === safeBizId) {
+    return fsEnvelopeDoc.envelope as StoredDarajaSecretEnvelope;
+  }
+
+  // Legacy container-local check for seamless auto-migration
+  const localPath = buildLocalSecretPath(safeBizId, locationId);
+  const localEnv = readLegacyJsonFileSafe<StoredDarajaSecretEnvelope>(localPath);
+  if (localEnv && localEnv.businessId === safeBizId) {
+    // Auto-heal into R2 + Firestore index
+    if (getR2ConfigStatus().configured) {
+      putJsonToR2({
+        objectKey: r2Key,
+        data: localEnv,
+        cacheControl: 'private, no-store, max-age=0',
+      }).catch(() => {});
     }
-  } catch (err) {
-    console.warn(`[DarajaVault] Local read notice for ${localPath}:`, err);
+    void indexDarajaConfigInFirestore(localEnv);
+    return localEnv;
   }
 
   return null;
@@ -289,7 +345,7 @@ export async function writeDarajaSecretEnvelope(params: {
 }): Promise<{
   envelope: StoredDarajaSecretEnvelope;
   metadata: DarajaMerchantConfig;
-  storageBackend: 'r2_and_local' | 'local_only';
+  storageBackend: 'r2_and_firestore' | 'firestore_only';
 }> {
   const safeBizId = sanitizeBusinessIdForR2(params.businessId);
   const safeLocId =
@@ -297,6 +353,7 @@ export async function writeDarajaSecretEnvelope(params: {
       ? sanitizeLocationIdForDaraja(params.locationId)
       : undefined;
   const nowIso = new Date().toISOString();
+  const masterKey = await resolveDarajaMasterKeyAsync();
 
   const envelope: StoredDarajaSecretEnvelope = {
     version: 1,
@@ -312,9 +369,9 @@ export async function writeDarajaSecretEnvelope(params: {
       ? { accountReferencePrefix: params.accountReferencePrefix.trim().slice(0, 24) }
       : {}),
     ...(safeLocId ? { overrideEnabled: params.overrideEnabled !== false } : {}),
-    encryptedConsumerKey: encryptSecretValue(params.consumerKey.trim()),
-    encryptedConsumerSecret: encryptSecretValue(params.consumerSecret.trim()),
-    encryptedPasskey: encryptSecretValue(params.passkey.trim()),
+    encryptedConsumerKey: encryptWithKey(params.consumerKey.trim(), masterKey),
+    encryptedConsumerSecret: encryptWithKey(params.consumerSecret.trim(), masterKey),
+    encryptedPasskey: encryptWithKey(params.passkey.trim(), masterKey),
     consumerKeyMasked: maskDarajaSecret(params.consumerKey),
     consumerSecretMasked: maskDarajaSecret(params.consumerSecret),
     passkeyMasked: maskDarajaSecret(params.passkey),
@@ -330,8 +387,9 @@ export async function writeDarajaSecretEnvelope(params: {
     ...(params.c2bLastError ? { c2bLastError: params.c2bLastError.slice(0, 300) } : {}),
   };
 
-  let storageBackend: 'r2_and_local' | 'local_only' = 'local_only';
   const r2Key = buildDarajaSecretR2Key(safeBizId, safeLocId);
+  const docId = buildDarajaCloudDocId(safeBizId, safeLocId);
+  let storageBackend: 'r2_and_firestore' | 'firestore_only' = 'firestore_only';
 
   if (getR2ConfigStatus().configured) {
     await putJsonToR2({
@@ -344,15 +402,19 @@ export async function writeDarajaSecretEnvelope(params: {
         ...(safeLocId ? { locationid: safeLocId } : {}),
       },
     });
-    storageBackend = 'r2_and_local';
+    storageBackend = 'r2_and_firestore';
   }
 
-  const localPath = buildLocalSecretPath(safeBizId, safeLocId);
-  ensureDir(path.dirname(localPath));
-  fs.writeFileSync(localPath, JSON.stringify(envelope, null, 2), {
-    encoding: 'utf-8',
-    mode: 0o600,
-  });
+  // Persist Firestore encrypted mirror + public shortcode index in parallel
+  await Promise.all([
+    setCloudDoc(SYSTEM_SECRETS_COLLECTION, `daraja_env__${docId}`, {
+      id: `daraja_env__${docId}`,
+      businessId: safeBizId,
+      envelope,
+      updatedAt: nowIso,
+    }).catch(() => false),
+    indexDarajaConfigInFirestore(envelope),
+  ]);
 
   return {
     envelope,
@@ -371,31 +433,72 @@ export async function deleteDarajaSecretEnvelope(
       ? sanitizeLocationIdForDaraja(locationId)
       : undefined;
   const r2Key = buildDarajaSecretR2Key(safeBizId, safeLocId);
+  const docId = buildDarajaCloudDocId(safeBizId, safeLocId);
   const localPath = buildLocalSecretPath(safeBizId, safeLocId);
 
-  if (getR2ConfigStatus().configured) {
-    try {
-      await deleteJsonFromR2(r2Key);
-    } catch (err) {
-      console.warn(`[DarajaVault] R2 delete notice for ${r2Key}:`, err);
-    }
-  }
+  await Promise.all([
+    getR2ConfigStatus().configured
+      ? deleteJsonFromR2(r2Key).catch((err) => {
+          console.warn(`[DarajaVault] R2 delete notice for ${r2Key}:`, err);
+        })
+      : Promise.resolve(),
+    deleteCloudDoc(DARAJA_CONFIG_INDEX_COLLECTION, docId).catch(() => false),
+    deleteCloudDoc(SYSTEM_SECRETS_COLLECTION, `daraja_env__${docId}`).catch(() => false),
+  ]);
+
   try {
     if (fs.existsSync(localPath)) {
       fs.unlinkSync(localPath);
     }
-  } catch (err) {
-    console.warn(`[DarajaVault] Local delete notice for ${localPath}:`, err);
+  } catch {
+    // ignore local cleanup error
   }
+}
+
+export async function decryptEnvelopeCredentialsAsync(
+  envelope: StoredDarajaSecretEnvelope | null
+): Promise<DarajaCredentialsConfig | null> {
+  if (!envelope || !envelope.hasCredentials || !envelope.shortCode) return null;
+  const primaryKey = await resolveDarajaMasterKeyAsync();
+  const keysToTry: Buffer[] = [primaryKey];
+  const legacyKey = getLegacyKeyCandidateSync();
+  if (legacyKey && !legacyKey.equals(primaryKey)) {
+    keysToTry.push(legacyKey);
+  }
+
+  for (const key of keysToTry) {
+    const consumerKey = decryptWithKey(envelope.encryptedConsumerKey, key);
+    const consumerSecret = decryptWithKey(envelope.encryptedConsumerSecret, key);
+    const passkey = decryptWithKey(envelope.encryptedPasskey, key);
+    if (consumerKey && consumerSecret && passkey) {
+      const partyB =
+        envelope.transactionType === 'CustomerBuyGoodsOnline'
+          ? envelope.partyB || envelope.shortCode
+          : envelope.shortCode;
+      return {
+        environment: envelope.environment,
+        transactionType: envelope.transactionType,
+        shortCode: envelope.shortCode,
+        partyB,
+        passkey,
+        consumerKey,
+        consumerSecret,
+        accountReferencePrefix: envelope.accountReferencePrefix,
+      };
+    }
+  }
+  return null;
 }
 
 export function decryptEnvelopeCredentials(
   envelope: StoredDarajaSecretEnvelope | null
 ): DarajaCredentialsConfig | null {
   if (!envelope || !envelope.hasCredentials || !envelope.shortCode) return null;
-  const consumerKey = decryptSecretValue(envelope.encryptedConsumerKey);
-  const consumerSecret = decryptSecretValue(envelope.encryptedConsumerSecret);
-  const passkey = decryptSecretValue(envelope.encryptedPasskey);
+  const key = resolveDarajaMasterKeySync();
+  if (!key) return null;
+  const consumerKey = decryptWithKey(envelope.encryptedConsumerKey, key);
+  const consumerSecret = decryptWithKey(envelope.encryptedConsumerSecret, key);
+  const passkey = decryptWithKey(envelope.encryptedPasskey, key);
   if (!consumerKey || !consumerSecret || !passkey) return null;
 
   const partyB =
@@ -431,7 +534,7 @@ export async function resolveMerchantDarajaCredentials(
       const safeLocId = sanitizeLocationIdForDaraja(locationId);
       const branchEnv = await readDarajaSecretEnvelope(safeBizId, safeLocId);
       if (branchEnv && branchEnv.overrideEnabled !== false && branchEnv.status === 'verified') {
-        const creds = decryptEnvelopeCredentials(branchEnv);
+        const creds = await decryptEnvelopeCredentialsAsync(branchEnv);
         if (creds) {
           return {
             scope: 'branch',
@@ -449,7 +552,7 @@ export async function resolveMerchantDarajaCredentials(
 
   const bizEnv = await readDarajaSecretEnvelope(safeBizId);
   if (bizEnv && bizEnv.status === 'verified') {
-    const creds = decryptEnvelopeCredentials(bizEnv);
+    const creds = await decryptEnvelopeCredentialsAsync(bizEnv);
     if (creds) {
       return {
         scope: 'business',
@@ -464,70 +567,142 @@ export async function resolveMerchantDarajaCredentials(
 }
 
 // ---------------------------------------------------------------------------
-// Active POS STK Intent Disk Cache (survives server restarts & cashier tokens)
+// Stateless POS STK Intents (Firestore primary + bounded RAM cache)
 // ---------------------------------------------------------------------------
-const POS_INTENT_TTL_MS = 24 * 60 * 60 * 1000;
+const posIntentRamCache = new Map<string, PersistedPosStkIntent>();
 
-function readAllPosStkIntents(): Record<string, PersistedPosStkIntent> {
-  try {
-    if (!fs.existsSync(POS_INTENTS_FILE)) return {};
-    const raw = fs.readFileSync(POS_INTENTS_FILE, 'utf-8');
-    const parsed = JSON.parse(raw);
-    if (!parsed || typeof parsed !== 'object') return {};
-    return parsed as Record<string, PersistedPosStkIntent>;
-  } catch {
-    return {};
-  }
-}
-
-function writeAllPosStkIntents(records: Record<string, PersistedPosStkIntent>): void {
-  try {
-    ensureDir(DATA_DIR);
-    const now = Date.now();
-    const pruned: Record<string, PersistedPosStkIntent> = {};
-    for (const [ref, item] of Object.entries(records)) {
-      const ts = new Date(item.createdAt || item.updatedAt || 0).getTime();
-      if (!Number.isFinite(ts) || now - ts <= POS_INTENT_TTL_MS) {
-        pruned[ref] = item;
-      }
-    }
-    fs.writeFileSync(POS_INTENTS_FILE, JSON.stringify(pruned, null, 2), {
-      encoding: 'utf-8',
-      mode: 0o600,
-    });
-  } catch (err) {
-    console.warn('[DarajaVault] Could not persist POS STK intent cache:', err);
-  }
-}
-
-export function savePosStkIntent(intent: PersistedPosStkIntent): void {
+export async function savePosStkIntent(intent: PersistedPosStkIntent): Promise<void> {
   if (!intent?.reference) return;
-  const all = readAllPosStkIntents();
-  all[intent.reference] = {
-    ...all[intent.reference],
+  const cleanRef = String(intent.reference).trim();
+  const prev = posIntentRamCache.get(cleanRef);
+  const merged: PersistedPosStkIntent = {
+    ...(prev || {}),
     ...intent,
+    reference: cleanRef,
     updatedAt: new Date().toISOString(),
   };
-  writeAllPosStkIntents(all);
+  posIntentRamCache.set(cleanRef, merged);
+  if (posIntentRamCache.size > 2000) {
+    const oldest = posIntentRamCache.keys().next().value;
+    if (oldest) posIntentRamCache.delete(oldest);
+  }
+
+  await patchCloudDoc(POS_INTENTS_COLLECTION, cleanRef, merged).catch(() => false);
 }
 
-export function getPosStkIntentByRef(reference: string): PersistedPosStkIntent | null {
+export async function getPosStkIntentByRef(
+  reference: string
+): Promise<PersistedPosStkIntent | null> {
   const cleanRef = String(reference || '').trim();
   if (!cleanRef) return null;
-  const all = readAllPosStkIntents();
-  return all[cleanRef] || null;
+
+  const remote = await getCloudDoc(POS_INTENTS_COLLECTION, cleanRef).catch(() => null);
+  if (remote && remote.reference) {
+    const normalized = remote as PersistedPosStkIntent;
+    posIntentRamCache.set(cleanRef, normalized);
+    return normalized;
+  }
+
+  return posIntentRamCache.get(cleanRef) || null;
 }
 
-export function getPosStkIntentByCheckoutRequestId(
+export async function getPosStkIntentByCheckoutRequestId(
   checkoutRequestId: string
-): PersistedPosStkIntent | null {
+): Promise<PersistedPosStkIntent | null> {
   const cleanId = String(checkoutRequestId || '').trim();
   if (!cleanId) return null;
-  const all = readAllPosStkIntents();
-  for (const item of Object.values(all)) {
+
+  const docs = await queryCloudDocs(POS_INTENTS_COLLECTION, 'checkoutRequestId', cleanId, 1).catch(
+    () => []
+  );
+  if (docs[0]?.reference) {
+    const normalized = docs[0] as PersistedPosStkIntent;
+    posIntentRamCache.set(normalized.reference, normalized);
+    return normalized;
+  }
+
+  for (const item of posIntentRamCache.values()) {
     if (item.checkoutRequestId === cleanId) {
       return item;
     }
   }
   return null;
+}
+
+export async function migrateLegacyDarajaVaultToCloud(): Promise<{
+  envelopesMigrated: number;
+  posIntentsMigrated: number;
+}> {
+  let envelopesMigrated = 0;
+  let posIntentsMigrated = 0;
+
+  // 1. Warm master key (migrates .data/.daraja-vault.key if present)
+  await resolveDarajaMasterKeyAsync().catch(() => {});
+
+  // 2. Migrate any .data/daraja-secrets/* files to R2 + Firestore
+  try {
+    if (fs.existsSync(SECRETS_DIR)) {
+      const dirs = fs.readdirSync(SECRETS_DIR, { withFileTypes: true });
+      for (const d of dirs) {
+        if (!d.isDirectory()) continue;
+        const bizPath = path.join(SECRETS_DIR, d.name);
+        const files = fs.readdirSync(bizPath).filter((f) => f.endsWith('.json'));
+        for (const f of files) {
+          const parsed = readLegacyJsonFileSafe<StoredDarajaSecretEnvelope>(path.join(bizPath, f));
+          if (!parsed?.businessId || !parsed.shortCode) continue;
+          const docId = buildDarajaCloudDocId(parsed.businessId, parsed.locationId);
+          const existingCloud = await getCloudDoc(SYSTEM_SECRETS_COLLECTION, `daraja_env__${docId}`).catch(
+            () => null
+          );
+          if (!existingCloud) {
+            if (getR2ConfigStatus().configured) {
+              const r2Key = buildDarajaSecretR2Key(parsed.businessId, parsed.locationId);
+              const existingR2 = await getJsonFromR2(r2Key).catch(() => null);
+              if (!existingR2) {
+                await putJsonToR2({
+                  objectKey: r2Key,
+                  data: parsed,
+                  cacheControl: 'private, no-store, max-age=0',
+                }).catch(() => {});
+              }
+            }
+            await setCloudDoc(SYSTEM_SECRETS_COLLECTION, `daraja_env__${docId}`, {
+              id: `daraja_env__${docId}`,
+              businessId: parsed.businessId,
+              envelope: parsed,
+              updatedAt: parsed.updatedAt || new Date().toISOString(),
+            }).catch(() => false);
+            await indexDarajaConfigInFirestore(parsed);
+            envelopesMigrated += 1;
+          }
+        }
+      }
+    }
+  } catch {
+    // ignore migration error
+  }
+
+  // 3. Migrate .data/daraja-pos-intents.json
+  try {
+    const legacyIntents = readLegacyJsonFileSafe<Record<string, PersistedPosStkIntent>>(
+      LEGACY_POS_INTENTS_FILE
+    );
+    if (legacyIntents && typeof legacyIntents === 'object') {
+      const now = Date.now();
+      for (const item of Object.values(legacyIntents)) {
+        if (!item?.reference) continue;
+        const ts = new Date(item.createdAt || item.updatedAt || 0).getTime();
+        if (Number.isFinite(ts) && now - ts > POS_INTENT_TTL_MS) continue;
+        const existing = await getCloudDoc(POS_INTENTS_COLLECTION, item.reference).catch(() => null);
+        if (!existing) {
+          await patchCloudDoc(POS_INTENTS_COLLECTION, item.reference, item).catch(() => false);
+          posIntentsMigrated += 1;
+        }
+      }
+    }
+  } catch {
+    // ignore migration error
+  }
+
+  return { envelopesMigrated, posIntentsMigrated };
 }

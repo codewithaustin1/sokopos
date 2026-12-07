@@ -29,7 +29,8 @@ import {
 import { safeConfetti } from '../utils/confetti';
 import QRCode from 'qrcode';
 import { DarajaC2BReceipt, PaymentMethod, SplitPaymentTender } from '../types';
-import { usePos } from '../context/PosContext';
+import { SaleStockConflictError, usePos } from '../context/PosContext';
+import type { SaleStockConflict } from '../lib/posServerApi';
 import { maskPhoneNumber } from '../utils/privacyAndKraSecurity';
 import { auth } from '../lib/firebase';
 import { calculatePaymentGuardrails, roundCashHalfUp } from '../utils/cashRounding';
@@ -56,6 +57,8 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
     currentBusiness,
     currentLocation,
     processPayment,
+    updateCartQuantity,
+    removeFromCart,
     products,
     autoPrintReceipt,
     setAutoPrintReceipt,
@@ -541,6 +544,32 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
   }, [isOpen]);
 
   const [isProcessing, setIsProcessing] = useState(false);
+  const [stockConflictState, setStockConflictState] = useState<{
+    message: string;
+    conflicts: SaleStockConflict[];
+  } | null>(null);
+
+  useEffect(() => {
+    if (!isOpen) {
+      setStockConflictState(null);
+    }
+  }, [isOpen]);
+
+  const handleAdjustCartToServerStock = useCallback(() => {
+    if (!stockConflictState?.conflicts?.length) {
+      setStockConflictState(null);
+      return;
+    }
+    for (const conflict of stockConflictState.conflicts) {
+      if (conflict.availableStock <= 0) {
+        removeFromCart(conflict.productId);
+      } else {
+        updateCartQuantity(conflict.productId, conflict.availableStock);
+      }
+    }
+    setStockConflictState(null);
+    showToast('Cart quantities adjusted to match live server inventory.', 'info');
+  }, [stockConflictState, removeFromCart, updateCartQuantity, showToast]);
 
   const tenderedAmount = parseFloat(cashTendered) || 0;
   const cashChange = Math.max(0, tenderedAmount - cashPayable);
@@ -556,7 +585,7 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
   }, [cashPayable, roundedUp100, roundedUp500, roundedUp1000]);
 
   const finalizeConfirmedStkTransaction = useCallback(
-    (confirmedRef: string, mpesaReceipt?: string, provider?: 'daraja') => {
+    async (confirmedRef: string, mpesaReceipt?: string, provider?: 'daraja') => {
       if (stkFinalizedRef.current) return;
       stkFinalizedRef.current = true;
 
@@ -567,33 +596,50 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
       soundFx?.playSuccess?.();
       const receiptNote = mpesaReceipt ? ` · Receipt ${mpesaReceipt}` : '';
       showToast(
-        `M-Pesa payment confirmed (${confirmedRef}${receiptNote}). Transaction updated!`,
+        `M-Pesa payment confirmed (${confirmedRef}${receiptNote}). Committing inventory...`,
         'success'
       );
 
       if (!hasZeroStock && activeShift?.status === 'open' && cart.length > 0) {
-        processPayment('mpesa', {
-          mpesaPhone: mpesaSubMode === 'stk' ? `+254 ${mpesaPhone}` : 'Customer QR Scan',
-          mpesaCode: mpesaReceipt || confirmedRef,
-          mpesaMode: 'stk',
-          mpesaType: mpesaQrType,
-          mpesaTarget:
-            mpesaQrType === 'buy_goods'
-              ? `Till ${tillNumber}`
-              : `Paybill ${paybillNumber} / Acc ${accountNumber}`,
-          paymentProvider: provider || gatewayStkProvider || 'daraja',
-          paymentReference: confirmedRef,
-          roundingDifference: 0,
-        });
+        try {
+          await processPayment('mpesa', {
+            mpesaPhone: mpesaSubMode === 'stk' ? `+254 ${mpesaPhone}` : 'Customer QR Scan',
+            mpesaCode: mpesaReceipt || confirmedRef,
+            mpesaMode: 'stk',
+            mpesaType: mpesaQrType,
+            mpesaTarget:
+              mpesaQrType === 'buy_goods'
+                ? `Till ${tillNumber}`
+                : `Paybill ${paybillNumber} / Acc ${accountNumber}`,
+            paymentProvider: provider || gatewayStkProvider || 'daraja',
+            paymentReference: confirmedRef,
+            roundingDifference: 0,
+          });
 
-        safeConfetti({
-          particleCount: 50,
-          spread: 60,
-          origin: { y: 0.7 },
-        });
+          safeConfetti({
+            particleCount: 50,
+            spread: 60,
+            origin: { y: 0.7 },
+          });
+          onClose();
+        } catch (err: any) {
+          stkFinalizedRef.current = false;
+          if (err instanceof SaleStockConflictError) {
+            setStockConflictState({
+              message: err.message,
+              conflicts: err.conflicts,
+            });
+          } else {
+            setStockConflictState({
+              message: err?.message || 'Unable to finalize sale against live server stock.',
+              conflicts: [],
+            });
+          }
+          return;
+        }
+      } else {
+        onClose();
       }
-
-      onClose();
     },
     [
       soundFx,
@@ -820,6 +866,7 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
             : availableC2BReceipts.find((r) => r.transId === matchedMpesaCode)) || null
         : null;
 
+    setStockConflictState(null);
     setIsProcessing(true);
 
     if (c2bReceiptToClaim) {
@@ -835,7 +882,7 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
         return;
       }
     } else {
-      await new Promise((res) => setTimeout(res, 250));
+      await new Promise((res) => setTimeout(res, 150));
     }
 
     let details: any = {};
@@ -864,6 +911,7 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
           ? 'daraja'
           : gatewayStkProvider || (gatewayStkRef ? 'daraja' : undefined),
         roundingDifference: 0,
+        ...(c2bReceiptToClaim ? { c2bTransId: c2bReceiptToClaim.transId } : {}),
       };
     } else if (selectedMethod === 'cash') {
       details = {
@@ -981,18 +1029,30 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
         paymentReference: c2bReceiptToClaim ? c2bReceiptToClaim.id : undefined,
         paymentProvider: c2bReceiptToClaim ? 'daraja' : undefined,
         roundingDifference: 0,
+        ...(c2bReceiptToClaim ? { c2bTransId: c2bReceiptToClaim.transId } : {}),
       };
     }
 
     let completedTx;
     try {
-      completedTx = processPayment(selectedMethod, details);
-    } catch (err) {
+      completedTx = await processPayment(selectedMethod, details);
+    } catch (err: any) {
       if (c2bReceiptToClaim) {
         void releaseClaimedC2BReceipt(c2bReceiptToClaim.transId);
       }
       setIsProcessing(false);
-      throw err;
+      if (err instanceof SaleStockConflictError) {
+        setStockConflictState({
+          message: err.message,
+          conflicts: err.conflicts,
+        });
+      } else {
+        setStockConflictState({
+          message: err?.message || 'Checkout blocked due to server validation or stock lock conflict.',
+          conflicts: [],
+        });
+      }
+      return;
     }
 
     if (c2bReceiptToClaim && completedTx) {
@@ -3144,6 +3204,58 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
               </div>
             </div>
 
+            {/* Live Stock / Concurrency Conflict Alert */}
+            {stockConflictState && (
+              <div className="mb-3 p-3 rounded-xl border border-rose-300 bg-rose-50 text-rose-900 space-y-2">
+                <div className="flex items-start gap-2">
+                  <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                  <div className="min-w-0 flex-1">
+                    <p className="text-xs font-bold text-rose-900">
+                      Checkout Rejected — Live Inventory Conflict
+                    </p>
+                    <p className="text-[11px] text-rose-800 mt-0.5 leading-snug">
+                      {stockConflictState.message}
+                    </p>
+                  </div>
+                </div>
+                {stockConflictState.conflicts.length > 0 && (
+                  <div className="space-y-1 pl-6">
+                    {stockConflictState.conflicts.map((c) => (
+                      <div
+                        key={c.productId}
+                        className="text-[11px] font-mono bg-white/80 border border-rose-200 rounded-lg px-2 py-1 flex items-center justify-between gap-2"
+                      >
+                        <span className="truncate font-sans font-semibold text-slate-900">
+                          {c.productName}
+                        </span>
+                        <span className="text-rose-700 shrink-0 tabular-nums">
+                          Req {c.requestedQty} · Live {c.availableStock}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+                <div className="flex flex-wrap items-center gap-2 pl-6 pt-1">
+                  {stockConflictState.conflicts.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={handleAdjustCartToServerStock}
+                      className="px-3 py-1.5 rounded-lg bg-rose-700 hover:bg-rose-800 text-white text-[11px] font-bold cursor-pointer transition"
+                    >
+                      Adjust Cart to Available Stock
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setStockConflictState(null)}
+                    className="px-2.5 py-1.5 rounded-lg border border-rose-300 bg-white hover:bg-rose-100 text-rose-800 text-[11px] font-semibold cursor-pointer transition"
+                  >
+                    Dismiss
+                  </button>
+                </div>
+              </div>
+            )}
+
             {/* Complete Sale Action Button */}
             <div className="pt-2 sm:pt-3 border-t border-slate-200">
               <button
@@ -3172,7 +3284,7 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
                 {isProcessing ? (
                   <>
                     <Loader2 className="w-4 h-4 animate-spin" />
-                    <span>Processing Authorization...</span>
+                    <span>Committing Stock &amp; Sale...</span>
                   </>
                 ) : hasZeroStock ? (
                   <>
@@ -3274,7 +3386,7 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
       <CustomerFacingMpesaQrModal
         isOpen={isCustomerQrModalOpen}
         onClose={() => setIsCustomerQrModalOpen(false)}
-        onConfirmPayment={(code) => {
+        onConfirmPayment={async (code) => {
           setIsCustomerQrModalOpen(false);
           const generatedCode =
             code ||
@@ -3282,24 +3394,42 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
               65 + Math.floor(Math.random() * 26)
             )}${Math.floor(10 + Math.random() * 90)}`;
 
-          processPayment('mpesa', {
-            mpesaPhone: 'Customer QR Scan',
-            mpesaCode: generatedCode,
-            mpesaMode: 'qr',
-            mpesaType: mpesaQrType,
-            mpesaTarget:
-              mpesaQrType === 'buy_goods'
-                ? `Till ${tillNumber}`
-                : `Paybill ${paybillNumber} / Acc ${accountNumber}`,
-          });
+          setStockConflictState(null);
+          setIsProcessing(true);
+          try {
+            await processPayment('mpesa', {
+              mpesaPhone: 'Customer QR Scan',
+              mpesaCode: generatedCode,
+              mpesaMode: 'qr',
+              mpesaType: mpesaQrType,
+              mpesaTarget:
+                mpesaQrType === 'buy_goods'
+                  ? `Till ${tillNumber}`
+                  : `Paybill ${paybillNumber} / Acc ${accountNumber}`,
+            });
 
-          safeConfetti({
-            particleCount: 50,
-            spread: 60,
-            origin: { y: 0.7 },
-          });
+            safeConfetti({
+              particleCount: 50,
+              spread: 60,
+              origin: { y: 0.7 },
+            });
 
-          onClose();
+            setIsProcessing(false);
+            onClose();
+          } catch (err: any) {
+            setIsProcessing(false);
+            if (err instanceof SaleStockConflictError) {
+              setStockConflictState({
+                message: err.message,
+                conflicts: err.conflicts,
+              });
+            } else {
+              setStockConflictState({
+                message: err?.message || 'Unable to finalize sale against live server stock.',
+                conflicts: [],
+              });
+            }
+          }
         }}
         customAmount={cartTotal}
       />

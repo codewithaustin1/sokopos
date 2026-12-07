@@ -1,7 +1,14 @@
 import crypto from 'crypto';
-import fs from 'fs';
 import path from 'path';
 import type { DarajaC2BReceipt } from '../types';
+import {
+  commitCloudWrite,
+  getCachedSharedSecretKey,
+  getCloudDocWithMeta,
+  queryCloudDocs,
+  readLegacyJsonFileSafe,
+  resolveSharedSecretKey,
+} from './cloudStateStore';
 import {
   readDarajaSecretEnvelope,
   type StoredDarajaSecretEnvelope,
@@ -9,11 +16,13 @@ import {
 import { sanitizeBusinessIdForR2 } from './r2Storage';
 
 const DATA_DIR = path.resolve(process.cwd(), '.data');
-const SECRETS_DIR = path.join(DATA_DIR, 'daraja-secrets');
-const C2B_INBOX_FILE = path.join(DATA_DIR, 'daraja-c2b-inbox.json');
+const C2B_INBOX_COLLECTION = 'daraja_c2b_receipts';
+const DARAJA_CONFIG_INDEX_COLLECTION = 'tenant_daraja_configs';
+const LEGACY_C2B_INBOX_FILE = path.join(DATA_DIR, 'daraja-c2b-inbox.json');
+const LEGACY_DARAJA_KEY_FILE = path.join(DATA_DIR, '.daraja-vault.key');
+
 const C2B_TTL_MS = 48 * 60 * 60 * 1000;
 const MAX_C2B_RECEIPTS_PER_BUSINESS = 300;
-const MAX_C2B_TOTAL_RECEIPTS = 2500;
 
 export type C2BSseEventType = 'c2b_received' | 'c2b_claimed' | 'c2b_released';
 
@@ -25,40 +34,79 @@ export interface C2BSseListener {
 }
 
 const listenersByBusiness = new Map<string, Map<string, C2BSseListener>>();
-let c2bInboxCache: DarajaC2BReceipt[] | null = null;
+const localFallbackReceipts = new Map<string, DarajaC2BReceipt>();
 
-function ensureDir(dirPath: string): void {
-  if (!fs.existsSync(dirPath)) {
-    fs.mkdirSync(dirPath, { recursive: true });
-  }
+function buildC2BDocId(businessId: string, transId: string): string {
+  const safeBiz = sanitizeBusinessIdForR2(businessId);
+  const safeTrans = String(transId || '')
+    .trim()
+    .toUpperCase()
+    .replace(/[^a-zA-Z0-9_.-]/g, '_');
+  return `${safeBiz}__${safeTrans}`;
 }
 
-function resolveC2BHmacKey(): string {
-  const configured =
-    (process.env.DARAJA_CALLBACK_SECRET || '').trim() ||
-    (process.env.DARAJA_CREDENTIALS_MASTER_KEY || '').trim();
-  if (configured && !/^MY_/i.test(configured)) {
-    return `c2b-v2:${configured}`;
+async function resolveC2BHmacKeyAsync(): Promise<string> {
+  const callbackSecret = (process.env.DARAJA_CALLBACK_SECRET || '').trim();
+  if (callbackSecret && !/^MY_/i.test(callbackSecret)) {
+    return `c2b-v2:${callbackSecret}`;
   }
-  const fallbackKeyFile = path.join(DATA_DIR, '.daraja-vault.key');
-  try {
-    if (fs.existsSync(fallbackKeyFile)) {
-      const hex = fs.readFileSync(fallbackKeyFile, 'utf-8').trim();
-      if (hex) return `c2b-v2:${hex}`;
-    }
-  } catch {
-    // fallback below
+  const master = await resolveSharedSecretKey('daraja_vault_master', {
+    envCandidates: ['DARAJA_CREDENTIALS_MASTER_KEY', 'DARAJA_CALLBACK_SECRET'],
+    legacyLocalFiles: [LEGACY_DARAJA_KEY_FILE],
+  });
+  return `c2b-v2:${master.rawSecret}`;
+}
+
+function resolveC2BHmacKeySync(): string {
+  const callbackSecret = (process.env.DARAJA_CALLBACK_SECRET || '').trim();
+  if (callbackSecret && !/^MY_/i.test(callbackSecret)) {
+    return `c2b-v2:${callbackSecret}`;
+  }
+  const masterEnv = (process.env.DARAJA_CREDENTIALS_MASTER_KEY || '').trim();
+  if (masterEnv && !/^MY_/i.test(masterEnv)) {
+    return `c2b-v2:${masterEnv}`;
+  }
+  const cached = getCachedSharedSecretKey('daraja_vault_master');
+  if (cached?.rawSecret) {
+    return `c2b-v2:${cached.rawSecret}`;
   }
   return 'c2b-v2:sokopos-ephemeral-local-secret';
+}
+
+export async function signC2BTenantTokenAsync(
+  businessId: string,
+  locationId?: string
+): Promise<string> {
+  const payload = `${businessId.trim()}|${String(locationId || '').trim()}`;
+  const hmacKey = await resolveC2BHmacKeyAsync();
+  return crypto
+    .createHmac('sha256', hmacKey)
+    .update(payload)
+    .digest('hex')
+    .slice(0, 28);
 }
 
 export function signC2BTenantToken(businessId: string, locationId?: string): string {
   const payload = `${businessId.trim()}|${String(locationId || '').trim()}`;
   return crypto
-    .createHmac('sha256', resolveC2BHmacKey())
+    .createHmac('sha256', resolveC2BHmacKeySync())
     .update(payload)
     .digest('hex')
     .slice(0, 28);
+}
+
+export async function verifyC2BTenantTokenAsync(
+  businessId: string,
+  locationId: string | undefined,
+  providedSig: string | undefined
+): Promise<boolean> {
+  const cleanBiz = String(businessId || '').trim();
+  const cleanSig = String(providedSig || '').trim();
+  if (!cleanBiz || !cleanSig) return false;
+  const expected = await signC2BTenantTokenAsync(cleanBiz, locationId);
+  const a = Buffer.from(expected, 'utf8');
+  const b = Buffer.from(cleanSig, 'utf8');
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
 }
 
 export function verifyC2BTenantToken(
@@ -79,6 +127,27 @@ export function verifyC2BTenantToken(
  * Generates clean Daraja C2B v2 callback URLs free of Safaricom-prohibited keywords
  * (`mpesa`, `safaricom`, `query`, `sql`, `exe`, `cmd`).
  */
+export async function buildCleanDarajaC2BUrlsAsync(params: {
+  appBaseUrl: string;
+  businessId: string;
+  locationId?: string;
+}): Promise<{ validationUrl: string; confirmationUrl: string }> {
+  const cleanBase = params.appBaseUrl.replace(/\/+$/, '');
+  const cleanBiz = sanitizeBusinessIdForR2(params.businessId);
+  const cleanLoc = params.locationId ? String(params.locationId).trim() : '';
+  const sig = await signC2BTenantTokenAsync(cleanBiz, cleanLoc || undefined);
+
+  const qs = new URLSearchParams();
+  qs.set('biz', cleanBiz);
+  if (cleanLoc) qs.set('loc', cleanLoc);
+  qs.set('sig', sig);
+
+  return {
+    validationUrl: `${cleanBase}/api/c2b/validation?${qs.toString()}`,
+    confirmationUrl: `${cleanBase}/api/c2b/confirmation?${qs.toString()}`,
+  };
+}
+
 export function buildCleanDarajaC2BUrls(params: {
   appBaseUrl: string;
   businessId: string;
@@ -115,7 +184,6 @@ export function formatC2BPayerDetails(raw: {
   if (!rawMsisdn) {
     return { payerDisplayName };
   }
-  // Safaricom C2B v2 masks/hashes MSISDN as a 64-char SHA-256 hex digest for privacy
   if (/^[a-f0-9]{40,128}$/i.test(rawMsisdn)) {
     return {
       payerDisplayName,
@@ -137,81 +205,66 @@ export function formatC2BPayerDetails(raw: {
   };
 }
 
-function pruneReceipts(list: DarajaC2BReceipt[]): DarajaC2BReceipt[] {
-  const now = Date.now();
-  const valid = list.filter((item) => {
-    const ts = new Date(item.receivedAt || 0).getTime();
-    return !Number.isFinite(ts) || now - ts <= C2B_TTL_MS;
-  });
+function normalizeReceiptFromDoc(raw: Record<string, any> | null): DarajaC2BReceipt | null {
+  if (!raw || !raw.businessId || !raw.transId) return null;
+  const businessId = String(raw.businessId).trim();
+  const transId = String(raw.transId).trim().toUpperCase();
+  const status: DarajaC2BReceipt['status'] = raw.status === 'claimed' ? 'claimed' : 'available';
+  const source: DarajaC2BReceipt['source'] =
+    raw.source === 'sandbox_simulator' ? 'sandbox_simulator' : 'daraja_webhook';
 
-  // Sort newest first
-  valid.sort((a, b) => new Date(b.receivedAt).getTime() - new Date(a.receivedAt).getTime());
-
-  const perBizCounts = new Map<string, number>();
-  const bounded: DarajaC2BReceipt[] = [];
-  for (const item of valid) {
-    const count = perBizCounts.get(item.businessId) || 0;
-    if (count >= MAX_C2B_RECEIPTS_PER_BUSINESS) continue;
-    perBizCounts.set(item.businessId, count + 1);
-    bounded.push(item);
-    if (bounded.length >= MAX_C2B_TOTAL_RECEIPTS) break;
-  }
-  return bounded;
+  const receipt: DarajaC2BReceipt = {
+    id: String(raw.id || buildC2BDocId(businessId, transId)),
+    businessId,
+    ...(raw.locationId ? { locationId: String(raw.locationId) } : {}),
+    shortCode: String(raw.shortCode || ''),
+    transactionType: String(raw.transactionType || 'Buy Goods'),
+    transId,
+    transAmount: Number(raw.transAmount || 0),
+    transTime: String(raw.transTime || raw.receivedAt || new Date().toISOString()),
+    receivedAt: String(raw.receivedAt || new Date().toISOString()),
+    ...(raw.billRefNumber ? { billRefNumber: String(raw.billRefNumber) } : {}),
+    ...(raw.invoiceNumber ? { invoiceNumber: String(raw.invoiceNumber) } : {}),
+    ...(raw.payerDisplayName ? { payerDisplayName: String(raw.payerDisplayName) } : {}),
+    ...(raw.payerPhoneMasked ? { payerPhoneMasked: String(raw.payerPhoneMasked) } : {}),
+    ...(raw.isSimulated ? { isSimulated: true } : {}),
+    source,
+    status,
+    ...(status === 'claimed' && raw.claimedAt ? { claimedAt: String(raw.claimedAt) } : {}),
+    ...(status === 'claimed' && raw.claimedByCashierId
+      ? { claimedByCashierId: String(raw.claimedByCashierId) }
+      : {}),
+    ...(status === 'claimed' && raw.claimedByCashierName
+      ? { claimedByCashierName: String(raw.claimedByCashierName) }
+      : {}),
+    ...(status === 'claimed' && raw.claimedByTerminal
+      ? { claimedByTerminal: String(raw.claimedByTerminal) }
+      : {}),
+    ...(status === 'claimed' && raw.claimedLocationId
+      ? { claimedLocationId: String(raw.claimedLocationId) }
+      : {}),
+    ...(status === 'claimed' && raw.claimedTransactionId
+      ? { claimedTransactionId: String(raw.claimedTransactionId) }
+      : {}),
+    ...(status === 'claimed' && raw.claimedReceiptNumber
+      ? { claimedReceiptNumber: String(raw.claimedReceiptNumber) }
+      : {}),
+  };
+  return receipt;
 }
 
-function loadInboxFromDisk(): DarajaC2BReceipt[] {
-  if (c2bInboxCache) return c2bInboxCache;
-  try {
-    if (fs.existsSync(C2B_INBOX_FILE)) {
-      const raw = fs.readFileSync(C2B_INBOX_FILE, 'utf-8');
-      const parsed = JSON.parse(raw);
-      if (Array.isArray(parsed)) {
-        c2bInboxCache = pruneReceipts(parsed as DarajaC2BReceipt[]);
-        return c2bInboxCache;
-      }
-    }
-  } catch (err) {
-    console.warn('[DarajaC2B] Failed reading inbox disk cache:', err);
-  }
-  c2bInboxCache = [];
-  return c2bInboxCache;
-}
-
-function persistInboxToDisk(items: DarajaC2BReceipt[]): void {
-  const pruned = pruneReceipts(items);
-  c2bInboxCache = pruned;
-  try {
-    ensureDir(DATA_DIR);
-    fs.writeFileSync(C2B_INBOX_FILE, JSON.stringify(pruned, null, 2), {
-      encoding: 'utf-8',
-      mode: 0o600,
-    });
-  } catch (err) {
-    console.warn('[DarajaC2B] Failed writing inbox disk cache:', err);
-  }
-}
-
-function broadcastC2BEvent(
-  event: C2BSseEventType,
-  receipt: DarajaC2BReceipt
-): void {
+function broadcastLocalC2BEvent(event: C2BSseEventType, receipt: DarajaC2BReceipt): void {
   const bizListeners = listenersByBusiness.get(receipt.businessId);
   if (!bizListeners || bizListeners.size === 0) return;
 
   for (const listener of bizListeners.values()) {
-    // If receipt is tied to a branch-specific override locationId, only deliver to that branch
-    // (or all terminals if receipt has no location restriction / store-wide shortcode)
-    if (
-      receipt.locationId &&
-      listener.locationId &&
-      receipt.locationId !== listener.locationId
-    ) {
+    if (receipt.locationId && listener.locationId && receipt.locationId !== listener.locationId) {
       continue;
     }
     try {
       listener.send(event, receipt);
     } catch {
-      // Listener cleanup happens on socket close
+      // handled on socket close
     }
   }
 }
@@ -234,26 +287,55 @@ export function subscribeC2BStreamListener(listener: C2BSseListener): () => void
   };
 }
 
-export function listC2BReceiptsForBusiness(
+export async function listC2BReceiptsForBusiness(
   businessId: string,
   locationId?: string,
   limit = 60
-): DarajaC2BReceipt[] {
+): Promise<DarajaC2BReceipt[]> {
   const cleanBiz = String(businessId || '').trim();
   const cleanLoc = locationId ? String(locationId).trim() : undefined;
-  const all = loadInboxFromDisk();
-  return all
-    .filter(
-      (item) =>
-        item.businessId === cleanBiz &&
-        (!item.locationId || !cleanLoc || item.locationId === cleanLoc)
-    )
+  if (!cleanBiz) return [];
+
+  const docs = await queryCloudDocs(
+    C2B_INBOX_COLLECTION,
+    'businessId',
+    cleanBiz,
+    MAX_C2B_RECEIPTS_PER_BUSINESS
+  ).catch(() => []);
+
+  const now = Date.now();
+  const byDocId = new Map<string, DarajaC2BReceipt>();
+
+  for (const raw of docs) {
+    const rec = normalizeReceiptFromDoc(raw);
+    if (!rec) continue;
+    const ts = new Date(rec.receivedAt || 0).getTime();
+    if (Number.isFinite(ts) && now - ts > C2B_TTL_MS) continue;
+    byDocId.set(buildC2BDocId(rec.businessId, rec.transId), rec);
+  }
+
+  // Merge any local fallback entries when Firestore Admin credentials are absent
+  for (const [docId, rec] of localFallbackReceipts.entries()) {
+    if (rec.businessId !== cleanBiz) continue;
+    const ts = new Date(rec.receivedAt || 0).getTime();
+    if (Number.isFinite(ts) && now - ts > C2B_TTL_MS) {
+      localFallbackReceipts.delete(docId);
+      continue;
+    }
+    if (!byDocId.has(docId)) {
+      byDocId.set(docId, rec);
+    }
+  }
+
+  return Array.from(byDocId.values())
+    .filter((item) => !item.locationId || !cleanLoc || item.locationId === cleanLoc)
+    .sort((a, b) => new Date(b.receivedAt).getTime() - new Date(a.receivedAt).getTime())
     .slice(0, Math.max(1, Math.min(limit, 200)));
 }
 
 /**
  * Resolves a businessId/locationId from a Daraja C2B payload via signed query parameters
- * or by matching BusinessShortCode against local encrypted merchant vault envelopes.
+ * or by querying Firestore `tenant_daraja_configs` by BusinessShortCode (stateless across containers).
  */
 export async function resolveMerchantFromC2BWebhook(params: {
   bizQuery?: string;
@@ -272,9 +354,11 @@ export async function resolveMerchantFromC2BWebhook(params: {
   const cleanShortCode = String(params.businessShortCode || '').trim();
 
   if (cleanBiz && cleanSig) {
-    const valid = verifyC2BTenantToken(cleanBiz, cleanLoc, cleanSig);
+    const valid = await verifyC2BTenantTokenAsync(cleanBiz, cleanLoc, cleanSig);
     if (valid) {
-      const env = await readDarajaSecretEnvelope(cleanBiz, cleanLoc).catch(() => null);
+      const env: StoredDarajaSecretEnvelope | null = await readDarajaSecretEnvelope(cleanBiz, cleanLoc).catch(
+        () => null
+      );
       if (env && cleanShortCode) {
         const matchesCode = env.shortCode === cleanShortCode || env.partyB === cleanShortCode;
         if (matchesCode || env.environment === 'sandbox') {
@@ -296,40 +380,25 @@ export async function resolveMerchantFromC2BWebhook(params: {
     return { matched: false, signatureVerified: false };
   }
 
-  // Fallback lookup by BusinessShortCode if merchant pasted bare URL without query signature
-  if (cleanShortCode && fs.existsSync(SECRETS_DIR)) {
+  // Stateless Firestore index lookup by BusinessShortCode / PartyB if URL has no query signature
+  if (cleanShortCode) {
+    const [byShortCode, byPartyB] = await Promise.all([
+      queryCloudDocs(DARAJA_CONFIG_INDEX_COLLECTION, 'shortCode', cleanShortCode, 10).catch(() => []),
+      queryCloudDocs(DARAJA_CONFIG_INDEX_COLLECTION, 'partyB', cleanShortCode, 10).catch(() => []),
+    ]);
+
+    const seen = new Set<string>();
     const candidates: Array<{ businessId: string; locationId?: string }> = [];
-    try {
-      const bizDirs = fs.readdirSync(SECRETS_DIR, { withFileTypes: true });
-      for (const dir of bizDirs) {
-        if (!dir.isDirectory()) continue;
-        const bizPath = path.join(SECRETS_DIR, dir.name);
-        const files = fs.readdirSync(bizPath).filter((f) => f.endsWith('.json'));
-        for (const file of files) {
-          try {
-            const parsed = JSON.parse(
-              fs.readFileSync(path.join(bizPath, file), 'utf-8')
-            ) as StoredDarajaSecretEnvelope;
-            if (
-              parsed &&
-              parsed.status === 'verified' &&
-              (parsed.shortCode === cleanShortCode || parsed.partyB === cleanShortCode)
-            ) {
-              candidates.push({
-                businessId: parsed.businessId,
-                locationId: parsed.scope === 'branch' ? parsed.locationId : undefined,
-              });
-            }
-          } catch {
-            // Skip unreadable vault file
-          }
-        }
-      }
-    } catch {
-      // ignore scan error
+    for (const row of [...byShortCode, ...byPartyB]) {
+      if (!row || row.status !== 'verified' || !row.businessId) continue;
+      const biz = String(row.businessId).trim();
+      const loc = row.scope === 'branch' && row.locationId ? String(row.locationId).trim() : undefined;
+      const key = `${biz}::${loc || 'default'}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      candidates.push({ businessId: biz, locationId: loc });
     }
 
-    // Only auto-match unsigned fallback if unambiguously mapped to a single tenant
     if (candidates.length === 1) {
       return {
         matched: true,
@@ -343,7 +412,7 @@ export async function resolveMerchantFromC2BWebhook(params: {
   return { matched: false, signatureVerified: false };
 }
 
-export function ingestC2BReceipt(params: {
+export async function ingestC2BReceipt(params: {
   businessId: string;
   locationId?: string;
   shortCode: string;
@@ -357,23 +426,16 @@ export function ingestC2BReceipt(params: {
   payerPhoneMasked?: string;
   isSimulated?: boolean;
   source: 'daraja_webhook' | 'sandbox_simulator';
-}): { inserted: boolean; receipt: DarajaC2BReceipt } {
+}): Promise<{ inserted: boolean; receipt: DarajaC2BReceipt }> {
   const cleanBiz = sanitizeBusinessIdForR2(params.businessId);
   const cleanTransId = String(params.transId || '').trim().toUpperCase();
   if (!cleanTransId) {
     throw new Error('TransID is required for C2B ingestion.');
   }
 
-  const all = loadInboxFromDisk();
-  const existing = all.find(
-    (item) => item.businessId === cleanBiz && item.transId === cleanTransId
-  );
-  if (existing) {
-    return { inserted: false, receipt: existing };
-  }
-
+  const docId = buildC2BDocId(cleanBiz, cleanTransId);
   const receipt: DarajaC2BReceipt = {
-    id: `${cleanBiz}:${cleanTransId}`,
+    id: docId,
     businessId: cleanBiz,
     ...(params.locationId ? { locationId: String(params.locationId).trim() } : {}),
     shortCode: String(params.shortCode || '').trim(),
@@ -382,8 +444,12 @@ export function ingestC2BReceipt(params: {
     transAmount: Number(Number(params.transAmount).toFixed(2)),
     transTime: String(params.transTime || '').trim() || new Date().toISOString(),
     receivedAt: new Date().toISOString(),
-    ...(params.billRefNumber ? { billRefNumber: String(params.billRefNumber).trim().slice(0, 48) } : {}),
-    ...(params.invoiceNumber ? { invoiceNumber: String(params.invoiceNumber).trim().slice(0, 48) } : {}),
+    ...(params.billRefNumber
+      ? { billRefNumber: String(params.billRefNumber).trim().slice(0, 48) }
+      : {}),
+    ...(params.invoiceNumber
+      ? { invoiceNumber: String(params.invoiceNumber).trim().slice(0, 48) }
+      : {}),
     ...(params.payerDisplayName ? { payerDisplayName: params.payerDisplayName } : {}),
     ...(params.payerPhoneMasked ? { payerPhoneMasked: params.payerPhoneMasked } : {}),
     ...(params.isSimulated ? { isSimulated: true } : {}),
@@ -391,161 +457,391 @@ export function ingestC2BReceipt(params: {
     status: 'available',
   };
 
-  persistInboxToDisk([receipt, ...all]);
-  broadcastC2BEvent('c2b_received', receipt);
+  const commitRes = await commitCloudWrite({
+    collection: C2B_INBOX_COLLECTION,
+    docId,
+    data: receipt,
+    precondition: { exists: false },
+  });
+
+  if (commitRes.conflict) {
+    const existingMeta = await getCloudDocWithMeta(C2B_INBOX_COLLECTION, docId).catch(() => null);
+    const existing = normalizeReceiptFromDoc(existingMeta?.data || null) || receipt;
+    return { inserted: false, receipt: existing };
+  }
+
+  if (!commitRes.ok) {
+    const fallbackExisting = localFallbackReceipts.get(docId);
+    if (fallbackExisting) {
+      return { inserted: false, receipt: fallbackExisting };
+    }
+    localFallbackReceipts.set(docId, receipt);
+  }
+
+  broadcastLocalC2BEvent('c2b_received', receipt);
   return { inserted: true, receipt };
 }
 
-export function claimC2BReceipt(params: {
+export async function claimC2BReceipt(params: {
   businessId: string;
   transId: string;
   cashierId: string;
   cashierName: string;
   terminalName: string;
   locationId?: string;
-}): {
+}): Promise<{
   success: boolean;
   conflict?: boolean;
   notFound?: boolean;
   error?: string;
   receipt?: DarajaC2BReceipt;
-} {
+}> {
   const cleanBiz = String(params.businessId || '').trim();
   const cleanTransId = String(params.transId || '').trim().toUpperCase();
-  const all = loadInboxFromDisk();
-  const idx = all.findIndex(
-    (item) => item.businessId === cleanBiz && item.transId === cleanTransId
-  );
-  if (idx === -1) {
-    return {
-      success: false,
-      notFound: true,
-      error: `M-Pesa receipt ${cleanTransId} was not found in the live branch inbox.`,
-    };
+  if (!cleanBiz || !cleanTransId) {
+    return { success: false, error: 'businessId and transId are required.' };
   }
 
-  const target = all[idx];
-  if (target.status === 'claimed') {
-    const sameCashierSameTerminal =
-      target.claimedByCashierId === params.cashierId &&
-      target.claimedByTerminal === params.terminalName &&
-      !target.claimedReceiptNumber;
+  let docId: string;
+  try {
+    docId = buildC2BDocId(cleanBiz, cleanTransId);
+  } catch (err: any) {
+    return { success: false, error: err?.message || 'Invalid businessId.' };
+  }
 
-    if (sameCashierSameTerminal) {
-      return { success: true, receipt: target };
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const meta = await getCloudDocWithMeta(C2B_INBOX_COLLECTION, docId);
+
+    if (meta === null) {
+      // Cloud Firestore Admin unavailable: use process fallback
+      const localTarget = localFallbackReceipts.get(docId);
+      if (!localTarget) {
+        return {
+          success: false,
+          notFound: true,
+          error: `M-Pesa receipt ${cleanTransId} was not found in the live branch inbox.`,
+        };
+      }
+      if (localTarget.status === 'claimed') {
+        const same =
+          localTarget.claimedByCashierId === params.cashierId &&
+          localTarget.claimedByTerminal === params.terminalName &&
+          !localTarget.claimedReceiptNumber;
+        if (same) return { success: true, receipt: localTarget };
+        return {
+          success: false,
+          conflict: true,
+          error: `Already claimed by ${localTarget.claimedByCashierName || 'another cashier'}${
+            localTarget.claimedByTerminal ? ` (${localTarget.claimedByTerminal})` : ''
+          }${localTarget.claimedReceiptNumber ? ` · Receipt ${localTarget.claimedReceiptNumber}` : ''}.`,
+          receipt: localTarget,
+        };
+      }
+      const localUpdated: DarajaC2BReceipt = {
+        ...localTarget,
+        status: 'claimed',
+        claimedAt: new Date().toISOString(),
+        claimedByCashierId: String(params.cashierId || '').trim(),
+        claimedByCashierName: String(params.cashierName || 'Cashier').trim(),
+        claimedByTerminal: String(params.terminalName || 'POS Terminal').trim(),
+        ...(params.locationId ? { claimedLocationId: String(params.locationId).trim() } : {}),
+      };
+      localFallbackReceipts.set(docId, localUpdated);
+      broadcastLocalC2BEvent('c2b_claimed', localUpdated);
+      return { success: true, receipt: localUpdated };
     }
 
-    return {
-      success: false,
-      conflict: true,
-      error: `Already claimed by ${target.claimedByCashierName || 'another cashier'}${
-        target.claimedByTerminal ? ` (${target.claimedByTerminal})` : ''
-      }${target.claimedReceiptNumber ? ` · Receipt ${target.claimedReceiptNumber}` : ''}.`,
-      receipt: target,
+    if (!meta.exists || !meta.data) {
+      return {
+        success: false,
+        notFound: true,
+        error: `M-Pesa receipt ${cleanTransId} was not found in the live branch inbox.`,
+      };
+    }
+
+    const target = normalizeReceiptFromDoc(meta.data);
+    if (!target) {
+      return {
+        success: false,
+        notFound: true,
+        error: `M-Pesa receipt ${cleanTransId} could not be parsed.`,
+      };
+    }
+
+    if (target.status === 'claimed') {
+      const sameCashierSameTerminal =
+        target.claimedByCashierId === params.cashierId &&
+        target.claimedByTerminal === params.terminalName &&
+        !target.claimedReceiptNumber;
+
+      if (sameCashierSameTerminal) {
+        return { success: true, receipt: target };
+      }
+
+      return {
+        success: false,
+        conflict: true,
+        error: `Already claimed by ${target.claimedByCashierName || 'another cashier'}${
+          target.claimedByTerminal ? ` (${target.claimedByTerminal})` : ''
+        }${target.claimedReceiptNumber ? ` · Receipt ${target.claimedReceiptNumber}` : ''}.`,
+        receipt: target,
+      };
+    }
+
+    const updated: DarajaC2BReceipt = {
+      ...target,
+      id: docId,
+      status: 'claimed',
+      claimedAt: new Date().toISOString(),
+      claimedByCashierId: String(params.cashierId || '').trim(),
+      claimedByCashierName: String(params.cashierName || 'Cashier').trim(),
+      claimedByTerminal: String(params.terminalName || 'POS Terminal').trim(),
+      ...(params.locationId ? { claimedLocationId: String(params.locationId).trim() } : {}),
     };
+
+    const commitRes = await commitCloudWrite({
+      collection: C2B_INBOX_COLLECTION,
+      docId,
+      data: updated,
+      precondition: meta.updateTime ? { updateTime: meta.updateTime } : { exists: true },
+    });
+
+    if (commitRes.ok) {
+      broadcastLocalC2BEvent('c2b_claimed', updated);
+      return { success: true, receipt: updated };
+    }
+
+    if (!commitRes.conflict) {
+      return {
+        success: false,
+        error: commitRes.error || 'Could not persist claim lock to Firestore.',
+      };
+    }
+    // Conflict on concurrent updateTime -> retry loop so next read returns winner details cleanly
   }
 
-  const updated: DarajaC2BReceipt = {
-    ...target,
-    status: 'claimed',
-    claimedAt: new Date().toISOString(),
-    claimedByCashierId: String(params.cashierId || '').trim(),
-    claimedByCashierName: String(params.cashierName || 'Cashier').trim(),
-    claimedByTerminal: String(params.terminalName || 'POS Terminal').trim(),
-    ...(params.locationId ? { claimedLocationId: String(params.locationId).trim() } : {}),
+  return {
+    success: false,
+    conflict: true,
+    error: 'This M-Pesa receipt was just claimed by another terminal.',
   };
-
-  const next = [...all];
-  next[idx] = updated;
-  persistInboxToDisk(next);
-  broadcastC2BEvent('c2b_claimed', updated);
-
-  return { success: true, receipt: updated };
 }
 
-export function attachSaleToClaimedC2BReceipt(params: {
+export async function attachSaleToClaimedC2BReceipt(params: {
   businessId: string;
   transId: string;
   transactionId: string;
   receiptNumber: string;
-}): DarajaC2BReceipt | null {
+}): Promise<DarajaC2BReceipt | null> {
   const cleanBiz = String(params.businessId || '').trim();
   const cleanTransId = String(params.transId || '').trim().toUpperCase();
-  const all = loadInboxFromDisk();
-  const idx = all.findIndex(
-    (item) => item.businessId === cleanBiz && item.transId === cleanTransId
-  );
-  if (idx === -1) return null;
+  if (!cleanBiz || !cleanTransId) return null;
 
-  const updated: DarajaC2BReceipt = {
-    ...all[idx],
-    status: 'claimed',
-    claimedTransactionId: String(params.transactionId || '').trim(),
-    claimedReceiptNumber: String(params.receiptNumber || '').trim(),
-  };
-  const next = [...all];
-  next[idx] = updated;
-  persistInboxToDisk(next);
-  broadcastC2BEvent('c2b_claimed', updated);
-  return updated;
+  let docId: string;
+  try {
+    docId = buildC2BDocId(cleanBiz, cleanTransId);
+  } catch {
+    return null;
+  }
+
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const meta = await getCloudDocWithMeta(C2B_INBOX_COLLECTION, docId);
+    if (meta === null) {
+      const localTarget = localFallbackReceipts.get(docId);
+      if (!localTarget) return null;
+      const localUpdated: DarajaC2BReceipt = {
+        ...localTarget,
+        status: 'claimed',
+        claimedTransactionId: String(params.transactionId || '').trim(),
+        claimedReceiptNumber: String(params.receiptNumber || '').trim(),
+      };
+      localFallbackReceipts.set(docId, localUpdated);
+      broadcastLocalC2BEvent('c2b_claimed', localUpdated);
+      return localUpdated;
+    }
+
+    if (!meta.exists || !meta.data) return null;
+    const target = normalizeReceiptFromDoc(meta.data);
+    if (!target) return null;
+
+    const updated: DarajaC2BReceipt = {
+      ...target,
+      id: docId,
+      status: 'claimed',
+      claimedTransactionId: String(params.transactionId || '').trim(),
+      claimedReceiptNumber: String(params.receiptNumber || '').trim(),
+    };
+
+    const commitRes = await commitCloudWrite({
+      collection: C2B_INBOX_COLLECTION,
+      docId,
+      data: updated,
+      precondition: meta.updateTime ? { updateTime: meta.updateTime } : { exists: true },
+    });
+
+    if (commitRes.ok) {
+      broadcastLocalC2BEvent('c2b_claimed', updated);
+      return updated;
+    }
+    if (!commitRes.conflict) return null;
+  }
+
+  return null;
 }
 
-export function releaseC2BReceipt(params: {
+export async function releaseC2BReceipt(params: {
   businessId: string;
   transId: string;
   cashierId?: string;
   forceOwnerOrManager?: boolean;
-}): {
+}): Promise<{
   success: boolean;
   error?: string;
   receipt?: DarajaC2BReceipt;
-} {
+}> {
   const cleanBiz = String(params.businessId || '').trim();
   const cleanTransId = String(params.transId || '').trim().toUpperCase();
-  const all = loadInboxFromDisk();
-  const idx = all.findIndex(
-    (item) => item.businessId === cleanBiz && item.transId === cleanTransId
-  );
-  if (idx === -1) {
+  if (!cleanBiz || !cleanTransId) {
     return { success: false, error: 'C2B receipt not found.' };
   }
 
-  const target = all[idx];
-  if (target.status === 'available') {
-    return { success: true, receipt: target };
-  }
-  if (target.claimedReceiptNumber && !params.forceOwnerOrManager) {
-    return {
-      success: false,
-      error: `Cannot release: already settled onto POS receipt ${target.claimedReceiptNumber}.`,
-    };
-  }
-  if (
-    !params.forceOwnerOrManager &&
-    params.cashierId &&
-    target.claimedByCashierId &&
-    target.claimedByCashierId !== params.cashierId
-  ) {
-    return {
-      success: false,
-      error: `Receipt is currently locked by ${target.claimedByCashierName || 'another cashier'}.`,
-    };
+  let docId: string;
+  try {
+    docId = buildC2BDocId(cleanBiz, cleanTransId);
+  } catch {
+    return { success: false, error: 'Invalid businessId.' };
   }
 
-  const updated: DarajaC2BReceipt = {
-    ...target,
-    status: 'available',
-    claimedAt: undefined,
-    claimedByCashierId: undefined,
-    claimedByCashierName: undefined,
-    claimedByTerminal: undefined,
-    claimedLocationId: undefined,
-    claimedTransactionId: undefined,
-    claimedReceiptNumber: undefined,
-  };
-  const next = [...all];
-  next[idx] = updated;
-  persistInboxToDisk(next);
-  broadcastC2BEvent('c2b_released', updated);
-  return { success: true, receipt: updated };
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const meta = await getCloudDocWithMeta(C2B_INBOX_COLLECTION, docId);
+    if (meta === null) {
+      const localTarget = localFallbackReceipts.get(docId);
+      if (!localTarget) return { success: false, error: 'C2B receipt not found.' };
+      if (localTarget.status === 'available') return { success: true, receipt: localTarget };
+      if (localTarget.claimedReceiptNumber && !params.forceOwnerOrManager) {
+        return {
+          success: false,
+          error: `Cannot release: already settled onto POS receipt ${localTarget.claimedReceiptNumber}.`,
+        };
+      }
+      if (
+        !params.forceOwnerOrManager &&
+        params.cashierId &&
+        localTarget.claimedByCashierId &&
+        localTarget.claimedByCashierId !== params.cashierId
+      ) {
+        return {
+          success: false,
+          error: `Receipt is currently locked by ${localTarget.claimedByCashierName || 'another cashier'}.`,
+        };
+      }
+      const localReleased: DarajaC2BReceipt = {
+        ...localTarget,
+        status: 'available',
+      };
+      delete localReleased.claimedAt;
+      delete localReleased.claimedByCashierId;
+      delete localReleased.claimedByCashierName;
+      delete localReleased.claimedByTerminal;
+      delete localReleased.claimedLocationId;
+      delete localReleased.claimedTransactionId;
+      delete localReleased.claimedReceiptNumber;
+      localFallbackReceipts.set(docId, localReleased);
+      broadcastLocalC2BEvent('c2b_released', localReleased);
+      return { success: true, receipt: localReleased };
+    }
+
+    if (!meta.exists || !meta.data) {
+      return { success: false, error: 'C2B receipt not found.' };
+    }
+
+    const target = normalizeReceiptFromDoc(meta.data);
+    if (!target) {
+      return { success: false, error: 'C2B receipt not found.' };
+    }
+    if (target.status === 'available') {
+      return { success: true, receipt: target };
+    }
+    if (target.claimedReceiptNumber && !params.forceOwnerOrManager) {
+      return {
+        success: false,
+        error: `Cannot release: already settled onto POS receipt ${target.claimedReceiptNumber}.`,
+      };
+    }
+    if (
+      !params.forceOwnerOrManager &&
+      params.cashierId &&
+      target.claimedByCashierId &&
+      target.claimedByCashierId !== params.cashierId
+    ) {
+      return {
+        success: false,
+        error: `Receipt is currently locked by ${target.claimedByCashierName || 'another cashier'}.`,
+      };
+    }
+
+    const released: DarajaC2BReceipt = {
+      id: docId,
+      businessId: target.businessId,
+      ...(target.locationId ? { locationId: target.locationId } : {}),
+      shortCode: target.shortCode,
+      transactionType: target.transactionType,
+      transId: target.transId,
+      transAmount: target.transAmount,
+      transTime: target.transTime,
+      receivedAt: target.receivedAt,
+      ...(target.billRefNumber ? { billRefNumber: target.billRefNumber } : {}),
+      ...(target.invoiceNumber ? { invoiceNumber: target.invoiceNumber } : {}),
+      ...(target.payerDisplayName ? { payerDisplayName: target.payerDisplayName } : {}),
+      ...(target.payerPhoneMasked ? { payerPhoneMasked: target.payerPhoneMasked } : {}),
+      ...(target.isSimulated ? { isSimulated: true } : {}),
+      source: target.source,
+      status: 'available',
+    };
+
+    const commitRes = await commitCloudWrite({
+      collection: C2B_INBOX_COLLECTION,
+      docId,
+      data: released,
+      precondition: meta.updateTime ? { updateTime: meta.updateTime } : { exists: true },
+    });
+
+    if (commitRes.ok) {
+      broadcastLocalC2BEvent('c2b_released', released);
+      return { success: true, receipt: released };
+    }
+    if (!commitRes.conflict) {
+      return { success: false, error: commitRes.error || 'Failed to release C2B receipt.' };
+    }
+  }
+
+  return { success: false, error: 'Failed to release C2B receipt due to concurrent update.' };
+}
+
+export async function migrateLegacyLocalC2BInboxToCloud(): Promise<number> {
+  const legacy = readLegacyJsonFileSafe<DarajaC2BReceipt[]>(LEGACY_C2B_INBOX_FILE);
+  if (!Array.isArray(legacy) || legacy.length === 0) return 0;
+
+  const now = Date.now();
+  let migrated = 0;
+  for (const item of legacy) {
+    if (!item?.businessId || !item?.transId) continue;
+    const ts = new Date(item.receivedAt || 0).getTime();
+    if (Number.isFinite(ts) && now - ts > C2B_TTL_MS) continue;
+    try {
+      const docId = buildC2BDocId(item.businessId, item.transId);
+      const normalized = normalizeReceiptFromDoc({ ...item, id: docId });
+      if (!normalized) continue;
+      const res = await commitCloudWrite({
+        collection: C2B_INBOX_COLLECTION,
+        docId,
+        data: normalized,
+        precondition: { exists: false },
+      });
+      if (res.ok) migrated += 1;
+    } catch {
+      // skip invalid record
+    }
+  }
+  return migrated;
 }

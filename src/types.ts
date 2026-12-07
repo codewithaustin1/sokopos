@@ -445,6 +445,10 @@ export interface Product {
   updatedAt?: string;
   isDeleted?: boolean;
   isPendingCloudSync?: boolean;
+  nameLower?: string;
+  skuLower?: string;
+  barcodeNormalized?: string;
+  searchTokens?: string[];
 }
 
 export interface CartItem {

@@ -598,6 +598,13 @@ service cloud.firestore {
              (!('imageUpdatedAt' in data) || data.imageUpdatedAt == null || (data.imageUpdatedAt is string && data.imageUpdatedAt.size() <= 64));
     }
 
+    function isValidProductSearchIndex(data) {
+      return (!('nameLower' in data) || (data.nameLower is string && data.nameLower.size() <= 240)) &&
+             (!('skuLower' in data) || (data.skuLower is string && data.skuLower.size() <= 120)) &&
+             (!('barcodeNormalized' in data) || (data.barcodeNormalized is string && data.barcodeNormalized.size() <= 120)) &&
+             (!('searchTokens' in data) || (data.searchTokens is list && data.searchTokens.size() <= 40 && (data.searchTokens.size() == 0 || (data.searchTokens[0] is string && data.searchTokens[0].size() <= 48))));
+    }
+
     // Products Collection (Tenant catalog items - strictly scoped by businessId)
     match /products/{productId} {
       allow get: if isSignedIn() && isValidId(productId) && (
@@ -609,11 +616,13 @@ service cloud.firestore {
         request.resource.data.businessId is string &&
         request.resource.data.businessId.size() > 0 &&
         request.resource.data.businessId.size() <= 128 &&
-        isValidProductImages(request.resource.data, request.resource.data.businessId) && (
+        isValidProductImages(request.resource.data, request.resource.data.businessId) &&
+        isValidProductSearchIndex(request.resource.data) && (
           isSuperAdmin() ||
           (request.resource.data.businessId != 'biz-demo' && hasTenantAccess(request.resource.data.businessId))
         );
-      allow update: if isValidId(productId) && (
+      allow update: if isValidId(productId) &&
+        isValidProductSearchIndex(request.resource.data) && (
         (
           isSuperAdmin() &&
           request.resource.data.businessId is string &&
@@ -1475,6 +1484,53 @@ service cloud.firestore {
         isSuperAdmin() ||
         (resource != null && resource.data.businessId is string && isOwnerOrBusinessOwnerRole(resource.data.businessId))
       );
+    }
+
+    // -------------------------------------------------------------------------
+    // Real-Time M-Pesa C2B Branch Inbox Receipts (Server-Only Writes; Tenant-Scoped Reads)
+    // -------------------------------------------------------------------------
+    match /daraja_c2b_receipts/{receiptId} {
+      allow get: if isSignedIn() && isValidId(receiptId) && (
+        isSuperAdmin() ||
+        (resource != null && resource.data.businessId is string && hasTenantAccess(resource.data.businessId))
+      );
+      allow list: if hasTenantListAccess(resource.data.businessId);
+      allow write: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // Server-Only Multi-Container Coordination, Secrets & Payment Vault Collections
+    // -------------------------------------------------------------------------
+    match /system_leases/{docId} {
+      allow read, write: if false;
+    }
+
+    match /system_secrets/{docId} {
+      allow read, write: if false;
+    }
+
+    match /email_otp_challenges/{docId} {
+      allow read, write: if false;
+    }
+
+    match /password_reset_tokens/{docId} {
+      allow read, write: if false;
+    }
+
+    match /daraja_pos_intents/{docId} {
+      allow read, write: if false;
+    }
+
+    match /subscription_payment_intents/{docId} {
+      allow read, write: if false;
+    }
+
+    match /subscription_active_records/{docId} {
+      allow read, write: if false;
+    }
+
+    match /tenant_daraja_configs/{docId} {
+      allow read, write: if false;
     }
   }
 }

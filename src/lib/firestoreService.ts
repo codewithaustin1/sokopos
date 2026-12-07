@@ -39,6 +39,7 @@ import {
   BrandingSlotAsset,
   BrandingSlotId,
   IndustrySolutionId,
+  DarajaC2BReceipt,
 } from '../types';
 import {
   AnalyticsDailyRollup,
@@ -55,6 +56,7 @@ import {
   sanitizeBrandingUrlForRead,
   syncCachedBrandingFromPlatformSettings,
 } from './r2StorageService';
+import { buildProductSearchIndexFields } from '../utils/productSearchIndex';
 
 function sanitizeBusinessBrandingForFirestore(
   branding?: Business['brandingSettings'] | null
@@ -1219,6 +1221,7 @@ export async function saveProductToFirestore(product: Product): Promise<void> {
   const path = `products/${product.id}`;
   const payload: Product = {
     ...product,
+    ...buildProductSearchIndexFields({ ...product, isDeleted: false }),
     updatedAt: product.updatedAt || new Date().toISOString(),
     isDeleted: false,
   };
@@ -1243,6 +1246,7 @@ export async function batchSaveProductsToFirestore(products: Product[]): Promise
         doc(db, 'products', product.id),
         sanitizeForFirestore({
           ...product,
+          ...buildProductSearchIndexFields({ ...product, isDeleted: false }),
           updatedAt: product.updatedAt || nowIso,
           isDeleted: false,
         })
@@ -1969,7 +1973,13 @@ export async function seedInitialTenantDataToFirestore(params: {
       params.products
         .filter((p) => !isDemoBusinessId(p.businessId))
         .forEach((p) => {
-          ops.push({ ref: doc(db, 'products', p.id), data: sanitizeForFirestore(p) });
+          ops.push({
+            ref: doc(db, 'products', p.id),
+            data: sanitizeForFirestore({
+              ...p,
+              ...buildProductSearchIndexFields(p),
+            }),
+          });
           counts.products++;
         });
 
@@ -2928,6 +2938,82 @@ export function subscribeToPaymentRecord(
   );
 }
 
+export function subscribeToC2BReceipts(
+  businessId: string,
+  locationId: string | undefined,
+  onReceipts: (receipts: DarajaC2BReceipt[]) => void,
+  onFallbackNeeded?: (error?: unknown) => void
+): Unsubscribe {
+  if (!db || !businessId || isDemoBusinessId(businessId) || !auth.currentUser || isFirestoreQuotaCooldownActive()) {
+    return () => {};
+  }
+  const path = 'daraja_c2b_receipts';
+  const q = query(
+    collection(db, path),
+    where('businessId', '==', businessId),
+    limit(120)
+  );
+  const ttlMs = 48 * 60 * 60 * 1000;
+
+  return onSnapshot(
+    q,
+    (snap) => {
+      const nowMs = Date.now();
+      const items: DarajaC2BReceipt[] = [];
+      snap.forEach((docSnap) => {
+        const d = docSnap.data() as Record<string, any>;
+        if (!d || !d.transId || !d.businessId) return;
+        const receivedAtStr = String(d.receivedAt || '');
+        const receivedAtMs = receivedAtStr ? new Date(receivedAtStr).getTime() : nowMs;
+        if (Number.isFinite(receivedAtMs) && nowMs - receivedAtMs > ttlMs) return;
+
+        const docLocationId = d.locationId ? String(d.locationId) : undefined;
+        if (locationId && docLocationId && docLocationId !== locationId) return;
+
+        const statusRaw = String(d.status || 'available');
+        if (statusRaw === 'expired') return;
+        const status: DarajaC2BReceipt['status'] = statusRaw === 'claimed' ? 'claimed' : 'available';
+
+        items.push({
+          id: String(d.id || docSnap.id),
+          businessId: String(d.businessId),
+          locationId: docLocationId,
+          shortCode: String(d.shortCode || ''),
+          transactionType: String(d.transactionType || 'Pay Bill'),
+          transId: String(d.transId),
+          transAmount: Number(d.transAmount || 0),
+          transTime: String(d.transTime || ''),
+          receivedAt: receivedAtStr || new Date().toISOString(),
+          billRefNumber: d.billRefNumber ? String(d.billRefNumber) : undefined,
+          invoiceNumber: d.invoiceNumber ? String(d.invoiceNumber) : undefined,
+          payerDisplayName: d.payerDisplayName ? String(d.payerDisplayName) : undefined,
+          payerPhoneMasked: d.payerPhoneMasked ? String(d.payerPhoneMasked) : undefined,
+          isSimulated: Boolean(d.isSimulated),
+          source: d.source === 'sandbox_simulator' ? 'sandbox_simulator' : 'daraja_webhook',
+          status,
+          claimedAt: d.claimedAt ? String(d.claimedAt) : undefined,
+          claimedByCashierId: d.claimedByCashierId ? String(d.claimedByCashierId) : undefined,
+          claimedByCashierName: d.claimedByCashierName ? String(d.claimedByCashierName) : undefined,
+          claimedByTerminal: d.claimedByTerminal ? String(d.claimedByTerminal) : undefined,
+          claimedLocationId: d.claimedLocationId ? String(d.claimedLocationId) : undefined,
+          claimedTransactionId: d.claimedTransactionId ? String(d.claimedTransactionId) : undefined,
+          claimedReceiptNumber: d.claimedReceiptNumber ? String(d.claimedReceiptNumber) : undefined,
+        });
+      });
+
+      items.sort((a, b) => String(b.receivedAt || '').localeCompare(String(a.receivedAt || '')));
+      onReceipts(items);
+    },
+    (error) => {
+      if (isFirestoreQuotaError(error)) {
+        markFirestoreQuotaExceeded();
+      }
+      console.warn('Firestore daraja_c2b_receipts listener notice, activating polling fallback:', error);
+      onFallbackNeeded?.(error);
+    }
+  );
+}
+
 // -------------------------------------------------------------
 // Business Intelligence Suite (Daily Rollups, Targets, Saved Views)
 // -------------------------------------------------------------
@@ -3216,6 +3302,7 @@ export async function flushOutboxMutationToFirestore(entry: {
       if (entry.collectionName === 'products') {
         rawPayload.updatedAt = rawPayload.updatedAt || new Date().toISOString();
         rawPayload.isDeleted = Boolean(rawPayload.isDeleted);
+        Object.assign(rawPayload, buildProductSearchIndexFields(rawPayload));
       }
     }
 

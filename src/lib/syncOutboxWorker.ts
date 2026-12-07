@@ -11,7 +11,17 @@ import {
   updateOutboxEntries,
 } from './localTerminalDb';
 import { getStaffTerminalToken, syncStaffOutboxViaServer } from './pinSecurityService';
-import { OutboxCollectionName, OutboxMutationEntry } from '../types/storage';
+import {
+  AtomicSaleCommitRequest,
+  commitAtomicSaleOnServer,
+  SaleStockConflict,
+} from './posServerApi';
+import {
+  OutboxCollectionName,
+  OutboxMutationEntry,
+  OutboxStockConflictDetail,
+} from '../types/storage';
+import type { Customer, Product, Transaction } from '../types';
 
 // Exponential backoff ladder: 5s -> 15s -> 45s -> 2m -> 5m
 const BACKOFF_SCHEDULE_MS = [5_000, 15_000, 45_000, 120_000, 300_000];
@@ -28,23 +38,43 @@ export function isEtimsOutboxCollection(collectionName: OutboxCollectionName): b
 }
 
 function getOutboxPriorityRank(collectionName: OutboxCollectionName): number {
-  if (collectionName === 'etims_sales') return 1;
-  if (collectionName === 'etims_credit_notes') return 2;
-  return 0;
+  if (collectionName === 'atomic_sales') return 0;
+  if (collectionName === 'etims_sales') return 2;
+  if (collectionName === 'etims_credit_notes') return 3;
+  return 1;
+}
+
+export interface AtomicSaleReconciledEvent {
+  entryId: string;
+  transaction: Transaction;
+  updatedProducts: Product[];
+  updatedCustomer: Customer | null;
+  updatedRollup: Record<string, any> | null;
+}
+
+export interface AtomicSaleConflictEvent {
+  entry: OutboxMutationEntry;
+  code: string;
+  error: string;
+  conflicts?: SaleStockConflict[];
+  updatedProducts?: Product[];
 }
 
 export interface OutboxFlushReport {
   ackedCount: number;
   retriedCount: number;
   deadLetteredCount: number;
+  conflictCount: number;
   skippedQuotaOrOffline: boolean;
   remainingQueue: OutboxMutationEntry[];
+  reconciledSales: AtomicSaleReconciledEvent[];
+  saleConflicts: AtomicSaleConflictEvent[];
 }
 
 /**
  * Processes due `pending` and `retry_scheduled` entries from IndexedDB `sync_outbox`
- * for the active tenant. Orders Firestore mutations first, followed by `etims_sales`,
- * and finally `etims_credit_notes` so KRA Credit Notes always link to fiscalized sales.
+ * for the active tenant. Orders `atomic_sales` and Firestore mutations first, followed by
+ * `etims_sales`, and finally `etims_credit_notes` so KRA Credit Notes always link to fiscalized sales.
  */
 export async function flushSyncOutbox(params: {
   businessId: string;
@@ -67,8 +97,11 @@ export async function flushSyncOutbox(params: {
       ackedCount: 0,
       retriedCount: 0,
       deadLetteredCount: 0,
+      conflictCount: 0,
       skippedQuotaOrOffline: true,
       remainingQueue: allEntries,
+      reconciledSales: [],
+      saleConflicts: [],
     };
   }
 
@@ -102,18 +135,30 @@ export async function flushSyncOutbox(params: {
       ackedCount: 0,
       retriedCount: 0,
       deadLetteredCount: 0,
+      conflictCount: 0,
       skippedQuotaOrOffline: false,
       remainingQueue: allEntries,
+      reconciledSales: [],
+      saleConflicts: [],
     };
   }
 
   const ackedIds: string[] = [...localOnlySyncLogIds];
   const updatedEntries: OutboxMutationEntry[] = [];
+  const reconciledSales: AtomicSaleReconciledEvent[] = [];
+  const saleConflicts: AtomicSaleConflictEvent[] = [];
   let retriedCount = 0;
   let deadLetteredCount = 0;
+  let conflictCount = 0;
   let firestoreQuotaHit = isFirestoreQuotaCooldownActive();
 
-  const handleEntryFailure = (entry: OutboxMutationEntry, errMsg: string, errorCode: string | undefined, retryable: boolean) => {
+  const handleEntryFailure = (
+    entry: OutboxMutationEntry,
+    errMsg: string,
+    errorCode: string | undefined,
+    retryable: boolean,
+    conflictDetails?: OutboxStockConflictDetail[]
+  ) => {
     const nextAttempts = entry.attempts + 1;
     const shouldDeadLetter = !retryable || nextAttempts >= entry.maxAttempts;
     const nowIso = new Date().toISOString();
@@ -126,6 +171,7 @@ export async function flushSyncOutbox(params: {
         updatedAt: nowIso,
         lastError: errMsg,
         errorCode,
+        ...(conflictDetails ? { conflictDetails } : {}),
       });
     } else {
       retriedCount += 1;
@@ -141,8 +187,58 @@ export async function flushSyncOutbox(params: {
     }
   };
 
+  // Process atomic_sales first for both Firebase and Staff Terminal sessions
+  const atomicSaleEntries = remoteDueEntries.filter((e) => e.collectionName === 'atomic_sales');
+  const otherEntries = remoteDueEntries.filter((e) => e.collectionName !== 'atomic_sales');
+
+  for (const entry of atomicSaleEntries) {
+    const reqPayload = {
+      ...(entry.payload as AtomicSaleCommitRequest),
+      isOfflineReplay: true,
+    };
+    const commitRes = await commitAtomicSaleOnServer(reqPayload);
+    if (commitRes.ok) {
+      ackedIds.push(entry.id);
+      reconciledSales.push({
+        entryId: entry.id,
+        transaction: commitRes.transaction,
+        updatedProducts: commitRes.updatedProducts,
+        updatedCustomer: commitRes.updatedCustomer,
+        updatedRollup: commitRes.updatedRollup,
+      });
+    } else {
+      const isBusinessConflict =
+        commitRes.status === 409 &&
+        (commitRes.code === 'INSUFFICIENT_STOCK' ||
+          commitRes.code === 'INSUFFICIENT_LOYALTY_POINTS' ||
+          commitRes.code === 'CREDIT_LIMIT_EXCEEDED' ||
+          commitRes.code === 'C2B_ALREADY_CLAIMED');
+      const isFatalValidation =
+        commitRes.status === 400 || commitRes.status === 401 || commitRes.status === 403;
+
+      if (isBusinessConflict) {
+        conflictCount += 1;
+        saleConflicts.push({
+          entry,
+          code: commitRes.code,
+          error: commitRes.error,
+          conflicts: commitRes.conflicts,
+          updatedProducts: commitRes.updatedProducts,
+        });
+      }
+
+      handleEntryFailure(
+        entry,
+        commitRes.error,
+        commitRes.code,
+        !(isBusinessConflict || isFatalValidation),
+        commitRes.conflicts
+      );
+    }
+  }
+
   if (canUseStaffRelay) {
-    const dataEntries = remoteDueEntries.filter((e) => !isEtimsOutboxCollection(e.collectionName));
+    const dataEntries = otherEntries.filter((e) => !isEtimsOutboxCollection(e.collectionName));
     if (dataEntries.length > 0) {
       for (let i = 0; i < dataEntries.length; i += 40) {
         const batch = dataEntries.slice(i, i + 40);
@@ -178,7 +274,7 @@ export async function flushSyncOutbox(params: {
       }
     }
   } else {
-    for (const entry of remoteDueEntries) {
+    for (const entry of otherEntries) {
       const isEtims = isEtimsOutboxCollection(entry.collectionName);
 
       if (!isEtims && (firestoreQuotaHit || isFirestoreQuotaCooldownActive())) {
@@ -230,8 +326,11 @@ export async function flushSyncOutbox(params: {
     ackedCount: ackedIds.length,
     retriedCount,
     deadLetteredCount,
+    conflictCount,
     skippedQuotaOrOffline: firestoreQuotaHit,
     remainingQueue,
+    reconciledSales,
+    saleConflicts,
   };
 }
 

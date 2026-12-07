@@ -48,23 +48,23 @@ import {
 } from './src/server/darajaPoller';
 import {
   getSubscriptionIntentByCheckoutRequestId,
-  getSubscriptionIntentByRef,
   getSubscriptionIntentByRefAsync,
   getVerifiedBusinessSubscription,
   getVerifiedBusinessSubscriptionAsync,
   listPendingSubscriptionIntents,
   listSubscriptionIntentsByBusinessAsync,
   markSupersededSubscriptionIntentsAbandoned,
-  PersistedSubscriptionIntent,
+  migrateLegacySubscriptionVaultToCloud,
   saveSubscriptionIntent,
   saveVerifiedBusinessSubscription,
 } from './src/server/subscriptionPaymentVault';
 import {
-  decryptEnvelopeCredentials,
+  decryptEnvelopeCredentialsAsync,
   deleteDarajaSecretEnvelope,
   getPosStkIntentByCheckoutRequestId,
   getPosStkIntentByRef,
   isValidDarajaShortcode,
+  migrateLegacyDarajaVaultToCloud,
   normalizeDarajaEnvironment,
   normalizeDarajaTransactionType,
   readDarajaSecretEnvelope,
@@ -76,16 +76,27 @@ import {
 } from './src/server/darajaMerchantVault';
 import {
   attachSaleToClaimedC2BReceipt,
-  buildCleanDarajaC2BUrls,
+  buildCleanDarajaC2BUrlsAsync,
   claimC2BReceipt,
   formatC2BPayerDetails,
   ingestC2BReceipt,
   listC2BReceiptsForBusiness,
+  migrateLegacyLocalC2BInboxToCloud,
   releaseC2BReceipt,
   resolveMerchantFromC2BWebhook,
   subscribeC2BStreamListener,
   type C2BSseEventType,
 } from './src/server/darajaC2BInbox';
+import {
+  commitCloudWrite,
+  deleteCloudDoc,
+  getCloudDoc,
+  getCloudDocWithMeta,
+  queryCloudDocs,
+  readLegacyJsonFileSafe,
+  resolveSharedSecretKey,
+  setCloudDoc,
+} from './src/server/cloudStateStore';
 import {
   CANONICAL_ORIGIN,
   injectRouteSeoIntoHtml,
@@ -112,6 +123,9 @@ import {
   redactPiiInText,
   validateKraPinStrict,
 } from './src/utils/privacyAndKraSecurity';
+import { buildProductSearchIndexFields } from './src/utils/productSearchIndex';
+import { searchTenantProductsServer } from './src/server/productSearchServer';
+import { commitAtomicSaleServer } from './src/server/atomicSaleServer';
 
 async function startServer() {
   const app = express();
@@ -317,23 +331,26 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
   const SUPER_ADMIN_EMAIL = 'upfrontretaile@gmail.com';
   const SUPER_ADMIN_UID = 'ulGLrKgcsrWyqcGRJ6DzvHoEYY12';
 
-  // Server-side HMAC key for signing Daraja callback URLs even when DARAJA_CALLBACK_SECRET is unset
-  const DARAJA_CALLBACK_HMAC_KEY =
-    cleanDarajaEnvValue(process.env.DARAJA_CALLBACK_SECRET) ||
-    cleanDarajaEnvValue(process.env.DARAJA_PASSKEY) ||
-    crypto.randomBytes(32).toString('hex');
+  // Shared HMAC key for signing Daraja callback URLs across horizontally scaled containers
+  async function getDarajaCallbackHmacKey(): Promise<string> {
+    const resolved = await resolveSharedSecretKey('daraja_callback_hmac', {
+      envCandidates: ['DARAJA_CALLBACK_SECRET', 'DARAJA_PASSKEY'],
+    });
+    return resolved.rawSecret;
+  }
 
-  function signDarajaCallbackRef(reference: string): string {
+  async function signDarajaCallbackRef(reference: string): Promise<string> {
+    const hmacKey = await getDarajaCallbackHmacKey();
     return crypto
-      .createHmac('sha256', DARAJA_CALLBACK_HMAC_KEY)
+      .createHmac('sha256', hmacKey)
       .update(String(reference))
       .digest('hex')
       .slice(0, 32);
   }
 
-  function verifyDarajaCallbackSig(reference: string, sig: string): boolean {
+  async function verifyDarajaCallbackSig(reference: string, sig: string): Promise<boolean> {
     if (!reference || !sig) return false;
-    const expected = signDarajaCallbackRef(reference);
+    const expected = await signDarajaCallbackRef(reference);
     const a = Buffer.from(expected);
     const b = Buffer.from(String(sig).trim());
     return a.length === b.length && crypto.timingSafeEqual(a, b);
@@ -552,8 +569,8 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
   });
 
   // -------------------------------------------------------------
-  // Server-Only Isolated Staff Credentials Vault
-  // Protects bcrypt PIN hashes from client scraping and dictionary attacks
+  // Stateless Firestore-Backed Staff Credentials Vault (15s bounded cache)
+  // Legacy .data/staff_credentials.json is auto-migrated once on startup
   // -------------------------------------------------------------
   const DATA_DIR = path.join(process.cwd(), '.data');
   const CREDENTIALS_FILE = path.join(DATA_DIR, 'staff_credentials.json');
@@ -569,22 +586,10 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
     updatedAt: string;
   }
 
-  function loadStaffCredentials(): Record<string, StoredStaffCredential> {
-    try {
-      if (!fs.existsSync(DATA_DIR)) {
-        fs.mkdirSync(DATA_DIR, { recursive: true });
-      }
-      if (fs.existsSync(CREDENTIALS_FILE)) {
-        const raw = fs.readFileSync(CREDENTIALS_FILE, 'utf-8');
-        return JSON.parse(raw);
-      }
-    } catch (err) {
-      console.warn('Failed reading server credentials file, initializing defaults:', err);
-    }
-
-    // Default demo seeds for Upfront Retail Solutions
+  function buildDefaultStaffCredentialsSeed(): Record<string, StoredStaffCredential> {
     const defaultHash = '$2b$10$g925CNtpaFfvsV/TNlwblucRcqdLXBHj5NsDDYiXvKkgByQUBVoGq'; // bcrypt('1234')
-    const defaults: Record<string, StoredStaffCredential> = {
+    const nowIso = new Date().toISOString();
+    return {
       'user-cashier-7000': {
         cashierId: 'user-cashier-7000',
         businessId: 'biz-upfront',
@@ -593,7 +598,7 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
         name: 'Cashier A',
         code: '#7000',
         username: 'cashier.a',
-        updatedAt: new Date().toISOString(),
+        updatedAt: nowIso,
       },
       'user-upfront-01': {
         cashierId: 'user-upfront-01',
@@ -603,26 +608,24 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
         name: 'Administrator Staff',
         code: '#1000',
         username: 'admin.staff',
-        updatedAt: new Date().toISOString(),
+        updatedAt: nowIso,
       },
     };
-    saveStaffCredentials(defaults);
-    return defaults;
+  }
+
+  const staffCredentialsCache: Record<string, StoredStaffCredential> = buildDefaultStaffCredentialsSeed();
+
+  function loadStaffCredentials(): Record<string, StoredStaffCredential> {
+    return staffCredentialsCache;
   }
 
   function saveStaffCredentials(creds: Record<string, StoredStaffCredential>) {
-    try {
-      if (!fs.existsSync(DATA_DIR)) {
-        fs.mkdirSync(DATA_DIR, { recursive: true });
+    for (const [key, value] of Object.entries(creds)) {
+      if (value && value.cashierId && value.hash) {
+        staffCredentialsCache[key] = value;
       }
-      fs.writeFileSync(CREDENTIALS_FILE, JSON.stringify(creds, null, 2), 'utf-8');
-    } catch (err) {
-      console.error('Failed writing server credentials file:', err);
     }
   }
-
-  // Pre-initialize server vault on startup
-  loadStaffCredentials();
 
   // -------------------------------------------------------------
   // Server Plan Tier Constants & Helpers
@@ -1629,7 +1632,7 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
 
   async function hydrateStaffCredentialsFromFirestore(force = false): Promise<Record<string, StoredStaffCredential>> {
     const creds = loadStaffCredentials();
-    if (!force && Date.now() - lastFirestoreHydrationAt < 10 * 60_000 && lastFirestoreHydrationAt > 0) {
+    if (!force && Date.now() - lastFirestoreHydrationAt < 15_000 && lastFirestoreHydrationAt > 0) {
       return creds;
     }
 
@@ -1640,7 +1643,6 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
 
     try {
       let pageToken: string | undefined;
-      let mergedAny = false;
       do {
         const url = `${firestoreDocBaseUrl()}?pageSize=500${pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : ''}`;
         const resp = await fetch(url, {
@@ -1675,16 +1677,12 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
               username: f.username?.stringValue,
               updatedAt: remoteUpdatedAt || new Date().toISOString(),
             };
-            mergedAny = true;
           }
         }
         pageToken = data.nextPageToken;
       } while (pageToken);
 
       lastFirestoreHydrationAt = Date.now();
-      if (mergedAny) {
-        saveStaffCredentials(creds);
-      }
     } catch (err) {
       console.warn('Firestore staff_credentials hydration notice:', err);
     }
@@ -1741,8 +1739,45 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
     return false;
   }
 
-  // Non-blocking startup hydration from Firestore
-  hydrateStaffCredentialsFromFirestore(true).catch(() => {});
+  async function migrateLegacyStaffCredentialsToCloud(): Promise<{ migrated: number }> {
+    const legacy = readLegacyJsonFileSafe<Record<string, StoredStaffCredential>>(CREDENTIALS_FILE);
+    const merged: Record<string, StoredStaffCredential> = {
+      ...buildDefaultStaffCredentialsSeed(),
+      ...(legacy && typeof legacy === 'object' ? legacy : {}),
+    };
+
+    for (const [id, rec] of Object.entries(merged)) {
+      if (rec && rec.cashierId && rec.hash) {
+        staffCredentialsCache[id] = rec;
+      }
+    }
+
+    const admin = await getAdminFirestoreToken().catch(() => null);
+    if (!admin) return { migrated: 0 };
+
+    let migrated = 0;
+    for (const cred of Object.values(merged)) {
+      if (!cred?.cashierId || !cred?.hash || !cred?.businessId) continue;
+      const payload: Record<string, any> = {
+        cashierId: cred.cashierId,
+        businessId: cred.businessId,
+        hash: cred.hash,
+        role: cred.role || 'cashier',
+        name: cred.name || 'Staff Member',
+        updatedAt: cred.updatedAt || new Date().toISOString(),
+        ...(cred.code ? { code: cred.code } : {}),
+        ...(cred.username ? { username: cred.username } : {}),
+      };
+      const res = await commitCloudWrite({
+        collection: 'staff_credentials',
+        docId: cred.cashierId,
+        data: payload,
+        precondition: { exists: false },
+      }).catch(() => ({ ok: false, conflict: false }));
+      if (res.ok) migrated++;
+    }
+    return { migrated };
+  }
 
   // Check Global Staff Identity Availability (returns only availability booleans, zero cross-tenant PII)
   app.post('/api/auth/check-staff-identity', async (req, res) => {
@@ -2076,9 +2111,12 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
     }
   });
 
-  const STAFF_TERMINAL_SECRET =
-    (process.env.STAFF_TERMINAL_TOKEN_SECRET || process.env.SESSION_SECRET || '').trim() ||
-    crypto.randomBytes(32).toString('hex');
+  async function getStaffTerminalSecret(): Promise<string> {
+    const resolved = await resolveSharedSecretKey('staff_terminal_jwt', {
+      envCandidates: ['STAFF_TERMINAL_TOKEN_SECRET', 'SESSION_SECRET'],
+    });
+    return resolved.rawSecret;
+  }
   const STAFF_TERMINAL_TOKEN_TTL_MS = 12 * 60 * 60 * 1000;
 
   interface StaffTerminalTokenPayload {
@@ -2089,11 +2127,12 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
     exp: number;
   }
 
-  function issueStaffTerminalToken(params: {
+  async function issueStaffTerminalToken(params: {
     cashierId: string;
     businessId: string;
     role: string;
-  }): string {
+  }): Promise<string> {
+    const secret = await getStaffTerminalSecret();
     const payload: StaffTerminalTokenPayload = {
       typ: 'staff_terminal',
       cashierId: params.cashierId,
@@ -2103,13 +2142,13 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
     };
     const encoded = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
     const sig = crypto
-      .createHmac('sha256', STAFF_TERMINAL_SECRET)
+      .createHmac('sha256', secret)
       .update(encoded)
       .digest('base64url');
     return `${encoded}.${sig}`;
   }
 
-  function verifyStaffTerminalToken(authHeader?: string): StaffTerminalTokenPayload | null {
+  async function verifyStaffTerminalToken(authHeader?: string): Promise<StaffTerminalTokenPayload | null> {
     const raw = String(authHeader || '').trim();
     if (!raw.toLowerCase().startsWith('bearer ')) return null;
     const token = raw.slice(7).trim();
@@ -2118,8 +2157,9 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
     const [encoded, sig] = parts;
     if (!encoded || !sig) return null;
 
+    const secret = await getStaffTerminalSecret();
     const expectedSig = crypto
-      .createHmac('sha256', STAFF_TERMINAL_SECRET)
+      .createHmac('sha256', secret)
       .update(encoded)
       .digest('base64url');
     const sigBuf = Buffer.from(sig, 'utf8');
@@ -2241,8 +2281,25 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
       };
 
       let targetCred = findTargetCred(creds);
+      if (!targetCred && cashierId) {
+        const directDoc = await getCloudDoc('staff_credentials', String(cashierId).trim()).catch(() => null);
+        if (directDoc?.cashierId && directDoc?.hash && directDoc?.businessId) {
+          const normalizedDirect: StoredStaffCredential = {
+            cashierId: String(directDoc.cashierId),
+            businessId: String(directDoc.businessId),
+            hash: String(directDoc.hash),
+            role: directDoc.role ? String(directDoc.role) : 'cashier',
+            name: directDoc.name ? String(directDoc.name) : 'Staff Member',
+            code: directDoc.code ? String(directDoc.code) : undefined,
+            username: directDoc.username ? String(directDoc.username) : undefined,
+            updatedAt: String(directDoc.updatedAt || new Date().toISOString()),
+          };
+          creds[normalizedDirect.cashierId] = normalizedDirect;
+          targetCred = normalizedDirect;
+        }
+      }
       if (!targetCred && (cashierId || usernameOrCode)) {
-        // Cache-miss refresh from Firestore in case another server instance created the staff user
+        // Cache-miss refresh from Firestore in case another container created the staff user
         creds = await hydrateStaffCredentialsFromFirestore(true);
         targetCred = findTargetCred(creds);
       }
@@ -2304,7 +2361,7 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
 
         const staffToken =
           targetCred.businessId && targetCred.businessId !== 'biz-demo'
-            ? issueStaffTerminalToken({
+            ? await issueStaffTerminalToken({
                 cashierId: targetCred.cashierId,
                 businessId: targetCred.businessId,
                 role: targetCred.role || 'cashier',
@@ -2344,7 +2401,7 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
         typeof hash === 'string' &&
         (hash.startsWith('$2a$') || hash.startsWith('$2b$') || hash.startsWith('$2y$'))
       ) {
-        const staffCaller = verifyStaffTerminalToken(req.headers.authorization);
+        const staffCaller = await verifyStaffTerminalToken(req.headers.authorization);
         const bearerToken = extractBearerToken(req);
         const firebaseCaller = !staffCaller && bearerToken ? await verifyFirebaseIdToken(bearerToken) : null;
         if (!staffCaller && !firebaseCaller) {
@@ -2383,7 +2440,7 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
   // Server-Authenticated Staff Terminal Bootstrap (hydrates business, branches & catalog on clean browsers)
   app.get('/api/staff/terminal-bootstrap', async (req, res) => {
     try {
-      const tokenPayload = verifyStaffTerminalToken(req.headers.authorization);
+      const tokenPayload = await verifyStaffTerminalToken(req.headers.authorization);
       if (!tokenPayload) {
         return res.status(401).json({
           success: false,
@@ -2479,7 +2536,7 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
   // Staff Terminal Live Cloud Sync Outbox Relay (for terminals without Firebase Custom Token IAM keys)
   app.post('/api/staff/sync-outbox', async (req, res) => {
     try {
-      const tokenPayload = verifyStaffTerminalToken(req.headers.authorization);
+      const tokenPayload = await verifyStaffTerminalToken(req.headers.authorization);
       if (!tokenPayload) {
         return res.status(401).json({
           success: false,
@@ -2613,6 +2670,7 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
           if (col === 'products') {
             cleanDoc.updatedAt = cleanDoc.updatedAt || new Date().toISOString();
             cleanDoc.isDeleted = Boolean(cleanDoc.isDeleted);
+            Object.assign(cleanDoc, buildProductSearchIndexFields(cleanDoc));
           }
           if (col === 'cashiers') {
             cleanDoc.pin = '••••••••';
@@ -2631,9 +2689,199 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
     }
   });
 
+  async function resolveTenantSearchOrPosCaller(
+    req: express.Request,
+    res: express.Response,
+    requestedBusinessId: string
+  ): Promise<{
+    businessId: string;
+    authType: 'staff_terminal' | 'firebase';
+    fallbackBearerToken?: string;
+    staffRole?: string;
+    staffCashierId?: string;
+  } | null> {
+    const targetBizId = String(requestedBusinessId || '').trim();
+    if (!targetBizId) {
+      res.status(400).json({ success: false, code: 'MISSING_BUSINESS_ID', error: 'businessId is required.' });
+      return null;
+    }
+    if (targetBizId === 'biz-demo') {
+      res.status(400).json({
+        success: false,
+        code: 'DEMO_STORE_LOCAL',
+        error: 'Cloud product search and atomic sale commits are not applicable to demo mode.',
+      });
+      return null;
+    }
+
+    const staffCaller = await verifyStaffTerminalToken(req.headers.authorization);
+    if (staffCaller) {
+      if (staffCaller.businessId !== targetBizId) {
+        res.status(403).json({
+          success: false,
+          code: 'TENANT_ACCESS_DENIED',
+          error: 'Cross-tenant access blocked by staff terminal session scope.',
+        });
+        return null;
+      }
+      return {
+        businessId: targetBizId,
+        authType: 'staff_terminal',
+        staffRole: staffCaller.role,
+        staffCashierId: staffCaller.cashierId,
+      };
+    }
+
+    const fbCaller = await requireVerifiedCaller(req, res);
+    if (!fbCaller) return null;
+
+    const access = await verifyTenantCallerAccess(fbCaller, targetBizId, false);
+    if (!access.allowed) {
+      res.status(403).json({
+        success: false,
+        code: 'TENANT_ACCESS_DENIED',
+        error: 'Access denied for this business tenant.',
+      });
+      return null;
+    }
+
+    return {
+      businessId: targetBizId,
+      authType: 'firebase',
+      fallbackBearerToken: fbCaller.bearerToken,
+    };
+  }
+
+  // Indexed & Cursor-Paginated Server-Side Product Search (Owners, Managers & PIN-Only Staff Terminals)
+  app.post('/api/products/search', async (req, res) => {
+    try {
+      const targetBizId = String(req.body?.businessId || '').trim();
+      const caller = await resolveTenantSearchOrPosCaller(req, res, targetBizId);
+      if (!caller) return;
+
+      const result = await searchTenantProductsServer({
+        businessId: caller.businessId,
+        query: typeof req.body?.query === 'string' ? req.body.query : '',
+        category: typeof req.body?.category === 'string' ? req.body.category : '',
+        locationId: typeof req.body?.locationId === 'string' ? req.body.locationId : '',
+        inStockOnly: Boolean(req.body?.inStockOnly),
+        codeOnly: Boolean(req.body?.codeOnly),
+        pageSize: req.body?.pageSize,
+        cursor: typeof req.body?.cursor === 'string' ? req.body.cursor : null,
+        fallbackBearerToken: caller.fallbackBearerToken,
+      });
+
+      if (!result.ok) {
+        return res.status(503).json({
+          success: false,
+          error: result.error || 'Server-side product search unavailable.',
+        });
+      }
+
+      return res.json({
+        success: true,
+        products: result.products,
+        nextCursor: result.nextCursor,
+        hasMore: result.hasMore,
+        backfilledCount: result.backfilledCount,
+        mode: result.mode,
+      });
+    } catch (err: any) {
+      console.error('Error in /api/products/search:', err);
+      return res.status(500).json({
+        success: false,
+        error: 'Failed to execute server-side product search.',
+      });
+    }
+  });
+
+  // Server-Atomic Multi-Document Inventory Deduction & Sale Commit
+  app.post('/api/pos/commit-sale', async (req, res) => {
+    try {
+      const body = req.body && typeof req.body === 'object' ? req.body : {};
+      const targetBizId = String(body.businessId || '').trim();
+      const caller = await resolveTenantSearchOrPosCaller(req, res, targetBizId);
+      if (!caller) return;
+
+      const commitResult = await commitAtomicSaleServer({
+        businessId: caller.businessId,
+        locationId: String(body.locationId || ''),
+        locationName: typeof body.locationName === 'string' ? body.locationName : undefined,
+        terminalName: typeof body.terminalName === 'string' ? body.terminalName : undefined,
+        cashierId:
+          caller.authType === 'staff_terminal' && caller.staffCashierId
+            ? caller.staffCashierId
+            : String(body.cashierId || ''),
+        cashierName: String(body.cashierName || ''),
+        shiftId: typeof body.shiftId === 'string' ? body.shiftId : undefined,
+        customerId: typeof body.customerId === 'string' ? body.customerId : null,
+        customerName: typeof body.customerName === 'string' ? body.customerName : null,
+        customerPhone: typeof body.customerPhone === 'string' ? body.customerPhone : null,
+        paymentMethod: body.paymentMethod,
+        paymentDetails:
+          body.paymentDetails && typeof body.paymentDetails === 'object' ? body.paymentDetails : {},
+        items: Array.isArray(body.items) ? body.items : [],
+        clientTransactionId: String(body.clientTransactionId || ''),
+        receiptNumber: String(body.receiptNumber || ''),
+        clientTimestamp: typeof body.clientTimestamp === 'string' ? body.clientTimestamp : undefined,
+        subtotal: typeof body.subtotal === 'number' ? body.subtotal : undefined,
+        taxAmount: typeof body.taxAmount === 'number' ? body.taxAmount : undefined,
+        taxLabel: typeof body.taxLabel === 'string' ? body.taxLabel : undefined,
+        taxBreakdown: Array.isArray(body.taxBreakdown) ? body.taxBreakdown : undefined,
+        pricingType: body.pricingType === 'exclusive' ? 'exclusive' : 'inclusive',
+        discountAmount: typeof body.discountAmount === 'number' ? body.discountAmount : undefined,
+        rawTotal: typeof body.rawTotal === 'number' ? body.rawTotal : undefined,
+        roundingAmount: typeof body.roundingAmount === 'number' ? body.roundingAmount : undefined,
+        total: Number(body.total ?? 0),
+        authorizingSupervisorId:
+          typeof body.authorizingSupervisorId === 'string' ? body.authorizingSupervisorId : undefined,
+        authorizingSupervisorName:
+          typeof body.authorizingSupervisorName === 'string'
+            ? body.authorizingSupervisorName
+            : undefined,
+        overrideType: body.overrideType,
+        etimsData: body.etimsData && typeof body.etimsData === 'object' ? body.etimsData : undefined,
+        c2bTransId: typeof body.c2bTransId === 'string' ? body.c2bTransId : undefined,
+        loyaltySettings:
+          body.loyaltySettings && typeof body.loyaltySettings === 'object'
+            ? body.loyaltySettings
+            : undefined,
+        isOfflineReplay: Boolean(body.isOfflineReplay),
+        fallbackBearerToken: caller.fallbackBearerToken,
+      });
+
+      if (!commitResult.ok) {
+        return res.status(commitResult.status).json({
+          success: false,
+          code: commitResult.code,
+          error: commitResult.error,
+          ...(commitResult.conflicts ? { conflicts: commitResult.conflicts } : {}),
+          ...(commitResult.updatedProducts ? { updatedProducts: commitResult.updatedProducts } : {}),
+        });
+      }
+
+      return res.json({
+        success: true,
+        idempotentReplay: Boolean(commitResult.idempotentReplay),
+        transaction: commitResult.transaction,
+        updatedProducts: commitResult.updatedProducts,
+        updatedCustomer: commitResult.updatedCustomer,
+        updatedRollup: commitResult.updatedRollup,
+        updatedC2BReceipt: commitResult.updatedC2BReceipt,
+      });
+    } catch (err: any) {
+      console.error('Error in /api/pos/commit-sale:', err);
+      return res.status(500).json({
+        success: false,
+        code: 'COMMIT_FAILED',
+        error: 'Unexpected error while committing inventory & sale.',
+      });
+    }
+  });
+
   app.get('/api/staff/sync-pull', async (req, res) => {
     try {
-      const tokenPayload = verifyStaffTerminalToken(req.headers.authorization);
+      const tokenPayload = await verifyStaffTerminalToken(req.headers.authorization);
       if (!tokenPayload) {
         return res.status(401).json({
           success: false,
@@ -2672,27 +2920,12 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
   const EMAIL_OTP_TTL_MS = 10 * 60 * 1000; // 10 minutes
   const EMAIL_OTP_RESEND_COOLDOWN_MS = 60 * 1000; // 60 seconds
   const EMAIL_OTP_MAX_ATTEMPTS = 5;
-  const EMAIL_OTP_HMAC_KEY =
-    cleanDarajaEnvValue(process.env.EMAIL_OTP_SECRET) ||
-    cleanDarajaEnvValue(process.env.DARAJA_CALLBACK_SECRET) ||
-    crypto.randomBytes(32).toString('hex');
 
-  if (process.env.NODE_ENV === 'production') {
-    const ephemeralWarnings: string[] = [];
-    if (!cleanDarajaEnvValue(process.env.STAFF_TERMINAL_TOKEN_SECRET || process.env.SESSION_SECRET)) {
-      ephemeralWarnings.push('STAFF_TERMINAL_TOKEN_SECRET/SESSION_SECRET');
-    }
-    if (!cleanDarajaEnvValue(process.env.EMAIL_OTP_SECRET) && !cleanDarajaEnvValue(process.env.DARAJA_CALLBACK_SECRET)) {
-      ephemeralWarnings.push('EMAIL_OTP_SECRET');
-    }
-    if (!cleanDarajaEnvValue(process.env.DARAJA_CALLBACK_SECRET) && !cleanDarajaEnvValue(process.env.DARAJA_PASSKEY)) {
-      ephemeralWarnings.push('DARAJA_CALLBACK_SECRET');
-    }
-    if (ephemeralWarnings.length > 0) {
-      console.warn(
-        `[Security Startup Notice] Production environment is using ephemeral in-memory keys for: ${ephemeralWarnings.join(', ')}. Configure stable secrets in environment variables for multi-instance persistence.`
-      );
-    }
+  async function getEmailOtpHmacKey(): Promise<string> {
+    const resolved = await resolveSharedSecretKey('email_otp_hmac', {
+      envCandidates: ['EMAIL_OTP_SECRET', 'DARAJA_CALLBACK_SECRET'],
+    });
+    return resolved.rawSecret;
   }
 
   type ServerEmailOtpPurpose = 'passwordless_login' | 'step_up_2fa' | 'password_reset';
@@ -2717,94 +2950,71 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
     createdAt: number;
   }
 
-  function loadEmailOtpChallenges(): Record<string, StoredEmailOtpChallenge> {
-    try {
-      if (!fs.existsSync(EMAIL_OTP_FILE)) return {};
-      const parsed = JSON.parse(fs.readFileSync(EMAIL_OTP_FILE, 'utf-8') || '{}');
-      const now = Date.now();
-      const active: Record<string, StoredEmailOtpChallenge> = {};
-      for (const [key, item] of Object.entries(parsed || {})) {
-        const rec = item as StoredEmailOtpChallenge;
-        if (rec && typeof rec.expiresAt === 'number' && rec.expiresAt > now) {
-          active[key] = rec;
-        }
-      }
-      return active;
-    } catch {
-      return {};
-    }
-  }
-
-  function saveEmailOtpChallenges(store: Record<string, StoredEmailOtpChallenge>): void {
-    try {
-      if (!fs.existsSync(DATA_DIR)) {
-        fs.mkdirSync(DATA_DIR, { recursive: true });
-      }
-      const now = Date.now();
-      const pruned: Record<string, StoredEmailOtpChallenge> = {};
-      for (const [key, item] of Object.entries(store)) {
-        if (item && item.expiresAt > now) {
-          pruned[key] = item;
-        }
-      }
-      fs.writeFileSync(EMAIL_OTP_FILE, JSON.stringify(pruned, null, 2), 'utf-8');
-    } catch (err) {
-      console.warn('Could not persist email OTP challenges:', err);
-    }
-  }
-
-  function loadPasswordResetTokens(): Record<string, StoredPasswordResetToken> {
-    try {
-      if (!fs.existsSync(PASSWORD_RESET_TOKENS_FILE)) return {};
-      const parsed = JSON.parse(fs.readFileSync(PASSWORD_RESET_TOKENS_FILE, 'utf-8') || '{}');
-      const now = Date.now();
-      const active: Record<string, StoredPasswordResetToken> = {};
-      for (const [jti, item] of Object.entries(parsed || {})) {
-        const rec = item as StoredPasswordResetToken;
-        if (rec && typeof rec.expiresAt === 'number' && rec.expiresAt > now) {
-          active[jti] = rec;
-        }
-      }
-      return active;
-    } catch {
-      return {};
-    }
-  }
-
-  function savePasswordResetTokens(store: Record<string, StoredPasswordResetToken>): void {
-    try {
-      if (!fs.existsSync(DATA_DIR)) {
-        fs.mkdirSync(DATA_DIR, { recursive: true });
-      }
-      const now = Date.now();
-      const pruned: Record<string, StoredPasswordResetToken> = {};
-      for (const [jti, item] of Object.entries(store)) {
-        if (item && item.expiresAt > now) {
-          pruned[jti] = item;
-        }
-      }
-      fs.writeFileSync(PASSWORD_RESET_TOKENS_FILE, JSON.stringify(pruned, null, 2), 'utf-8');
-    } catch (err) {
-      console.warn('Could not persist password reset tokens:', err);
-    }
-  }
+  // RAM fallback map ONLY used when Firestore Admin credentials are unavailable (offline dev)
+  const ephemeralOtpStore = new Map<string, StoredEmailOtpChallenge>();
+  const ephemeralResetTokenStore = new Map<string, StoredPasswordResetToken>();
 
   function hashOtpChallengeDocId(key: string): string {
     return crypto.createHash('sha256').update(key).digest('hex').slice(0, 40);
   }
 
-  async function mirrorOtpChallengeToFirestore(key: string, rec: StoredEmailOtpChallenge | null): Promise<void> {
+  async function loadOtpChallengeFromCloud(key: string): Promise<{
+    record?: StoredEmailOtpChallenge;
+    updateTime?: string;
+    useCloud: boolean;
+  }> {
+    const admin = await getAdminFirestoreToken().catch(() => null);
+    if (!admin) {
+      const local = ephemeralOtpStore.get(key);
+      if (local && local.expiresAt > Date.now()) {
+        return { record: local, useCloud: false };
+      }
+      ephemeralOtpStore.delete(key);
+      return { useCloud: false };
+    }
+    const docId = hashOtpChallengeDocId(key);
+    const meta = await getCloudDocWithMeta('email_otp_challenges', docId).catch(() => null);
+    const remote = meta?.exists ? meta.data : null;
+    if (
+      remote &&
+      typeof remote.expiresAt === 'number' &&
+      remote.expiresAt > Date.now() &&
+      remote.otpHmac &&
+      !remote.consumed
+    ) {
+      return {
+        record: {
+          email: String(remote.email || ''),
+          purpose: (remote.purpose as ServerEmailOtpPurpose) || 'passwordless_login',
+          salt: String(remote.salt || ''),
+          otpHmac: String(remote.otpHmac || ''),
+          expiresAt: Number(remote.expiresAt),
+          resendAfter: Number(remote.resendAfter || 0),
+          attempts: Number(remote.attempts || 0),
+          maxAttempts: Number(remote.maxAttempts || EMAIL_OTP_MAX_ATTEMPTS),
+          createdAt: Number(remote.createdAt || Date.now()),
+        },
+        updateTime: meta?.updateTime,
+        useCloud: true,
+      };
+    }
+    return { updateTime: meta?.updateTime, useCloud: true };
+  }
+
+  async function saveOtpChallengeToCloud(key: string, rec: StoredEmailOtpChallenge | null): Promise<void> {
+    if (!rec) {
+      ephemeralOtpStore.delete(key);
+    } else {
+      ephemeralOtpStore.set(key, rec);
+    }
     const admin = await getAdminFirestoreToken().catch(() => null);
     if (!admin) return;
     const docId = hashOtpChallengeDocId(key);
     if (!rec) {
-      await fetch(`${firestoreCollectionUrl('email_otp_challenges')}/${encodeURIComponent(docId)}`, {
-        method: 'DELETE',
-        headers: { Authorization: `Bearer ${admin.token}` },
-      }).catch(() => {});
+      await deleteCloudDoc('email_otp_challenges', docId).catch(() => {});
       return;
     }
-    await patchFirestoreDoc('email_otp_challenges', docId, {
+    await setCloudDoc('email_otp_challenges', docId, {
       id: docId,
       email: rec.email,
       purpose: rec.purpose,
@@ -2815,110 +3025,243 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
       attempts: rec.attempts,
       maxAttempts: rec.maxAttempts,
       createdAt: rec.createdAt,
+      consumed: false,
     }).catch(() => {});
   }
 
-  async function loadOtpChallengeWithRemoteFallback(key: string): Promise<{
-    store: Record<string, StoredEmailOtpChallenge>;
-    record?: StoredEmailOtpChallenge;
-  }> {
-    const store = loadEmailOtpChallenges();
-    if (store[key]) {
-      return { store, record: store[key] };
-    }
+  async function consumeOtpChallengeAtomically(
+    key: string,
+    rec: StoredEmailOtpChallenge,
+    updateTime?: string
+  ): Promise<boolean> {
+    ephemeralOtpStore.delete(key);
     const admin = await getAdminFirestoreToken().catch(() => null);
-    if (!admin) return { store };
-    const remote = await getFirestoreDoc('email_otp_challenges', hashOtpChallengeDocId(key)).catch(() => null);
-    if (remote && typeof remote.expiresAt === 'number' && remote.expiresAt > Date.now() && remote.otpHmac) {
-      const hydrated: StoredEmailOtpChallenge = {
-        email: String(remote.email || ''),
-        purpose: (remote.purpose as ServerEmailOtpPurpose) || 'passwordless_login',
-        salt: String(remote.salt || ''),
-        otpHmac: String(remote.otpHmac || ''),
-        expiresAt: Number(remote.expiresAt),
-        resendAfter: Number(remote.resendAfter || 0),
-        attempts: Number(remote.attempts || 0),
-        maxAttempts: Number(remote.maxAttempts || EMAIL_OTP_MAX_ATTEMPTS),
-        createdAt: Number(remote.createdAt || Date.now()),
-      };
-      store[key] = hydrated;
-      saveEmailOtpChallenges(store);
-      return { store, record: hydrated };
+    if (!admin || !updateTime) {
+      if (admin) {
+        await deleteCloudDoc('email_otp_challenges', hashOtpChallengeDocId(key)).catch(() => {});
+      }
+      return true;
     }
-    return { store };
+    const docId = hashOtpChallengeDocId(key);
+    const res = await commitCloudWrite({
+      collection: 'email_otp_challenges',
+      docId,
+      data: {
+        id: docId,
+        email: rec.email,
+        purpose: rec.purpose,
+        salt: rec.salt,
+        otpHmac: rec.otpHmac,
+        expiresAt: 0,
+        resendAfter: rec.resendAfter,
+        attempts: rec.attempts,
+        maxAttempts: rec.maxAttempts,
+        createdAt: rec.createdAt,
+        consumed: true,
+      },
+      precondition: { updateTime },
+    }).catch(() => ({ ok: false, conflict: false }));
+    if (res.conflict) return false;
+    await deleteCloudDoc('email_otp_challenges', docId).catch(() => {});
+    return res.ok;
   }
 
-  async function mirrorResetTokenToFirestore(jti: string, rec: StoredPasswordResetToken | null): Promise<void> {
+  async function loadResetTokenFromCloud(jti: string): Promise<{
+    record?: StoredPasswordResetToken;
+    updateTime?: string;
+    useCloud: boolean;
+  }> {
+    const admin = await getAdminFirestoreToken().catch(() => null);
+    if (!admin) {
+      const local = ephemeralResetTokenStore.get(jti);
+      if (local && local.expiresAt > Date.now()) {
+        return { record: local, useCloud: false };
+      }
+      ephemeralResetTokenStore.delete(jti);
+      return { useCloud: false };
+    }
+    const meta = await getCloudDocWithMeta('password_reset_tokens', jti).catch(() => null);
+    const remote = meta?.exists ? meta.data : null;
+    if (
+      remote &&
+      typeof remote.expiresAt === 'number' &&
+      remote.expiresAt > Date.now() &&
+      remote.uid &&
+      !remote.consumed
+    ) {
+      return {
+        record: {
+          jti: String(remote.jti || jti),
+          email: String(remote.email || ''),
+          uid: String(remote.uid || ''),
+          expiresAt: Number(remote.expiresAt),
+          createdAt: Number(remote.createdAt || Date.now()),
+        },
+        updateTime: meta?.updateTime,
+        useCloud: true,
+      };
+    }
+    return { updateTime: meta?.updateTime, useCloud: true };
+  }
+
+  async function saveResetTokenToCloud(jti: string, rec: StoredPasswordResetToken | null): Promise<void> {
+    if (!rec) {
+      ephemeralResetTokenStore.delete(jti);
+    } else {
+      ephemeralResetTokenStore.set(jti, rec);
+    }
     const admin = await getAdminFirestoreToken().catch(() => null);
     if (!admin) return;
     if (!rec) {
-      await fetch(`${firestoreCollectionUrl('password_reset_tokens')}/${encodeURIComponent(jti)}`, {
-        method: 'DELETE',
-        headers: { Authorization: `Bearer ${admin.token}` },
-      }).catch(() => {});
+      await deleteCloudDoc('password_reset_tokens', jti).catch(() => {});
       return;
     }
-    await patchFirestoreDoc('password_reset_tokens', jti, {
+    await setCloudDoc('password_reset_tokens', jti, {
       jti: rec.jti,
       email: rec.email,
       uid: rec.uid,
       expiresAt: rec.expiresAt,
       createdAt: rec.createdAt,
+      consumed: false,
     }).catch(() => {});
   }
 
-  async function loadResetTokenWithRemoteFallback(jti: string): Promise<{
-    tokenStore: Record<string, StoredPasswordResetToken>;
-    record?: StoredPasswordResetToken;
-  }> {
-    const tokenStore = loadPasswordResetTokens();
-    if (tokenStore[jti]) {
-      return { tokenStore, record: tokenStore[jti] };
+  async function invalidateResetTokensForEmail(cleanEmail: string): Promise<void> {
+    for (const [existingJti, rec] of ephemeralResetTokenStore.entries()) {
+      if (rec.email === cleanEmail) {
+        ephemeralResetTokenStore.delete(existingJti);
+      }
     }
-    const admin = await getAdminFirestoreToken().catch(() => null);
-    if (!admin) return { tokenStore };
-    const remote = await getFirestoreDoc('password_reset_tokens', jti).catch(() => null);
-    if (remote && typeof remote.expiresAt === 'number' && remote.expiresAt > Date.now() && remote.uid) {
-      const hydrated: StoredPasswordResetToken = {
-        jti: String(remote.jti || jti),
-        email: String(remote.email || ''),
-        uid: String(remote.uid || ''),
-        expiresAt: Number(remote.expiresAt),
-        createdAt: Number(remote.createdAt || Date.now()),
-      };
-      tokenStore[jti] = hydrated;
-      savePasswordResetTokens(tokenStore);
-      return { tokenStore, record: hydrated };
+    const existingDocs = await queryCloudDocs('password_reset_tokens', 'email', cleanEmail, 25).catch(() => []);
+    for (const d of existingDocs) {
+      const existingJti = String(d?.jti || d?.id || '').trim();
+      if (existingJti) {
+        await deleteCloudDoc('password_reset_tokens', existingJti).catch(() => {});
+      }
     }
-    return { tokenStore };
   }
 
-  function signPasswordResetToken(payload: {
+  async function consumeResetTokenAtomically(
+    jti: string,
+    rec: StoredPasswordResetToken,
+    updateTime?: string
+  ): Promise<boolean> {
+    ephemeralResetTokenStore.delete(jti);
+    const admin = await getAdminFirestoreToken().catch(() => null);
+    if (!admin || !updateTime) {
+      if (admin) {
+        await deleteCloudDoc('password_reset_tokens', jti).catch(() => {});
+      }
+      return true;
+    }
+    const res = await commitCloudWrite({
+      collection: 'password_reset_tokens',
+      docId: jti,
+      data: {
+        jti: rec.jti,
+        email: rec.email,
+        uid: rec.uid,
+        expiresAt: 0,
+        createdAt: rec.createdAt,
+        consumed: true,
+      },
+      precondition: { updateTime },
+    }).catch(() => ({ ok: false, conflict: false }));
+    if (res.conflict) return false;
+    await deleteCloudDoc('password_reset_tokens', jti).catch(() => {});
+    return res.ok;
+  }
+
+  async function migrateLegacyOtpAndResetTokensToCloud(): Promise<{ otps: number; resets: number }> {
+    const admin = await getAdminFirestoreToken().catch(() => null);
+    const now = Date.now();
+    let otps = 0;
+    let resets = 0;
+
+    const legacyOtps = readLegacyJsonFileSafe<Record<string, StoredEmailOtpChallenge>>(EMAIL_OTP_FILE);
+    if (legacyOtps && typeof legacyOtps === 'object') {
+      for (const [key, item] of Object.entries(legacyOtps)) {
+        if (!item || typeof item.expiresAt !== 'number' || item.expiresAt <= now || !item.otpHmac) continue;
+        ephemeralOtpStore.set(key, item);
+        if (admin) {
+          const docId = hashOtpChallengeDocId(key);
+          const res = await commitCloudWrite({
+            collection: 'email_otp_challenges',
+            docId,
+            data: {
+              id: docId,
+              email: item.email,
+              purpose: item.purpose,
+              salt: item.salt,
+              otpHmac: item.otpHmac,
+              expiresAt: item.expiresAt,
+              resendAfter: item.resendAfter,
+              attempts: item.attempts,
+              maxAttempts: item.maxAttempts,
+              createdAt: item.createdAt,
+              consumed: false,
+            },
+            precondition: { exists: false },
+          }).catch(() => ({ ok: false, conflict: false }));
+          if (res.ok) otps++;
+        }
+      }
+    }
+
+    const legacyResets = readLegacyJsonFileSafe<Record<string, StoredPasswordResetToken>>(PASSWORD_RESET_TOKENS_FILE);
+    if (legacyResets && typeof legacyResets === 'object') {
+      for (const [jti, item] of Object.entries(legacyResets)) {
+        if (!item || typeof item.expiresAt !== 'number' || item.expiresAt <= now || !item.uid) continue;
+        ephemeralResetTokenStore.set(jti, item);
+        if (admin) {
+          const res = await commitCloudWrite({
+            collection: 'password_reset_tokens',
+            docId: jti,
+            data: {
+              jti: item.jti || jti,
+              email: item.email,
+              uid: item.uid,
+              expiresAt: item.expiresAt,
+              createdAt: item.createdAt,
+              consumed: false,
+            },
+            precondition: { exists: false },
+          }).catch(() => ({ ok: false, conflict: false }));
+          if (res.ok) resets++;
+        }
+      }
+    }
+    return { otps, resets };
+  }
+
+  async function signPasswordResetToken(payload: {
     jti: string;
     email: string;
     uid: string;
     exp: number;
-  }): string {
+  }): Promise<string> {
+    const hmacKey = await getEmailOtpHmacKey();
     const encoded = base64UrlEncode(JSON.stringify(payload));
     const sig = crypto
-      .createHmac('sha256', EMAIL_OTP_HMAC_KEY)
+      .createHmac('sha256', hmacKey)
       .update(`pwdreset::${encoded}`)
       .digest('hex');
     return `${encoded}.${sig}`;
   }
 
-  function verifySignedPasswordResetToken(token: string): {
+  async function verifySignedPasswordResetToken(token: string): Promise<{
     jti: string;
     email: string;
     uid: string;
     exp: number;
-  } | null {
+  } | null> {
     const parts = String(token || '').split('.');
     if (parts.length !== 2) return null;
     const [encoded, providedSig] = parts;
     if (!encoded || !/^[a-f0-9]{64}$/i.test(providedSig)) return null;
+    const hmacKey = await getEmailOtpHmacKey();
     const expectedSig = crypto
-      .createHmac('sha256', EMAIL_OTP_HMAC_KEY)
+      .createHmac('sha256', hmacKey)
       .update(`pwdreset::${encoded}`)
       .digest('hex');
     const a = Buffer.from(expectedSig, 'hex');
@@ -2944,14 +3287,15 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
     }
   }
 
-  function computeEmailOtpHmac(
+  async function computeEmailOtpHmac(
     email: string,
     purpose: ServerEmailOtpPurpose,
     salt: string,
     otp: string
-  ): string {
+  ): Promise<string> {
+    const hmacKey = await getEmailOtpHmacKey();
     return crypto
-      .createHmac('sha256', EMAIL_OTP_HMAC_KEY)
+      .createHmac('sha256', hmacKey)
       .update(`${email}::${purpose}::${salt}::${otp}`)
       .digest('hex');
   }
@@ -3043,7 +3387,7 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
       }
 
       const key = `${cleanEmail}::${purpose}`;
-      const { store, record: existing } = await loadOtpChallengeWithRemoteFallback(key);
+      const { record: existing } = await loadOtpChallengeFromCloud(key);
       const now = Date.now();
       if (existing && now < existing.resendAfter) {
         const retryAfterSeconds = Math.max(1, Math.ceil((existing.resendAfter - now) / 1000));
@@ -3078,7 +3422,7 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
 
       const otp = crypto.randomInt(100000, 1000000).toString();
       const salt = crypto.randomBytes(16).toString('hex');
-      const otpHmac = computeEmailOtpHmac(cleanEmail, purpose, salt, otp);
+      const otpHmac = await computeEmailOtpHmac(cleanEmail, purpose, salt, otp);
 
       const newChallenge: StoredEmailOtpChallenge = {
         email: cleanEmail,
@@ -3091,9 +3435,7 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
         maxAttempts: EMAIL_OTP_MAX_ATTEMPTS,
         createdAt: now,
       };
-      store[key] = newChallenge;
-      saveEmailOtpChallenges(store);
-      void mirrorOtpChallengeToFirestore(key, newChallenge);
+      await saveOtpChallengeToCloud(key, newChallenge);
 
       const fromEmail = (process.env.RESEND_FROM_EMAIL || '').trim() || 'SokoPoS <onboarding@resend.dev>';
       const isPasswordReset = purpose === 'password_reset';
@@ -3146,9 +3488,7 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
       if (!resendResp.ok) {
         const resendErr: any = await resendResp.json().catch(() => ({}));
         console.warn(`Resend API error (${resendResp.status}):`, resendErr?.message || resendErr?.name || 'Unknown error');
-        delete store[key];
-        saveEmailOtpChallenges(store);
-        void mirrorOtpChallengeToFirestore(key, null);
+        await saveOtpChallengeToCloud(key, null);
         return res.status(502).json({
           success: false,
           code: 'EMAIL_DELIVERY_FAILED',
@@ -3205,14 +3545,12 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
       }
 
       const key = `${cleanEmail}::${purpose}`;
-      const { store, record } = await loadOtpChallengeWithRemoteFallback(key);
+      const { record, updateTime } = await loadOtpChallengeFromCloud(key);
       const now = Date.now();
 
       if (!record || now > record.expiresAt) {
         if (record) {
-          delete store[key];
-          saveEmailOtpChallenges(store);
-          void mirrorOtpChallengeToFirestore(key, null);
+          await saveOtpChallengeToCloud(key, null);
         }
         return res.status(400).json({
           success: false,
@@ -3222,9 +3560,7 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
       }
 
       if (record.attempts >= record.maxAttempts) {
-        delete store[key];
-        saveEmailOtpChallenges(store);
-        void mirrorOtpChallengeToFirestore(key, null);
+        await saveOtpChallengeToCloud(key, null);
         return res.status(429).json({
           success: false,
           code: 'OTP_LOCKED',
@@ -3234,7 +3570,7 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
       }
 
       const expectedHex = record.otpHmac;
-      const providedHex = computeEmailOtpHmac(cleanEmail, purpose, record.salt, cleanOtp);
+      const providedHex = await computeEmailOtpHmac(cleanEmail, purpose, record.salt, cleanOtp);
       const a = Buffer.from(expectedHex, 'hex');
       const b = Buffer.from(providedHex, 'hex');
       const isMatch = a.length === b.length && crypto.timingSafeEqual(a, b);
@@ -3243,9 +3579,7 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
         record.attempts += 1;
         const remainingAttempts = Math.max(0, record.maxAttempts - record.attempts);
         if (remainingAttempts === 0) {
-          delete store[key];
-          saveEmailOtpChallenges(store);
-          void mirrorOtpChallengeToFirestore(key, null);
+          await saveOtpChallengeToCloud(key, null);
           return res.status(429).json({
             success: false,
             code: 'OTP_LOCKED',
@@ -3253,9 +3587,7 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
             error: 'Too many incorrect codes. Please request a new 6-digit code.',
           });
         }
-        store[key] = record;
-        saveEmailOtpChallenges(store);
-        void mirrorOtpChallengeToFirestore(key, record);
+        await saveOtpChallengeToCloud(key, record);
         return res.status(401).json({
           success: false,
           code: 'OTP_INVALID',
@@ -3264,10 +3596,15 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
         });
       }
 
-      // Single-use challenge: consume on verification match
-      delete store[key];
-      saveEmailOtpChallenges(store);
-      void mirrorOtpChallengeToFirestore(key, null);
+      // Single-use challenge: atomically consume on verification match
+      const consumed = await consumeOtpChallengeAtomically(key, record, updateTime);
+      if (!consumed) {
+        return res.status(400).json({
+          success: false,
+          code: 'OTP_EXPIRED',
+          error: 'This verification code has already been used. Please request a new 6-digit code.',
+        });
+      }
 
       if (purpose === 'passwordless_login') {
         const minted = await mintFirebaseCustomTokenForEmail(cleanEmail);
@@ -3299,14 +3636,7 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
 
         const jti = crypto.randomBytes(16).toString('hex');
         const expiresAt = Date.now() + EMAIL_OTP_TTL_MS;
-        const resetTokens = loadPasswordResetTokens();
-        // Invalidate any earlier unused reset tokens for the same email
-        for (const [existingJti, rec] of Object.entries(resetTokens)) {
-          if (rec.email === cleanEmail) {
-            delete resetTokens[existingJti];
-            void mirrorResetTokenToFirestore(existingJti, null);
-          }
-        }
+        await invalidateResetTokensForEmail(cleanEmail);
         const resetRec: StoredPasswordResetToken = {
           jti,
           email: cleanEmail,
@@ -3314,11 +3644,9 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
           expiresAt,
           createdAt: Date.now(),
         };
-        resetTokens[jti] = resetRec;
-        savePasswordResetTokens(resetTokens);
-        void mirrorResetTokenToFirestore(jti, resetRec);
+        await saveResetTokenToCloud(jti, resetRec);
 
-        const resetToken = signPasswordResetToken({
+        const resetToken = await signPasswordResetToken({
           jti,
           email: cleanEmail,
           uid: lookup.uid,
@@ -3380,7 +3708,7 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
         });
       }
 
-      const parsedToken = verifySignedPasswordResetToken(rawToken);
+      const parsedToken = await verifySignedPasswordResetToken(rawToken);
       if (!parsedToken || parsedToken.email !== cleanEmail) {
         return res.status(401).json({
           success: false,
@@ -3389,7 +3717,7 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
         });
       }
 
-      const { tokenStore, record: storedRecord } = await loadResetTokenWithRemoteFallback(parsedToken.jti);
+      const { record: storedRecord, updateTime: resetUpdateTime } = await loadResetTokenFromCloud(parsedToken.jti);
       if (
         !storedRecord ||
         storedRecord.email !== cleanEmail ||
@@ -3397,9 +3725,7 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
         Date.now() > storedRecord.expiresAt
       ) {
         if (storedRecord) {
-          delete tokenStore[parsedToken.jti];
-          savePasswordResetTokens(tokenStore);
-          void mirrorResetTokenToFirestore(parsedToken.jti, null);
+          await saveResetTokenToCloud(parsedToken.jti, null);
         }
         return res.status(401).json({
           success: false,
@@ -3408,10 +3734,15 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
         });
       }
 
-      // Enforce single-use before mutating Firebase credentials
-      delete tokenStore[parsedToken.jti];
-      savePasswordResetTokens(tokenStore);
-      void mirrorResetTokenToFirestore(parsedToken.jti, null);
+      // Enforce atomic single-use before mutating Firebase credentials
+      const consumedReset = await consumeResetTokenAtomically(parsedToken.jti, storedRecord, resetUpdateTime);
+      if (!consumedReset) {
+        return res.status(401).json({
+          success: false,
+          code: 'RESET_TOKEN_ALREADY_USED',
+          error: 'This reset session has already been used or expired. Please request a new 6-digit code.',
+        });
+      }
 
       const updated = await updateFirebaseUserPassword(parsedToken.uid, passwordStr);
       if (!updated.ok) {
@@ -3744,7 +4075,7 @@ Extract:
   const DIGITAX_CREDENTIALS_FILE = path.join(DATA_DIR, 'digitax_credentials.json');
   const DIGITAX_VAULT_KEY_FILE = path.join(DATA_DIR, '.digitax_vault_key');
   const digitaxPinCache = new Map<string, { taxPin: string; expiresAt: number }>();
-  let cachedDigitaxVaultCipherKey: Buffer | null = null;
+  const digitaxVaultCache: Record<string, StoredTenantDigitaxCredential> = {};
   let lastDigitaxGlobalHydrationAt = 0;
   const lastDigitaxBizHydrationAt = new Map<string, number>();
 
@@ -3773,43 +4104,34 @@ Extract:
     return 'sandbox';
   }
 
-  function resolveDigitaxVaultCipherKey(): Buffer {
-    if (cachedDigitaxVaultCipherKey) return cachedDigitaxVaultCipherKey;
-    const envSecret = (process.env.DIGITAX_CREDENTIALS_MASTER_KEY || '').trim();
-    if (envSecret) {
-      cachedDigitaxVaultCipherKey = crypto.createHash('sha256').update(envSecret).digest();
-      return cachedDigitaxVaultCipherKey;
-    }
+  async function getDigitaxVaultCipherKey(): Promise<Buffer> {
+    const resolved = await resolveSharedSecretKey('digitax_vault_master', {
+      envCandidates: ['DIGITAX_CREDENTIALS_MASTER_KEY'],
+      legacyLocalFiles: [DIGITAX_VAULT_KEY_FILE],
+    });
+    return resolved.keyBuffer;
+  }
+
+  function readLegacyDigitaxKeyBuffer(): Buffer | null {
     try {
-      if (!fs.existsSync(DATA_DIR)) {
-        fs.mkdirSync(DATA_DIR, { recursive: true });
-      }
       if (fs.existsSync(DIGITAX_VAULT_KEY_FILE)) {
         const storedHex = fs.readFileSync(DIGITAX_VAULT_KEY_FILE, 'utf-8').trim();
         if (/^[a-f0-9]{64}$/i.test(storedHex)) {
-          cachedDigitaxVaultCipherKey = Buffer.from(storedHex, 'hex');
-          return cachedDigitaxVaultCipherKey;
+          return Buffer.from(storedHex, 'hex');
         }
       }
-      const generated = crypto.randomBytes(32);
-      fs.writeFileSync(DIGITAX_VAULT_KEY_FILE, generated.toString('hex'), {
-        encoding: 'utf-8',
-        mode: 0o600,
-      });
-      cachedDigitaxVaultCipherKey = generated;
-      return cachedDigitaxVaultCipherKey;
     } catch {
-      cachedDigitaxVaultCipherKey = crypto.randomBytes(32);
-      return cachedDigitaxVaultCipherKey;
+      // ignore
     }
+    return null;
   }
 
-  function encryptDigitaxApiKey(plaintext: string): {
+  async function encryptDigitaxApiKey(plaintext: string): Promise<{
     encryptedApiKey: string;
     iv: string;
     authTag: string;
-  } {
-    const key = resolveDigitaxVaultCipherKey();
+  }> {
+    const key = await getDigitaxVaultCipherKey();
     const iv = crypto.randomBytes(12);
     const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
     const encrypted = Buffer.concat([cipher.update(plaintext, 'utf8'), cipher.final()]);
@@ -3821,22 +4143,42 @@ Extract:
     };
   }
 
-  function decryptDigitaxApiKey(record?: {
+  function decryptDigitaxWithKeyBuffer(
+    record: { encryptedApiKey: string; iv: string; authTag: string },
+    key: Buffer
+  ): string | null {
+    const iv = Buffer.from(record.iv, 'base64');
+    const authTag = Buffer.from(record.authTag, 'base64');
+    const ciphertext = Buffer.from(record.encryptedApiKey, 'base64');
+    const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
+    decipher.setAuthTag(authTag);
+    const decrypted = Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString('utf8').trim();
+    return decrypted || null;
+  }
+
+  async function decryptDigitaxApiKey(record?: {
     encryptedApiKey?: string;
     iv?: string;
     authTag?: string;
-  } | null): string | null {
+  } | null): Promise<string | null> {
     if (!record?.encryptedApiKey || !record?.iv || !record?.authTag) return null;
+    const payload = {
+      encryptedApiKey: record.encryptedApiKey,
+      iv: record.iv,
+      authTag: record.authTag,
+    };
+    const primaryKey = await getDigitaxVaultCipherKey();
     try {
-      const key = resolveDigitaxVaultCipherKey();
-      const iv = Buffer.from(record.iv, 'base64');
-      const authTag = Buffer.from(record.authTag, 'base64');
-      const ciphertext = Buffer.from(record.encryptedApiKey, 'base64');
-      const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
-      decipher.setAuthTag(authTag);
-      const decrypted = Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString('utf8').trim();
-      return decrypted || null;
+      return decryptDigitaxWithKeyBuffer(payload, primaryKey);
     } catch {
+      const legacyKey = readLegacyDigitaxKeyBuffer();
+      if (legacyKey && !legacyKey.equals(primaryKey)) {
+        try {
+          return decryptDigitaxWithKeyBuffer(payload, legacyKey);
+        } catch {
+          return null;
+        }
+      }
       return null;
     }
   }
@@ -3849,35 +4191,7 @@ Extract:
   }
 
   function loadDigitaxCredentialsVault(): Record<string, StoredTenantDigitaxCredential> {
-    try {
-      if (!fs.existsSync(DATA_DIR)) {
-        fs.mkdirSync(DATA_DIR, { recursive: true });
-      }
-      if (fs.existsSync(DIGITAX_CREDENTIALS_FILE)) {
-        const raw = fs.readFileSync(DIGITAX_CREDENTIALS_FILE, 'utf-8');
-        const parsed = JSON.parse(raw);
-        if (parsed && typeof parsed === 'object') {
-          return parsed as Record<string, StoredTenantDigitaxCredential>;
-        }
-      }
-    } catch (err) {
-      console.warn('Failed reading Digitax credentials vault:', redactPiiInText(String(err)));
-    }
-    return {};
-  }
-
-  function saveDigitaxCredentialsVault(vault: Record<string, StoredTenantDigitaxCredential>) {
-    try {
-      if (!fs.existsSync(DATA_DIR)) {
-        fs.mkdirSync(DATA_DIR, { recursive: true });
-      }
-      fs.writeFileSync(DIGITAX_CREDENTIALS_FILE, JSON.stringify(vault, null, 2), {
-        encoding: 'utf-8',
-        mode: 0o600,
-      });
-    } catch (err) {
-      console.error('Failed writing Digitax credentials vault:', redactPiiInText(String(err)));
-    }
+    return digitaxVaultCache;
   }
 
   function normalizeStoredDigitaxDoc(raw: Record<string, any> | null): StoredTenantDigitaxCredential | null {
@@ -3912,16 +4226,14 @@ Extract:
     preferredBearerToken?: string,
     force = false
   ): Promise<Record<string, StoredTenantDigitaxCredential>> {
-    const vault = loadDigitaxCredentialsVault();
     const cleanBizId = String(businessId || '').trim();
-    if (!cleanBizId || cleanBizId === 'biz-demo') return vault;
+    if (!cleanBizId || cleanBizId === 'biz-demo') return digitaxVaultCache;
 
     const lastAt = lastDigitaxBizHydrationAt.get(cleanBizId) || 0;
-    if (!force && Date.now() - lastAt < 30_000 && lastAt > 0) {
-      return vault;
+    if (!force && Date.now() - lastAt < 15_000 && lastAt > 0) {
+      return digitaxVaultCache;
     }
 
-    let mergedAny = false;
     try {
       const docs = await queryFirestoreDocsWithToken(
         'tenant_digitax_credentials',
@@ -3933,10 +4245,9 @@ Extract:
       for (const d of docs) {
         const parsed = normalizeStoredDigitaxDoc(d);
         if (!parsed) continue;
-        const existing = vault[parsed.id];
+        const existing = digitaxVaultCache[parsed.id];
         if (!existing || parsed.updatedAt >= existing.updatedAt) {
-          vault[parsed.id] = parsed;
-          mergedAny = true;
+          digitaxVaultCache[parsed.id] = parsed;
         }
       }
       if (docs.length === 0) {
@@ -3946,28 +4257,23 @@ Extract:
           preferredBearerToken
         );
         const parsed = normalizeStoredDigitaxDoc(defaultDoc);
-        if (parsed && (!vault[parsed.id] || parsed.updatedAt >= vault[parsed.id].updatedAt)) {
-          vault[parsed.id] = parsed;
-          mergedAny = true;
+        if (parsed && (!digitaxVaultCache[parsed.id] || parsed.updatedAt >= digitaxVaultCache[parsed.id].updatedAt)) {
+          digitaxVaultCache[parsed.id] = parsed;
         }
       }
       lastDigitaxBizHydrationAt.set(cleanBizId, Date.now());
-      if (mergedAny) {
-        saveDigitaxCredentialsVault(vault);
-      }
     } catch {
-      // Fall back safely to local vault cache
+      // Fall back safely to bounded in-memory vault cache
     }
-    return vault;
+    return digitaxVaultCache;
   }
 
   async function hydrateAllDigitaxCredentialsFromFirestore(
     preferredBearerToken?: string,
     force = false
   ): Promise<Record<string, StoredTenantDigitaxCredential>> {
-    const vault = loadDigitaxCredentialsVault();
-    if (!force && Date.now() - lastDigitaxGlobalHydrationAt < 60_000 && lastDigitaxGlobalHydrationAt > 0) {
-      return vault;
+    if (!force && Date.now() - lastDigitaxGlobalHydrationAt < 30_000 && lastDigitaxGlobalHydrationAt > 0) {
+      return digitaxVaultCache;
     }
     try {
       const docs = await listFirestoreDocsPaginated(
@@ -3975,37 +4281,23 @@ Extract:
         1000,
         preferredBearerToken
       );
-      let mergedAny = false;
       for (const d of docs) {
         const parsed = normalizeStoredDigitaxDoc(d);
         if (!parsed) continue;
-        const existing = vault[parsed.id];
+        const existing = digitaxVaultCache[parsed.id];
         if (!existing || parsed.updatedAt >= existing.updatedAt) {
-          vault[parsed.id] = parsed;
-          mergedAny = true;
+          digitaxVaultCache[parsed.id] = parsed;
         }
       }
       lastDigitaxGlobalHydrationAt = Date.now();
-      if (mergedAny) {
-        saveDigitaxCredentialsVault(vault);
-      }
     } catch {
-      // Non-blocking fallback to local vault
+      // Non-blocking fallback to bounded cache
     }
-    return vault;
+    return digitaxVaultCache;
   }
 
-  async function persistDigitaxCredentialRecord(
-    record: StoredTenantDigitaxCredential,
-    preferredBearerToken?: string
-  ): Promise<boolean> {
-    const vault = loadDigitaxCredentialsVault();
-    vault[record.id] = record;
-    saveDigitaxCredentialsVault(vault);
-    lastDigitaxBizHydrationAt.delete(record.businessId);
-    lastDigitaxGlobalHydrationAt = 0;
-
-    const payload: Record<string, any> = {
+  function buildDigitaxFirestorePayload(record: StoredTenantDigitaxCredential): Record<string, any> {
+    return {
       id: record.id,
       businessId: record.businessId,
       scope: record.scope,
@@ -4023,6 +4315,17 @@ Extract:
       ...(record.updatedByUid ? { updatedByUid: record.updatedByUid } : {}),
       ...(record.updatedByEmail ? { updatedByEmail: record.updatedByEmail } : {}),
     };
+  }
+
+  async function persistDigitaxCredentialRecord(
+    record: StoredTenantDigitaxCredential,
+    preferredBearerToken?: string
+  ): Promise<boolean> {
+    digitaxVaultCache[record.id] = record;
+    lastDigitaxBizHydrationAt.delete(record.businessId);
+    lastDigitaxGlobalHydrationAt = 0;
+
+    const payload = buildDigitaxFirestorePayload(record);
 
     return patchFirestoreDoc(
       'tenant_digitax_credentials',
@@ -4061,9 +4364,30 @@ Extract:
     return false;
   }
 
-  // Non-blocking startup hydration for Digitax credential vault
-  loadDigitaxCredentialsVault();
-  hydrateAllDigitaxCredentialsFromFirestore(undefined, true).catch(() => {});
+  async function migrateLegacyDigitaxCredentialsToCloud(): Promise<{ migrated: number }> {
+    const legacy = readLegacyJsonFileSafe<Record<string, any>>(DIGITAX_CREDENTIALS_FILE);
+    if (!legacy || typeof legacy !== 'object') return { migrated: 0 };
+
+    let migrated = 0;
+    const admin = await getAdminFirestoreToken().catch(() => null);
+    for (const raw of Object.values(legacy)) {
+      const parsed = normalizeStoredDigitaxDoc(raw);
+      if (!parsed) continue;
+      if (!digitaxVaultCache[parsed.id] || parsed.updatedAt >= digitaxVaultCache[parsed.id].updatedAt) {
+        digitaxVaultCache[parsed.id] = parsed;
+      }
+      if (admin) {
+        const res = await commitCloudWrite({
+          collection: 'tenant_digitax_credentials',
+          docId: parsed.id,
+          data: buildDigitaxFirestorePayload(parsed),
+          precondition: { exists: false },
+        }).catch(() => ({ ok: false, conflict: false }));
+        if (res.ok) migrated++;
+      }
+    }
+    return { migrated };
+  }
 
   function resolveGlobalDigitaxKeyForEnv(env: 'sandbox' | 'production'): string | null {
     const key =
@@ -4167,7 +4491,7 @@ Extract:
 
     // 1. Check branch-level override key (only if its bound environment matches requested/active env)
     if (branchCred?.hasApiKey && branchCred.environment === environment) {
-      const decryptedBranchKey = decryptDigitaxApiKey(branchCred);
+      const decryptedBranchKey = await decryptDigitaxApiKey(branchCred);
       if (decryptedBranchKey) {
         return {
           apiKey: decryptedBranchKey,
@@ -4185,7 +4509,7 @@ Extract:
 
     // 2. Check business-level default tenant key (only if its bound environment matches requested/active env)
     if (bizCred?.hasApiKey && bizCred.environment === environment) {
-      const decryptedBizKey = decryptDigitaxApiKey(bizCred);
+      const decryptedBizKey = await decryptDigitaxApiKey(bizCred);
       if (decryptedBizKey) {
         return {
           apiKey: decryptedBizKey,
@@ -4436,11 +4760,10 @@ Extract:
       // Remove branch override entirely so branch inherits business default
       if (scope === 'branch' && body.removeOverride === true && locationId) {
         if (existing?.hasApiKey) {
-          const oldPlain = decryptDigitaxApiKey(existing);
+          const oldPlain = await decryptDigitaxApiKey(existing);
           if (oldPlain) digitaxPinCache.delete(oldPlain);
         }
         delete vault[credId];
-        saveDigitaxCredentialsVault(vault);
         lastDigitaxBizHydrationAt.delete(businessId);
         lastDigitaxGlobalHydrationAt = 0;
         await deleteFirestoreDoc('tenant_digitax_credentials', credId, caller.bearerToken);
@@ -4527,7 +4850,7 @@ Extract:
 
       if (clearApiKey) {
         if (existing?.hasApiKey) {
-          const oldPlain = decryptDigitaxApiKey(existing);
+          const oldPlain = await decryptDigitaxApiKey(existing);
           if (oldPlain) digitaxPinCache.delete(oldPlain);
         }
         encryptedPayload = { encryptedApiKey: undefined, iv: undefined, authTag: undefined };
@@ -4535,10 +4858,10 @@ Extract:
         maskedApiKey = undefined;
       } else if (rawNewKey) {
         if (existing?.hasApiKey) {
-          const oldPlain = decryptDigitaxApiKey(existing);
+          const oldPlain = await decryptDigitaxApiKey(existing);
           if (oldPlain) digitaxPinCache.delete(oldPlain);
         }
-        encryptedPayload = encryptDigitaxApiKey(rawNewKey);
+        encryptedPayload = await encryptDigitaxApiKey(rawNewKey);
         hasApiKey = true;
         maskedApiKey = maskDigitaxApiKey(rawNewKey);
       }
@@ -4676,7 +4999,7 @@ Extract:
         }
       }
 
-      const defaultCred = loadDigitaxCredentialsVault()[`${businessId}__default`] || null;
+      const defaultCred = vault[`${businessId}__default`] || null;
       return res.json({
         success: true,
         cloudPersisted,
@@ -7247,9 +7570,9 @@ Extract:
     return darajaAdapter;
   }
 
-  function syncIntentToSubscriptionVault(intent: StoredPaymentIntent): void {
+  async function syncIntentToSubscriptionVault(intent: StoredPaymentIntent): Promise<void> {
     if (intent.flowType !== 'subscription') return;
-    saveSubscriptionIntent({
+    await saveSubscriptionIntent({
       reference: intent.reference,
       provider: intent.provider,
       flowType: 'subscription',
@@ -7380,7 +7703,9 @@ Extract:
     const durationDays =
       Number(params.durationDays) || (cycle === 'annual' ? 365 : 30);
     const cachedIntent =
-      paymentIntents.get(params.reference) || getSubscriptionIntentByRef(params.reference) || undefined;
+      paymentIntents.get(params.reference) ||
+      (await getSubscriptionIntentByRefAsync(params.reference).catch(() => null)) ||
+      undefined;
     let verifiedVaultSub = getVerifiedBusinessSubscription(params.businessId);
     if (!verifiedVaultSub) {
       verifiedVaultSub = await getVerifiedBusinessSubscriptionAsync(params.businessId).catch(() => null);
@@ -7440,7 +7765,7 @@ Extract:
           ['status', 'plan', 'subscription'],
           params.preferredBearerToken
         );
-        saveVerifiedBusinessSubscription({
+        await saveVerifiedBusinessSubscription({
           businessId: params.businessId,
           plan: resolvedPlan,
           status: 'active',
@@ -7501,7 +7826,7 @@ Extract:
       params.preferredBearerToken
     );
 
-    saveVerifiedBusinessSubscription({
+    await saveVerifiedBusinessSubscription({
       businessId: params.businessId,
       plan: resolvedPlan,
       status: 'active',
@@ -7534,12 +7859,13 @@ Extract:
   }
 
   const darajaPoller = new DarajaSubscriptionPoller(darajaAdapter, {
-    getIntentStatus: (reference) =>
-      paymentIntents.get(reference)?.status || getSubscriptionIntentByRef(reference)?.status,
+    getIntentStatus: async (reference) =>
+      paymentIntents.get(reference)?.status ||
+      (await getSubscriptionIntentByRefAsync(reference).catch(() => null))?.status,
     fetchPendingFromStore: async () => {
       const taskMap = new Map<string, PendingDarajaSubscriptionTask>();
 
-      const vaultPending = listPendingSubscriptionIntents();
+      const vaultPending = await listPendingSubscriptionIntents();
       for (const item of vaultPending) {
         if (!item.reference || !item.checkoutRequestId) continue;
         checkoutRequestToRef.set(item.checkoutRequestId, item.reference);
@@ -7572,7 +7898,7 @@ Extract:
         ) {
           const ref = String(doc.reference);
           const checkoutRequestId = String(doc.checkoutRequestId);
-          const vaultRecord = getSubscriptionIntentByRef(ref);
+          const vaultRecord = await getSubscriptionIntentByRefAsync(ref).catch(() => null);
           if (vaultRecord && vaultRecord.status !== 'pending' && vaultRecord.status !== 'pay_offline') {
             continue;
           }
@@ -7618,7 +7944,9 @@ Extract:
     onResolvedSuccess: async (task, verification) => {
       const nowIso = verification.paidAt || new Date().toISOString();
       const existing =
-        paymentIntents.get(task.reference) || getSubscriptionIntentByRef(task.reference) || undefined;
+        paymentIntents.get(task.reference) ||
+        (await getSubscriptionIntentByRefAsync(task.reference).catch(() => null)) ||
+        undefined;
       const updatedIntent: StoredPaymentIntent = {
         ...(existing || {
           reference: task.reference,
@@ -7665,7 +7993,7 @@ Extract:
         }
       }
 
-      syncIntentToSubscriptionVault(updatedIntent);
+      await syncIntentToSubscriptionVault(updatedIntent);
 
       await patchFirestoreDoc('payment_records', task.reference, {
         reference: task.reference,
@@ -7684,7 +8012,9 @@ Extract:
     onResolvedFailed: async (task, terminalStatus, reason) => {
       const nowIso = new Date().toISOString();
       const existing =
-        paymentIntents.get(task.reference) || getSubscriptionIntentByRef(task.reference) || undefined;
+        paymentIntents.get(task.reference) ||
+        (await getSubscriptionIntentByRefAsync(task.reference).catch(() => null)) ||
+        undefined;
       const failedIntent: StoredPaymentIntent = {
         ...(existing || {
           reference: task.reference,
@@ -7706,7 +8036,7 @@ Extract:
         updatedAt: nowIso,
       };
       paymentIntents.set(task.reference, failedIntent);
-      syncIntentToSubscriptionVault(failedIntent);
+      await syncIntentToSubscriptionVault(failedIntent);
 
       await patchFirestoreDoc('payment_records', task.reference, {
         reference: task.reference,
@@ -8633,13 +8963,13 @@ Extract:
         default: { validationUrl: string; confirmationUrl: string };
         branches: Record<string, { validationUrl: string; confirmationUrl: string }>;
       } = {
-        default: buildCleanDarajaC2BUrls({ appBaseUrl: c2bBaseOrigin, businessId }),
+        default: await buildCleanDarajaC2BUrlsAsync({ appBaseUrl: c2bBaseOrigin, businessId }),
         branches: {},
       };
       for (const locId of allLocationIds) {
         try {
           sanitizeLocationIdForDaraja(locId);
-          c2bUrls.branches[locId] = buildCleanDarajaC2BUrls({
+          c2bUrls.branches[locId] = await buildCleanDarajaC2BUrlsAsync({
             appBaseUrl: c2bBaseOrigin,
             businessId,
             locationId: locId,
@@ -8695,7 +9025,7 @@ Extract:
       }
 
       const existing = await readDarajaSecretEnvelope(businessId, rawLocId).catch(() => null);
-      const existingDecrypted = decryptEnvelopeCredentials(existing);
+      const existingDecrypted = await decryptEnvelopeCredentialsAsync(existing);
 
       const environment = normalizeDarajaEnvironment(body.environment ?? existing?.environment);
       const transactionType = normalizeDarajaTransactionType(body.transactionType ?? existing?.transactionType);
@@ -8838,7 +9168,7 @@ Extract:
       }
 
       const existing = await readDarajaSecretEnvelope(businessId, rawLocId).catch(() => null);
-      const existingDecrypted = decryptEnvelopeCredentials(existing);
+      const existingDecrypted = await decryptEnvelopeCredentialsAsync(existing);
 
       // 2. Toggle branch override on/off without erasing saved credentials
       if (action === 'toggle_override' && scope === 'branch' && rawLocId) {
@@ -9080,7 +9410,7 @@ Extract:
       return null;
     }
 
-    const staffToken = verifyStaffTerminalToken(req.headers.authorization);
+    const staffToken = await verifyStaffTerminalToken(req.headers.authorization);
     if (staffToken) {
       if (staffToken.businessId !== cleanBizId) {
         res.status(403).json({ success: false, error: 'Staff terminal token does not match store.' });
@@ -9190,7 +9520,7 @@ Extract:
         MSISDN: body.MSISDN,
       });
 
-      ingestC2BReceipt({
+      await ingestC2BReceipt({
         businessId: resolved.businessId,
         locationId: resolved.locationId,
         shortCode,
@@ -9251,7 +9581,7 @@ Extract:
       }
 
       const existing = await readDarajaSecretEnvelope(businessId, rawLocId).catch(() => null);
-      const decrypted = decryptEnvelopeCredentials(existing);
+      const decrypted = await decryptEnvelopeCredentialsAsync(existing);
       if (!existing || !decrypted || existing.status !== 'verified') {
         return res.status(400).json({
           success: false,
@@ -9260,7 +9590,7 @@ Extract:
       }
 
       const appBaseUrl = resolveServerBaseOrigin(req);
-      const { validationUrl, confirmationUrl } = buildCleanDarajaC2BUrls({
+      const { validationUrl, confirmationUrl } = await buildCleanDarajaC2BUrlsAsync({
         appBaseUrl,
         businessId,
         locationId: rawLocId,
@@ -9401,7 +9731,7 @@ Extract:
       }
 
       const existing = await readDarajaSecretEnvelope(businessId, rawLocId).catch(() => null);
-      const decrypted = decryptEnvelopeCredentials(existing);
+      const decrypted = await decryptEnvelopeCredentialsAsync(existing);
       const fallbackResolved = !existing ? await resolveMerchantDarajaCredentials(businessId, rawLocId) : null;
       const activeEnv = existing?.environment || fallbackResolved?.credentials.environment || 'sandbox';
       const activeCreds = decrypted || fallbackResolved?.credentials;
@@ -9459,7 +9789,7 @@ Extract:
         MSISDN: msisdnRaw,
       });
 
-      const ingested = ingestC2BReceipt({
+      const ingested = await ingestC2BReceipt({
         businessId,
         locationId: rawLocId,
         shortCode: activeCreds.partyB || activeCreds.shortCode,
@@ -9513,7 +9843,7 @@ Extract:
       }
     };
 
-    const initialReceipts = listC2BReceiptsForBusiness(businessId, locationId, 60);
+    const initialReceipts = await listC2BReceiptsForBusiness(businessId, locationId, 60);
     writeSse('snapshot', {
       businessId,
       locationId: locationId || null,
@@ -9553,7 +9883,7 @@ Extract:
       const access = await requirePosC2BAccess(req, res, businessId);
       if (!access) return;
 
-      const receipts = listC2BReceiptsForBusiness(businessId, locationId, 80);
+      const receipts = await listC2BReceiptsForBusiness(businessId, locationId, 80);
       return res.json({
         success: true,
         businessId,
@@ -9580,7 +9910,7 @@ Extract:
         return res.status(400).json({ success: false, error: 'transId is required to claim payment.' });
       }
 
-      const result = claimC2BReceipt({
+      const result = await claimC2BReceipt({
         businessId,
         transId,
         cashierId: String(body.cashierId || access.actorId).trim(),
@@ -9634,7 +9964,7 @@ Extract:
         });
       }
 
-      const updated = attachSaleToClaimedC2BReceipt({
+      const updated = await attachSaleToClaimedC2BReceipt({
         businessId,
         transId,
         transactionId,
@@ -9665,7 +9995,7 @@ Extract:
         return res.status(400).json({ success: false, error: 'transId is required.' });
       }
 
-      const relRes = releaseC2BReceipt({
+      const relRes = await releaseC2BReceipt({
         businessId,
         transId,
         cashierId: body.cashierId ? String(body.cashierId).trim() : access.actorId,
@@ -9858,7 +10188,7 @@ Extract:
         }
 
         if (metadata?.forceNew) {
-          const abandonedInVault = markSupersededSubscriptionIntentsAbandoned(cleanSubBizId);
+          const abandonedInVault = await markSupersededSubscriptionIntentsAbandoned(cleanSubBizId);
           const abandonedRefs = new Set(abandonedInVault.map((i) => i.reference));
           for (const [memRef, candidate] of paymentIntents.entries()) {
             if (
@@ -10029,7 +10359,7 @@ Extract:
       }
 
       const darajaCallbackSecret = cleanDarajaEnvValue(process.env.DARAJA_CALLBACK_SECRET);
-      const callbackSig = signDarajaCallbackRef(reference);
+      const callbackSig = await signDarajaCallbackRef(reference);
       const darajaCallbackBase = callbackInfo.callbackBase;
       const callbackSep = darajaCallbackBase.includes('?') ? '&' : '?';
       const darajaCallbackUrl = `${darajaCallbackBase}${callbackSep}ref=${encodeURIComponent(reference)}&sig=${encodeURIComponent(callbackSig)}${
@@ -10101,11 +10431,11 @@ Extract:
       }
 
       if (resolvedFlow === 'subscription') {
-        syncIntentToSubscriptionVault(intentRecord);
+        await syncIntentToSubscriptionVault(intentRecord);
       }
 
       if (resolvedFlow === 'pos_sale' && businessId) {
-        savePosStkIntent({
+        await savePosStkIntent({
           reference: result.reference,
           businessId,
           locationId: resolvedPosLocationId,
@@ -10201,7 +10531,7 @@ Extract:
       let intent = ref ? paymentIntents.get(ref) : undefined;
 
       if (!intent) {
-        const diskSubIntent = getSubscriptionIntentByCheckoutRequestId(parsed.checkoutRequestId);
+        const diskSubIntent = await getSubscriptionIntentByCheckoutRequestId(parsed.checkoutRequestId);
         if (diskSubIntent) {
           ref = diskSubIntent.reference;
           intent = { ...diskSubIntent };
@@ -10211,7 +10541,7 @@ Extract:
       }
 
       if (!intent) {
-        const diskPosIntent = getPosStkIntentByCheckoutRequestId(parsed.checkoutRequestId);
+        const diskPosIntent = await getPosStkIntentByCheckoutRequestId(parsed.checkoutRequestId);
         if (diskPosIntent) {
           ref = diskPosIntent.reference;
           intent = {
@@ -10282,7 +10612,7 @@ Extract:
       // If no DARAJA_CALLBACK_SECRET is configured, authenticate callback via our HMAC URL signature
       // or by independently confirming status directly with Safaricom Daraja STK Query API.
       const providedSig = String(req.query?.sig || '').trim();
-      const hasValidSig = Boolean(configuredSecret) || verifyDarajaCallbackSig(intent.reference, providedSig);
+      const hasValidSig = Boolean(configuredSecret) || (await verifyDarajaCallbackSig(intent.reference, providedSig));
       if (!hasValidSig) {
         let cbVerifyAdapter = darajaAdapter;
         if (intent.flowType === 'pos_sale' && intent.businessId) {
@@ -10317,9 +10647,9 @@ Extract:
             intent.gatewayResponse = mismatchMsg;
             intent.updatedAt = nowIso;
             paymentIntents.set(resolvedRef, intent);
-            syncIntentToSubscriptionVault(intent);
+            await syncIntentToSubscriptionVault(intent);
             if (intent.flowType === 'pos_sale' && intent.businessId) {
-              savePosStkIntent({
+              await savePosStkIntent({
                 reference: resolvedRef,
                 businessId: intent.businessId,
                 locationId: intent.locationId,
@@ -10369,7 +10699,7 @@ Extract:
         paymentIntents.set(resolvedRef, updatedIntent);
 
         if (updatedIntent.flowType === 'pos_sale' && updatedIntent.businessId) {
-          savePosStkIntent({
+          await savePosStkIntent({
             reference: resolvedRef,
             businessId: updatedIntent.businessId,
             locationId: updatedIntent.locationId,
@@ -10407,7 +10737,7 @@ Extract:
           }
         }
 
-        syncIntentToSubscriptionVault(updatedIntent);
+        await syncIntentToSubscriptionVault(updatedIntent);
 
         await patchFirestoreDoc('payment_records', resolvedRef, {
           reference: resolvedRef,
@@ -10444,9 +10774,9 @@ Extract:
         intent.gatewayResponse = parsed.resultDesc;
         intent.updatedAt = nowIso;
         paymentIntents.set(resolvedRef, intent);
-        syncIntentToSubscriptionVault(intent);
+        await syncIntentToSubscriptionVault(intent);
         if (intent.flowType === 'pos_sale' && intent.businessId) {
-          savePosStkIntent({
+          await savePosStkIntent({
             reference: resolvedRef,
             businessId: intent.businessId,
             locationId: intent.locationId,
@@ -10503,7 +10833,7 @@ Extract:
         }
       }
       if (!cached) {
-        const diskPosIntent = getPosStkIntentByRef(reference);
+        const diskPosIntent = await getPosStkIntentByRef(reference);
         if (diskPosIntent) {
           cached = {
             reference: diskPosIntent.reference,
@@ -10585,8 +10915,14 @@ Extract:
 
       if (cached && cached.status === 'success') {
         if (!cached.mpesaReceiptNumber) {
-          const freshSubDoc = cached.flowType === 'subscription' ? getSubscriptionIntentByRef(reference) : null;
-          const freshDiskDoc = cached.flowType === 'pos_sale' ? getPosStkIntentByRef(reference) : null;
+          const freshSubDoc =
+            cached.flowType === 'subscription'
+              ? await getSubscriptionIntentByRefAsync(reference).catch(() => null)
+              : null;
+          const freshDiskDoc =
+            cached.flowType === 'pos_sale'
+              ? await getPosStkIntentByRef(reference).catch(() => null)
+              : null;
           if (freshSubDoc?.mpesaReceiptNumber) {
             cached.mpesaReceiptNumber = freshSubDoc.mpesaReceiptNumber;
             if (freshSubDoc.resolvedBy) cached.resolvedBy = freshSubDoc.resolvedBy;
@@ -10627,12 +10963,15 @@ Extract:
           if (cachedActivatedSub) {
             cached.activatedSubscription = cachedActivatedSub;
             paymentIntents.set(reference, cached);
-            syncIntentToSubscriptionVault(cached);
+            await syncIntentToSubscriptionVault(cached);
           }
         }
         const vaultSyncState =
           cached.flowType === 'subscription' && cached.businessId
-            ? getVerifiedBusinessSubscription(cached.businessId)?.firestoreSynced
+            ? (
+                getVerifiedBusinessSubscription(cached.businessId) ||
+                (await getVerifiedBusinessSubscriptionAsync(cached.businessId).catch(() => null))
+              )?.firestoreSynced
             : undefined;
         return res.json({
           verified: true,
@@ -10845,9 +11184,9 @@ Extract:
           cached.resolvedBy = 'daraja_stk_query';
         }
         paymentIntents.set(clientReference, cached);
-        syncIntentToSubscriptionVault(cached);
+        await syncIntentToSubscriptionVault(cached);
         if (cached.flowType === 'pos_sale' && cached.businessId && verification.status !== 'pending') {
-          savePosStkIntent({
+          await savePosStkIntent({
             reference: clientReference,
             businessId: cached.businessId,
             locationId: cached.locationId,
@@ -10868,7 +11207,10 @@ Extract:
 
       const liveVaultSync =
         resolvedFlowType === 'subscription' && resolvedBusinessId
-          ? getVerifiedBusinessSubscription(resolvedBusinessId)?.firestoreSynced
+          ? (
+              getVerifiedBusinessSubscription(resolvedBusinessId) ||
+              (await getVerifiedBusinessSubscriptionAsync(resolvedBusinessId).catch(() => null))
+            )?.firestoreSynced
           : undefined;
 
       return res.json({
@@ -12863,47 +13205,105 @@ Extract:
     };
   }
 
-  function loadTrafficStore(): TrafficStoreState {
-    try {
-      if (!fs.existsSync(DATA_DIR)) {
-        fs.mkdirSync(DATA_DIR, { recursive: true });
-      }
-      if (fs.existsSync(TRAFFIC_FILE)) {
-        const parsed = JSON.parse(fs.readFileSync(TRAFFIC_FILE, 'utf-8'));
-        return {
-          daily: parsed?.daily && typeof parsed.daily === 'object' ? parsed.daily : {},
-          recentEvents: Array.isArray(parsed?.recentEvents) ? parsed.recentEvents : [],
-        };
-      }
-    } catch (err) {
-      console.warn('Could not read platform_traffic.json, starting fresh:', err);
-    }
-    return { daily: {}, recentEvents: [] };
+  function trimTrafficStoreInMemory(state: TrafficStoreState) {
+    // Keep max 180 days of daily rollups in memory and max 150 milestone events
+    const sortedKeys = Object.keys(state.daily).sort().slice(-180);
+    const trimmedDaily: Record<string, StoredDailyTrafficRollup> = {};
+    for (const k of sortedKeys) trimmedDaily[k] = state.daily[k];
+    state.daily = trimmedDaily;
+    state.recentEvents = state.recentEvents.slice(0, 150);
   }
 
   function saveTrafficStore(state: TrafficStoreState) {
-    try {
-      if (!fs.existsSync(DATA_DIR)) {
-        fs.mkdirSync(DATA_DIR, { recursive: true });
-      }
-      // Keep max 180 days of daily rollups locally and max 150 milestone events
-      const sortedKeys = Object.keys(state.daily).sort().slice(-180);
-      const trimmedDaily: Record<string, StoredDailyTrafficRollup> = {};
-      for (const k of sortedKeys) trimmedDaily[k] = state.daily[k];
-      state.daily = trimmedDaily;
-      state.recentEvents = state.recentEvents.slice(0, 150);
-      fs.writeFileSync(TRAFFIC_FILE, JSON.stringify(state), 'utf-8');
-    } catch (err) {
-      console.warn('Failed writing platform_traffic.json:', err);
-    }
+    trimTrafficStoreInMemory(state);
   }
 
-  const trafficStore: TrafficStoreState = loadTrafficStore();
+  const trafficStore: TrafficStoreState = { daily: {}, recentEvents: [] };
   const dirtyRollupDates = new Set<string>();
   const pendingEventsForR2: StoredTrafficMilestone[] = [];
   let flushTimer: NodeJS.Timeout | null = null;
   let telemetryMigrationPromise: Promise<{ migratedFromFirestoreAt?: string | null } | null> | null = null;
   let cachedTelemetryMigrationState: { migratedFromFirestoreAt?: string | null } | null = null;
+
+  async function hydrateTelemetryFromR2AndMigrateLegacy(): Promise<void> {
+    const r2Configured = getR2ConfigStatus().configured;
+    if (r2Configured) {
+      const now = new Date();
+      const currMonth = now.toISOString().slice(0, 7);
+      const prevDate = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - 1, 1));
+      const prevMonth = prevDate.toISOString().slice(0, 7);
+      const monthKeys = Array.from(new Set([currMonth, prevMonth]));
+
+      const [monthPayloads, milestonesPayload] = await Promise.all([
+        Promise.all(
+          monthKeys.map((mk) =>
+            getJsonFromR2<{ days?: Record<string, StoredDailyTrafficRollup> }>(
+              buildTelemetryMonthObjectKey(mk)
+            ).catch(() => null)
+          )
+        ),
+        getJsonFromR2<{ recentEvents?: StoredTrafficMilestone[] }>(
+          PLATFORM_TELEMETRY_MILESTONES_KEY
+        ).catch(() => null),
+      ]);
+
+      for (const mp of monthPayloads) {
+        if (mp?.days && typeof mp.days === 'object') {
+          for (const [dateKey, dayDoc] of Object.entries(mp.days)) {
+            if (!dayDoc || !/^\d{4}-\d{2}-\d{2}$/.test(dateKey)) continue;
+            trafficStore.daily[dateKey] = mergeRollupPair(trafficStore.daily[dateKey], dayDoc, dateKey);
+          }
+        }
+      }
+
+      if (Array.isArray(milestonesPayload?.recentEvents)) {
+        const evtMap = new Map<string, StoredTrafficMilestone>();
+        for (const evt of [...trafficStore.recentEvents, ...milestonesPayload.recentEvents]) {
+          if (evt?.id && !evtMap.has(evt.id)) evtMap.set(evt.id, evt);
+        }
+        trafficStore.recentEvents = Array.from(evtMap.values())
+          .sort((a, b) => String(b.timestamp || '').localeCompare(String(a.timestamp || '')))
+          .slice(0, 150);
+      }
+    }
+
+    // One-time merge of any legacy local .data/platform_traffic.json file into memory + R2
+    const legacy = readLegacyJsonFileSafe<TrafficStoreState>(TRAFFIC_FILE);
+    let legacyMigrated = false;
+    if (legacy && typeof legacy === 'object') {
+      if (legacy.daily && typeof legacy.daily === 'object') {
+        for (const [dateKey, doc] of Object.entries(legacy.daily)) {
+          if (!doc || !/^\d{4}-\d{2}-\d{2}$/.test(dateKey)) continue;
+          const prev = trafficStore.daily[dateKey];
+          const merged = mergeRollupPair(prev, doc, dateKey);
+          trafficStore.daily[dateKey] = merged;
+          if (!prev || JSON.stringify(prev) !== JSON.stringify(merged)) {
+            dirtyRollupDates.add(dateKey);
+            legacyMigrated = true;
+          }
+        }
+      }
+      if (Array.isArray(legacy.recentEvents)) {
+        const seenIds = new Set(trafficStore.recentEvents.map((e) => e.id));
+        for (const evt of legacy.recentEvents) {
+          if (evt?.id && !seenIds.has(evt.id)) {
+            seenIds.add(evt.id);
+            trafficStore.recentEvents.push(evt);
+            pendingEventsForR2.push(evt);
+            legacyMigrated = true;
+          }
+        }
+        trafficStore.recentEvents.sort((a, b) =>
+          String(b.timestamp || '').localeCompare(String(a.timestamp || ''))
+        );
+      }
+    }
+
+    trimTrafficStoreInMemory(trafficStore);
+    if (legacyMigrated && r2Configured) {
+      await flushTelemetryToR2().catch(() => false);
+    }
+  }
 
   function sanitizeMapKey(raw: unknown, fallback = 'unknown'): string {
     const cleaned = String(raw || '')
@@ -14568,6 +14968,29 @@ Extract:
   }, 10 * 60 * 1000);
   cachePruneInterval.unref();
 
+  async function runStartupCloudMigrations(): Promise<void> {
+    try {
+      await Promise.allSettled([
+        getDarajaCallbackHmacKey(),
+        getStaffTerminalSecret(),
+        getEmailOtpHmacKey(),
+        getDigitaxVaultCipherKey(),
+      ]);
+      await Promise.allSettled([
+        migrateLegacyLocalC2BInboxToCloud(),
+        migrateLegacyDarajaVaultToCloud(),
+        migrateLegacySubscriptionVaultToCloud(),
+        migrateLegacyStaffCredentialsToCloud().then(() => hydrateStaffCredentialsFromFirestore(true)),
+        migrateLegacyOtpAndResetTokensToCloud(),
+        migrateLegacyDigitaxCredentialsToCloud().then(() => hydrateAllDigitaxCredentialsFromFirestore(undefined, true)),
+        hydrateTelemetryFromR2AndMigrateLegacy(),
+      ]);
+    } catch (err: any) {
+      console.warn('[Startup Cloud Migration Notice]:', err?.message || err);
+    }
+  }
+  void runStartupCloudMigrations();
+
   const server = app.listen(PORT, '0.0.0.0', () => {
     console.log(`Server running on http://localhost:${PORT}`);
   });
@@ -14580,15 +15003,26 @@ Extract:
     }
   });
 
-  const handleShutdown = () => {
+  let isShuttingDown = false;
+  const handleShutdown = async () => {
+    if (isShuttingDown) return;
+    isShuttingDown = true;
     clearInterval(cachePruneInterval);
-    darajaPoller.stop();
+    if (flushTimer) {
+      clearTimeout(flushTimer);
+      flushTimer = null;
+    }
+    await Promise.allSettled([
+      darajaPoller.stop(),
+      flushTelemetryToR2(),
+    ]);
     server.close(() => {
       process.exit(0);
     });
+    setTimeout(() => process.exit(0), 5000).unref();
   };
-  process.on('SIGTERM', handleShutdown);
-  process.on('SIGINT', handleShutdown);
+  process.on('SIGTERM', () => { void handleShutdown(); });
+  process.on('SIGINT', () => { void handleShutdown(); });
 }
 
 startServer();

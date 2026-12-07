@@ -171,11 +171,29 @@ export const OutboxPayloadDrawer: React.FC<OutboxPayloadDrawerProps> = ({
           {activeEntry.lastError && (
             <div className="flex items-start gap-2.5 p-3 rounded-lg border border-rose-200 dark:border-rose-900/70 bg-rose-50/70 dark:bg-rose-950/30 text-xs text-rose-800 dark:text-rose-300">
               <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-rose-600 dark:text-rose-400" />
-              <div className="min-w-0">
-                <p className="font-semibold">Last Replication Diagnostic</p>
-                <p className="font-mono text-[11px] mt-1 break-words leading-relaxed">
-                  {activeEntry.lastError}
-                </p>
+              <div className="min-w-0 flex-1 space-y-2">
+                <div>
+                  <p className="font-semibold">Last Replication Diagnostic</p>
+                  <p className="font-mono text-[11px] mt-1 break-words leading-relaxed">
+                    {activeEntry.lastError}
+                  </p>
+                </div>
+                {Array.isArray(activeEntry.conflictDetails) && activeEntry.conflictDetails.length > 0 && (
+                  <div className="space-y-1 pt-1 border-t border-rose-200/70 dark:border-rose-900/60">
+                    <p className="text-[11px] font-semibold">Itemized Stock Conflicts</p>
+                    {activeEntry.conflictDetails.map((c) => (
+                      <div
+                        key={c.productId}
+                        className="flex items-center justify-between gap-2 text-[11px] bg-white/80 dark:bg-slate-900/70 border border-rose-200 dark:border-rose-900 rounded px-2 py-1"
+                      >
+                        <span className="truncate font-semibold">{c.productName}</span>
+                        <span className="font-mono shrink-0 tabular-nums">
+                          Requested {c.requestedQty} · Live {c.availableStock}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
               </div>
             </div>
           )}

@@ -484,9 +484,18 @@ export const CloudSyncView: React.FC = () => {
                           </td>
                           <td className="py-3 px-4 max-w-xs">
                             {item.lastError ? (
-                              <div className="text-[11px] text-rose-700 dark:text-rose-400 truncate font-mono">
-                                {item.errorCode ? `[${item.errorCode}] ` : ''}
-                                {item.lastError}
+                              <div className="space-y-1">
+                                <div className="text-[11px] text-rose-700 dark:text-rose-400 truncate font-mono">
+                                  {item.errorCode ? `[${item.errorCode}] ` : ''}
+                                  {item.lastError}
+                                </div>
+                                {Array.isArray(item.conflictDetails) && item.conflictDetails.length > 0 && (
+                                  <div className="text-[10px] font-mono text-rose-800 dark:text-rose-300 truncate">
+                                    {item.conflictDetails
+                                      .map((c) => `${c.productName}: req ${c.requestedQty} vs live ${c.availableStock}`)
+                                      .join(' · ')}
+                                  </div>
+                                )}
                               </div>
                             ) : (
                               <span className="text-[11px] text-slate-400">Awaiting flush</span>
@@ -560,9 +569,18 @@ export const CloudSyncView: React.FC = () => {
                       </div>
 
                       {item.lastError && (
-                        <p className="text-[11px] font-mono text-rose-700 dark:text-rose-400 break-words">
-                          {item.lastError}
-                        </p>
+                        <div className="space-y-1">
+                          <p className="text-[11px] font-mono text-rose-700 dark:text-rose-400 break-words">
+                            {item.lastError}
+                          </p>
+                          {Array.isArray(item.conflictDetails) && item.conflictDetails.length > 0 && (
+                            <p className="text-[10px] font-mono text-rose-800 dark:text-rose-300 break-words">
+                              {item.conflictDetails
+                                .map((c) => `${c.productName}: req ${c.requestedQty} vs live ${c.availableStock}`)
+                                .join(' · ')}
+                            </p>
+                          )}
+                        </div>
                       )}
 
                       <div className="flex flex-wrap items-center justify-between gap-2 pt-1">

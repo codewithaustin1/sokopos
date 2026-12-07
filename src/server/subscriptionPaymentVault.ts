@@ -1,5 +1,11 @@
-import fs from 'fs';
 import path from 'path';
+import {
+  getCloudDoc,
+  patchCloudDoc,
+  queryCloudDocs,
+  readLegacyJsonFileSafe,
+  setCloudDoc,
+} from './cloudStateStore';
 import { getJsonFromR2, getR2ConfigStatus, putJsonToR2 } from './r2Storage';
 
 export interface PersistedSubscriptionIntent {
@@ -41,17 +47,16 @@ export interface VerifiedBusinessSubscriptionRecord {
 }
 
 const DATA_DIR = path.join(process.cwd(), '.data');
-const SUBSCRIPTION_INTENTS_FILE = path.join(DATA_DIR, 'subscription_intents.json');
-const SUBSCRIPTION_ACTIVE_FILE = path.join(DATA_DIR, 'subscription_active.json');
-const MAX_STORED_INTENTS = 2000;
-const INTENT_HISTORY_RETENTION_MS = 365 * 24 * 60 * 60 * 1000;
+const LEGACY_SUBSCRIPTION_INTENTS_FILE = path.join(DATA_DIR, 'subscription_intents.json');
+const LEGACY_SUBSCRIPTION_ACTIVE_FILE = path.join(DATA_DIR, 'subscription_active.json');
+
+const SUB_INTENTS_COLLECTION = 'subscription_payment_intents';
+const SUB_ACTIVE_COLLECTION = 'subscription_active_records';
 const SAFE_KEY_SEGMENT_REGEX = /^[a-zA-Z0-9_-]{1,128}$/;
 
-function ensureDataDir(): void {
-  if (!fs.existsSync(DATA_DIR)) {
-    fs.mkdirSync(DATA_DIR, { recursive: true, mode: 0o700 });
-  }
-}
+// Bounded in-process caches (only optimization; authoritative state lives in Firestore & R2)
+const intentRamCache = new Map<string, PersistedSubscriptionIntent>();
+const activeSubRamCache = new Map<string, VerifiedBusinessSubscriptionRecord>();
 
 function sanitizeKeySegment(raw?: string | null): string | null {
   const clean = String(raw || '').trim();
@@ -59,80 +64,6 @@ function sanitizeKeySegment(raw?: string | null): string | null {
     return null;
   }
   return clean;
-}
-
-function readAllIntents(): Record<string, PersistedSubscriptionIntent> {
-  try {
-    if (!fs.existsSync(SUBSCRIPTION_INTENTS_FILE)) return {};
-    const raw = fs.readFileSync(SUBSCRIPTION_INTENTS_FILE, 'utf-8');
-    if (!raw.trim()) return {};
-    const parsed = JSON.parse(raw);
-    if (!parsed || typeof parsed !== 'object') return {};
-    return parsed as Record<string, PersistedSubscriptionIntent>;
-  } catch {
-    return {};
-  }
-}
-
-function writeAllIntents(records: Record<string, PersistedSubscriptionIntent>): void {
-  try {
-    ensureDataDir();
-    const now = Date.now();
-    const entries = Object.entries(records).filter(([, item]) => {
-      if (!item?.reference) return false;
-      if (item.status === 'pending' || item.status === 'pay_offline') return true;
-      const ts = new Date(item.updatedAt || item.createdAt || 0).getTime();
-      return !Number.isFinite(ts) || now - ts <= INTENT_HISTORY_RETENTION_MS;
-    });
-
-    // Enforce bounded file size by keeping most recent entries
-    if (entries.length > MAX_STORED_INTENTS) {
-      entries.sort((a, b) => {
-        const aTime = new Date(a[1].updatedAt || a[1].createdAt || 0).getTime() || 0;
-        const bTime = new Date(b[1].updatedAt || b[1].createdAt || 0).getTime() || 0;
-        return bTime - aTime;
-      });
-      entries.length = MAX_STORED_INTENTS;
-    }
-
-    const pruned: Record<string, PersistedSubscriptionIntent> = {};
-    for (const [ref, item] of entries) {
-      pruned[ref] = item;
-    }
-    fs.writeFileSync(SUBSCRIPTION_INTENTS_FILE, JSON.stringify(pruned, null, 2), {
-      encoding: 'utf-8',
-      mode: 0o600,
-    });
-  } catch (err) {
-    console.warn('[SubscriptionVault] Could not persist subscription_intents.json:', err);
-  }
-}
-
-function readAllActiveSubscriptions(): Record<string, VerifiedBusinessSubscriptionRecord> {
-  try {
-    if (!fs.existsSync(SUBSCRIPTION_ACTIVE_FILE)) return {};
-    const raw = fs.readFileSync(SUBSCRIPTION_ACTIVE_FILE, 'utf-8');
-    if (!raw.trim()) return {};
-    const parsed = JSON.parse(raw);
-    if (!parsed || typeof parsed !== 'object') return {};
-    return parsed as Record<string, VerifiedBusinessSubscriptionRecord>;
-  } catch {
-    return {};
-  }
-}
-
-function writeAllActiveSubscriptions(
-  records: Record<string, VerifiedBusinessSubscriptionRecord>
-): void {
-  try {
-    ensureDataDir();
-    fs.writeFileSync(SUBSCRIPTION_ACTIVE_FILE, JSON.stringify(records, null, 2), {
-      encoding: 'utf-8',
-      mode: 0o600,
-    });
-  } catch (err) {
-    console.warn('[SubscriptionVault] Could not persist subscription_active.json:', err);
-  }
 }
 
 function buildIntentR2Key(reference: string): string | null {
@@ -152,12 +83,15 @@ function buildActiveSubR2Key(businessId: string): string | null {
   return `platform/subscriptions/active/${safeBiz}.json`;
 }
 
-function mirrorIntentToR2(intent: PersistedSubscriptionIntent, businessHistory: PersistedSubscriptionIntent[]): void {
+async function mirrorIntentToR2Async(
+  intent: PersistedSubscriptionIntent,
+  businessHistory?: PersistedSubscriptionIntent[]
+): Promise<void> {
   if (!getR2ConfigStatus().configured) return;
 
   const intentKey = buildIntentR2Key(intent.reference);
   if (intentKey) {
-    putJsonToR2({
+    await putJsonToR2({
       objectKey: intentKey,
       data: intent,
       cacheControl: 'private, no-store, max-age=0',
@@ -166,10 +100,10 @@ function mirrorIntentToR2(intent: PersistedSubscriptionIntent, businessHistory: 
     });
   }
 
-  if (intent.businessId) {
+  if (intent.businessId && businessHistory) {
     const historyKey = buildHistoryR2Key(intent.businessId);
     if (historyKey) {
-      putJsonToR2({
+      await putJsonToR2({
         objectKey: historyKey,
         data: {
           businessId: intent.businessId,
@@ -184,12 +118,17 @@ function mirrorIntentToR2(intent: PersistedSubscriptionIntent, businessHistory: 
   }
 }
 
-export function saveSubscriptionIntent(intent: PersistedSubscriptionIntent): PersistedSubscriptionIntent {
+export async function saveSubscriptionIntent(
+  intent: PersistedSubscriptionIntent
+): Promise<PersistedSubscriptionIntent> {
   const cleanRef = String(intent?.reference || '').trim();
   if (!cleanRef) return intent;
 
-  const all = readAllIntents();
-  const prev = all[cleanRef];
+  const prev =
+    intentRamCache.get(cleanRef) ||
+    ((await getCloudDoc(SUB_INTENTS_COLLECTION, cleanRef).catch(() => null)) as PersistedSubscriptionIntent | null) ||
+    undefined;
+
   const merged: PersistedSubscriptionIntent = {
     ...(prev || {}),
     ...intent,
@@ -198,60 +137,87 @@ export function saveSubscriptionIntent(intent: PersistedSubscriptionIntent): Per
     createdAt: intent.createdAt || prev?.createdAt || new Date().toISOString(),
     updatedAt: new Date().toISOString(),
   };
-  all[cleanRef] = merged;
-  writeAllIntents(all);
 
-  const bizHistory = merged.businessId
-    ? Object.values(all)
-        .filter((item) => item.businessId === merged.businessId)
-        .sort((a, b) => {
-          const aTime = new Date(a.createdAt || a.updatedAt || 0).getTime() || 0;
-          const bTime = new Date(b.createdAt || b.updatedAt || 0).getTime() || 0;
-          return bTime - aTime;
-        })
-    : [];
+  intentRamCache.set(cleanRef, merged);
+  if (intentRamCache.size > 2000) {
+    const oldest = intentRamCache.keys().next().value;
+    if (oldest) intentRamCache.delete(oldest);
+  }
 
-  mirrorIntentToR2(merged, bizHistory);
+  await setCloudDoc(SUB_INTENTS_COLLECTION, cleanRef, merged).catch(() => false);
+
+  let bizHistory: PersistedSubscriptionIntent[] | undefined;
+  if (merged.businessId && getR2ConfigStatus().configured) {
+    const docs = await queryCloudDocs(SUB_INTENTS_COLLECTION, 'businessId', merged.businessId, 100).catch(
+      () => []
+    );
+    const byRef = new Map<string, PersistedSubscriptionIntent>();
+    for (const d of docs) {
+      if (d?.reference) byRef.set(String(d.reference), d as PersistedSubscriptionIntent);
+    }
+    byRef.set(cleanRef, merged);
+    bizHistory = Array.from(byRef.values()).sort((a, b) => {
+      const aTime = new Date(a.createdAt || a.updatedAt || 0).getTime() || 0;
+      const bTime = new Date(b.createdAt || b.updatedAt || 0).getTime() || 0;
+      return bTime - aTime;
+    });
+  }
+
+  await mirrorIntentToR2Async(merged, bizHistory);
   return merged;
 }
 
 export function getSubscriptionIntentByRef(reference: string): PersistedSubscriptionIntent | null {
   const cleanRef = String(reference || '').trim();
   if (!cleanRef) return null;
-  const all = readAllIntents();
-  return all[cleanRef] || null;
+  return intentRamCache.get(cleanRef) || null;
 }
 
 export async function getSubscriptionIntentByRefAsync(
   reference: string
 ): Promise<PersistedSubscriptionIntent | null> {
-  const local = getSubscriptionIntentByRef(reference);
-  if (local) return local;
+  const cleanRef = String(reference || '').trim();
+  if (!cleanRef) return null;
 
-  const key = buildIntentR2Key(reference);
-  if (!key || !getR2ConfigStatus().configured) return null;
-
-  try {
-    const remote = await getJsonFromR2<PersistedSubscriptionIntent>(key);
-    if (remote && remote.reference) {
-      const all = readAllIntents();
-      all[remote.reference] = remote;
-      writeAllIntents(all);
-      return remote;
-    }
-  } catch (err: any) {
-    console.warn(`[SubscriptionVault] R2 read notice for ${key}:`, err?.message || err);
+  const remoteFs = await getCloudDoc(SUB_INTENTS_COLLECTION, cleanRef).catch(() => null);
+  if (remoteFs && remoteFs.reference) {
+    const parsed = remoteFs as PersistedSubscriptionIntent;
+    intentRamCache.set(cleanRef, parsed);
+    return parsed;
   }
-  return null;
+
+  const key = buildIntentR2Key(cleanRef);
+  if (key && getR2ConfigStatus().configured) {
+    try {
+      const remoteR2 = await getJsonFromR2<PersistedSubscriptionIntent>(key);
+      if (remoteR2 && remoteR2.reference) {
+        intentRamCache.set(cleanRef, remoteR2);
+        return remoteR2;
+      }
+    } catch (err: any) {
+      console.warn(`[SubscriptionVault] R2 read notice for ${key}:`, err?.message || err);
+    }
+  }
+
+  return intentRamCache.get(cleanRef) || null;
 }
 
-export function getSubscriptionIntentByCheckoutRequestId(
+export async function getSubscriptionIntentByCheckoutRequestId(
   checkoutRequestId: string
-): PersistedSubscriptionIntent | null {
+): Promise<PersistedSubscriptionIntent | null> {
   const cleanId = String(checkoutRequestId || '').trim();
   if (!cleanId) return null;
-  const all = readAllIntents();
-  for (const item of Object.values(all)) {
+
+  const docs = await queryCloudDocs(SUB_INTENTS_COLLECTION, 'checkoutRequestId', cleanId, 1).catch(
+    () => []
+  );
+  if (docs[0]?.reference) {
+    const parsed = docs[0] as PersistedSubscriptionIntent;
+    intentRamCache.set(parsed.reference, parsed);
+    return parsed;
+  }
+
+  for (const item of intentRamCache.values()) {
     if (item.checkoutRequestId === cleanId) {
       return item;
     }
@@ -259,97 +225,107 @@ export function getSubscriptionIntentByCheckoutRequestId(
   return null;
 }
 
-export function listSubscriptionIntentsByBusiness(
-  businessId: string
-): PersistedSubscriptionIntent[] {
-  const cleanBiz = String(businessId || '').trim();
-  if (!cleanBiz) return [];
-  const all = readAllIntents();
-  return Object.values(all)
-    .filter((item) => item.businessId === cleanBiz)
-    .sort((a, b) => {
-      const aTime = new Date(a.createdAt || a.updatedAt || 0).getTime() || 0;
-      const bTime = new Date(b.createdAt || b.updatedAt || 0).getTime() || 0;
-      return bTime - aTime;
-    });
-}
-
 export async function listSubscriptionIntentsByBusinessAsync(
   businessId: string
 ): Promise<PersistedSubscriptionIntent[]> {
-  const local = listSubscriptionIntentsByBusiness(businessId);
-  const key = buildHistoryR2Key(businessId);
-  if (!key || !getR2ConfigStatus().configured) {
-    return local;
+  const cleanBiz = String(businessId || '').trim();
+  if (!cleanBiz) return [];
+
+  const mergedMap = new Map<string, PersistedSubscriptionIntent>();
+  const key = buildHistoryR2Key(cleanBiz);
+
+  const [fsDocs, r2Payload] = await Promise.all([
+    queryCloudDocs(SUB_INTENTS_COLLECTION, 'businessId', cleanBiz, 100).catch(() => []),
+    key && getR2ConfigStatus().configured
+      ? getJsonFromR2<{ records?: PersistedSubscriptionIntent[] }>(key).catch(() => null)
+      : Promise.resolve(null),
+  ]);
+
+  if (Array.isArray(r2Payload?.records)) {
+    for (const item of r2Payload.records) {
+      if (item?.reference) mergedMap.set(item.reference, item);
+    }
   }
 
-  try {
-    const remote = await getJsonFromR2<{ records?: PersistedSubscriptionIntent[] }>(key);
-    const remoteRecords = Array.isArray(remote?.records) ? remote.records : [];
-    if (remoteRecords.length === 0) return local;
-
-    const all = readAllIntents();
-    let changed = false;
-    const mergedMap = new Map<string, PersistedSubscriptionIntent>();
-    for (const item of remoteRecords) {
-      if (!item?.reference) continue;
+  for (const doc of fsDocs) {
+    if (!doc?.reference) continue;
+    const item = doc as PersistedSubscriptionIntent;
+    const prev = mergedMap.get(item.reference);
+    if (!prev) {
       mergedMap.set(item.reference, item);
-      if (!all[item.reference]) {
-        all[item.reference] = item;
-        changed = true;
-      }
-    }
-    for (const item of local) {
-      const prev = mergedMap.get(item.reference);
-      if (!prev) {
+    } else {
+      const prevUpdated = new Date(prev.updatedAt || prev.createdAt || 0).getTime() || 0;
+      const fsUpdated = new Date(item.updatedAt || item.createdAt || 0).getTime() || 0;
+      if (fsUpdated >= prevUpdated) {
         mergedMap.set(item.reference, item);
-      } else {
-        const prevUpdated = new Date(prev.updatedAt || prev.createdAt || 0).getTime() || 0;
-        const localUpdated = new Date(item.updatedAt || item.createdAt || 0).getTime() || 0;
-        if (localUpdated >= prevUpdated) {
-          mergedMap.set(item.reference, item);
-        }
       }
     }
-    if (changed) {
-      writeAllIntents(all);
-    }
-
-    return Array.from(mergedMap.values()).sort((a, b) => {
-      const aTime = new Date(a.createdAt || a.updatedAt || 0).getTime() || 0;
-      const bTime = new Date(b.createdAt || b.updatedAt || 0).getTime() || 0;
-      return bTime - aTime;
-    });
-  } catch (err: any) {
-    console.warn(`[SubscriptionVault] R2 history read notice for ${key}:`, err?.message || err);
-    return local;
+    intentRamCache.set(item.reference, mergedMap.get(item.reference)!);
   }
+
+  for (const item of intentRamCache.values()) {
+    if (item.businessId === cleanBiz && !mergedMap.has(item.reference)) {
+      mergedMap.set(item.reference, item);
+    }
+  }
+
+  return Array.from(mergedMap.values()).sort((a, b) => {
+    const aTime = new Date(a.createdAt || a.updatedAt || 0).getTime() || 0;
+    const bTime = new Date(b.createdAt || b.updatedAt || 0).getTime() || 0;
+    return bTime - aTime;
+  });
 }
 
-export function listPendingSubscriptionIntents(): PersistedSubscriptionIntent[] {
-  const all = readAllIntents();
-  return Object.values(all).filter(
-    (item) =>
+export async function listPendingSubscriptionIntents(): Promise<PersistedSubscriptionIntent[]> {
+  const [pendingDocs, offlineDocs] = await Promise.all([
+    queryCloudDocs(SUB_INTENTS_COLLECTION, 'status', 'pending', 50).catch(() => []),
+    queryCloudDocs(SUB_INTENTS_COLLECTION, 'status', 'pay_offline', 25).catch(() => []),
+  ]);
+
+  const byRef = new Map<string, PersistedSubscriptionIntent>();
+  for (const raw of [...pendingDocs, ...offlineDocs]) {
+    if (!raw?.reference) continue;
+    const item = raw as PersistedSubscriptionIntent;
+    if (
       item.provider === 'daraja' &&
       item.flowType === 'subscription' &&
       Boolean(item.checkoutRequestId) &&
       (item.status === 'pending' || item.status === 'pay_offline')
-  );
+    ) {
+      byRef.set(item.reference, item);
+      intentRamCache.set(item.reference, item);
+    }
+  }
+
+  for (const item of intentRamCache.values()) {
+    if (
+      item.provider === 'daraja' &&
+      item.flowType === 'subscription' &&
+      Boolean(item.checkoutRequestId) &&
+      (item.status === 'pending' || item.status === 'pay_offline') &&
+      !byRef.has(item.reference)
+    ) {
+      byRef.set(item.reference, item);
+    }
+  }
+
+  return Array.from(byRef.values());
 }
 
-export function markSupersededSubscriptionIntentsAbandoned(
+export async function markSupersededSubscriptionIntentsAbandoned(
   businessId: string,
   reason = 'Superseded by a new subscription payment attempt.'
-): PersistedSubscriptionIntent[] {
+): Promise<PersistedSubscriptionIntent[]> {
   const cleanBiz = String(businessId || '').trim();
   if (!cleanBiz) return [];
-  const all = readAllIntents();
+
+  const allForBiz = await listSubscriptionIntentsByBusinessAsync(cleanBiz);
   const updated: PersistedSubscriptionIntent[] = [];
   const nowIso = new Date().toISOString();
 
-  for (const [ref, item] of Object.entries(all)) {
+  const nextHistory: PersistedSubscriptionIntent[] = [];
+  for (const item of allForBiz) {
     if (
-      item.businessId === cleanBiz &&
       item.flowType === 'subscription' &&
       (item.status === 'pending' || item.status === 'pay_offline')
     ) {
@@ -359,48 +335,61 @@ export function markSupersededSubscriptionIntentsAbandoned(
         gatewayResponse: reason,
         updatedAt: nowIso,
       };
-      all[ref] = next;
+      intentRamCache.set(next.reference, next);
+      await patchCloudDoc(
+        SUB_INTENTS_COLLECTION,
+        next.reference,
+        {
+          status: 'abandoned',
+          gatewayResponse: reason,
+          updatedAt: nowIso,
+        },
+        ['status', 'gatewayResponse', 'updatedAt']
+      ).catch(() => false);
       updated.push(next);
+      nextHistory.push(next);
+    } else {
+      nextHistory.push(item);
     }
   }
 
-  if (updated.length > 0) {
-    writeAllIntents(all);
-    const bizHistory = Object.values(all)
-      .filter((item) => item.businessId === cleanBiz)
-      .sort((a, b) => {
-        const aTime = new Date(a.createdAt || a.updatedAt || 0).getTime() || 0;
-        const bTime = new Date(b.createdAt || b.updatedAt || 0).getTime() || 0;
-        return bTime - aTime;
-      });
+  if (updated.length > 0 && getR2ConfigStatus().configured) {
     for (const item of updated) {
-      mirrorIntentToR2(item, bizHistory);
+      await mirrorIntentToR2Async(item, nextHistory);
     }
   }
 
   return updated;
 }
 
-export function saveVerifiedBusinessSubscription(
+export async function saveVerifiedBusinessSubscription(
   record: VerifiedBusinessSubscriptionRecord
-): void {
+): Promise<void> {
   const cleanBiz = String(record?.businessId || '').trim();
   if (!cleanBiz) return;
 
-  const all = readAllActiveSubscriptions();
-  const prev = all[cleanBiz];
+  const prev =
+    activeSubRamCache.get(cleanBiz) ||
+    ((await getCloudDoc(SUB_ACTIVE_COLLECTION, cleanBiz).catch(() => null)) as VerifiedBusinessSubscriptionRecord | null);
+
   const next: VerifiedBusinessSubscriptionRecord = {
     ...record,
     businessId: cleanBiz,
-    firestoreSynced: record.firestoreSynced || Boolean(prev?.firestoreSynced && prev?.subscription?.lastPaymentReference === record.subscription?.lastPaymentReference),
+    firestoreSynced:
+      record.firestoreSynced ||
+      Boolean(
+        prev?.firestoreSynced &&
+          prev?.subscription?.lastPaymentReference === record.subscription?.lastPaymentReference
+      ),
     updatedAt: record.updatedAt || new Date().toISOString(),
   };
-  all[cleanBiz] = next;
-  writeAllActiveSubscriptions(all);
+
+  activeSubRamCache.set(cleanBiz, next);
+  await setCloudDoc(SUB_ACTIVE_COLLECTION, cleanBiz, next).catch(() => false);
 
   const key = buildActiveSubR2Key(cleanBiz);
   if (key && getR2ConfigStatus().configured) {
-    putJsonToR2({
+    await putJsonToR2({
       objectKey: key,
       data: next,
       cacheControl: 'private, no-store, max-age=0',
@@ -415,29 +404,80 @@ export function getVerifiedBusinessSubscription(
 ): VerifiedBusinessSubscriptionRecord | null {
   const cleanBiz = String(businessId || '').trim();
   if (!cleanBiz) return null;
-  const all = readAllActiveSubscriptions();
-  return all[cleanBiz] || null;
+  return activeSubRamCache.get(cleanBiz) || null;
 }
 
 export async function getVerifiedBusinessSubscriptionAsync(
   businessId: string
 ): Promise<VerifiedBusinessSubscriptionRecord | null> {
-  const local = getVerifiedBusinessSubscription(businessId);
-  if (local) return local;
+  const cleanBiz = String(businessId || '').trim();
+  if (!cleanBiz) return null;
 
-  const key = buildActiveSubR2Key(businessId);
-  if (!key || !getR2ConfigStatus().configured) return null;
-
-  try {
-    const remote = await getJsonFromR2<VerifiedBusinessSubscriptionRecord>(key);
-    if (remote && remote.businessId && remote.subscription) {
-      const all = readAllActiveSubscriptions();
-      all[remote.businessId] = remote;
-      writeAllActiveSubscriptions(all);
-      return remote;
-    }
-  } catch (err: any) {
-    console.warn(`[SubscriptionVault] R2 active sub read notice for ${key}:`, err?.message || err);
+  const remoteFs = await getCloudDoc(SUB_ACTIVE_COLLECTION, cleanBiz).catch(() => null);
+  if (remoteFs && remoteFs.businessId && remoteFs.subscription) {
+    const parsed = remoteFs as VerifiedBusinessSubscriptionRecord;
+    activeSubRamCache.set(cleanBiz, parsed);
+    return parsed;
   }
-  return null;
+
+  const key = buildActiveSubR2Key(cleanBiz);
+  if (key && getR2ConfigStatus().configured) {
+    try {
+      const remoteR2 = await getJsonFromR2<VerifiedBusinessSubscriptionRecord>(key);
+      if (remoteR2 && remoteR2.businessId && remoteR2.subscription) {
+        activeSubRamCache.set(cleanBiz, remoteR2);
+        return remoteR2;
+      }
+    } catch (err: any) {
+      console.warn(`[SubscriptionVault] R2 active sub read notice for ${key}:`, err?.message || err);
+    }
+  }
+
+  return activeSubRamCache.get(cleanBiz) || null;
+}
+
+export async function migrateLegacySubscriptionVaultToCloud(): Promise<{
+  intentsMigrated: number;
+  activeMigrated: number;
+}> {
+  let intentsMigrated = 0;
+  let activeMigrated = 0;
+
+  const legacyIntents = readLegacyJsonFileSafe<Record<string, PersistedSubscriptionIntent>>(
+    LEGACY_SUBSCRIPTION_INTENTS_FILE
+  );
+  if (legacyIntents && typeof legacyIntents === 'object') {
+    for (const item of Object.values(legacyIntents)) {
+      if (!item?.reference) continue;
+      const existing = await getCloudDoc(SUB_INTENTS_COLLECTION, item.reference).catch(() => null);
+      if (!existing) {
+        await setCloudDoc(SUB_INTENTS_COLLECTION, item.reference, item).catch(() => false);
+        const r2Key = buildIntentR2Key(item.reference);
+        if (r2Key && getR2ConfigStatus().configured) {
+          await putJsonToR2({
+            objectKey: r2Key,
+            data: item,
+            cacheControl: 'private, no-store, max-age=0',
+          }).catch(() => {});
+        }
+        intentsMigrated += 1;
+      }
+    }
+  }
+
+  const legacyActive = readLegacyJsonFileSafe<Record<string, VerifiedBusinessSubscriptionRecord>>(
+    LEGACY_SUBSCRIPTION_ACTIVE_FILE
+  );
+  if (legacyActive && typeof legacyActive === 'object') {
+    for (const rec of Object.values(legacyActive)) {
+      if (!rec?.businessId || !rec.subscription) continue;
+      const existing = await getCloudDoc(SUB_ACTIVE_COLLECTION, rec.businessId).catch(() => null);
+      if (!existing) {
+        await saveVerifiedBusinessSubscription(rec);
+        activeMigrated += 1;
+      }
+    }
+  }
+
+  return { intentsMigrated, activeMigrated };
 }

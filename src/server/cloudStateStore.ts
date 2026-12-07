@@ -1,0 +1,980 @@
+import crypto from 'crypto';
+import fs from 'fs';
+import path from 'path';
+import { getJsonFromR2, getR2ConfigStatus, putJsonToR2 } from './r2Storage';
+
+interface FirebaseTargetConfig {
+  projectId: string;
+  databaseId: string;
+}
+
+interface ParsedServiceAccount {
+  clientEmail: string;
+  privateKey: string;
+  projectId?: string;
+}
+
+export interface CloudDocMeta {
+  exists: boolean;
+  data: Record<string, any> | null;
+  updateTime?: string;
+  createTime?: string;
+}
+
+export interface CloudCommitResult {
+  ok: boolean;
+  conflict: boolean;
+  error?: string;
+}
+
+export interface CloudBatchWriteItem {
+  collection: string;
+  docId: string;
+  data: Record<string, any>;
+  updateMask?: string[];
+  precondition?: { exists: boolean } | { updateTime: string };
+}
+
+export interface CloudStructuredQueryResult {
+  ok: boolean;
+  docs: Array<{ data: Record<string, any>; updateTime?: string; name?: string }>;
+  indexMissing?: boolean;
+  error?: string;
+}
+
+export interface ResolvedSharedSecretKey {
+  keyName: string;
+  rawSecret: string;
+  keyBuffer: Buffer;
+  source: 'env' | 'r2' | 'firestore' | 'migrated_local' | 'generated_cloud' | 'ephemeral_fallback';
+}
+
+let cachedFirebaseTarget: FirebaseTargetConfig | null = null;
+let cachedServiceAccountToken: { token: string; expiresAt: number } | null = null;
+let cachedAdcToken: { token: string; expiresAt: number } | null = null;
+let serviceAccountDenied = false;
+let adcDeniedUntil = 0;
+
+const sharedKeyCache = new Map<string, ResolvedSharedSecretKey>();
+const sharedKeyInFlight = new Map<string, Promise<ResolvedSharedSecretKey>>();
+
+export function getCloudFirebaseTarget(): FirebaseTargetConfig {
+  if (cachedFirebaseTarget) return cachedFirebaseTarget;
+
+  let fileProjectId = '';
+  let fileDatabaseId = '';
+  try {
+    const configPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
+    if (fs.existsSync(configPath)) {
+      const parsed = JSON.parse(fs.readFileSync(configPath, 'utf-8'));
+      fileProjectId = String(parsed?.projectId || '').trim();
+      fileDatabaseId = String(parsed?.firestoreDatabaseId || '').trim();
+    }
+  } catch {
+    // ignore invalid config file
+  }
+
+  const projectId =
+    (process.env.FIREBASE_PROJECT_ID || '').trim() ||
+    (process.env.VITE_FIREBASE_PROJECT_ID || '').trim() ||
+    fileProjectId ||
+    'gen-lang-client-0820403611';
+
+  const databaseId =
+    (process.env.FIRESTORE_DATABASE_ID || '').trim() ||
+    fileDatabaseId ||
+    '(default)';
+
+  cachedFirebaseTarget = { projectId, databaseId };
+  return cachedFirebaseTarget;
+}
+
+function parseServiceAccountConfig(): ParsedServiceAccount | null {
+  const rawJson = (process.env.FIREBASE_SERVICE_ACCOUNT_JSON || '').trim();
+  if (rawJson) {
+    try {
+      const jsonText = rawJson.startsWith('{')
+        ? rawJson
+        : Buffer.from(rawJson, 'base64').toString('utf8');
+      const parsed = JSON.parse(jsonText);
+      if (parsed?.client_email && parsed?.private_key) {
+        return {
+          clientEmail: String(parsed.client_email).trim(),
+          privateKey: String(parsed.private_key).replace(/\\n/g, '\n'),
+          projectId: parsed.project_id ? String(parsed.project_id).trim() : undefined,
+        };
+      }
+    } catch {
+      // ignore malformed JSON
+    }
+  }
+  const clientEmail = (process.env.FIREBASE_CLIENT_EMAIL || '').trim();
+  const privateKeyRaw = (process.env.FIREBASE_PRIVATE_KEY || '').trim();
+  if (clientEmail && privateKeyRaw) {
+    return {
+      clientEmail,
+      privateKey: privateKeyRaw.replace(/\\n/g, '\n'),
+    };
+  }
+  return null;
+}
+
+function base64UrlEncode(input: string | Buffer): string {
+  return Buffer.from(input)
+    .toString('base64')
+    .replace(/=/g, '')
+    .replace(/\+/g, '-')
+    .replace(/\//g, '_');
+}
+
+async function getServiceAccountAccessToken(): Promise<string | null> {
+  if (serviceAccountDenied) return null;
+  if (cachedServiceAccountToken && Date.now() < cachedServiceAccountToken.expiresAt - 60_000) {
+    return cachedServiceAccountToken.token;
+  }
+  const sa = parseServiceAccountConfig();
+  if (!sa) return null;
+
+  try {
+    const nowSec = Math.floor(Date.now() / 1000);
+    const header = base64UrlEncode(JSON.stringify({ alg: 'RS256', typ: 'JWT' }));
+    const payload = base64UrlEncode(
+      JSON.stringify({
+        iss: sa.clientEmail,
+        sub: sa.clientEmail,
+        aud: 'https://oauth2.googleapis.com/token',
+        scope: 'https://www.googleapis.com/auth/datastore',
+        iat: nowSec,
+        exp: nowSec + 3600,
+      })
+    );
+    const signingInput = `${header}.${payload}`;
+    const signer = crypto.createSign('RSA-SHA256');
+    signer.update(signingInput);
+    signer.end();
+    const signature = base64UrlEncode(signer.sign(sa.privateKey));
+    const assertion = `${signingInput}.${signature}`;
+
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 8000);
+    const resp = await fetch('https://oauth2.googleapis.com/token', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer',
+        assertion,
+      }).toString(),
+      signal: controller.signal,
+    });
+    clearTimeout(timeout);
+
+    if (!resp.ok) {
+      if (resp.status === 400 || resp.status === 401 || resp.status === 403) {
+        serviceAccountDenied = true;
+      }
+      return null;
+    }
+    const data: any = await resp.json().catch(() => null);
+    if (data?.access_token) {
+      cachedServiceAccountToken = {
+        token: String(data.access_token),
+        expiresAt: Date.now() + (Number(data.expires_in) || 3600) * 1000,
+      };
+      return cachedServiceAccountToken.token;
+    }
+  } catch {
+    // network error
+  }
+  return null;
+}
+
+async function getAdcAccessToken(): Promise<string | null> {
+  if (Date.now() < adcDeniedUntil) return null;
+  if (cachedAdcToken && Date.now() < cachedAdcToken.expiresAt - 60_000) {
+    return cachedAdcToken.token;
+  }
+  try {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 1500);
+    const resp = await fetch(
+      'http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token',
+      {
+        headers: { 'Metadata-Flavor': 'Google' },
+        signal: controller.signal,
+      }
+    );
+    clearTimeout(timeout);
+    if (!resp.ok) {
+      adcDeniedUntil = Date.now() + 5 * 60_000;
+      return null;
+    }
+    const data: any = await resp.json().catch(() => null);
+    if (data?.access_token) {
+      cachedAdcToken = {
+        token: String(data.access_token),
+        expiresAt: Date.now() + (Number(data.expires_in) || 3600) * 1000,
+      };
+      return cachedAdcToken.token;
+    }
+  } catch {
+    adcDeniedUntil = Date.now() + 5 * 60_000;
+  }
+  return null;
+}
+
+export async function getCloudFirestoreAdminToken(): Promise<{
+  token: string;
+  source: 'service_account' | 'adc';
+} | null> {
+  const saToken = await getServiceAccountAccessToken();
+  if (saToken) return { token: saToken, source: 'service_account' };
+  const adcToken = await getAdcAccessToken();
+  if (adcToken) return { token: adcToken, source: 'adc' };
+  return null;
+}
+
+export async function resolveFirestoreAuthHeader(
+  fallbackBearerToken?: string
+): Promise<{
+  token: string;
+  source: 'service_account' | 'adc' | 'caller_bearer';
+} | null> {
+  const admin = await getCloudFirestoreAdminToken();
+  if (admin) return admin;
+  const cleanCaller = String(fallbackBearerToken || '').trim();
+  if (cleanCaller) {
+    return { token: cleanCaller, source: 'caller_bearer' };
+  }
+  return null;
+}
+
+function getDocumentsRootPath(): string {
+  const { projectId, databaseId } = getCloudFirebaseTarget();
+  return `projects/${projectId}/databases/${databaseId}/documents`;
+}
+
+function getDocumentsBaseUrl(): string {
+  const { projectId, databaseId } = getCloudFirebaseTarget();
+  return `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/databases/${encodeURIComponent(databaseId)}/documents`;
+}
+
+export function cloudCollectionUrl(collection: string): string {
+  return `${getDocumentsBaseUrl()}/${collection}`;
+}
+
+export function cloudDocResourceName(collection: string, docId: string): string {
+  return `${getDocumentsRootPath()}/${collection}/${docId}`;
+}
+
+export function toCloudFirestoreValue(val: any): any {
+  if (val === null || val === undefined) return { nullValue: null };
+  if (typeof val === 'string') return { stringValue: val };
+  if (typeof val === 'boolean') return { booleanValue: val };
+  if (typeof val === 'number') {
+    if (!Number.isFinite(val)) return { nullValue: null };
+    return Number.isInteger(val) ? { integerValue: String(val) } : { doubleValue: val };
+  }
+  if (Array.isArray(val)) {
+    return { arrayValue: { values: val.map((v) => toCloudFirestoreValue(v)) } };
+  }
+  if (typeof val === 'object') {
+    const fields: Record<string, any> = {};
+    for (const [k, v] of Object.entries(val)) {
+      if (v !== undefined) fields[k] = toCloudFirestoreValue(v);
+    }
+    return { mapValue: { fields } };
+  }
+  return { stringValue: String(val) };
+}
+
+export function fromCloudFirestoreValue(val: any): any {
+  if (!val || typeof val !== 'object') return undefined;
+  if ('nullValue' in val) return null;
+  if ('stringValue' in val) return val.stringValue;
+  if ('booleanValue' in val) return val.booleanValue;
+  if ('integerValue' in val) return Number(val.integerValue);
+  if ('doubleValue' in val) return Number(val.doubleValue);
+  if ('timestampValue' in val) return val.timestampValue;
+  if ('arrayValue' in val) {
+    return Array.isArray(val.arrayValue?.values)
+      ? val.arrayValue.values.map((v: any) => fromCloudFirestoreValue(v))
+      : [];
+  }
+  if ('mapValue' in val) {
+    const out: Record<string, any> = {};
+    const fields = val.mapValue?.fields || {};
+    for (const [k, v] of Object.entries(fields)) {
+      out[k] = fromCloudFirestoreValue(v);
+    }
+    return out;
+  }
+  return undefined;
+}
+
+export function fromCloudFirestoreDoc(doc: any): Record<string, any> | null {
+  if (!doc || !doc.fields) return null;
+  const out: Record<string, any> = {};
+  for (const [k, v] of Object.entries(doc.fields)) {
+    out[k] = fromCloudFirestoreValue(v);
+  }
+  if (!out.id && doc.name) {
+    out.id = String(doc.name).split('/').pop();
+  }
+  return out;
+}
+
+export function toCloudFirestoreFields(data: Record<string, any>): Record<string, any> {
+  const fields: Record<string, any> = {};
+  for (const [k, v] of Object.entries(data)) {
+    if (v !== undefined) {
+      fields[k] = toCloudFirestoreValue(v);
+    }
+  }
+  return fields;
+}
+
+export async function getCloudDocWithMeta(
+  collection: string,
+  docId: string,
+  fallbackBearerToken?: string
+): Promise<CloudDocMeta | null> {
+  if (!docId) return { exists: false, data: null };
+  const authHeader = await resolveFirestoreAuthHeader(fallbackBearerToken);
+  if (!authHeader) return null;
+
+  const url = `${cloudCollectionUrl(collection)}/${encodeURIComponent(docId)}`;
+  try {
+    const resp = await fetch(url, {
+      headers: { Authorization: `Bearer ${authHeader.token}` },
+    });
+    if (resp.status === 404) {
+      return { exists: false, data: null };
+    }
+    if (!resp.ok) {
+      if ((resp.status === 401 || resp.status === 403) && authHeader.source === 'adc') {
+        cachedAdcToken = null;
+        adcDeniedUntil = Date.now() + 5 * 60_000;
+      }
+      return null;
+    }
+    const raw: any = await resp.json().catch(() => null);
+    if (!raw || !raw.fields) return { exists: false, data: null };
+    return {
+      exists: true,
+      data: fromCloudFirestoreDoc(raw),
+      updateTime: raw.updateTime ? String(raw.updateTime) : undefined,
+      createTime: raw.createTime ? String(raw.createTime) : undefined,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function getCloudDoc(
+  collection: string,
+  docId: string
+): Promise<Record<string, any> | null> {
+  const meta = await getCloudDocWithMeta(collection, docId);
+  return meta?.exists ? meta.data : null;
+}
+
+export async function patchCloudDoc(
+  collection: string,
+  docId: string,
+  data: Record<string, any>,
+  fieldPaths?: string[]
+): Promise<boolean> {
+  if (!docId) return false;
+  const admin = await getCloudFirestoreAdminToken();
+  if (!admin) return false;
+
+  const fields = toCloudFirestoreFields(data);
+  const paths = fieldPaths || Object.keys(fields);
+  const maskQuery = paths
+    .map((p) => `updateMask.fieldPaths=${encodeURIComponent(p)}`)
+    .join('&');
+  const url = `${cloudCollectionUrl(collection)}/${encodeURIComponent(docId)}${maskQuery ? `?${maskQuery}` : ''}`;
+
+  try {
+    const resp = await fetch(url, {
+      method: 'PATCH',
+      headers: {
+        Authorization: `Bearer ${admin.token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ fields }),
+    });
+    if (resp.ok) return true;
+    if ((resp.status === 401 || resp.status === 403) && admin.source === 'adc') {
+      cachedAdcToken = null;
+      adcDeniedUntil = Date.now() + 5 * 60_000;
+    }
+    const errText = await resp.text().catch(() => '');
+    console.warn(`[CloudStore] PATCH ${collection}/${docId} failed (${resp.status}):`, errText.slice(0, 200));
+    return false;
+  } catch (err) {
+    console.warn(`[CloudStore] PATCH ${collection}/${docId} error:`, err);
+    return false;
+  }
+}
+
+export async function setCloudDoc(
+  collection: string,
+  docId: string,
+  data: Record<string, any>
+): Promise<boolean> {
+  if (!docId) return false;
+  const admin = await getCloudFirestoreAdminToken();
+  if (!admin) return false;
+
+  const fields = toCloudFirestoreFields(data);
+  const url = `${cloudCollectionUrl(collection)}/${encodeURIComponent(docId)}`;
+
+  try {
+    const resp = await fetch(url, {
+      method: 'PATCH',
+      headers: {
+        Authorization: `Bearer ${admin.token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ fields }),
+    });
+    if (resp.ok) return true;
+    if ((resp.status === 401 || resp.status === 403) && admin.source === 'adc') {
+      cachedAdcToken = null;
+      adcDeniedUntil = Date.now() + 5 * 60_000;
+    }
+    const errText = await resp.text().catch(() => '');
+    console.warn(`[CloudStore] SET ${collection}/${docId} failed (${resp.status}):`, errText.slice(0, 200));
+    return false;
+  } catch (err) {
+    console.warn(`[CloudStore] SET ${collection}/${docId} error:`, err);
+    return false;
+  }
+}
+
+export async function deleteCloudDoc(collection: string, docId: string): Promise<boolean> {
+  if (!docId) return false;
+  const admin = await getCloudFirestoreAdminToken();
+  if (!admin) return false;
+
+  const url = `${cloudCollectionUrl(collection)}/${encodeURIComponent(docId)}`;
+  try {
+    const resp = await fetch(url, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${admin.token}` },
+    });
+    return resp.ok || resp.status === 404;
+  } catch {
+    return false;
+  }
+}
+
+export async function commitCloudBatch(
+  writesInput: CloudBatchWriteItem[],
+  fallbackBearerToken?: string
+): Promise<CloudCommitResult> {
+  if (!Array.isArray(writesInput) || writesInput.length === 0) {
+    return { ok: true, conflict: false };
+  }
+  const authHeader = await resolveFirestoreAuthHeader(fallbackBearerToken);
+  if (!authHeader) {
+    return { ok: false, conflict: false, error: 'Firestore credentials unavailable.' };
+  }
+
+  const commitUrl = `${getDocumentsBaseUrl()}:commit`;
+  const writes = writesInput.map((item) => {
+    const write: Record<string, any> = {
+      update: {
+        name: cloudDocResourceName(item.collection, item.docId),
+        fields: toCloudFirestoreFields(item.data),
+      },
+    };
+    if (Array.isArray(item.updateMask) && item.updateMask.length > 0) {
+      write.updateMask = { fieldPaths: item.updateMask };
+    }
+    if (item.precondition) {
+      write.currentDocument = item.precondition;
+    }
+    return write;
+  });
+
+  try {
+    const resp = await fetch(commitUrl, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${authHeader.token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ writes }),
+    });
+    if (resp.ok) {
+      return { ok: true, conflict: false };
+    }
+    const errText = await resp.text().catch(() => '');
+    const isPreconditionFailure =
+      resp.status === 409 ||
+      (resp.status === 400 &&
+        /FAILED_PRECONDITION|ALREADY_EXISTS|ABORTED|does not match|currentDocument/i.test(errText));
+    if (isPreconditionFailure) {
+      return { ok: false, conflict: true, error: errText.slice(0, 240) };
+    }
+    if ((resp.status === 401 || resp.status === 403) && authHeader.source === 'adc') {
+      cachedAdcToken = null;
+      adcDeniedUntil = Date.now() + 5 * 60_000;
+    }
+    return {
+      ok: false,
+      conflict: false,
+      error: `HTTP ${resp.status}: ${errText.slice(0, 240)}`,
+    };
+  } catch (err: any) {
+    return { ok: false, conflict: false, error: err?.message || 'Commit network error' };
+  }
+}
+
+export async function commitCloudWrite(
+  params: {
+    collection: string;
+    docId: string;
+    data: Record<string, any>;
+    precondition?: { exists: boolean } | { updateTime: string };
+  },
+  fallbackBearerToken?: string
+): Promise<CloudCommitResult> {
+  return commitCloudBatch([params], fallbackBearerToken);
+}
+
+export async function runCloudStructuredQuery(
+  structuredQuery: Record<string, any>,
+  fallbackBearerToken?: string
+): Promise<CloudStructuredQueryResult> {
+  const authHeader = await resolveFirestoreAuthHeader(fallbackBearerToken);
+  if (!authHeader) {
+    return { ok: false, docs: [], error: 'Firestore credentials unavailable.' };
+  }
+
+  const runQueryUrl = `${getDocumentsBaseUrl()}:runQuery`;
+  try {
+    const resp = await fetch(runQueryUrl, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${authHeader.token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ structuredQuery }),
+    });
+    if (!resp.ok) {
+      const errText = await resp.text().catch(() => '');
+      if ((resp.status === 401 || resp.status === 403) && authHeader.source === 'adc') {
+        cachedAdcToken = null;
+        adcDeniedUntil = Date.now() + 5 * 60_000;
+      }
+      const indexMissing =
+        resp.status === 400 && /FAILED_PRECONDITION|requires an index|index/i.test(errText);
+      return {
+        ok: false,
+        docs: [],
+        indexMissing,
+        error: `HTTP ${resp.status}: ${errText.slice(0, 240)}`,
+      };
+    }
+    const rows: any = await resp.json().catch(() => []);
+    if (!Array.isArray(rows)) return { ok: true, docs: [] };
+    const docs: Array<{ data: Record<string, any>; updateTime?: string; name?: string }> = [];
+    for (const r of rows) {
+      if (r?.document) {
+        const parsed = fromCloudFirestoreDoc(r.document);
+        if (parsed) {
+          docs.push({
+            data: parsed,
+            updateTime: r.document.updateTime ? String(r.document.updateTime) : undefined,
+            name: r.document.name ? String(r.document.name) : undefined,
+          });
+        }
+      }
+    }
+    return { ok: true, docs };
+  } catch (err: any) {
+    return { ok: false, docs: [], error: err?.message || 'Query network error' };
+  }
+}
+
+export async function queryCloudDocs(
+  collection: string,
+  fieldPath: string,
+  value: string | number | boolean,
+  pageSize = 100
+): Promise<Record<string, any>[]> {
+  const admin = await getCloudFirestoreAdminToken();
+  if (!admin) return [];
+
+  const runQueryUrl = `${getDocumentsBaseUrl()}:runQuery`;
+  try {
+    const resp = await fetch(runQueryUrl, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${admin.token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        structuredQuery: {
+          from: [{ collectionId: collection }],
+          where: {
+            fieldFilter: {
+              field: { fieldPath },
+              op: 'EQUAL',
+              value: toCloudFirestoreValue(value),
+            },
+          },
+          limit: pageSize,
+        },
+      }),
+    });
+    if (!resp.ok) {
+      if ((resp.status === 401 || resp.status === 403) && admin.source === 'adc') {
+        cachedAdcToken = null;
+        adcDeniedUntil = Date.now() + 5 * 60_000;
+      }
+      return [];
+    }
+    const rows: any = await resp.json().catch(() => []);
+    if (!Array.isArray(rows)) return [];
+    return rows
+      .map((r: any) => (r?.document ? fromCloudFirestoreDoc(r.document) : null))
+      .filter(Boolean) as Record<string, any>[];
+  } catch {
+    return [];
+  }
+}
+
+export async function listCloudDocs(
+  collection: string,
+  maxDocs = 500
+): Promise<Record<string, any>[]> {
+  const admin = await getCloudFirestoreAdminToken();
+  if (!admin) return [];
+
+  const collected: Record<string, any>[] = [];
+  let pageToken: string | undefined;
+
+  try {
+    while (collected.length < maxDocs) {
+      const batchSize = Math.min(300, maxDocs - collected.length);
+      const qp = new URLSearchParams({ pageSize: String(batchSize) });
+      if (pageToken) qp.set('pageToken', pageToken);
+      const url = `${cloudCollectionUrl(collection)}?${qp.toString()}`;
+      const resp = await fetch(url, {
+        headers: { Authorization: `Bearer ${admin.token}` },
+      });
+      if (!resp.ok) {
+        if ((resp.status === 401 || resp.status === 403) && admin.source === 'adc') {
+          cachedAdcToken = null;
+          adcDeniedUntil = Date.now() + 5 * 60_000;
+        }
+        break;
+      }
+      const json: any = await resp.json().catch(() => ({}));
+      const docs = Array.isArray(json.documents) ? json.documents : [];
+      for (const d of docs) {
+        const parsed = fromCloudFirestoreDoc(d);
+        if (parsed) collected.push(parsed);
+      }
+      if (!json.nextPageToken || docs.length === 0) {
+        break;
+      }
+      pageToken = String(json.nextPageToken);
+    }
+  } catch {
+    // return collected so far
+  }
+
+  return collected;
+}
+
+// ---------------------------------------------------------------------------
+// Shared Private Key Resolution Across Scaled Containers
+// Precedence: Environment Secret -> Private R2 -> Firestore system_secrets
+// Auto-migrates any legacy container-local .data/*key file into R2/Firestore.
+// ---------------------------------------------------------------------------
+function deriveKeyBuffer(rawSecret: string): Buffer {
+  const trimmed = rawSecret.trim();
+  if (/^[a-f0-9]{64}$/i.test(trimmed)) {
+    return Buffer.from(trimmed, 'hex');
+  }
+  return crypto.createHash('sha256').update(trimmed).digest();
+}
+
+function buildSharedKeyR2Path(keyName: string): string {
+  const safe = keyName.replace(/[^a-zA-Z0-9_-]/g, '_');
+  return `platform/secrets/shared-keys/${safe}.json`;
+}
+
+export async function resolveSharedSecretKey(
+  keyName: string,
+  options: {
+    envCandidates?: string[];
+    legacyLocalFiles?: string[];
+  } = {}
+): Promise<ResolvedSharedSecretKey> {
+  // 1. Environment variables / Secrets Manager take immediate synchronous priority
+  for (const envVar of options.envCandidates || []) {
+    const val = String(process.env[envVar] || '').trim();
+    if (val && !/^MY_/i.test(val)) {
+      const resolved: ResolvedSharedSecretKey = {
+        keyName,
+        rawSecret: val,
+        keyBuffer: deriveKeyBuffer(val),
+        source: 'env',
+      };
+      sharedKeyCache.set(keyName, resolved);
+      return resolved;
+    }
+  }
+
+  // 2. Process-level cache once hydrated from R2 / Firestore
+  const cached = sharedKeyCache.get(keyName);
+  if (cached) return cached;
+
+  // 3. Deduplicate concurrent cold-start lookups
+  const inFlight = sharedKeyInFlight.get(keyName);
+  if (inFlight) return inFlight;
+
+  const task = (async (): Promise<ResolvedSharedSecretKey> => {
+    const r2Key = buildSharedKeyR2Path(keyName);
+    const r2Ready = getR2ConfigStatus().configured;
+
+    // 3a. Try private R2 first
+    if (r2Ready) {
+      const r2Doc = await getJsonFromR2<{ secret?: string }>(r2Key).catch(() => null);
+      const r2Secret = typeof r2Doc?.secret === 'string' ? r2Doc.secret.trim() : '';
+      if (r2Secret) {
+        const res: ResolvedSharedSecretKey = {
+          keyName,
+          rawSecret: r2Secret,
+          keyBuffer: deriveKeyBuffer(r2Secret),
+          source: 'r2',
+        };
+        sharedKeyCache.set(keyName, res);
+        return res;
+      }
+    }
+
+    // 3b. Try Firestore server-only system_secrets collection
+    const fsDoc = await getCloudDoc('system_secrets', keyName).catch(() => null);
+    const fsSecret = typeof fsDoc?.secret === 'string' ? fsDoc.secret.trim() : '';
+    if (fsSecret) {
+      if (r2Ready) {
+        await putJsonToR2({
+          objectKey: r2Key,
+          data: {
+            keyName,
+            secret: fsSecret,
+            syncedAt: new Date().toISOString(),
+          },
+          cacheControl: 'private, no-store, max-age=0',
+        }).catch(() => {});
+      }
+      const res: ResolvedSharedSecretKey = {
+        keyName,
+        rawSecret: fsSecret,
+        keyBuffer: deriveKeyBuffer(fsSecret),
+        source: 'firestore',
+      };
+      sharedKeyCache.set(keyName, res);
+      return res;
+    }
+
+    // 3c. Check legacy local key files (auto-migrate existing container key to shared cloud)
+    let migratedRaw = '';
+    for (const filePath of options.legacyLocalFiles || []) {
+      try {
+        if (filePath && fs.existsSync(filePath)) {
+          const content = fs.readFileSync(filePath, 'utf-8').trim();
+          if (content && content.length >= 16) {
+            migratedRaw = content;
+            break;
+          }
+        }
+      } catch {
+        // continue checking
+      }
+    }
+
+    const candidateSecret = migratedRaw || crypto.randomBytes(32).toString('hex');
+    const nowIso = new Date().toISOString();
+
+    // Use atomic create-if-absent in Firestore so concurrent cold-starting containers converge
+    const commitRes = await commitCloudWrite({
+      collection: 'system_secrets',
+      docId: keyName,
+      data: {
+        id: keyName,
+        secret: candidateSecret,
+        source: migratedRaw ? 'migrated_local' : 'generated_cloud',
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      },
+      precondition: { exists: false },
+    }).catch(() => ({ ok: false, conflict: false }));
+
+    let winningSecret = candidateSecret;
+    let source: ResolvedSharedSecretKey['source'] = migratedRaw ? 'migrated_local' : 'generated_cloud';
+
+    if (commitRes.conflict) {
+      const winnerDoc = await getCloudDoc('system_secrets', keyName).catch(() => null);
+      if (typeof winnerDoc?.secret === 'string' && winnerDoc.secret.trim()) {
+        winningSecret = winnerDoc.secret.trim();
+        source = 'firestore';
+      }
+    }
+
+    if (r2Ready) {
+      await putJsonToR2({
+        objectKey: r2Key,
+        data: {
+          keyName,
+          secret: winningSecret,
+          source,
+          updatedAt: nowIso,
+        },
+        cacheControl: 'private, no-store, max-age=0',
+      }).catch(() => {});
+      if (!commitRes.ok && !commitRes.conflict) {
+        source = migratedRaw ? 'migrated_local' : 'r2';
+      }
+    } else if (!commitRes.ok && !commitRes.conflict) {
+      source = migratedRaw ? 'migrated_local' : 'ephemeral_fallback';
+    }
+
+    const finalResolved: ResolvedSharedSecretKey = {
+      keyName,
+      rawSecret: winningSecret,
+      keyBuffer: deriveKeyBuffer(winningSecret),
+      source,
+    };
+    sharedKeyCache.set(keyName, finalResolved);
+    return finalResolved;
+  })();
+
+  sharedKeyInFlight.set(keyName, task);
+  try {
+    return await task;
+  } finally {
+    sharedKeyInFlight.delete(keyName);
+  }
+}
+
+export function getCachedSharedSecretKey(keyName: string): ResolvedSharedSecretKey | null {
+  return sharedKeyCache.get(keyName) || null;
+}
+
+// ---------------------------------------------------------------------------
+// Distributed Lease Election (e.g. single active Daraja poller across nodes)
+// ---------------------------------------------------------------------------
+export async function tryAcquireOrRenewCloudLease(params: {
+  leaseId: string;
+  holderId: string;
+  ttlMs?: number;
+}): Promise<{
+  acquired: boolean;
+  mode: 'firestore_lease' | 'local_fallback';
+  holderId: string;
+}> {
+  const ttlMs = Math.max(10_000, params.ttlMs ?? 25_000);
+  const nowMs = Date.now();
+  const expiresAtMs = nowMs + ttlMs;
+  const nowIso = new Date(nowMs).toISOString();
+
+  const meta = await getCloudDocWithMeta('system_leases', params.leaseId).catch(() => null);
+  if (!meta) {
+    // Firestore Admin token unavailable (e.g. pure offline dev); allow single-container execution
+    return { acquired: true, mode: 'local_fallback', holderId: params.holderId };
+  }
+
+  if (!meta.exists) {
+    const createRes = await commitCloudWrite({
+      collection: 'system_leases',
+      docId: params.leaseId,
+      data: {
+        id: params.leaseId,
+        holderId: params.holderId,
+        leaseExpiresAtMs: expiresAtMs,
+        heartbeatAt: nowIso,
+        acquiredAt: nowIso,
+      },
+      precondition: { exists: false },
+    });
+    return {
+      acquired: createRes.ok,
+      mode: 'firestore_lease',
+      holderId: params.holderId,
+    };
+  }
+
+  const currentHolder = String(meta.data?.holderId || '');
+  const currentExpiry = Number(meta.data?.leaseExpiresAtMs || 0);
+  const isOurs = currentHolder === params.holderId;
+  const isExpired = !Number.isFinite(currentExpiry) || currentExpiry <= nowMs;
+
+  if (!isOurs && !isExpired) {
+    return {
+      acquired: false,
+      mode: 'firestore_lease',
+      holderId: currentHolder,
+    };
+  }
+
+  if (!meta.updateTime) {
+    return { acquired: false, mode: 'firestore_lease', holderId: currentHolder };
+  }
+
+  const updateRes = await commitCloudWrite({
+    collection: 'system_leases',
+    docId: params.leaseId,
+    data: {
+      id: params.leaseId,
+      holderId: params.holderId,
+      leaseExpiresAtMs: expiresAtMs,
+      heartbeatAt: nowIso,
+      acquiredAt: isOurs ? String(meta.data?.acquiredAt || nowIso) : nowIso,
+    },
+    precondition: { updateTime: meta.updateTime },
+  });
+
+  return {
+    acquired: updateRes.ok,
+    mode: 'firestore_lease',
+    holderId: params.holderId,
+  };
+}
+
+export async function releaseCloudLease(leaseId: string, holderId: string): Promise<void> {
+  const meta = await getCloudDocWithMeta('system_leases', leaseId).catch(() => null);
+  if (!meta?.exists || !meta.updateTime) return;
+  if (String(meta.data?.holderId || '') !== holderId) return;
+
+  await commitCloudWrite({
+    collection: 'system_leases',
+    docId: leaseId,
+    data: {
+      id: leaseId,
+      holderId: '',
+      leaseExpiresAtMs: 0,
+      heartbeatAt: new Date().toISOString(),
+      acquiredAt: String(meta.data?.acquiredAt || ''),
+    },
+    precondition: { updateTime: meta.updateTime },
+  }).catch(() => {});
+}
+
+export function readLegacyJsonFileSafe<T = any>(filePath: string): T | null {
+  try {
+    if (!fs.existsSync(filePath)) return null;
+    const raw = fs.readFileSync(filePath, 'utf-8');
+    if (!raw.trim()) return null;
+    return JSON.parse(raw) as T;
+  } catch {
+    return null;
+  }
+}

@@ -1,4 +1,6 @@
+import crypto from 'crypto';
 import { DarajaAdapter, PaymentVerificationResult } from './paymentAdapter';
+import { releaseCloudLease, tryAcquireOrRenewCloudLease } from './cloudStateStore';
 
 export interface PendingDarajaSubscriptionTask {
   reference: string;
@@ -18,7 +20,14 @@ export interface PendingDarajaSubscriptionTask {
 export interface DarajaPollerCallbacks {
   getIntentStatus: (
     reference: string
-  ) => 'pending' | 'pay_offline' | 'success' | 'failed' | 'abandoned' | undefined;
+  ) =>
+    | 'pending'
+    | 'pay_offline'
+    | 'success'
+    | 'failed'
+    | 'abandoned'
+    | undefined
+    | Promise<'pending' | 'pay_offline' | 'success' | 'failed' | 'abandoned' | undefined>;
   fetchPendingFromStore: () => Promise<PendingDarajaSubscriptionTask[]>;
   onResolvedSuccess: (
     task: PendingDarajaSubscriptionTask,
@@ -44,12 +53,17 @@ export interface DarajaPollerOptions {
   firestoreSweepIntervalMs?: number;
   idleSweepIntervalMs?: number;
   maxAttemptsPerTxn?: number;
+  leaseId?: string;
+  leaseTtlMs?: number;
 }
 
 export interface DarajaPollerStatus {
   running: boolean;
   darajaConfigured: boolean;
   darajaEnv: 'sandbox' | 'production';
+  leaseHolderId: string;
+  isLeaseLeader: boolean;
+  leaseMode: 'firestore_lease' | 'local_fallback' | 'unknown';
   pendingCount: number;
   inFlightCount: number;
   lastTickAt?: string;
@@ -70,6 +84,9 @@ export class DarajaSubscriptionPoller {
   private readonly firestoreSweepIntervalMs: number;
   private readonly idleSweepIntervalMs: number;
   private readonly maxAttemptsPerTxn: number;
+  private readonly leaseId: string;
+  private readonly leaseTtlMs: number;
+  private readonly holderId: string;
 
   private readonly activeTasks = new Map<string, PendingDarajaSubscriptionTask>();
   private readonly inFlightRefs = new Set<string>();
@@ -81,6 +98,8 @@ export class DarajaSubscriptionPoller {
   private totalPollsExecuted = 0;
   private totalResolvedSuccess = 0;
   private totalResolvedFailed = 0;
+  private isLeaseLeader = false;
+  private leaseMode: 'firestore_lease' | 'local_fallback' | 'unknown' = 'unknown';
 
   constructor(
     adapter: DarajaAdapter,
@@ -96,6 +115,9 @@ export class DarajaSubscriptionPoller {
     this.firestoreSweepIntervalMs = Math.max(5_000, options.firestoreSweepIntervalMs ?? 30_000);
     this.idleSweepIntervalMs = Math.max(60_000, options.idleSweepIntervalMs ?? 10 * 60_000);
     this.maxAttemptsPerTxn = Math.max(1, options.maxAttemptsPerTxn ?? 45);
+    this.leaseId = options.leaseId || 'daraja_subscription_poller';
+    this.leaseTtlMs = Math.max(12_000, options.leaseTtlMs ?? 25_000);
+    this.holderId = `poller-${process.pid}-${crypto.randomUUID().slice(0, 8)}`;
   }
 
   start(): void {
@@ -103,14 +125,12 @@ export class DarajaSubscriptionPoller {
     this.timer = setInterval(() => {
       void this.tick();
     }, this.tickIntervalMs);
-    // Allow Node process shutdown cleanly even if timer is active
     if (typeof this.timer.unref === 'function') {
       this.timer.unref();
     }
-    // Schedule an initial background sweep shortly after startup
     const bootstrapTimer = setTimeout(() => {
       void this.tick(true);
-    }, 3_000);
+    }, 3_500);
     if (typeof bootstrapTimer.unref === 'function') {
       bootstrapTimer.unref();
     }
@@ -120,6 +140,10 @@ export class DarajaSubscriptionPoller {
     if (this.timer) {
       clearInterval(this.timer);
       this.timer = null;
+    }
+    if (this.isLeaseLeader) {
+      void releaseCloudLease(this.leaseId, this.holderId);
+      this.isLeaseLeader = false;
     }
     this.activeTasks.clear();
     this.inFlightRefs.clear();
@@ -152,6 +176,9 @@ export class DarajaSubscriptionPoller {
       running: Boolean(this.timer),
       darajaConfigured: this.adapter.isConfigured(),
       darajaEnv: this.adapter.getEnvironment(),
+      leaseHolderId: this.holderId,
+      isLeaseLeader: this.isLeaseLeader,
+      leaseMode: this.leaseMode,
       pendingCount: this.activeTasks.size,
       inFlightCount: this.inFlightRefs.size,
       lastTickAt: this.lastTickAtIso,
@@ -163,7 +190,7 @@ export class DarajaSubscriptionPoller {
     };
   }
 
-  async tick(forceSweep = false): Promise<{ checked: number; swept: boolean }> {
+  async tick(forceSweep = false): Promise<{ checked: number; swept: boolean; skippedByLease?: boolean }> {
     if (this.isTickRunning) {
       return { checked: 0, swept: false };
     }
@@ -177,6 +204,19 @@ export class DarajaSubscriptionPoller {
     let checked = 0;
 
     try {
+      // Distributed leader lease check so horizontally scaled containers do not duplicate STK Query calls
+      const leaseRes = await tryAcquireOrRenewCloudLease({
+        leaseId: this.leaseId,
+        holderId: this.holderId,
+        ttlMs: this.leaseTtlMs,
+      });
+      this.isLeaseLeader = leaseRes.acquired;
+      this.leaseMode = leaseRes.mode;
+
+      if (!leaseRes.acquired && !forceSweep) {
+        return { checked: 0, swept: false, skippedByLease: true };
+      }
+
       const now = Date.now();
       const effectiveSweepInterval =
         this.activeTasks.size > 0 ? this.firestoreSweepIntervalMs : this.idleSweepIntervalMs;
@@ -187,7 +227,9 @@ export class DarajaSubscriptionPoller {
         const storeTasks = await this.callbacks.fetchPendingFromStore().catch(() => []);
         for (const task of storeTasks) {
           if (!task.reference || !task.checkoutRequestId) continue;
-          const memStatus = this.callbacks.getIntentStatus(task.reference);
+          const memStatus = await Promise.resolve(this.callbacks.getIntentStatus(task.reference)).catch(
+            () => undefined
+          );
           if (memStatus && memStatus !== 'pending' && memStatus !== 'pay_offline') {
             this.markResolved(task.reference);
             continue;
@@ -206,7 +248,9 @@ export class DarajaSubscriptionPoller {
       for (const task of tasks) {
         if (this.inFlightRefs.has(task.reference)) continue;
 
-        const currentStatus = this.callbacks.getIntentStatus(task.reference);
+        const currentStatus = await Promise.resolve(this.callbacks.getIntentStatus(task.reference)).catch(
+          () => undefined
+        );
         if (currentStatus && currentStatus !== 'pending' && currentStatus !== 'pay_offline') {
           this.markResolved(task.reference);
           continue;
@@ -215,7 +259,6 @@ export class DarajaSubscriptionPoller {
         const nowMs = Date.now();
         const ageMs = nowMs - task.createdAtMs;
 
-        // Enforce timeout ceiling if transaction stayed pending past Daraja STK validity window
         if (ageMs >= this.maxPendingAgeMs || task.pollAttempts >= this.maxAttemptsPerTxn) {
           this.inFlightRefs.add(task.reference);
           try {
@@ -231,12 +274,10 @@ export class DarajaSubscriptionPoller {
           continue;
         }
 
-        // Wait initial grace period before first STK query
         if (ageMs < this.initialGraceMs) {
           continue;
         }
 
-        // Respect per-transaction query spacing
         if (task.lastPolledAtMs && nowMs - task.lastPolledAtMs < this.minItemPollIntervalMs) {
           continue;
         }

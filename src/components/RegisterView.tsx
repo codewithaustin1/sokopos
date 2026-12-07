@@ -37,6 +37,7 @@ import {
 } from 'lucide-react';
 import { usePos } from '../context/PosContext';
 import { CartItem, DarajaC2BReceipt, PaymentMethod } from '../types';
+import { matchesProductSearchTokens, tokenizeSearchQuery } from '../utils/productSearchIndex';
 import { ItemDiscountModal } from './ItemDiscountModal';
 import { VoidModal } from './VoidModal';
 import { CustomerSelectModal } from './CustomerSelectModal';
@@ -91,7 +92,7 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
     currentBusiness,
     handleBarcodeScanned,
     lookupProductByCodeInCloud,
-    searchProductsInCloud,
+    searchCatalogPageOnServer,
     loadNextProductsPage,
     hasMoreCloudProducts,
     isLoadingMoreProducts,
@@ -388,9 +389,19 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
   // - Browse Preview (empty search): strictly limit to in-stock items (stock > 0) at active branch.
   // - Active Search: surface all matching items including 0-stock so cashiers see an explicit Out of stock badge.
   const isSearchingCatalog = searchQuery.trim().length > 0;
+  const isScopedServerQuery = searchQuery.trim().length >= 2 || selectedCategory !== 'All Items';
+  const activeServerSearchKey = `${currentLocation.id}::${selectedCategory}::${searchQuery.trim().toLowerCase()}`;
+  const [serverSearchCursorByKey, setServerSearchCursorByKey] = useState<{
+    key: string;
+    cursor: string | null;
+    hasMore: boolean;
+  } | null>(null);
+  const [isLoadingServerSearchMore, setIsLoadingServerSearchMore] = useState(false);
+
   const filteredProducts = useMemo(() => {
     const trimmed = searchQuery.trim();
     const lowered = trimmed.toLowerCase();
+    const queryTokens = trimmed ? tokenizeSearchQuery(trimmed) : [];
     return (products || []).filter((p) => {
       const matchCategory =
         selectedCategory === 'All Items' || p.category === selectedCategory;
@@ -404,7 +415,8 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
       return (
         p.name.toLowerCase().includes(lowered) ||
         p.sku.toLowerCase().includes(lowered) ||
-        p.barcode.includes(trimmed)
+        p.barcode.includes(trimmed) ||
+        matchesProductSearchTokens(p, queryTokens, trimmed)
       );
     });
   }, [products, selectedCategory, searchQuery, currentLocation.id]);
@@ -414,15 +426,54 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
     setRegisterPage(1);
   }, [selectedCategory, searchQuery, catalogViewMode, currentLocation.id]);
 
-  // Debounced targeted Firestore lookup when cashier searches for unpaged products
+  // Debounced server-side indexed & paginated lookup for both owners and PIN-only staff terminals
   useEffect(() => {
+    if (!isScopedServerQuery) {
+      setServerSearchCursorByKey(null);
+      return;
+    }
     const trimmed = searchQuery.trim();
-    if (trimmed.length < 2) return;
+    const categoryParam = selectedCategory !== 'All Items' ? selectedCategory : undefined;
+    const controller = new AbortController();
+    const delayMs = trimmed.length >= 2 ? 250 : 60;
     const timer = window.setTimeout(() => {
-      void searchProductsInCloud(trimmed);
-    }, 300);
-    return () => window.clearTimeout(timer);
-  }, [searchQuery, searchProductsInCloud]);
+      void searchCatalogPageOnServer({
+        query: trimmed || undefined,
+        category: categoryParam,
+        locationId: currentLocation.id,
+        inStockOnly: trimmed.length === 0,
+        pageSize: REGISTER_PAGE_SIZE,
+        cursor: null,
+        signal: controller.signal,
+      }).then((res) => {
+        if (controller.signal.aborted || !res.ok) return;
+        setServerSearchCursorByKey({
+          key: activeServerSearchKey,
+          cursor: res.nextCursor,
+          hasMore: res.hasMore,
+        });
+      });
+    }, delayMs);
+    return () => {
+      controller.abort();
+      window.clearTimeout(timer);
+    };
+  }, [
+    isScopedServerQuery,
+    searchQuery,
+    selectedCategory,
+    currentLocation.id,
+    activeServerSearchKey,
+    searchCatalogPageOnServer,
+  ]);
+
+  const effectiveHasMoreProducts = isScopedServerQuery
+    ? Boolean(
+        serverSearchCursorByKey?.key === activeServerSearchKey &&
+          serverSearchCursorByKey.hasMore
+      )
+    : hasMoreCloudProducts;
+  const effectiveIsLoadingMore = isLoadingMoreProducts || isLoadingServerSearchMore;
 
   const totalRegisterItems = filteredProducts.length;
   const totalRegisterPages = Math.max(1, Math.ceil(totalRegisterItems / REGISTER_PAGE_SIZE));
@@ -452,6 +503,44 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
     }
   }, [paginatedRegisterProducts]);
 
+  const handleLoadNextServerPage = async (): Promise<number> => {
+    if (isScopedServerQuery) {
+      if (
+        !serverSearchCursorByKey ||
+        serverSearchCursorByKey.key !== activeServerSearchKey ||
+        !serverSearchCursorByKey.hasMore ||
+        !serverSearchCursorByKey.cursor ||
+        isLoadingServerSearchMore
+      ) {
+        return 0;
+      }
+      setIsLoadingServerSearchMore(true);
+      try {
+        const trimmed = searchQuery.trim();
+        const res = await searchCatalogPageOnServer({
+          query: trimmed || undefined,
+          category: selectedCategory !== 'All Items' ? selectedCategory : undefined,
+          locationId: currentLocation.id,
+          inStockOnly: trimmed.length === 0,
+          pageSize: REGISTER_PAGE_SIZE,
+          cursor: serverSearchCursorByKey.cursor,
+        });
+        if (res.ok) {
+          setServerSearchCursorByKey({
+            key: activeServerSearchKey,
+            cursor: res.nextCursor,
+            hasMore: res.hasMore,
+          });
+          return res.products.length;
+        }
+        return 0;
+      } finally {
+        setIsLoadingServerSearchMore(false);
+      }
+    }
+    return loadNextProductsPage();
+  };
+
   const handleGoToRegisterPage = async (targetPage: number) => {
     if (targetPage < 1) return;
     if (targetPage <= totalRegisterPages) {
@@ -459,8 +548,8 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
       catalogScrollRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
       return;
     }
-    if (hasMoreCloudProducts && !isLoadingMoreProducts) {
-      const added = await loadNextProductsPage();
+    if (effectiveHasMoreProducts && !effectiveIsLoadingMore) {
+      const added = await handleLoadNextServerPage();
       if (added > 0) {
         setRegisterPage(totalRegisterPages + 1);
         catalogScrollRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
@@ -1102,15 +1191,15 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
                         Show All Categories
                       </button>
                     )}
-                    {hasMoreCloudProducts && (
+                    {effectiveHasMoreProducts && (
                       <button
                         type="button"
-                        onClick={() => void loadNextProductsPage()}
-                        disabled={isLoadingMoreProducts}
+                        onClick={() => void handleLoadNextServerPage()}
+                        disabled={effectiveIsLoadingMore}
                         className="min-h-[44px] px-4 py-2 rounded-xl bg-[#1d4ed8] hover:bg-[#1e40af] disabled:opacity-50 text-white text-xs font-bold inline-flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap"
                       >
-                        {isLoadingMoreProducts && <Loader2 className="w-4 h-4 animate-spin" />}
-                        <span>Load Next 25 from Cloud</span>
+                        {effectiveIsLoadingMore && <Loader2 className="w-4 h-4 animate-spin" />}
+                        <span>Load Next Page from Server</span>
                       </button>
                     )}
                   </>
@@ -1363,7 +1452,7 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
         </div>
 
         {/* Register Catalog Pagination Bar (44px touch-friendly controls) */}
-        {(totalRegisterItems > 0 || hasMoreCloudProducts) && (
+        {(totalRegisterItems > 0 || effectiveHasMoreProducts) && (
           <div
             className={`shrink-0 pt-2 border-t border-slate-300 dark:border-slate-800 flex items-center justify-between gap-2 ${
               cart.length > 0 && mobileActiveView === 'catalog' ? 'mb-16 md:mb-0' : ''
@@ -1389,7 +1478,7 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
               <button
                 type="button"
                 onClick={() => void handleGoToRegisterPage(safeRegisterPage - 1)}
-                disabled={safeRegisterPage <= 1 || isLoadingMoreProducts}
+                disabled={safeRegisterPage <= 1 || effectiveIsLoadingMore}
                 className="min-h-[44px] px-3 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-45 disabled:cursor-not-allowed text-xs font-bold text-slate-900 dark:text-slate-100 inline-flex items-center gap-1 transition cursor-pointer whitespace-nowrap touch-manipulation"
               >
                 <ChevronLeft className="w-4 h-4" />
@@ -1398,23 +1487,23 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
 
               <span className="min-w-[68px] text-center text-xs font-mono font-bold tabular-nums text-slate-900 dark:text-slate-100 whitespace-nowrap">
                 {safeRegisterPage} / {totalRegisterPages}
-                {hasMoreCloudProducts ? '+' : ''}
+                {effectiveHasMoreProducts ? '+' : ''}
               </span>
 
               <button
                 type="button"
                 onClick={() => void handleGoToRegisterPage(safeRegisterPage + 1)}
-                disabled={(safeRegisterPage >= totalRegisterPages && !hasMoreCloudProducts) || isLoadingMoreProducts}
+                disabled={(safeRegisterPage >= totalRegisterPages && !effectiveHasMoreProducts) || effectiveIsLoadingMore}
                 className="min-h-[44px] px-3 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-45 disabled:cursor-not-allowed text-xs font-bold text-slate-900 dark:text-slate-100 inline-flex items-center gap-1 transition cursor-pointer whitespace-nowrap touch-manipulation"
               >
-                {isLoadingMoreProducts ? (
+                {effectiveIsLoadingMore ? (
                   <>
                     <Loader2 className="w-4 h-4 animate-spin text-[#1d4ed8] dark:text-blue-400" />
                     <span>Loading</span>
                   </>
                 ) : (
                   <>
-                    <span>{safeRegisterPage >= totalRegisterPages && hasMoreCloudProducts ? 'More' : 'Next'}</span>
+                    <span>{safeRegisterPage >= totalRegisterPages && effectiveHasMoreProducts ? 'More' : 'Next'}</span>
                     <ChevronRight className="w-4 h-4" />
                   </>
                 )}
@@ -1785,7 +1874,7 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
                 id="register-exact-cash-btn"
                 type="button"
                 disabled={cart.length === 0}
-                onClick={() => settleExactCash()}
+                onClick={() => void settleExactCash()}
                 className="bg-white dark:bg-slate-900 hover:bg-emerald-50 dark:hover:bg-emerald-950/40 active:scale-[0.98] border-2 border-[#059E39] dark:border-emerald-500 disabled:opacity-45 disabled:bg-slate-100 dark:disabled:bg-slate-800 disabled:border-slate-300 dark:disabled:border-slate-700 disabled:text-slate-500 text-[#059E39] dark:text-emerald-400 font-bold min-h-[44px] px-2.5 py-2 rounded-xl transition-all duration-150 text-xs flex items-center justify-between gap-1.5 cursor-pointer disabled:cursor-not-allowed focus-visible:outline-2 focus-visible:outline-[#059E39]"
                 title="Instant single-tap exact cash checkout (Shortcut: F1)"
               >
@@ -2020,7 +2109,7 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
                 type="button"
                 onClick={() => {
                   Haptics.light();
-                  settleExactCash();
+                  void settleExactCash();
                 }}
                 className="bg-white dark:bg-slate-900 hover:bg-emerald-50 dark:hover:bg-emerald-950/40 border-2 border-[#059E39] dark:border-emerald-500 text-[#059E39] dark:text-emerald-400 font-bold text-xs min-h-[44px] px-3 rounded-xl flex items-center gap-1 transition-colors duration-150 cursor-pointer shrink-0 whitespace-nowrap"
                 title="1-Tap Exact Cash Checkout"

@@ -162,6 +162,10 @@
         "imageUrl": { "type": "string", "pattern": "^https://.+", "maxLength": 2048 },
         "imageR2Key": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+/products/[a-zA-Z0-9_.\\-]+$", "maxLength": 512 },
         "imageUpdatedAt": { "type": "string", "maxLength": 64 },
+        "nameLower": { "type": "string", "maxLength": 240 },
+        "skuLower": { "type": "string", "maxLength": 120 },
+        "barcodeNormalized": { "type": "string", "maxLength": 120 },
+        "searchTokens": { "type": "array", "description": "Bounded lowercase keyword/prefix tokens (max 40) for indexed server-side search" },
         "updatedAt": { "type": "string" },
         "isDeleted": { "type": "boolean" }
       },
@@ -772,6 +776,38 @@
         "updatedAt": { "type": "string", "maxLength": 64 }
       },
       "required": ["id", "businessId", "scope", "environment", "hasApiKey", "updatedAt"]
+    },
+    "DarajaC2BReceipt": {
+      "title": "DarajaC2BReceipt",
+      "description": "Shared real-time M-Pesa C2B Paybill/Till webhook receipts scoped by businessId with atomic compare-and-swap claim locking",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "businessId": { "type": "string", "maxLength": 128 },
+        "locationId": { "type": "string", "maxLength": 128 },
+        "shortCode": { "type": "string", "maxLength": 32 },
+        "transactionType": { "type": "string", "maxLength": 64 },
+        "transId": { "type": "string", "maxLength": 64 },
+        "transAmount": { "type": "number" },
+        "transTime": { "type": "string", "maxLength": 32 },
+        "receivedAt": { "type": "string", "maxLength": 64 },
+        "billRefNumber": { "type": "string", "maxLength": 128 },
+        "invoiceNumber": { "type": "string", "maxLength": 128 },
+        "payerDisplayName": { "type": "string", "maxLength": 128 },
+        "payerPhoneMasked": { "type": "string", "maxLength": 32 },
+        "isSimulated": { "type": "boolean" },
+        "source": { "type": "string", "enum": ["daraja_webhook", "sandbox_simulator"] },
+        "status": { "type": "string", "enum": ["available", "claimed", "expired"] },
+        "claimedAt": { "type": "string", "maxLength": 64 },
+        "claimedByCashierId": { "type": "string", "maxLength": 128 },
+        "claimedByCashierName": { "type": "string", "maxLength": 128 },
+        "claimedByTerminal": { "type": "string", "maxLength": 128 },
+        "claimedLocationId": { "type": "string", "maxLength": 128 },
+        "claimedTransactionId": { "type": "string", "maxLength": 128 },
+        "claimedReceiptNumber": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "businessId", "shortCode", "transactionType", "transId", "transAmount", "receivedAt", "source", "status"]
     }
   },
   "firestore": {
@@ -878,6 +914,10 @@
     "/tenant_digitax_credentials/{credId}": {
       "schema": "TenantDigitaxCredential",
       "description": "Isolated encrypted DigiTax API credentials and eTIMS OSCU bindings per tenant and optional branch override"
+    },
+    "/daraja_c2b_receipts/{receiptId}": {
+      "schema": "DarajaC2BReceipt",
+      "description": "Real-time shared M-Pesa C2B Paybill and Buy Goods receipts per store with atomic cashier claim state"
     }
   }
 }

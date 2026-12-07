@@ -59,12 +59,22 @@ export type OutboxCollectionName =
   | 'analytics_daily_rollups'
   | 'analytics_targets'
   | 'analytics_saved_views'
+  | 'atomic_sales'
   | 'etims_sales'
   | 'etims_credit_notes';
 
 export type OutboxStatus = 'pending' | 'in_flight' | 'retry_scheduled' | 'dead_letter';
 
 export type OutboxOperation = 'upsert' | 'delete';
+
+export interface OutboxStockConflictDetail {
+  productId: string;
+  productName: string;
+  sku: string;
+  requestedQty: number;
+  availableStock: number;
+  reason: 'missing_or_deleted' | 'out_of_stock' | 'insufficient_stock';
+}
 
 export interface OutboxMutationEntry {
   id: string;
@@ -82,6 +92,7 @@ export interface OutboxMutationEntry {
   nextRetryAt: number;
   lastError?: string;
   errorCode?: string;
+  conflictDetails?: OutboxStockConflictDetail[];
   label?: string;
 }
 

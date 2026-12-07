@@ -171,6 +171,7 @@ import {
   getTenantSuppliersFromFirestore,
   subscribeToBusinessDocument,
   subscribeToPaymentRecord,
+  subscribeToC2BReceipts,
   PaymentRecordSnapshot,
   getTenantAnalyticsRollupsFromFirestore,
   upsertAnalyticsDailyRollupsBatch,
@@ -252,6 +253,14 @@ import {
   isEtimsOutboxCollection,
 } from '../lib/syncOutboxWorker';
 import {
+  AtomicSaleCommitRequest,
+  commitAtomicSaleOnServer,
+  SaleStockConflict,
+  searchProductsOnServer,
+  ServerProductSearchRequest,
+  ServerProductSearchResponse,
+} from '../lib/posServerApi';
+import {
   createOpfsBinarySnapshot,
   verifyOpfsSnapshot,
   downloadOpfsSnapshotFile,
@@ -308,9 +317,30 @@ import {
   claimDarajaC2BReceipt,
   attachSaleToDarajaC2BReceipt,
   releaseDarajaC2BReceipt,
-  subscribeDarajaC2BStream,
 } from '../lib/paymentService';
 import firebaseConfig from '../../firebase-applet-config.json';
+
+export class SaleStockConflictError extends Error {
+  code: string;
+  status: number;
+  conflicts: SaleStockConflict[];
+  updatedProducts?: Product[];
+
+  constructor(
+    message: string,
+    code: string,
+    conflicts: SaleStockConflict[] = [],
+    updatedProducts?: Product[],
+    status = 409
+  ) {
+    super(message);
+    this.name = 'SaleStockConflictError';
+    this.code = code;
+    this.status = status;
+    this.conflicts = conflicts;
+    this.updatedProducts = updatedProducts;
+  }
+}
 
 export interface ForeignOutboxSummary {
   count: number;
@@ -637,6 +667,9 @@ interface PosContextType {
   loadNextProductsPage: () => Promise<number>;
   searchProductsInCloud: (term: string) => Promise<Product[]>;
   lookupProductByCodeInCloud: (code: string) => Promise<Product | null>;
+  searchCatalogPageOnServer: (
+    params: Omit<ServerProductSearchRequest, 'businessId'>
+  ) => Promise<ServerProductSearchResponse>;
 
   // Cart
   cart: CartItem[];
@@ -801,9 +834,10 @@ interface PosContextType {
       paymentProvider?: 'paystack' | 'daraja';
       paymentReference?: string;
       splitBreakdown?: SplitPaymentTender[];
+      c2bTransId?: string;
     }
-  ) => Transaction;
-  settleExactCash: () => boolean;
+  ) => Promise<Transaction>;
+  settleExactCash: () => Promise<boolean>;
   c2bReceipts: DarajaC2BReceipt[];
   c2bStreamStatus: C2BStreamConnectionStatus;
   dismissedC2BIds: string[];
@@ -1361,6 +1395,71 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       const canUseStaffRelay = !auth.currentUser && Boolean(staffToken);
 
       if (!canUseFirebase && !canUseStaffRelay) return;
+
+      if (entry.collectionName === 'atomic_sales') {
+        const reqPayload = {
+          ...(entry.payload as AtomicSaleCommitRequest),
+          isOfflineReplay: true,
+        };
+        const commitRes = await commitAtomicSaleOnServer(reqPayload);
+        if (commitRes.ok) {
+          await removeOutboxEntries([entry.id]);
+          setOutboxItems((prev) => prev.filter((o) => o.id !== entry.id));
+          setAllTransactions((prev) => [
+            commitRes.transaction,
+            ...prev.filter((t) => t.id !== commitRes.transaction.id),
+          ]);
+          if (commitRes.updatedProducts.length > 0) {
+            setAllProducts((prev) => {
+              const map = new Map(commitRes.updatedProducts.map((p) => [p.id, p]));
+              return prev.map((p) => (map.has(p.id) ? { ...p, ...map.get(p.id)!, isPendingCloudSync: false } : p));
+            });
+          }
+          if (commitRes.updatedCustomer) {
+            const cust = commitRes.updatedCustomer;
+            setAllCustomers((prev) => prev.map((c) => (c.id === cust.id ? cust : c)));
+          }
+          if (commitRes.updatedRollup) {
+            const rollup = commitRes.updatedRollup as AnalyticsDailyRollup;
+            setAllAnalyticsRollups((prev) => {
+              const idx = prev.findIndex((r) => r.id === rollup.id);
+              if (idx === -1) return [rollup, ...prev];
+              const copy = [...prev];
+              copy[idx] = rollup;
+              return copy;
+            });
+          }
+        } else if (!commitRes.networkError) {
+          if (commitRes.updatedProducts && commitRes.updatedProducts.length > 0) {
+            setAllProducts((prev) => {
+              const map = new Map(commitRes.updatedProducts!.map((p) => [p.id, p]));
+              return prev.map((p) => (map.has(p.id) ? { ...p, ...map.get(p.id)!, isPendingCloudSync: false } : p));
+            });
+          }
+          const isBusinessConflict =
+            commitRes.status === 409 &&
+            (commitRes.code === 'INSUFFICIENT_STOCK' ||
+              commitRes.code === 'INSUFFICIENT_LOYALTY_POINTS' ||
+              commitRes.code === 'CREDIT_LIMIT_EXCEEDED' ||
+              commitRes.code === 'C2B_ALREADY_CLAIMED');
+          const retryable = !(isBusinessConflict || commitRes.status === 400 || commitRes.status === 401 || commitRes.status === 403);
+          const nextAttempts = (entry.attempts || 0) + 1;
+          const shouldDeadLetter = !retryable || nextAttempts >= entry.maxAttempts;
+          const failedEntry: OutboxMutationEntry = {
+            ...entry,
+            attempts: nextAttempts,
+            status: shouldDeadLetter ? 'dead_letter' : 'retry_scheduled',
+            nextRetryAt: Date.now() + 5000,
+            updatedAt: new Date().toISOString(),
+            lastError: commitRes.error,
+            errorCode: commitRes.code,
+            ...(commitRes.conflicts ? { conflictDetails: commitRes.conflicts } : {}),
+          };
+          await enqueueOutboxMutations([failedEntry]);
+          setOutboxItems((prev) => [failedEntry, ...prev.filter((o) => o.id !== failedEntry.id)]);
+        }
+        return;
+      }
 
       if (canUseFirebase) {
         const res = await flushOutboxMutationToFirestore(entry);
@@ -4710,6 +4809,16 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       }
     >
   >({});
+  const serverProductsCursorRef = useRef<
+    Record<
+      string,
+      {
+        cursor: string | null;
+        hasMore: boolean;
+        initialized: boolean;
+      }
+    >
+  >({});
   const searchedCloudTermsRef = useRef<Record<string, number>>({});
 
   const hasMoreCloudProducts = Boolean(
@@ -4739,132 +4848,100 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     []
   );
 
+  const searchCatalogPageOnServer = useCallback(
+    async (params: Omit<ServerProductSearchRequest, 'businessId'>): Promise<ServerProductSearchResponse> => {
+      const targetBizId = activeBusinessId;
+      const hasSession = Boolean(auth.currentUser || getStaffTerminalToken());
+      if (!targetBizId || isDemoBusinessId(targetBizId) || !hasSession || !isOnlineRef.current) {
+        return {
+          ok: false,
+          products: [],
+          nextCursor: null,
+          hasMore: false,
+          error: 'Offline or sandbox session',
+        };
+      }
+
+      const isGlobalBrowse = !params.query?.trim() && (!params.category || params.category === 'All Items' || params.category === 'All Categories');
+      if (params.query?.trim() || params.codeOnly) {
+        setIsSearchingCloudProducts(true);
+      }
+
+      try {
+        const res = await searchProductsOnServer({
+          ...params,
+          businessId: targetBizId,
+          locationId: params.locationId ?? currentLocation.id,
+        });
+        if (res.ok && res.products.length > 0) {
+          mergeCloudProductsIntoTenantCache(targetBizId, res.products);
+        }
+        if (res.ok && isGlobalBrowse && !params.inStockOnly) {
+          serverProductsCursorRef.current[targetBizId] = {
+            cursor: res.nextCursor,
+            hasMore: res.hasMore,
+            initialized: true,
+          };
+          setHasMoreCloudProductsByBiz((prev) => ({
+            ...prev,
+            [targetBizId]: res.hasMore,
+          }));
+        }
+        return res;
+      } finally {
+        if (params.query?.trim() || params.codeOnly) {
+          setIsSearchingCloudProducts(false);
+        }
+      }
+    },
+    [activeBusinessId, currentLocation.id, mergeCloudProductsIntoTenantCache]
+  );
+
   const loadNextProductsPage = useCallback(async (): Promise<number> => {
     const targetBizId = activeBusinessId;
-    if (!targetBizId || isDemoBusinessId(targetBizId) || !auth.currentUser || !isOnlineRef.current) {
+    const hasSession = Boolean(auth.currentUser || getStaffTerminalToken());
+    if (!targetBizId || isDemoBusinessId(targetBizId) || !hasSession || !isOnlineRef.current) {
       return 0;
     }
-    const meta = productsPageCursorRef.current[targetBizId];
-    if (meta && meta.initialized && !meta.hasMore) {
+
+    const serverMeta = serverProductsCursorRef.current[targetBizId];
+    const firestoreMeta = productsPageCursorRef.current[targetBizId];
+    if (serverMeta?.initialized && !serverMeta.hasMore) {
+      return 0;
+    }
+    if (!serverMeta?.initialized && firestoreMeta?.initialized && !firestoreMeta.hasMore) {
       return 0;
     }
 
     setIsLoadingMoreProducts(true);
     try {
-      const pageRes = await getTenantProductsPageFromFirestore(targetBizId, {
+      const serverRes = await searchProductsOnServer({
+        businessId: targetBizId,
         pageSize: PRODUCT_PAGE_SIZE,
-        cursorDoc: meta?.lastDoc || null,
+        cursor: serverMeta?.cursor || null,
       });
-      productsPageCursorRef.current[targetBizId] = {
-        lastDoc: pageRes.lastDoc,
-        hasMore: pageRes.hasMore,
-        initialized: true,
-      };
-      setHasMoreCloudProductsByBiz((prev) => ({
-        ...prev,
-        [targetBizId]: pageRes.hasMore,
-      }));
-      if (pageRes.products.length > 0) {
-        mergeCloudProductsIntoTenantCache(targetBizId, pageRes.products);
-        setInventoryLastFetchedAt(new Date().toISOString());
-      }
-      return pageRes.products.length;
-    } catch (err) {
-      console.warn('Failed to load next products page from Firestore:', err);
-      return 0;
-    } finally {
-      setIsLoadingMoreProducts(false);
-    }
-  }, [activeBusinessId, mergeCloudProductsIntoTenantCache]);
 
-  const searchProductsInCloud = useCallback(
-    async (term: string): Promise<Product[]> => {
-      const targetBizId = activeBusinessId;
-      const normalized = term.trim().toLowerCase();
-      if (
-        !targetBizId ||
-        isDemoBusinessId(targetBizId) ||
-        !auth.currentUser ||
-        !isOnlineRef.current ||
-        normalized.length < 2
-      ) {
-        return [];
-      }
-
-      const cacheKey = `${targetBizId}:${normalized}`;
-      const lastSearchedAt = searchedCloudTermsRef.current[cacheKey];
-      if (lastSearchedAt && Date.now() - lastSearchedAt < 60_000) {
-        return [];
-      }
-
-      setIsSearchingCloudProducts(true);
-      try {
-        const matches = await searchTenantProductsFromFirestore(
-          targetBizId,
-          term,
-          PRODUCT_PAGE_SIZE
-        );
-        searchedCloudTermsRef.current[cacheKey] = Date.now();
-        if (matches.length > 0) {
-          mergeCloudProductsIntoTenantCache(targetBizId, matches);
+      if (serverRes.ok) {
+        serverProductsCursorRef.current[targetBizId] = {
+          cursor: serverRes.nextCursor,
+          hasMore: serverRes.hasMore,
+          initialized: true,
+        };
+        setHasMoreCloudProductsByBiz((prev) => ({
+          ...prev,
+          [targetBizId]: serverRes.hasMore,
+        }));
+        if (serverRes.products.length > 0) {
+          mergeCloudProductsIntoTenantCache(targetBizId, serverRes.products);
+          setInventoryLastFetchedAt(new Date().toISOString());
         }
-        return matches;
-      } catch (err) {
-        console.warn('Cloud product search failed:', err);
-        return [];
-      } finally {
-        setIsSearchingCloudProducts(false);
-      }
-    },
-    [activeBusinessId, mergeCloudProductsIntoTenantCache]
-  );
-
-  const lookupProductByCodeInCloud = useCallback(
-    async (code: string): Promise<Product | null> => {
-      const targetBizId = activeBusinessId;
-      if (
-        !targetBizId ||
-        isDemoBusinessId(targetBizId) ||
-        !auth.currentUser ||
-        !isOnlineRef.current ||
-        !code.trim()
-      ) {
-        return null;
-      }
-      try {
-        const found = await lookupTenantProductByCodeFromFirestore(targetBizId, code);
-        if (found) {
-          mergeCloudProductsIntoTenantCache(targetBizId, [found]);
-        }
-        return found;
-      } catch (err) {
-        console.warn('Cloud barcode/SKU lookup failed:', err);
-        return null;
-      }
-    },
-    [activeBusinessId, mergeCloudProductsIntoTenantCache]
-  );
-
-  /**
-   * Fetches the first page (25 items) of the current tenant's inventory directly from the
-   * Firestore server, resetting pagination cursors without pulling the entire catalog.
-   */
-  const fetchFreshInventoryFromServer = useCallback(
-    async (businessIdOverride?: string, showFeedback = false): Promise<Product[]> => {
-      const targetBizId = businessIdOverride || activeBusinessId;
-      if (!targetBizId) return [];
-
-      // Unauthenticated staff terminal session: return local catalog directly without attempting cloud queries
-      if (!auth.currentUser) {
-        return allProducts.filter((p) => p.businessId === targetBizId);
+        return serverRes.products.length;
       }
 
-      setIsInventoryLoading(true);
-      try {
+      if (auth.currentUser) {
         const pageRes = await getTenantProductsPageFromFirestore(targetBizId, {
           pageSize: PRODUCT_PAGE_SIZE,
-          cursorDoc: null,
-          useServer: true,
+          cursorDoc: firestoreMeta?.lastDoc || null,
         });
         productsPageCursorRef.current[targetBizId] = {
           lastDoc: pageRes.lastDoc,
@@ -4875,46 +4952,236 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
           ...prev,
           [targetBizId]: pageRes.hasMore,
         }));
-        searchedCloudTermsRef.current = {};
+        if (pageRes.products.length > 0) {
+          mergeCloudProductsIntoTenantCache(targetBizId, pageRes.products);
+          setInventoryLastFetchedAt(new Date().toISOString());
+        }
+        return pageRes.products.length;
+      }
 
-        const freshDocs = pageRes.products;
-        if (freshDocs.length > 0) {
-          setAllProducts((prev) => {
-            const pendingOffline = prev.filter(
-              (p) => p.businessId === targetBizId && p.isPendingCloudSync
-            );
-            const otherTenants = prev.filter((p) => p.businessId !== targetBizId);
-            const map = new Map<string, Product>();
-            freshDocs.forEach((p) => map.set(p.id, { ...p, isPendingCloudSync: false }));
-            pendingOffline.forEach((p) => map.set(p.id, p));
-            return [...Array.from(map.values()), ...otherTenants];
-          });
-          const nowIso = new Date().toISOString();
-          setInventoryLastFetchedAt(nowIso);
-          void setTerminalMeta(`productDeltaCursor:${targetBizId}`, nowIso);
-          if (showFeedback) {
-            showToast('Inventory catalog updated live from Firestore server.', 'success');
+      return 0;
+    } catch (err) {
+      console.warn('Failed to load next products page from server:', err);
+      return 0;
+    } finally {
+      setIsLoadingMoreProducts(false);
+    }
+  }, [activeBusinessId, mergeCloudProductsIntoTenantCache]);
+
+  const searchProductsInCloud = useCallback(
+    async (term: string): Promise<Product[]> => {
+      const targetBizId = activeBusinessId;
+      const normalized = term.trim().toLowerCase();
+      const hasSession = Boolean(auth.currentUser || getStaffTerminalToken());
+      if (
+        !targetBizId ||
+        isDemoBusinessId(targetBizId) ||
+        !hasSession ||
+        !isOnlineRef.current ||
+        normalized.length < 2
+      ) {
+        return [];
+      }
+
+      const cacheKey = `${targetBizId}:${normalized}`;
+      const lastSearchedAt = searchedCloudTermsRef.current[cacheKey];
+      if (lastSearchedAt && Date.now() - lastSearchedAt < 45_000) {
+        return [];
+      }
+
+      setIsSearchingCloudProducts(true);
+      try {
+        const serverRes = await searchProductsOnServer({
+          businessId: targetBizId,
+          query: term,
+          locationId: currentLocation.id,
+          pageSize: PRODUCT_PAGE_SIZE,
+        });
+
+        if (serverRes.ok) {
+          searchedCloudTermsRef.current[cacheKey] = Date.now();
+          if (serverRes.products.length > 0) {
+            mergeCloudProductsIntoTenantCache(targetBizId, serverRes.products);
           }
-          return freshDocs;
-        } else {
-          const defaultTemplate = INITIAL_PRODUCTS.filter((p) => p.businessId === targetBizId);
-          if (defaultTemplate.length > 0) {
-            for (const prod of defaultTemplate) {
-              await saveProductToFirestore({ ...prod, isPendingCloudSync: false }).catch(() => {});
+          return serverRes.products;
+        }
+
+        if (auth.currentUser) {
+          const matches = await searchTenantProductsFromFirestore(
+            targetBizId,
+            term,
+            PRODUCT_PAGE_SIZE
+          );
+          searchedCloudTermsRef.current[cacheKey] = Date.now();
+          if (matches.length > 0) {
+            mergeCloudProductsIntoTenantCache(targetBizId, matches);
+          }
+          return matches;
+        }
+        return [];
+      } catch (err) {
+        console.warn('Cloud product search failed:', err);
+        return [];
+      } finally {
+        setIsSearchingCloudProducts(false);
+      }
+    },
+    [activeBusinessId, currentLocation.id, mergeCloudProductsIntoTenantCache]
+  );
+
+  const lookupProductByCodeInCloud = useCallback(
+    async (code: string): Promise<Product | null> => {
+      const targetBizId = activeBusinessId;
+      const hasSession = Boolean(auth.currentUser || getStaffTerminalToken());
+      if (
+        !targetBizId ||
+        isDemoBusinessId(targetBizId) ||
+        !hasSession ||
+        !isOnlineRef.current ||
+        !code.trim()
+      ) {
+        return null;
+      }
+      try {
+        const serverRes = await searchProductsOnServer({
+          businessId: targetBizId,
+          query: code,
+          codeOnly: true,
+          pageSize: 5,
+        });
+        if (serverRes.ok && serverRes.products.length > 0) {
+          const found = serverRes.products[0];
+          mergeCloudProductsIntoTenantCache(targetBizId, serverRes.products);
+          return found;
+        }
+
+        if (auth.currentUser && !serverRes.ok) {
+          const found = await lookupTenantProductByCodeFromFirestore(targetBizId, code);
+          if (found) {
+            mergeCloudProductsIntoTenantCache(targetBizId, [found]);
+          }
+          return found;
+        }
+        return null;
+      } catch (err) {
+        console.warn('Cloud barcode/SKU lookup failed:', err);
+        return null;
+      }
+    },
+    [activeBusinessId, mergeCloudProductsIntoTenantCache]
+  );
+
+  /**
+   * Fetches the first page (25 items) of the current tenant's inventory directly from the
+   * server / Firestore, resetting pagination cursors without pulling the entire catalog.
+   */
+  const fetchFreshInventoryFromServer = useCallback(
+    async (businessIdOverride?: string, showFeedback = false): Promise<Product[]> => {
+      const targetBizId = businessIdOverride || activeBusinessId;
+      if (!targetBizId) return [];
+
+      const hasSession = Boolean(auth.currentUser || getStaffTerminalToken());
+      if (!hasSession || isDemoBusinessId(targetBizId) || !isOnlineRef.current) {
+        return allProducts.filter((p) => p.businessId === targetBizId);
+      }
+
+      setIsInventoryLoading(true);
+      try {
+        const serverRes = await searchProductsOnServer({
+          businessId: targetBizId,
+          pageSize: PRODUCT_PAGE_SIZE,
+          cursor: null,
+        });
+
+        if (serverRes.ok) {
+          serverProductsCursorRef.current[targetBizId] = {
+            cursor: serverRes.nextCursor,
+            hasMore: serverRes.hasMore,
+            initialized: true,
+          };
+          setHasMoreCloudProductsByBiz((prev) => ({
+            ...prev,
+            [targetBizId]: serverRes.hasMore,
+          }));
+          searchedCloudTermsRef.current = {};
+
+          if (serverRes.products.length > 0) {
+            setAllProducts((prev) => {
+              const pendingOffline = prev.filter(
+                (p) => p.businessId === targetBizId && p.isPendingCloudSync
+              );
+              const otherTenants = prev.filter((p) => p.businessId !== targetBizId);
+              const map = new Map<string, Product>();
+              serverRes.products.forEach((p) => map.set(p.id, { ...p, isPendingCloudSync: false }));
+              pendingOffline.forEach((p) => map.set(p.id, p));
+              return [...Array.from(map.values()), ...otherTenants];
+            });
+            const nowIso = new Date().toISOString();
+            setInventoryLastFetchedAt(nowIso);
+            void setTerminalMeta(`productDeltaCursor:${targetBizId}`, nowIso);
+            if (showFeedback) {
+              showToast('Inventory catalog updated live from server index.', 'success');
             }
-            const reFresh = await getFreshTenantProductsFromFirestore(targetBizId, PRODUCT_PAGE_SIZE);
-            if (reFresh && reFresh.length > 0) {
-              setAllProducts((prev) => {
-                const otherTenants = prev.filter((p) => p.businessId !== targetBizId);
-                return [...reFresh.map((p) => ({ ...p, isPendingCloudSync: false })), ...otherTenants];
-              });
-              setInventoryLastFetchedAt(new Date().toISOString());
-              return reFresh;
+            return serverRes.products;
+          }
+        }
+
+        if (auth.currentUser) {
+          const pageRes = await getTenantProductsPageFromFirestore(targetBizId, {
+            pageSize: PRODUCT_PAGE_SIZE,
+            cursorDoc: null,
+            useServer: true,
+          });
+          productsPageCursorRef.current[targetBizId] = {
+            lastDoc: pageRes.lastDoc,
+            hasMore: pageRes.hasMore,
+            initialized: true,
+          };
+          setHasMoreCloudProductsByBiz((prev) => ({
+            ...prev,
+            [targetBizId]: pageRes.hasMore,
+          }));
+          searchedCloudTermsRef.current = {};
+
+          const freshDocs = pageRes.products;
+          if (freshDocs.length > 0) {
+            setAllProducts((prev) => {
+              const pendingOffline = prev.filter(
+                (p) => p.businessId === targetBizId && p.isPendingCloudSync
+              );
+              const otherTenants = prev.filter((p) => p.businessId !== targetBizId);
+              const map = new Map<string, Product>();
+              freshDocs.forEach((p) => map.set(p.id, { ...p, isPendingCloudSync: false }));
+              pendingOffline.forEach((p) => map.set(p.id, p));
+              return [...Array.from(map.values()), ...otherTenants];
+            });
+            const nowIso = new Date().toISOString();
+            setInventoryLastFetchedAt(nowIso);
+            void setTerminalMeta(`productDeltaCursor:${targetBizId}`, nowIso);
+            if (showFeedback) {
+              showToast('Inventory catalog updated live from Firestore server.', 'success');
+            }
+            return freshDocs;
+          } else {
+            const defaultTemplate = INITIAL_PRODUCTS.filter((p) => p.businessId === targetBizId);
+            if (defaultTemplate.length > 0) {
+              for (const prod of defaultTemplate) {
+                await saveProductToFirestore({ ...prod, isPendingCloudSync: false }).catch(() => {});
+              }
+              const reFresh = await getFreshTenantProductsFromFirestore(targetBizId, PRODUCT_PAGE_SIZE);
+              if (reFresh && reFresh.length > 0) {
+                setAllProducts((prev) => {
+                  const otherTenants = prev.filter((p) => p.businessId !== targetBizId);
+                  return [...reFresh.map((p) => ({ ...p, isPendingCloudSync: false })), ...otherTenants];
+                });
+                setInventoryLastFetchedAt(new Date().toISOString());
+                return reFresh;
+              }
             }
           }
         }
       } catch (err) {
-        console.warn('Direct Firestore inventory fetch failed:', err);
+        console.warn('Direct server inventory fetch failed:', err);
       } finally {
         setIsInventoryLoading(false);
       }
@@ -9359,8 +9626,8 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     [transmitSaleToDigitax, transmitCreditNoteToDigitax, showToast, soundFx]
   );
 
-  // Process Payment
-  const processPayment = (
+  // Process Payment (Server-Atomic Commit online + IndexedDB atomic_sales queue offline)
+  const processPayment = async (
     paymentMethod: PaymentMethod,
     details: {
       mpesaPhone?: string;
@@ -9380,8 +9647,9 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       paymentProvider?: 'paystack' | 'daraja';
       paymentReference?: string;
       splitBreakdown?: SplitPaymentTender[];
+      c2bTransId?: string;
     }
-  ): Transaction => {
+  ): Promise<Transaction> => {
     // Strict Guardrail: No transaction may be tendered or completed without an open shift session
     if (!activeShift || activeShift.status !== 'open') {
       soundFx.playError();
@@ -9393,29 +9661,37 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       throw new Error('Transaction prohibited: No active shift session is open.');
     }
 
-    // Final Rule Enforcement: Ensure NO product with zero (0) stock is sold
-    for (const cartItem of cart) {
-      const prod = allProducts.find((p) => p.id === cartItem.productId);
-      const stock = prod ? (prod.stockByLocation[currentLocation.id] ?? 0) : 0;
-      if (stock <= 0) {
-        soundFx.playError();
-        showToast(
-          `Sale Blocked: "${cartItem.productName}" has 0 stock at ${currentLocation.name} and cannot be sold.`,
-          'error'
-        );
-        throw new Error(
-          `Sale prohibited: Product "${cartItem.productName}" has zero stock and cannot be sold.`
-        );
-      }
-      if (cartItem.quantity > stock) {
-        soundFx.playError();
-        showToast(
-          `Sale Blocked: Cart quantity (${cartItem.quantity}) exceeds available stock (${stock}) for "${cartItem.productName}".`,
-          'error'
-        );
-        throw new Error(
-          `Sale prohibited: Cart quantity exceeds available stock for "${cartItem.productName}".`
-        );
+    const hasCloudSession = Boolean(auth.currentUser || getStaffTerminalToken());
+    const shouldAttemptServerAtomic =
+      !isDemoBusinessId(activeBusinessId) && isOnlineRef.current && hasCloudSession;
+
+    // When offline or in demo sandbox, enforce local stock bounds immediately.
+    // When online against live cloud, still block obvious 0-stock items in local cache unless server overrides,
+    // and let commitAtomicSaleOnServer enforce authoritative concurrent stock locks.
+    if (!shouldAttemptServerAtomic) {
+      for (const cartItem of cart) {
+        const prod = allProducts.find((p) => p.id === cartItem.productId);
+        const stock = prod ? (prod.stockByLocation[currentLocation.id] ?? 0) : 0;
+        if (stock <= 0) {
+          soundFx.playError();
+          showToast(
+            `Sale Blocked: "${cartItem.productName}" has 0 stock at ${currentLocation.name} and cannot be sold.`,
+            'error'
+          );
+          throw new Error(
+            `Sale prohibited: Product "${cartItem.productName}" has zero stock and cannot be sold.`
+          );
+        }
+        if (cartItem.quantity > stock) {
+          soundFx.playError();
+          showToast(
+            `Sale Blocked: Cart quantity (${cartItem.quantity}) exceeds available stock (${stock}) for "${cartItem.productName}".`,
+            'error'
+          );
+          throw new Error(
+            `Sale prohibited: Cart quantity exceeds available stock for "${cartItem.productName}".`
+          );
+        }
       }
     }
 
@@ -9576,8 +9852,201 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         }
       : undefined;
 
+    const clientTransactionId = `tx-${Date.now()}-${randSuffix.toLowerCase()}`;
+    const paymentDetailsCleaned: Record<string, any> = {
+      ...details,
+      ...(loyaltyPointsRedeemed > 0 ? { loyaltyPointsRedeemed } : {}),
+      roundingDifference: guardrail.roundingDifference,
+    };
+    delete paymentDetailsCleaned.c2bTransId;
+
+    const atomicPayload: AtomicSaleCommitRequest = {
+      businessId: activeBusinessId,
+      locationId: currentLocation.id,
+      locationName: currentLocation.name,
+      terminalName: currentLocation.terminalName,
+      cashierId: currentCashier.id,
+      cashierName: currentCashier.name,
+      shiftId: activeShift ? activeShift.id : undefined,
+      customerId: customer?.id || null,
+      customerName: customer?.name || null,
+      customerPhone: customer?.phone || null,
+      paymentMethod,
+      paymentDetails: paymentDetailsCleaned,
+      items: mappedItems,
+      clientTransactionId,
+      receiptNumber: receiptNum,
+      clientTimestamp: nowIso,
+      subtotal: Number(cartSubtotal.toFixed(2)),
+      taxAmount: Number(cartTax.toFixed(2)),
+      taxLabel: currentBusiness?.taxSettings?.taxLabel || 'VAT',
+      taxBreakdown: cartTaxBreakdown,
+      pricingType: currentBusiness?.taxSettings?.pricingType || 'inclusive',
+      discountAmount: cartDiscount,
+      rawTotal: guardrail.rawTotal,
+      roundingAmount: guardrail.roundingDifference,
+      total: guardrail.payableAmount,
+      authorizingSupervisorId,
+      authorizingSupervisorName,
+      overrideType,
+      ...(initialEtimsData ? { etimsData: initialEtimsData } : {}),
+      ...(details.c2bTransId ? { c2bTransId: details.c2bTransId } : {}),
+      loyaltySettings: {
+        enabled: loyaltySettings.enabled,
+        spendPerPoint: loyaltySettings.spendPerPoint,
+        pointsPerCurrencyUnit: loyaltySettings.pointsPerCurrencyUnit,
+      },
+    };
+
+    if (shouldAttemptServerAtomic) {
+      const commitRes = await commitAtomicSaleOnServer(atomicPayload);
+      if (commitRes.ok) {
+        const committedTx = commitRes.transaction;
+        if (commitRes.updatedProducts.length > 0) {
+          setAllProducts((prev) => {
+            const map = new Map(commitRes.updatedProducts.map((p) => [p.id, p]));
+            return prev.map((p) =>
+              map.has(p.id) ? { ...p, ...map.get(p.id)!, isPendingCloudSync: false } : p
+            );
+          });
+        }
+        setAllTransactions((prev) => [
+          committedTx,
+          ...prev.filter((t) => t.id !== committedTx.id),
+        ]);
+        if (commitRes.updatedRollup) {
+          const rollup = commitRes.updatedRollup as AnalyticsDailyRollup;
+          setAllAnalyticsRollups((prev) => {
+            const idx = prev.findIndex((r) => r.id === rollup.id);
+            if (idx === -1) return [rollup, ...prev];
+            const copy = [...prev];
+            copy[idx] = rollup;
+            return copy;
+          });
+        } else {
+          syncRollupForTransactions([committedTx, ...allTransactions]);
+        }
+        if (commitRes.updatedCustomer) {
+          const committedCust = commitRes.updatedCustomer;
+          setAllCustomers((prev) =>
+            prev.map((c) => (c.id === committedCust.id ? committedCust : c))
+          );
+          setSelectedCustomer(null);
+        } else if (customer) {
+          setSelectedCustomer(null);
+        }
+        if (commitRes.updatedC2BReceipt) {
+          setC2bReceipts((prev) => {
+            const incoming = commitRes.updatedC2BReceipt as DarajaC2BReceipt;
+            const idx = prev.findIndex((r) => r.transId === incoming.transId);
+            if (idx === -1) return [incoming, ...prev];
+            const copy = [...prev];
+            copy[idx] = incoming;
+            return copy;
+          });
+        }
+
+        if (!isSandboxEtims && shouldAutoTransmitEtims) {
+          if (auth.currentUser) {
+            void transmitSaleToDigitax(committedTx, { buyerPin: customer?.kraPin });
+          } else {
+            void queueMutationToOutbox({
+              businessId: activeBusinessId,
+              collectionName: 'etims_sales',
+              docId: committedTx.id,
+              operation: 'upsert',
+              payload: {
+                transactionId: committedTx.id,
+                receiptNumber: committedTx.receiptNumber,
+                buyerPin: customer?.kraPin,
+                reason: 'PIN terminal queued KRA fiscalization',
+                tx: committedTx,
+              },
+              label: `eTIMS Sale ${committedTx.receiptNumber}`,
+              immediateDispatch: false,
+            });
+          }
+        }
+
+        if (isSuperAdmin) {
+          logSuperAdminAction(
+            activeBusinessId,
+            'transaction',
+            committedTx.id,
+            'create',
+            `Processed atomic transaction ${committedTx.receiptNumber} (${paymentMethod.toUpperCase()} ${currentLocation.currency} ${committedTx.total})`,
+            null,
+            committedTx
+          );
+        }
+
+        trackPlatformEvent('pos_checkout', {
+          businessId: activeBusinessId,
+          businessName: currentBusiness?.name,
+          isDemo: false,
+          channel: paymentMethod,
+          amountKes: committedTx.total,
+        });
+
+        setAllSyncLogs((prev) => [
+          {
+            id: `log-${Date.now()}`,
+            businessId: activeBusinessId,
+            timestamp: new Date().toISOString(),
+            locationId: currentLocation.id,
+            locationName: currentLocation.name,
+            type: 'sale_sync',
+            recordsAffected: 1,
+            status: 'success',
+            details: `Sale #${committedTx.receiptNumber} atomically committed to Firestore stock & ledger`,
+          },
+          ...prev,
+        ]);
+
+        resetCartWith([]);
+        setActiveReceipt(committedTx);
+        soundFx.playSuccess();
+        const roundingNote =
+          guardrail.roundingDifference !== 0
+            ? ` (Half-up rounded from ${currentLocation.currency} ${cartTotal.toFixed(2)})`
+            : '';
+        showToast(
+          `Sale #${committedTx.receiptNumber} completed — ${currentLocation.currency} ${guardrail.payableAmount.toFixed(2)}${roundingNote}`,
+          'success'
+        );
+        return committedTx;
+      }
+
+      // Heal local product cache immediately if the server returned fresher stock levels
+      if (!commitRes.networkError) {
+        if (commitRes.updatedProducts && commitRes.updatedProducts.length > 0) {
+          setAllProducts((prev) => {
+            const map = new Map(commitRes.updatedProducts!.map((p) => [p.id, p]));
+            return prev.map((p) =>
+              map.has(p.id) ? { ...p, ...map.get(p.id)!, isPendingCloudSync: false } : p
+            );
+          });
+        }
+
+        // Strict business / stock conflict rejection (never decrement locally, never complete cart)
+        if (commitRes.status === 409 || commitRes.status === 403 || commitRes.status === 400) {
+          soundFx.playError();
+          showToast(commitRes.error, 'error');
+          throw new SaleStockConflictError(
+            commitRes.error,
+            commitRes.code,
+            commitRes.conflicts || [],
+            commitRes.updatedProducts,
+            commitRes.status
+          );
+        }
+      }
+      // Transient network / 5xx server issue -> fall through cleanly to IndexedDB offline atomic_sales outbox
+    }
+
+    // Offline / Sandbox / Transient Network-Fallback Path
     const newTx: Transaction = {
-      id: `tx-${Date.now()}-${randSuffix.toLowerCase()}`,
+      id: clientTransactionId,
       businessId: activeBusinessId,
       shiftId: activeShift ? activeShift.id : undefined,
       receiptNumber: receiptNum,
@@ -9610,24 +10079,18 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       roundingAmount: guardrail.roundingDifference,
       total: guardrail.payableAmount,
       paymentMethod,
-      paymentDetails: {
-        ...details,
-        ...(loyaltyPointsRedeemed > 0 ? { loyaltyPointsRedeemed } : {}),
-        roundingDifference: guardrail.roundingDifference,
-      },
+      paymentDetails: paymentDetailsCleaned,
       status: 'completed',
-      syncedToCloud: isOnline,
-      syncTimestamp: isOnline ? new Date().toISOString() : undefined,
+      syncedToCloud: isDemoBusinessId(activeBusinessId),
+      syncTimestamp: isDemoBusinessId(activeBusinessId) ? nowIso : undefined,
       ...(initialEtimsData ? { etimsData: initialEtimsData } : {}),
     };
 
-    // Consolidate cart quantities per product to guarantee idempotent stock deductions
     const cartDeductions = new Map<string, number>();
     for (const ci of cart) {
       cartDeductions.set(ci.productId, (cartDeductions.get(ci.productId) || 0) + ci.quantity);
     }
 
-    // Deduct stock from current location
     setAllProducts((prev) =>
       prev.map((prod) => {
         const qtyToDeduct = cartDeductions.get(prod.id);
@@ -9644,92 +10107,51 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       })
     );
 
-    // Append to transactions & refresh daily BI rollup snapshot
     const nextTxsAfterSale = [newTx, ...allTransactions];
     setAllTransactions((prev) => [newTx, ...prev]);
     syncRollupForTransactions(nextTxsAfterSale);
 
-    // Atomic IndexedDB dual-write: persist receipt + enqueue Sync Outbox entry in one IDB transaction, then dispatch once
-    const txOutboxEntry = !isDemoBusinessId(activeBusinessId)
-      ? buildOutboxEntry({
-          businessId: activeBusinessId,
-          collectionName: 'transactions',
-          docId: newTx.id,
-          operation: 'upsert',
-          payload: newTx,
-          label: `Sale ${newTx.receiptNumber}`,
-        })
-      : null;
-
-    if (txOutboxEntry) {
-      setOutboxItems((prev) => [txOutboxEntry, ...prev.filter((o) => o.id !== txOutboxEntry.id)]);
-      putEntityAndEnqueueOutbox('transactions', newTx, txOutboxEntry)
-        .then(() => dispatchOutboxEntryImmediately(txOutboxEntry))
-        .catch((err) => console.warn('Atomic IndexedDB sale + outbox persist notice:', err));
+    // Enqueue single atomic_sales outbox job + persist local receipt in one IndexedDB transaction
+    if (!isDemoBusinessId(activeBusinessId)) {
+      const atomicOutboxEntry = buildOutboxEntry({
+        businessId: activeBusinessId,
+        collectionName: 'atomic_sales',
+        docId: newTx.id,
+        operation: 'upsert',
+        payload: atomicPayload,
+        label: `Sale ${newTx.receiptNumber}`,
+      });
+      setOutboxItems((prev) => [atomicOutboxEntry, ...prev.filter((o) => o.id !== atomicOutboxEntry.id)]);
+      putEntityAndEnqueueOutbox('transactions', newTx, atomicOutboxEntry).catch((err) =>
+        console.warn('Atomic IndexedDB offline sale + outbox persist notice:', err)
+      );
     }
 
-    // Transmit itemized invoice to Digitax KRA eTIMS (or queue into IndexedDB outbox if offline)
     if (!isSandboxEtims && shouldAutoTransmitEtims) {
-      if (isOnline && auth.currentUser) {
-        void transmitSaleToDigitax(newTx, { buyerPin: customer?.kraPin });
-      } else {
-        void queueMutationToOutbox({
-          businessId: activeBusinessId,
-          collectionName: 'etims_sales',
-          docId: newTx.id,
-          operation: 'upsert',
-          payload: {
-            transactionId: newTx.id,
-            receiptNumber: newTx.receiptNumber,
-            buyerPin: customer?.kraPin,
-            reason: 'Terminal offline at checkout',
-            tx: newTx,
-          },
-          label: `eTIMS Sale ${newTx.receiptNumber}`,
-          immediateDispatch: false,
-        });
-      }
+      void queueMutationToOutbox({
+        businessId: activeBusinessId,
+        collectionName: 'etims_sales',
+        docId: newTx.id,
+        operation: 'upsert',
+        payload: {
+          transactionId: newTx.id,
+          receiptNumber: newTx.receiptNumber,
+          buyerPin: customer?.kraPin,
+          reason: 'Terminal offline at checkout',
+          tx: newTx,
+        },
+        label: `eTIMS Sale ${newTx.receiptNumber}`,
+        immediateDispatch: false,
+      });
     }
 
-    // Queue branch-scoped stock deductions (prevents overwriting sibling branch stock levels)
-    cartDeductions.forEach((qtyToDeduct, productId) => {
-      const prod = allProducts.find((p) => p.id === productId);
-      if (prod) {
-        const currentStock = prod.stockByLocation[currentLocation.id] || 0;
-        const updatedStock = Math.max(0, currentStock - qtyToDeduct);
-        const updatedProdPayload = {
-          ...prod,
-          stockByLocation: {
-            ...prod.stockByLocation,
-            [currentLocation.id]: updatedStock,
-          },
-          updatedAt: nowIso,
-          isPendingCloudSync: !isOnline,
-        };
-        void queueMutationToOutbox({
-          businessId: prod.businessId || activeBusinessId,
-          collectionName: 'products',
-          docId: prod.id,
-          operation: 'upsert',
-          payload: updatedProdPayload,
-          scopedFields: {
-            [`stockByLocation.${currentLocation.id}`]: updatedStock,
-            updatedAt: nowIso,
-            isPendingCloudSync: false,
-          },
-          label: `Stock deduct ${prod.name}`,
-        });
-      }
-    });
-
-    // If super-admin, log this transaction write
     if (isSuperAdmin) {
       logSuperAdminAction(
         activeBusinessId,
         'transaction',
         newTx.id,
         'create',
-        `Processed transaction ${newTx.receiptNumber} (${paymentMethod.toUpperCase()} ${currentLocation.currency} ${newTx.total})`,
+        `Queued offline transaction ${newTx.receiptNumber} (${paymentMethod.toUpperCase()} ${currentLocation.currency} ${newTx.total})`,
         null,
         newTx
       );
@@ -9743,7 +10165,6 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       amountKes: newTx.total,
     });
 
-    // Update Customer Profile, Loyalty Points & Credit Ledger
     if (customer) {
       const updatedLedger = [...(customer.ledger || [])];
       if (storeCreditUsed > 0) {
@@ -9773,18 +10194,9 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       };
 
       setAllCustomers((prev) => prev.map((c) => (c.id === customer.id ? updatedCustomer : c)));
-      void queueMutationToOutbox({
-        businessId: updatedCustomer.businessId || activeBusinessId,
-        collectionName: 'customers',
-        docId: customer.id,
-        operation: 'upsert',
-        payload: updatedCustomer,
-        label: `Customer loyalty/credit ${customer.name}`,
-      });
       setSelectedCustomer(null);
     }
 
-    // Add sync log
     const logEvent: SyncLogEvent = {
       id: `log-${Date.now()}`,
       businessId: activeBusinessId,
@@ -9793,10 +10205,10 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       locationName: currentLocation.name,
       type: 'sale_sync',
       recordsAffected: 1,
-      status: isOnline ? 'success' : 'queued',
-      details: isOnline
-        ? `Sale #${receiptNum} synchronized to central cloud ledger`
-        : `Sale #${receiptNum} queued in offline buffer`,
+      status: isDemoBusinessId(activeBusinessId) ? 'success' : 'queued',
+      details: isDemoBusinessId(activeBusinessId)
+        ? `Demo Sale #${receiptNum} recorded locally`
+        : `Sale #${receiptNum} queued offline — will atomically reconcile stock on reconnect`,
     };
     setAllSyncLogs((prev) => [logEvent, ...prev]);
 
@@ -9808,14 +10220,16 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         ? ` (Half-up rounded from ${currentLocation.currency} ${cartTotal.toFixed(2)})`
         : '';
     showToast(
-      `Sale #${receiptNum} completed — ${currentLocation.currency} ${guardrail.payableAmount.toFixed(2)}${roundingNote}`,
-      'success'
+      isDemoBusinessId(activeBusinessId)
+        ? `Sale #${receiptNum} completed — ${currentLocation.currency} ${guardrail.payableAmount.toFixed(2)}${roundingNote}`
+        : `Sale #${receiptNum} queued offline — ${currentLocation.currency} ${guardrail.payableAmount.toFixed(2)}${roundingNote}`,
+      isDemoBusinessId(activeBusinessId) ? 'success' : 'info'
     );
     return newTx;
   };
 
   // 1-Tap Immediate Exact Cash Settlement
-  const settleExactCash = useCallback((): boolean => {
+  const settleExactCash = useCallback(async (): Promise<boolean> => {
     // Strict Guardrail: Exact cash settlement requires an open shift session
     if (!activeShift || activeShift.status !== 'open') {
       soundFx.playError();
@@ -9833,25 +10247,26 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       return false;
     }
 
-    // Prohibit selling 0 stock items or quantity exceeding location stock
-    for (const cartItem of cart) {
-      const prod = allProducts.find((p) => p.id === cartItem.productId);
-      const stock = prod ? (prod.stockByLocation[currentLocation.id] ?? 0) : 0;
-      if (stock <= 0) {
-        soundFx.playError();
-        showToast(`Cannot settle: "${cartItem.productName}" is out of stock at ${currentLocation.name}.`, 'error');
-        return false;
-      }
-      if (cartItem.quantity > stock) {
-        soundFx.playError();
-        showToast(`Cannot settle: Cart quantity (${cartItem.quantity}) exceeds stock (${stock}) for "${cartItem.productName}".`, 'error');
-        return false;
+    if (!isOnlineRef.current || isDemoBusinessId(activeBusinessId)) {
+      for (const cartItem of cart) {
+        const prod = allProducts.find((p) => p.id === cartItem.productId);
+        const stock = prod ? (prod.stockByLocation[currentLocation.id] ?? 0) : 0;
+        if (stock <= 0) {
+          soundFx.playError();
+          showToast(`Cannot settle: "${cartItem.productName}" is out of stock at ${currentLocation.name}.`, 'error');
+          return false;
+        }
+        if (cartItem.quantity > stock) {
+          soundFx.playError();
+          showToast(`Cannot settle: Cart quantity (${cartItem.quantity}) exceeds stock (${stock}) for "${cartItem.productName}".`, 'error');
+          return false;
+        }
       }
     }
 
     try {
       const guardrail = calculatePaymentGuardrails(cartTotal, 'cash');
-      processPayment('cash', {
+      await processPayment('cash', {
         cashTendered: guardrail.payableAmount,
         cashChange: 0,
         roundingDifference: guardrail.roundingDifference,
@@ -9866,7 +10281,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       console.error('Exact cash checkout error:', err);
       return false;
     }
-  }, [cart, allProducts, currentLocation, cartTotal, processPayment, showToast, activeShift, setIsShiftModalOpen]);
+  }, [cart, allProducts, currentLocation, cartTotal, processPayment, showToast, activeShift, setIsShiftModalOpen, activeBusinessId]);
 
   // Live Daraja C2B v2 Shared Branch Inbox & SSE Stream
   const [c2bReceipts, setC2bReceipts] = useState<DarajaC2BReceipt[]>([]);
@@ -9918,7 +10333,13 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     }
   }, [activeBusinessId, currentLocation.id, currentUser, getC2BAuthToken]);
 
+  const initialC2BLoadedRef = useRef<boolean>(false);
+  const seenC2BTransIdsRef = useRef<Set<string>>(new Set());
+
   useEffect(() => {
+    initialC2BLoadedRef.current = false;
+    seenC2BTransIdsRef.current.clear();
+
     if (!currentUser || !activeBusinessId || isDemoBusinessId(activeBusinessId) || !hasVerifiedDarajaForTenant) {
       setC2bReceipts([]);
       setC2bStreamStatus('idle');
@@ -9927,35 +10348,129 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       return;
     }
 
-    const controller = new AbortController();
-    void subscribeDarajaC2BStream({
-      businessId: activeBusinessId,
-      locationId: currentLocation.id,
-      getToken: getC2BAuthToken,
-      onSnapshot: (receipts) => {
-        setC2bReceipts(receipts);
-      },
-      onEvent: (eventType, receipt) => {
-        if (eventType === 'c2b_received' && receipt.status === 'available') {
-          setC2bReceipts((prev) => {
-            const exists = prev.some((r) => r.transId === receipt.transId);
-            if (!exists) {
-              soundFx.playSuccess();
-            }
-            const filtered = prev.filter((r) => r.transId !== receipt.transId);
-            return [receipt, ...filtered].slice(0, 120);
-          });
-          setDismissedC2BIds((prev) => prev.filter((id) => id !== receipt.transId));
-        } else {
-          mergeC2BReceiptUpdate(receipt);
+    let cancelled = false;
+    let unsubAuth: (() => void) | undefined;
+    let unsubSnapshot: (() => void) | undefined;
+    let pollTimer: ReturnType<typeof setInterval> | null = null;
+
+    const handleIncomingReceiptsSnapshot = (incoming: DarajaC2BReceipt[]) => {
+      if (cancelled) return;
+      const list = Array.isArray(incoming) ? incoming.slice(0, 120) : [];
+      const seen = seenC2BTransIdsRef.current;
+
+      if (!initialC2BLoadedRef.current) {
+        list.forEach((r) => {
+          if (r?.transId) seen.add(r.transId);
+        });
+        initialC2BLoadedRef.current = true;
+      } else {
+        const newlyAvailableIds: string[] = [];
+        for (const r of list) {
+          if (!r?.transId) continue;
+          if (!seen.has(r.transId) && r.status === 'available') {
+            newlyAvailableIds.push(r.transId);
+          }
+          seen.add(r.transId);
         }
-      },
-      onStatusChange: setC2bStreamStatus,
-      signal: controller.signal,
+        if (newlyAvailableIds.length > 0) {
+          soundFx.playSuccess();
+          setDismissedC2BIds((prev) => prev.filter((id) => !newlyAvailableIds.includes(id)));
+        }
+      }
+
+      setC2bReceipts(list);
+    };
+
+    const stopPolling = () => {
+      if (pollTimer) {
+        clearInterval(pollTimer);
+        pollTimer = null;
+      }
+    };
+
+    const pollInboxOnce = async () => {
+      if (cancelled) return;
+      const token = await getC2BAuthToken();
+      if (cancelled) return;
+      if (!token) {
+        setC2bStreamStatus('offline');
+        return;
+      }
+      const res = await fetchDarajaC2BInbox(activeBusinessId, token, currentLocation.id);
+      if (cancelled) return;
+      if (res.success) {
+        setC2bStreamStatus('connected');
+        handleIncomingReceiptsSnapshot(res.receipts);
+      } else if (/unauthorized|access denied|401|403/i.test(res.error || '')) {
+        setC2bStreamStatus('offline');
+      } else {
+        setC2bStreamStatus('reconnecting');
+      }
+    };
+
+    const startStatelessPolling = () => {
+      if (cancelled || pollTimer) return;
+      setC2bStreamStatus('connecting');
+      void pollInboxOnce();
+      pollTimer = setInterval(() => {
+        void pollInboxOnce();
+      }, 5000);
+    };
+
+    const attachFirestoreOrFallback = () => {
+      if (cancelled) return;
+      if (auth.currentUser && !isFirestoreQuotaCooldownActive()) {
+        stopPolling();
+        if (unsubSnapshot) {
+          unsubSnapshot();
+          unsubSnapshot = undefined;
+        }
+        setC2bStreamStatus('connecting');
+
+        // Seed initial state via stateless REST so cashiers see receipts immediately while snapshot attaches
+        void getC2BAuthToken().then(async (tk) => {
+          if (cancelled || !tk) return;
+          const res = await fetchDarajaC2BInbox(activeBusinessId, tk, currentLocation.id);
+          if (!cancelled && res.success) {
+            handleIncomingReceiptsSnapshot(res.receipts);
+          }
+        });
+
+        unsubSnapshot = subscribeToC2BReceipts(
+          activeBusinessId,
+          currentLocation.id,
+          (receipts) => {
+            if (cancelled) return;
+            setC2bStreamStatus('connected');
+            handleIncomingReceiptsSnapshot(receipts);
+          },
+          () => {
+            if (cancelled) return;
+            if (unsubSnapshot) {
+              unsubSnapshot();
+              unsubSnapshot = undefined;
+            }
+            startStatelessPolling();
+          }
+        );
+      } else {
+        startStatelessPolling();
+      }
+    };
+
+    attachFirestoreOrFallback();
+    unsubAuth = onAuthStateChanged(auth, (fbUser) => {
+      if (cancelled) return;
+      if (fbUser && !unsubSnapshot && !isFirestoreQuotaCooldownActive()) {
+        attachFirestoreOrFallback();
+      }
     });
 
     return () => {
-      controller.abort();
+      cancelled = true;
+      stopPolling();
+      if (unsubSnapshot) unsubSnapshot();
+      if (unsubAuth) unsubAuth();
     };
   }, [
     currentUser?.id,
@@ -9963,7 +10478,6 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     currentLocation.id,
     hasVerifiedDarajaForTenant,
     getC2BAuthToken,
-    mergeC2BReceiptUpdate,
   ]);
 
   const dismissBannerC2BReceipt = useCallback((transId: string) => {
@@ -10133,7 +10647,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       }
 
       try {
-        const tx = processPayment('mpesa', {
+        const tx = await processPayment('mpesa', {
           mpesaPhone: receipt.payerPhoneMasked || receipt.payerDisplayName || 'M-Pesa C2B',
           mpesaCode: receipt.transId,
           mpesaMode: 'c2b_live',
@@ -10142,6 +10656,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
           paymentProvider: 'daraja',
           paymentReference: receipt.id,
           roundingDifference: 0,
+          c2bTransId: receipt.transId,
         });
         void attachSaleToC2BReceipt(receipt.transId, tx);
         setPendingCheckoutC2BReceipt((prev) => (prev?.transId === receipt.transId ? null : prev));
@@ -11648,11 +12163,68 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
           .map((e) => `${e.collectionName}:${e.docId}`)
       );
 
+      if (report.reconciledSales.length > 0) {
+        const reconciledTxMap = new Map(
+          report.reconciledSales.map((s) => [s.transaction.id, s.transaction])
+        );
+        setAllTransactions((prev) =>
+          prev.map((t) => reconciledTxMap.get(t.id) || t)
+        );
+        const reconciledProdMap = new Map<string, Product>();
+        const reconciledCustMap = new Map<string, Customer>();
+        const reconciledRollupMap = new Map<string, AnalyticsDailyRollup>();
+        for (const s of report.reconciledSales) {
+          s.updatedProducts.forEach((p) => reconciledProdMap.set(p.id, p));
+          if (s.updatedCustomer) reconciledCustMap.set(s.updatedCustomer.id, s.updatedCustomer);
+          if (s.updatedRollup) {
+            const r = s.updatedRollup as AnalyticsDailyRollup;
+            reconciledRollupMap.set(r.id, r);
+          }
+        }
+        if (reconciledProdMap.size > 0) {
+          setAllProducts((prev) =>
+            prev.map((p) =>
+              reconciledProdMap.has(p.id)
+                ? { ...p, ...reconciledProdMap.get(p.id)!, isPendingCloudSync: false }
+                : p
+            )
+          );
+        }
+        if (reconciledCustMap.size > 0) {
+          setAllCustomers((prev) =>
+            prev.map((c) => reconciledCustMap.get(c.id) || c)
+          );
+        }
+        if (reconciledRollupMap.size > 0) {
+          setAllAnalyticsRollups((prev) => {
+            const map = new Map(prev.map((r) => [r.id, r]));
+            reconciledRollupMap.forEach((r, id) => map.set(id, r));
+            return Array.from(map.values());
+          });
+        }
+      }
+
+      if (report.saleConflicts.length > 0) {
+        const conflictProdMap = new Map<string, Product>();
+        for (const c of report.saleConflicts) {
+          c.updatedProducts?.forEach((p) => conflictProdMap.set(p.id, p));
+        }
+        if (conflictProdMap.size > 0) {
+          setAllProducts((prev) =>
+            prev.map((p) =>
+              conflictProdMap.has(p.id)
+                ? { ...p, ...conflictProdMap.get(p.id)!, isPendingCloudSync: false }
+                : p
+            )
+          );
+        }
+      }
+
       const nowIso = new Date().toISOString();
       if (report.ackedCount > 0) {
         setAllTransactions((prev) =>
           prev.map((t) =>
-            t.businessId === activeBusinessId && !t.syncedToCloud && !stillPendingDocIds.has(`transactions:${t.id}`)
+            t.businessId === activeBusinessId && !t.syncedToCloud && !stillPendingDocIds.has(`transactions:${t.id}`) && !stillPendingDocIds.has(`atomic_sales:${t.id}`)
               ? { ...t, syncedToCloud: true, syncTimestamp: t.syncTimestamp || nowIso }
               : t
           )
@@ -11688,7 +12260,13 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       setSyncStatus(tenantDeadCount > 0 ? 'error' : 'synced');
       void refreshStorageQuotaTelemetry();
 
-      if (!isSilent) {
+      if (report.conflictCount > 0) {
+        soundFx.playError();
+        showToast(
+          `Offline Sync Conflict: ${report.conflictCount} queued sale(s) exceeded remaining live server stock and were flagged in Sync Hub Dead-Letter Queue for manager review.`,
+          'error'
+        );
+      } else if (!isSilent) {
         if (report.deadLetteredCount > 0 || tenantDeadCount > 0) {
           showToast(
             `Flushed ${report.ackedCount} queued mutations. ${tenantDeadCount} moved to Dead-Letter Queue for review.`,
@@ -16542,6 +17120,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         loadNextProductsPage,
         searchProductsInCloud,
         lookupProductByCodeInCloud,
+        searchCatalogPageOnServer,
 
         cart,
         canUndoCart,
