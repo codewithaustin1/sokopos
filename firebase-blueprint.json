@@ -326,7 +326,10 @@
         "code": { "type": "string" },
         "username": { "type": "string" },
         "pin": { "type": "string" },
-        "role": { "type": "string" },
+        "role": {
+          "type": "string",
+          "enum": ["manager", "supervisor", "cashier", "accountant", "inventory_clerk"]
+        },
         "avatarColor": { "type": "string" },
         "shiftStartedAt": { "type": "string" },
         "assignedLocationId": { "type": "string" }

@@ -23,7 +23,9 @@ Non-super-admin users cannot list, read, create, update, or delete records belon
 2. **Strict Tenant `allow list` Scoping**: Every tenant collection checks `hasTenantAccess(resource.data.businessId)` on `list` as well as `get`, preventing cross-tenant enumeration.
 3. **Document ID Validation (`isValidId`)**: All collection paths validate document IDs against `^[a-zA-Z0-9_.\-]+$` and `size() <= 128` (with strict date/ID patterns on payment and telemetry records).
 4. **Privilege Escalation Prevention**:
+   - `isSuperAdmin()` in `firestore.rules` explicitly blocks `staff_pin` tokens, drops `request.auth.token.role == 'super_admin'` claim trust, and verifies strictly against verified owner email (`upfrontretaile@gmail.com`) or pinned Super Admin UID (`ulGLrKgcsrWyqcGRJ6DzvHoEYY12`).
    - `/users/{userId}` blocks self-assignment of `super_admin` roles and prevents binding to unowned `businessId` tenants.
+   - `/cashiers/{cashierId}`, `/api/auth/save-staff-credential`, `/api/auth/sync-credentials`, `/api/auth/verify-pin`, and custom/terminal token minting enforce the operational staff role allowlist (`manager`, `supervisor`, `cashier`, `accountant`, `inventory_clerk`), rejecting disallowed roles (`super_admin`, `business_owner`) with `403` on saves/syncs and downgrading legacy roles to `cashier` on read/mint.
    - `/businesses/{businessId}` blocks client modification of `plan`, `status`, `subscription`, `referredByCode`, `referredAt`, and `paystackSubaccount*` fields.
    - `/staff_credentials/{credId}` disallows all client writes (`allow write: if false;`); writes are performed exclusively by authenticated `/api/auth/*` server handlers via ADC.
    - `/affiliates`, `/affiliate_commissions`, and `/affiliate_payouts` disallow direct non-admin client writes; mutations execute exclusively via authenticated backend endpoints.

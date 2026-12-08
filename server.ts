@@ -575,6 +575,32 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
   const DATA_DIR = path.join(process.cwd(), '.data');
   const CREDENTIALS_FILE = path.join(DATA_DIR, 'staff_credentials.json');
 
+  const ALLOWED_STAFF_PIN_ROLES = new Set([
+    'manager',
+    'supervisor',
+    'cashier',
+    'accountant',
+    'inventory_clerk',
+  ] as const);
+
+  type AllowedStaffPinRole = 'manager' | 'supervisor' | 'cashier' | 'accountant' | 'inventory_clerk';
+
+  function isAllowedStaffPinRole(roleInput: unknown): roleInput is AllowedStaffPinRole {
+    if (typeof roleInput !== 'string') return false;
+    const normalized = roleInput.trim().toLowerCase();
+    return ALLOWED_STAFF_PIN_ROLES.has(normalized as AllowedStaffPinRole);
+  }
+
+  function normalizeAllowedStaffRole(roleInput: unknown): AllowedStaffPinRole {
+    if (typeof roleInput === 'string') {
+      const normalized = roleInput.trim().toLowerCase();
+      if (ALLOWED_STAFF_PIN_ROLES.has(normalized as AllowedStaffPinRole)) {
+        return normalized as AllowedStaffPinRole;
+      }
+    }
+    return 'cashier';
+  }
+
   interface StoredStaffCredential {
     cashierId: string;
     businessId: string;
@@ -1399,6 +1425,7 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
     try {
       const safeUid = `staff:${params.cashierId}`.slice(0, 128);
       const nowSec = Math.floor(Date.now() / 1000);
+      const safeRole = normalizeAllowedStaffRole(params.role);
       const header = base64UrlEncode(JSON.stringify({ alg: 'RS256', typ: 'JWT' }));
       const payload = base64UrlEncode(
         JSON.stringify({
@@ -1412,7 +1439,7 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
             staff_pin: true,
             businessId: params.businessId,
             cashierId: params.cashierId,
-            role: params.role || 'cashier',
+            role: safeRole,
           },
         })
       );
@@ -1671,7 +1698,7 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
               cashierId,
               businessId,
               hash,
-              role: f.role?.stringValue || 'cashier',
+              role: normalizeAllowedStaffRole(f.role?.stringValue),
               name: f.name?.stringValue || 'Staff Member',
               code: f.code?.stringValue,
               username: f.username?.stringValue,
@@ -1697,7 +1724,7 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
       cashierId: { stringValue: cred.cashierId },
       businessId: { stringValue: cred.businessId },
       hash: { stringValue: cred.hash },
-      role: { stringValue: cred.role || 'cashier' },
+      role: { stringValue: normalizeAllowedStaffRole(cred.role) },
       name: { stringValue: cred.name || 'Staff Member' },
       updatedAt: { stringValue: cred.updatedAt },
     };
@@ -1762,7 +1789,7 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
         cashierId: cred.cashierId,
         businessId: cred.businessId,
         hash: cred.hash,
-        role: cred.role || 'cashier',
+        role: normalizeAllowedStaffRole(cred.role),
         name: cred.name || 'Staff Member',
         updatedAt: cred.updatedAt || new Date().toISOString(),
         ...(cred.code ? { code: cred.code } : {}),
@@ -1885,6 +1912,15 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
         return res.status(400).json({ error: 'cashierId and businessId are required' });
       }
 
+      if (role !== undefined && role !== null && String(role).trim() !== '' && !isAllowedStaffPinRole(role)) {
+        return res.status(403).json({
+          success: false,
+          code: 'DISALLOWED_STAFF_ROLE',
+          error:
+            'Disallowed staff role. Staff PIN credentials only permit manager, supervisor, cashier, accountant, or inventory_clerk.',
+        });
+      }
+
       const cleanBizId = String(businessId).trim();
       const { allowed: callerOwnsTenant, bizDoc } = await verifyTenantCallerAccess(
         caller,
@@ -1992,11 +2028,16 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
         }
       }
 
+      const resolvedStaffRole =
+        role !== undefined && role !== null && String(role).trim() !== ''
+          ? normalizeAllowedStaffRole(role)
+          : normalizeAllowedStaffRole(existingCred?.role);
+
       const updatedCred: StoredStaffCredential = {
         cashierId,
         businessId: cleanBizId,
         hash: pinHash,
-        role: role || existingCred?.role || 'cashier',
+        role: resolvedStaffRole,
         name: name || existingCred?.name || 'Staff Member',
         code: code !== undefined ? String(code).trim() : existingCred?.code,
         username: normalizedUsername || existingCred?.username,
@@ -2027,6 +2068,22 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
       const { cashiers } = req.body;
       if (!Array.isArray(cashiers)) {
         return res.status(400).json({ error: 'cashiers must be an array' });
+      }
+      for (const c of cashiers.slice(0, 100)) {
+        if (
+          c &&
+          c.role !== undefined &&
+          c.role !== null &&
+          String(c.role).trim() !== '' &&
+          !isAllowedStaffPinRole(c.role)
+        ) {
+          return res.status(403).json({
+            success: false,
+            code: 'DISALLOWED_STAFF_ROLE',
+            error:
+              'Disallowed staff role in credential sync. Staff PIN credentials only permit manager, supervisor, cashier, accountant, or inventory_clerk.',
+          });
+        }
       }
       const creds = await hydrateStaffCredentialsFromFirestore();
       const verifiedBizCache = new Map<string, { allowed: boolean; maxStaffUsers: number; isSuspended: boolean; isPrivileged: boolean }>();
@@ -2092,7 +2149,7 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
             cashierId: c.id,
             businessId: targetBizId,
             hash: pinHash,
-            role: c.role || 'cashier',
+            role: normalizeAllowedStaffRole(c.role),
             name: c.name || 'Staff Member',
             code: c.code ? String(c.code).trim() : undefined,
             username: normUsername,
@@ -2133,11 +2190,12 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
     role: string;
   }): Promise<string> {
     const secret = await getStaffTerminalSecret();
+    const safeRole = normalizeAllowedStaffRole(params.role);
     const payload: StaffTerminalTokenPayload = {
       typ: 'staff_terminal',
       cashierId: params.cashierId,
       businessId: params.businessId,
-      role: params.role,
+      role: safeRole,
       exp: Date.now() + STAFF_TERMINAL_TOKEN_TTL_MS,
     };
     const encoded = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
@@ -2182,7 +2240,10 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
       ) {
         return null;
       }
-      return parsed;
+      return {
+        ...parsed,
+        role: normalizeAllowedStaffRole(parsed.role),
+      };
     } catch {
       return null;
     }
@@ -2218,11 +2279,13 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
 
       // 1. Manager Override verification mode
       if (managerOverride) {
-        const candidates = Object.values(creds).filter(
-          (c) =>
+        const candidates = Object.values(creds).filter((c) => {
+          const safeRole = normalizeAllowedStaffRole(c.role);
+          return (
             (!businessId || c.businessId === businessId) &&
-            (c.role === 'manager' || c.role === 'supervisor' || c.role === 'business_owner')
-        );
+            (safeRole === 'manager' || safeRole === 'supervisor')
+          );
+        });
 
         if (managerId) {
           const target = candidates.find((c) => c.cashierId === managerId);
@@ -2288,7 +2351,7 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
             cashierId: String(directDoc.cashierId),
             businessId: String(directDoc.businessId),
             hash: String(directDoc.hash),
-            role: directDoc.role ? String(directDoc.role) : 'cashier',
+            role: normalizeAllowedStaffRole(directDoc.role),
             name: directDoc.name ? String(directDoc.name) : 'Staff Member',
             code: directDoc.code ? String(directDoc.code) : undefined,
             username: directDoc.username ? String(directDoc.username) : undefined,
@@ -2359,12 +2422,14 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
           }
         }
 
+        const safeStaffRole = normalizeAllowedStaffRole(targetCred.role);
+
         const staffToken =
           targetCred.businessId && targetCred.businessId !== 'biz-demo'
             ? await issueStaffTerminalToken({
                 cashierId: targetCred.cashierId,
                 businessId: targetCred.businessId,
-                role: targetCred.role || 'cashier',
+                role: safeStaffRole,
               })
             : undefined;
 
@@ -2373,7 +2438,7 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
             ? await mintFirebaseCustomTokenForStaff({
                 cashierId: targetCred.cashierId,
                 businessId: targetCred.businessId,
-                role: targetCred.role || 'cashier',
+                role: safeStaffRole,
               })
             : undefined;
 
@@ -2382,7 +2447,7 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
           cashierId: targetCred.cashierId,
           businessId: targetCred.businessId,
           name: targetCred.name,
-          role: targetCred.role,
+          role: safeStaffRole,
           code: targetCred.code,
           username: targetCred.username,
           assignedLocationId,
@@ -2574,8 +2639,7 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
       const rawMutations = Array.isArray(req.body?.mutations) ? req.body.mutations.slice(0, 50) : [];
       const isManagerRole =
         tokenPayload.role === 'manager' ||
-        tokenPayload.role === 'supervisor' ||
-        tokenPayload.role === 'business_owner';
+        tokenPayload.role === 'supervisor';
 
       const ackedIds: string[] = [];
       const failed: Array<{ id: string; error: string; retryable: boolean }> = [];
@@ -2674,6 +2738,17 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
           }
           if (col === 'cashiers') {
             cleanDoc.pin = '••••••••';
+            if (cleanDoc.role !== undefined && cleanDoc.role !== null && String(cleanDoc.role).trim() !== '') {
+              if (!isAllowedStaffPinRole(cleanDoc.role)) {
+                failed.push({
+                  id: mutId,
+                  error: 'Disallowed staff role in cashier outbox mutation.',
+                  retryable: false,
+                });
+                continue;
+              }
+              cleanDoc.role = normalizeAllowedStaffRole(cleanDoc.role);
+            }
           }
         }
 
@@ -9416,12 +9491,12 @@ Extract:
         res.status(403).json({ success: false, error: 'Staff terminal token does not match store.' });
         return null;
       }
-      const role = String(staffToken.role || 'cashier').toLowerCase();
+      const role = normalizeAllowedStaffRole(staffToken.role);
       return {
         businessId: cleanBizId,
         actorId: staffToken.cashierId,
         actorRole: role,
-        isManagerOrOwner: role === 'business_owner' || role === 'manager' || role === 'supervisor' || role === 'super_admin',
+        isManagerOrOwner: role === 'manager' || role === 'supervisor',
       };
     }
 
