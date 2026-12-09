@@ -65,6 +65,11 @@ import {
   sanitizeEtimsDataPinsForFirestore,
   sanitizeKraPinForFirestore,
 } from '../utils/etimsFiscalMapper';
+import {
+  sanitizeManualMpesaAccount,
+  sanitizeManualMpesaForFirestore,
+  sanitizeManualMpesaNumber,
+} from '../utils/manualMpesaConfig';
 
 function sanitizeBusinessTaxForFirestore(biz: Record<string, any>): Record<string, any> {
   const next: Record<string, any> = { ...biz };
@@ -429,6 +434,9 @@ export async function saveBusinessToFirestore(biz: Business): Promise<void> {
     ...(biz.brandingSettings !== undefined
       ? { brandingSettings: sanitizeBusinessBrandingForFirestore(biz.brandingSettings) }
       : {}),
+    ...(biz.manualMpesaSettings !== undefined
+      ? { manualMpesaSettings: sanitizeManualMpesaForFirestore(biz.manualMpesaSettings, biz.id, { isBranch: false }) }
+      : {}),
   };
   try {
     await setDoc(doc(db, 'businesses', biz.id), sanitizeForFirestore(normalizedBiz));
@@ -448,6 +456,13 @@ export async function updateBusinessInFirestore(
     ...(typeof updates.ownerEmail === 'string' ? { ownerEmail: updates.ownerEmail.trim().toLowerCase() } : {}),
     ...(updates.brandingSettings !== undefined
       ? { brandingSettings: sanitizeBusinessBrandingForFirestore(updates.brandingSettings) }
+      : {}),
+    ...(updates.manualMpesaSettings !== undefined
+      ? {
+          manualMpesaSettings: sanitizeManualMpesaForFirestore(updates.manualMpesaSettings, businessId, {
+            isBranch: false,
+          }),
+        }
       : {}),
   };
   const sanitizedUpdates = isCurrentUserSuperAdmin()
@@ -1429,7 +1444,22 @@ export async function saveLocationToFirestore(loc: Location): Promise<void> {
   if (!db || !auth.currentUser || isDemoBusinessId(loc.businessId) || isDemoRecordId(loc.id)) return;
   const path = `locations/${loc.id}`;
   try {
-    const { darajaConfig: _omitDarajaConfig, ...safeLocation } = loc;
+    const { darajaConfig: _omitDarajaConfig, ...restLocation } = loc;
+    const safeLocation: Partial<Location> = {
+      ...restLocation,
+      ...(restLocation.mpesaTill !== undefined ? { mpesaTill: sanitizeManualMpesaNumber(restLocation.mpesaTill) } : {}),
+      ...(restLocation.mpesaPaybill !== undefined ? { mpesaPaybill: sanitizeManualMpesaNumber(restLocation.mpesaPaybill) } : {}),
+      ...(restLocation.mpesaAccount !== undefined ? { mpesaAccount: sanitizeManualMpesaAccount(restLocation.mpesaAccount) } : {}),
+      ...(restLocation.manualMpesaSettings !== undefined
+        ? {
+            manualMpesaSettings: sanitizeManualMpesaForFirestore(
+              restLocation.manualMpesaSettings,
+              loc.businessId,
+              { isBranch: true }
+            ),
+          }
+        : {}),
+    };
     await setDoc(doc(db, 'locations', loc.id), sanitizeForFirestore(safeLocation), { merge: true });
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);

@@ -39,6 +39,8 @@ import { CustomerSelectModal } from './CustomerSelectModal';
 import { initiateServerPayment, verifyServerPayment } from '../lib/paymentService';
 import { HardenedKenyanPhoneInput } from './common/HardenedKenyanPhoneInput';
 import { ModalOverlay } from './common/MotionPrimitives';
+import { MpesaStickerLightboxModal } from './common/MpesaStickerLightboxModal';
+import { useCachedBrandingAsset } from '../hooks/useCachedBrandingAsset';
 
 interface PaymentModalProps {
   isOpen: boolean;
@@ -84,6 +86,7 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
     claimC2BReceiptForCheckout,
     attachSaleToC2BReceipt,
     releaseClaimedC2BReceipt,
+    resolvedManualMpesa,
   } = usePos();
 
   const canUseStoreCredit = isSuperAdmin || entitlements.capabilities.loyaltyAndStoreCredit;
@@ -114,6 +117,18 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
       isSuperAdmin ||
       currentUser?.role === 'business_owner' ||
       currentUser?.role === 'manager'
+    );
+
+  const canManageManualMpesa =
+    !isSellingMode &&
+    Boolean(
+      isSuperAdmin ||
+        (currentUser?.authProvider !== 'credentials' &&
+          (currentUser?.role === 'business_owner' ||
+            currentUser?.isBusinessOwner ||
+            (Boolean(currentUser?.email) &&
+              Boolean(currentBusiness?.ownerEmail) &&
+              currentUser?.email?.toLowerCase() === currentBusiness?.ownerEmail?.toLowerCase())))
     );
 
   const [selectedMethod, setSelectedMethod] = useState<PaymentMethod>(initialMethod || 'cash');
@@ -306,9 +321,6 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
         } else {
           setSelectedMethod('mpesa');
           setMpesaSubMode('qr');
-          setMpesaQrType(
-            rec.transactionType.toLowerCase().includes('pay') ? 'paybill' : 'buy_goods'
-          );
           setManualMpesaCode(rec.transId);
         }
         setPendingCheckoutC2BReceipt(null);
@@ -333,57 +345,6 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
       } else {
         setMpesaPhone('712 345 678');
       }
-
-      const customTill =
-        currentLocation.mpesaTill && currentLocation.mpesaTill !== '882910'
-          ? currentLocation.mpesaTill
-          : undefined;
-      const customPaybill =
-        currentLocation.mpesaPaybill && currentLocation.mpesaPaybill !== '522522'
-          ? currentLocation.mpesaPaybill
-          : undefined;
-
-      if (effectiveDarajaConfig?.status === 'verified') {
-        const darajaIsPaybill =
-          effectiveDarajaConfig.transactionType === 'CustomerPayBillOnline';
-        if (!pendingCheckoutC2BReceipt && !appliedC2BOnOpenRef.current) {
-          setMpesaQrType(
-            darajaIsPaybill && !customTill
-              ? 'paybill'
-              : !darajaIsPaybill && !customPaybill
-              ? 'buy_goods'
-              : currentLocation.mpesaType || (darajaIsPaybill ? 'paybill' : 'buy_goods')
-          );
-        }
-        setTillNumber(
-          customTill ||
-            (effectiveDarajaConfig.transactionType === 'CustomerBuyGoodsOnline'
-              ? effectiveDarajaConfig.partyB || effectiveDarajaConfig.shortCode
-              : '') ||
-            currentLocation.mpesaTill ||
-            '882910'
-        );
-        setPaybillNumber(
-          customPaybill ||
-            (effectiveDarajaConfig.transactionType === 'CustomerPayBillOnline'
-              ? effectiveDarajaConfig.shortCode
-              : '') ||
-            currentLocation.mpesaPaybill ||
-            '522522'
-        );
-        setAccountNumber(
-          currentLocation.mpesaAccount ||
-            effectiveDarajaConfig.accountReferencePrefix ||
-            `${currentLocation.code || 'SOKO'}-CART`
-        );
-      } else {
-        if (!pendingCheckoutC2BReceipt && !appliedC2BOnOpenRef.current) {
-          setMpesaQrType(currentLocation.mpesaType || 'buy_goods');
-        }
-        setTillNumber(currentLocation.mpesaTill || '882910');
-        setPaybillNumber(currentLocation.mpesaPaybill || '522522');
-        setAccountNumber(currentLocation.mpesaAccount || `${currentLocation.code || 'SOKO'}-CART`);
-      }
     }
   }, [
     isOpen,
@@ -394,12 +355,6 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
     pendingCheckoutC2BReceipt,
     setPendingCheckoutC2BReceipt,
     selectedCustomer?.phone,
-    effectiveDarajaConfig,
-    currentLocation.mpesaType,
-    currentLocation.mpesaTill,
-    currentLocation.mpesaPaybill,
-    currentLocation.mpesaAccount,
-    currentLocation.code,
   ]);
 
   const handleSelectMethod = (method: PaymentMethod) => {
@@ -433,30 +388,21 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
   });
   const hasZeroStock = zeroStockItems.length > 0;
 
-  // M-Pesa state
+  // M-Pesa state (Manual M-Pesa credentials are strictly locked to owner-saved settings)
   const [mpesaSubMode, setMpesaSubMode] = useState<'qr' | 'stk'>('qr');
   const [isCustomerQrModalOpen, setIsCustomerQrModalOpen] = useState(false);
-  const [mpesaQrType, setMpesaQrType] = useState<'buy_goods' | 'paybill'>(
-    currentLocation.mpesaType ||
-      (effectiveDarajaConfig?.transactionType === 'CustomerPayBillOnline' ? 'paybill' : 'buy_goods')
-  );
-  const [tillNumber, setTillNumber] = useState(
-    currentLocation.mpesaTill ||
-      (effectiveDarajaConfig?.transactionType === 'CustomerBuyGoodsOnline'
-        ? effectiveDarajaConfig.partyB || effectiveDarajaConfig.shortCode
-        : '') ||
-      '882910'
-  );
-  const [paybillNumber, setPaybillNumber] = useState(
-    currentLocation.mpesaPaybill ||
-      (effectiveDarajaConfig?.transactionType === 'CustomerPayBillOnline'
-        ? effectiveDarajaConfig.shortCode
-        : '') ||
-      '522522'
-  );
-  const [accountNumber, setAccountNumber] = useState(
-    currentLocation.mpesaAccount || `${currentLocation.code || 'SOKO'}-CART`
-  );
+  const [isStickerLightboxOpen, setIsStickerLightboxOpen] = useState(false);
+  const [copiedCredKey, setCopiedCredKey] = useState<'till' | 'paybill' | null>(null);
+
+  const mpesaQrType = resolvedManualMpesa.mode;
+  const tillNumber = resolvedManualMpesa.tillNumber;
+  const paybillNumber = resolvedManualMpesa.paybillNumber;
+  const accountNumber = resolvedManualMpesa.accountNumber;
+  const hasManualDestinationNumber =
+    mpesaQrType === 'buy_goods' ? Boolean(tillNumber) : Boolean(paybillNumber);
+  const manualStickerUrl = resolvedManualMpesa.stickerUrl;
+  const manualStickerAsset = useCachedBrandingAsset(manualStickerUrl, '');
+
   const [manualMpesaCode, setManualMpesaCode] = useState('');
   const [inlineQrUrl, setInlineQrUrl] = useState('');
   const [isGeneratingInlineQr, setIsGeneratingInlineQr] = useState(false);
@@ -467,19 +413,25 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
   const [isSendingMpesaPrompt, setIsSendingMpesaPrompt] = useState(false);
   const [mpesaPromptSent, setMpesaPromptSent] = useState(false);
 
-  // Generate dynamic M-Pesa QR data URL
+  // Generate dynamic M-Pesa QR data URL when owner-saved Till/Paybill exists
   useEffect(() => {
     if (!isOpen || selectedMethod !== 'mpesa') return;
 
+    if (!hasManualDestinationNumber) {
+      setInlineQrUrl('');
+      setIsGeneratingInlineQr(false);
+      return;
+    }
+
     const formattedAmount = Number(cartTotal).toFixed(2);
-    const merchantName = (currentLocation.name || 'SOKOPOS RETAIL').replace(/[|]/g, ' ').trim();
+    const merchantName = (currentBusiness?.name || currentLocation.name || 'SOKOPOS RETAIL')
+      .replace(/[|]/g, ' ')
+      .trim();
     let payload = '';
 
     if (mpesaQrType === 'buy_goods') {
-      // Safaricom M-Pesa format for Buy Goods Till
       payload = `BG|${tillNumber.trim()}|${formattedAmount}|${merchantName}`;
     } else {
-      // Safaricom M-Pesa format for Paybill
       payload = `PB|${paybillNumber.trim()}|${accountNumber.trim()}|${formattedAmount}|${merchantName}`;
     }
 
@@ -504,11 +456,13 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
   }, [
     isOpen,
     selectedMethod,
+    hasManualDestinationNumber,
     mpesaQrType,
     tillNumber,
     paybillNumber,
     accountNumber,
     cartTotal,
+    currentBusiness?.name,
     currentLocation.name,
   ]);
 
@@ -1615,11 +1569,6 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
                                       onClick={() => {
                                         setSelectedC2BReceipt(rec);
                                         setMpesaSubMode('qr');
-                                        setMpesaQrType(
-                                          rec.transactionType.toLowerCase().includes('pay')
-                                            ? 'paybill'
-                                            : 'buy_goods'
-                                        );
                                         setManualMpesaCode(rec.transId);
                                       }}
                                       className="px-2.5 py-1 rounded-md bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-semibold transition cursor-pointer whitespace-nowrap"
@@ -1636,146 +1585,238 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
                     </div>
                   )}
 
-                  {/* SUB-VIEW 1: DYNAMIC QR CODE */}
+                  {/* SUB-VIEW 1: MANUAL M-PESA & DYNAMIC QR / STICKER */}
                   {mpesaSubMode === 'qr' ? (
                     <div className="space-y-3">
-                      {/* Buy Goods vs Paybill Switcher & Credentials */}
-                      <div className="flex flex-wrap items-center justify-between gap-2 text-xs pb-2 border-b border-slate-200">
-                        <div className="flex gap-1">
-                          <button
-                            type="button"
-                            onClick={() => setMpesaQrType('buy_goods')}
-                            className={`min-h-[36px] px-3 py-1.5 rounded-md font-bold text-xs transition cursor-pointer whitespace-nowrap ${
-                              mpesaQrType === 'buy_goods'
-                                ? 'bg-emerald-100 text-emerald-800'
-                                : 'text-slate-500 hover:text-slate-800'
-                            }`}
-                          >
-                            Buy Goods (Till)
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setMpesaQrType('paybill')}
-                            className={`min-h-[36px] px-3 py-1.5 rounded-md font-bold text-xs transition cursor-pointer whitespace-nowrap ${
-                              mpesaQrType === 'paybill'
-                                ? 'bg-emerald-100 text-emerald-800'
-                                : 'text-slate-500 hover:text-slate-800'
-                            }`}
-                          >
-                            Paybill
-                          </button>
-                        </div>
-
-                        {/* Credentials inputs */}
-                        <div className="flex items-center gap-2">
-                          {mpesaQrType === 'buy_goods' ? (
-                            <div className="flex items-center gap-1.5 text-xs">
-                              <span className="text-slate-500 font-medium whitespace-nowrap">Till</span>
-                              <input
-                                type="text"
-                                value={tillNumber}
-                                onChange={(e) => setTillNumber(e.target.value)}
-                                className="w-24 min-h-[36px] bg-white border border-slate-300 rounded-lg px-2 py-1 font-mono tabular-nums font-bold text-slate-800 text-xs focus:outline-hidden focus:border-emerald-500"
-                                placeholder="882910"
-                              />
-                            </div>
-                          ) : (
-                            <div className="flex items-center gap-1.5 text-xs">
-                              <span className="text-slate-500 font-medium whitespace-nowrap">Paybill</span>
-                              <input
-                                type="text"
-                                value={paybillNumber}
-                                onChange={(e) => setPaybillNumber(e.target.value)}
-                                className="w-20 min-h-[36px] bg-white border border-slate-300 rounded-lg px-2 py-1 font-mono tabular-nums font-bold text-slate-800 text-xs focus:outline-hidden"
-                                placeholder="522522"
-                              />
-                              <span className="text-slate-500 font-medium whitespace-nowrap">Account</span>
-                              <input
-                                type="text"
-                                value={accountNumber}
-                                onChange={(e) => setAccountNumber(e.target.value)}
-                                className="w-24 min-h-[36px] bg-white border border-slate-300 rounded-lg px-2 py-1 font-mono tabular-nums font-bold text-slate-800 text-xs focus:outline-hidden"
-                                placeholder="ACC"
-                              />
-                            </div>
-                          )}
-                        </div>
-                      </div>
-
-                      {/* QR Display Card */}
-                      <div className="bg-white dark:bg-slate-900 border border-emerald-300 dark:border-emerald-800 rounded-xl p-3.5 flex flex-col sm:flex-row items-center gap-4">
-                        {/* Dynamic QR Code Canvas */}
-                        <div className="relative shrink-0 w-36 h-36 bg-emerald-50/40 dark:bg-white rounded-xl border border-emerald-200 dark:border-emerald-800 flex items-center justify-center p-1 overflow-hidden">
-                          {isGeneratingInlineQr || !inlineQrUrl ? (
-                            <div className="flex flex-col items-center gap-1 text-emerald-700">
-                              <Loader2 className="w-6 h-6 animate-spin" />
-                              <span className="text-[10px] font-bold">Creating QR...</span>
-                            </div>
-                          ) : (
-                            <img
-                              src={inlineQrUrl}
-                              alt="M-Pesa QR Code"
-                              className="w-full h-full object-contain rounded-lg"
-                            />
-                          )}
-                        </div>
-
-                        {/* QR Details and Scan Prompt */}
-                        <div className="flex-1 text-left space-y-1.5">
-                          <div className="flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400">
-                            <span className="font-semibold text-emerald-700 dark:text-emerald-400">
-                              Amount Pre-Filled
+                      {/* Owner-Locked Manual M-Pesa Credentials */}
+                      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-3 space-y-2">
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                          <div className="flex items-center gap-1.5 text-slate-700 dark:text-slate-200 font-semibold">
+                            <Lock className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                            <span>
+                              {resolvedManualMpesa.source === 'branch_override'
+                                ? `${currentLocation.name} Override`
+                                : resolvedManualMpesa.source === 'store_default'
+                                ? 'Store Default'
+                                : 'Manual M-Pesa'}
                             </span>
-                            <span className="font-mono font-semibold tabular-nums text-slate-600 dark:text-slate-300">
-                              {mpesaQrType === 'buy_goods' ? `Till ${tillNumber}` : `PB ${paybillNumber}`}
+                            <span className="text-slate-300 dark:text-slate-600">·</span>
+                            <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                              Locked by Business Owner
                             </span>
                           </div>
 
-                          <div className="text-xl font-bold font-mono tabular-nums text-emerald-700 dark:text-emerald-400 tracking-tight">
-                            {currentLocation.currency} {cartTotal.toFixed(2)}
-                          </div>
-
-                          <p className="text-[11px] text-slate-600 dark:text-slate-400 leading-snug">
-                            Customer points phone camera or M-Pesa App at QR. Amount and Till will automatically populate.
-                          </p>
-
-                          <div className="pt-1 flex items-center gap-2">
-                            <button
-                              type="button"
-                              onClick={() => setIsCustomerQrModalOpen(true)}
-                              className="min-h-[40px] text-xs font-semibold text-emerald-700 dark:text-emerald-300 hover:text-emerald-800 dark:hover:text-emerald-200 bg-emerald-50 dark:bg-emerald-950/50 hover:bg-emerald-100 dark:hover:bg-emerald-900/50 border border-emerald-200 dark:border-emerald-800 px-3 py-1.5 rounded-lg transition flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
-                            >
-                              <Maximize2 className="w-3.5 h-3.5 shrink-0" />
-                              <span>Expand Customer Display</span>
-                            </button>
+                          {canManageManualMpesa && (
                             <button
                               type="button"
                               onClick={() => {
-                                const payload = mpesaQrType === 'buy_goods'
-                                  ? `BG|${tillNumber.trim()}|${cartTotal.toFixed(2)}|${currentLocation.name}`
-                                  : `PB|${paybillNumber.trim()}|${accountNumber.trim()}|${cartTotal.toFixed(2)}|${currentLocation.name}`;
-                                navigator.clipboard.writeText(payload);
-                                setIsCopiedQrPayload(true);
-                                setTimeout(() => setIsCopiedQrPayload(false), 2000);
+                                onClose();
+                                openBusinessSettings('settlement');
                               }}
-                              className="min-h-[40px] text-xs font-medium text-slate-600 dark:text-slate-300 hover:text-slate-800 dark:hover:text-white bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 px-3 py-1.5 rounded-lg transition flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
-                              title="Copy raw QR payload text"
+                              className="text-[11px] font-semibold text-blue-600 dark:text-blue-400 hover:underline cursor-pointer"
                             >
-                              {isCopiedQrPayload ? (
-                                <>
-                                  <Check className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
-                                  <span className="text-emerald-700 dark:text-emerald-400 font-semibold">Copied</span>
-                                </>
-                              ) : (
-                                <>
-                                  <Copy className="w-3.5 h-3.5 text-slate-500 dark:text-slate-400" />
-                                  <span>Copy</span>
-                                </>
-                              )}
+                              Manage in Settings
                             </button>
+                          )}
+                        </div>
+
+                        {hasManualDestinationNumber ? (
+                          <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-slate-100 dark:border-slate-800">
+                            {mpesaQrType === 'buy_goods' ? (
+                              <div className="flex items-center gap-2 text-xs">
+                                <span className="text-slate-500 dark:text-slate-400 font-medium">
+                                  Buy Goods Till
+                                </span>
+                                <span className="font-mono tabular-nums font-bold text-sm text-emerald-700 dark:text-emerald-400">
+                                  {tillNumber}
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    navigator.clipboard.writeText(tillNumber);
+                                    setCopiedCredKey('till');
+                                    setTimeout(() => setCopiedCredKey(null), 1800);
+                                  }}
+                                  className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white cursor-pointer"
+                                >
+                                  {copiedCredKey === 'till' ? (
+                                    <Check className="w-3 h-3 text-emerald-600" />
+                                  ) : (
+                                    <Copy className="w-3 h-3" />
+                                  )}
+                                  <span>{copiedCredKey === 'till' ? 'Copied' : 'Copy'}</span>
+                                </button>
+                              </div>
+                            ) : (
+                              <div className="flex flex-wrap items-center gap-3 text-xs">
+                                <div className="flex items-center gap-1.5">
+                                  <span className="text-slate-500 dark:text-slate-400 font-medium">Paybill</span>
+                                  <span className="font-mono tabular-nums font-bold text-sm text-emerald-700 dark:text-emerald-400">
+                                    {paybillNumber}
+                                  </span>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      navigator.clipboard.writeText(paybillNumber);
+                                      setCopiedCredKey('paybill');
+                                      setTimeout(() => setCopiedCredKey(null), 1800);
+                                    }}
+                                    className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white cursor-pointer"
+                                  >
+                                    {copiedCredKey === 'paybill' ? (
+                                      <Check className="w-3 h-3 text-emerald-600" />
+                                    ) : (
+                                      <Copy className="w-3 h-3" />
+                                    )}
+                                    <span>{copiedCredKey === 'paybill' ? 'Copied' : 'Copy'}</span>
+                                  </button>
+                                </div>
+                                {accountNumber && (
+                                  <div className="flex items-center gap-1.5">
+                                    <span className="text-slate-500 dark:text-slate-400 font-medium">Account</span>
+                                    <span className="font-mono tabular-nums font-bold text-sm text-slate-900 dark:text-slate-100">
+                                      {accountNumber}
+                                    </span>
+                                  </div>
+                                )}
+                              </div>
+                            )}
+
+                            <span className="text-[11px] font-mono tabular-nums font-semibold text-slate-700 dark:text-slate-300">
+                              {currentLocation.currency} {cartTotal.toFixed(2)}
+                            </span>
+                          </div>
+                        ) : (
+                          <div className="pt-1 border-t border-slate-100 dark:border-slate-800 text-xs text-amber-700 dark:text-amber-300 flex items-center justify-between gap-2">
+                            <span>
+                              No manual Till or Paybill number configured yet. Ask the Business Owner to save details in Settings → Payment &amp; Settlement.
+                            </span>
+                          </div>
+                        )}
+                      </div>
+
+                      {/* Dynamic QR Card (when owner-saved Till/Paybill number exists) */}
+                      {hasManualDestinationNumber && (
+                        <div className="bg-white dark:bg-slate-900 border border-emerald-300 dark:border-emerald-800 rounded-xl p-3.5 flex flex-col sm:flex-row items-center gap-4">
+                          {/* Dynamic QR Code Canvas */}
+                          <div className="relative shrink-0 w-36 h-36 bg-white rounded-xl border border-emerald-200 dark:border-emerald-800 flex items-center justify-center p-1 overflow-hidden">
+                            {isGeneratingInlineQr || !inlineQrUrl ? (
+                              <div className="flex flex-col items-center gap-1 text-emerald-700">
+                                <Loader2 className="w-6 h-6 animate-spin" />
+                                <span className="text-[10px] font-bold">Creating QR...</span>
+                              </div>
+                            ) : (
+                              <img
+                                src={inlineQrUrl}
+                                alt="M-Pesa QR Code"
+                                className="w-full h-full object-contain rounded-lg"
+                              />
+                            )}
+                          </div>
+
+                          {/* QR Details and Scan Prompt */}
+                          <div className="flex-1 text-left space-y-1.5">
+                            <div className="flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400">
+                              <span className="font-semibold text-emerald-700 dark:text-emerald-400">
+                                Dynamic Pre-Filled QR
+                              </span>
+                              <span className="font-mono font-semibold tabular-nums text-slate-600 dark:text-slate-300">
+                                {mpesaQrType === 'buy_goods' ? `Till ${tillNumber}` : `PB ${paybillNumber}`}
+                              </span>
+                            </div>
+
+                            <div className="text-xl font-bold font-mono tabular-nums text-emerald-700 dark:text-emerald-400 tracking-tight">
+                              {currentLocation.currency} {cartTotal.toFixed(2)}
+                            </div>
+
+                            <p className="text-[11px] text-slate-600 dark:text-slate-400 leading-snug">
+                              Customer scans with phone camera or M-Pesa App. Amount and destination pre-fill automatically.
+                            </p>
+
+                            <div className="pt-1 flex flex-wrap items-center gap-2">
+                              <button
+                                type="button"
+                                onClick={() => setIsCustomerQrModalOpen(true)}
+                                className="min-h-[38px] text-xs font-semibold text-emerald-700 dark:text-emerald-300 hover:text-emerald-800 dark:hover:text-emerald-200 bg-emerald-50 dark:bg-emerald-950/50 hover:bg-emerald-100 dark:hover:bg-emerald-900/50 border border-emerald-200 dark:border-emerald-800 px-3 py-1.5 rounded-lg transition flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                              >
+                                <Maximize2 className="w-3.5 h-3.5 shrink-0" />
+                                <span>Expand Customer Display</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const payload = mpesaQrType === 'buy_goods'
+                                    ? `BG|${tillNumber.trim()}|${cartTotal.toFixed(2)}|${currentBusiness?.name || currentLocation.name}`
+                                    : `PB|${paybillNumber.trim()}|${accountNumber.trim()}|${cartTotal.toFixed(2)}|${currentBusiness?.name || currentLocation.name}`;
+                                  navigator.clipboard.writeText(payload);
+                                  setIsCopiedQrPayload(true);
+                                  setTimeout(() => setIsCopiedQrPayload(false), 2000);
+                                }}
+                                className="min-h-[38px] text-xs font-medium text-slate-600 dark:text-slate-300 hover:text-slate-800 dark:hover:text-white bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 px-3 py-1.5 rounded-lg transition flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                                title="Copy raw QR payload text"
+                              >
+                                {isCopiedQrPayload ? (
+                                  <>
+                                    <Check className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                                    <span className="text-emerald-700 dark:text-emerald-400 font-semibold">Copied</span>
+                                  </>
+                                ) : (
+                                  <>
+                                    <Copy className="w-3.5 h-3.5 text-slate-500 dark:text-slate-400" />
+                                    <span>Copy Payload</span>
+                                  </>
+                                )}
+                              </button>
+                            </div>
                           </div>
                         </div>
-                      </div>
+                      )}
+
+                      {/* Official Safaricom Sticker Inline Card + Enlarge Trigger */}
+                      {manualStickerUrl && (
+                        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-3 flex flex-col sm:flex-row items-center gap-3.5">
+                          <button
+                            type="button"
+                            onClick={() => setIsStickerLightboxOpen(true)}
+                            className="shrink-0 w-28 h-24 bg-white rounded-lg border border-slate-200 p-1.5 flex items-center justify-center overflow-hidden hover:border-emerald-500 transition cursor-pointer"
+                            title="Click to enlarge Safaricom payment sticker"
+                          >
+                            {manualStickerAsset.src && !manualStickerAsset.cdnFailed ? (
+                              <img
+                                src={manualStickerAsset.src}
+                                alt="Safaricom Payment Sticker"
+                                referrerPolicy="no-referrer"
+                                onError={manualStickerAsset.handleImageError}
+                                className="max-w-full max-h-full object-contain rounded"
+                              />
+                            ) : (
+                              <QrCode className="w-7 h-7 text-emerald-600" />
+                            )}
+                          </button>
+
+                          <div className="flex-1 min-w-0 text-left space-y-1">
+                            <div className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                              Official Safaricom Payment Sticker
+                            </div>
+                            <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-snug">
+                              {manualStickerAsset.cdnFailed
+                                ? 'Sticker image queued offline · Till/Paybill details shown inside enlarged view.'
+                                : 'Show the enlarged merchant sticker at the counter so customers can scan directly with M-Pesa.'}
+                            </p>
+                            <div className="pt-1">
+                              <button
+                                type="button"
+                                id="checkout-enlarge-mpesa-sticker-btn"
+                                onClick={() => setIsStickerLightboxOpen(true)}
+                                className="min-h-[36px] inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold transition cursor-pointer"
+                              >
+                                <Maximize2 className="w-3.5 h-3.5 shrink-0" />
+                                <span>Enlarge Safaricom Sticker</span>
+                              </button>
+                            </div>
+                          </div>
+                        </div>
+                      )}
 
                       {/* Optional Manual M-Pesa SMS Receipt Entry */}
                       <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
@@ -1787,7 +1828,7 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
                             M-Pesa Confirmation Code (Optional)
                           </label>
                           <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                            Enter SMS receipt code after customer pays by QR/Till, or leave blank.
+                            Enter SMS receipt code after customer pays by QR/Till/Sticker, or leave blank.
                           </p>
                         </div>
                         <input
@@ -1813,12 +1854,16 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
                         </div>
                         <div className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
                           {isDemoMode
-                            ? `Sandbox · Till ${tillNumber}`
+                            ? `Sandbox${tillNumber ? ` · Till ${tillNumber}` : ''}`
                             : effectiveDarajaConfig
                             ? `${effectiveDarajaConfig.environment === 'production' ? 'Daraja Live' : 'Daraja Sandbox'} · ${
                                 effectiveDarajaConfig.transactionType === 'CustomerPayBillOnline' ? 'Paybill' : 'Till'
                               } ${effectiveDarajaConfig.partyB || effectiveDarajaConfig.shortCode}`
-                            : `Till ${tillNumber}`}
+                            : tillNumber
+                            ? `Till ${tillNumber}`
+                            : paybillNumber
+                            ? `Paybill ${paybillNumber}`
+                            : 'Daraja Required'}
                         </div>
                       </div>
 
@@ -3381,6 +3426,28 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
         </div>
       </div>
     </ModalOverlay>
+
+      {/* Dedicated Full-Screen Safaricom Sticker Lightbox Modal */}
+      <MpesaStickerLightboxModal
+        isOpen={isStickerLightboxOpen}
+        onClose={() => setIsStickerLightboxOpen(false)}
+        stickerUrl={manualStickerUrl}
+        businessName={currentBusiness?.name || currentLocation.name}
+        branchName={currentLocation.name}
+        mode={mpesaQrType}
+        tillNumber={tillNumber}
+        paybillNumber={paybillNumber}
+        accountNumber={accountNumber}
+        amount={cartTotal}
+        currency={currentLocation.currency}
+        sourceLabel={
+          resolvedManualMpesa.source === 'branch_override'
+            ? 'Branch Override'
+            : resolvedManualMpesa.source === 'store_default'
+            ? 'Store Default'
+            : undefined
+        }
+      />
 
       {/* Dedicated Customer Facing M-Pesa QR Modal */}
       <CustomerFacingMpesaQrModal

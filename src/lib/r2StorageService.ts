@@ -21,6 +21,7 @@ export const BRANDING_CACHE_API_NAME = 'sokopos-branding-cdn-v1';
 export const PRODUCT_PHOTOS_CACHE_API_NAME = 'sokopos-product-photos-v1';
 export const BRANDING_URL_MAP_STORAGE_KEY = 'sokopos_branding_cdn_urls_v1';
 export const TENANT_BRANDING_URL_MAP_STORAGE_KEY = 'sokopos_tenant_branding_cdn_urls_v1';
+export const TENANT_MPESA_STICKERS_STORAGE_KEY = 'sokopos_tenant_mpesa_stickers_v1';
 export const BOOT_LOGO_STORAGE_KEY = 'sokopos_platform_logo_v1';
 
 export const BUNDLED_STATIC_LOGO_PATH = '/sokopos-logo.svg';
@@ -426,6 +427,111 @@ export function writeCachedTenantLogo(
   }
 }
 
+export interface CachedMpesaStickerRecord {
+  url: string;
+  r2ObjectKey?: string | null;
+  fileName?: string;
+  width?: number;
+  height?: number;
+  aspectRatio?: string;
+  updatedAt?: string;
+  cachedAt: number;
+}
+
+function buildMpesaStickerCacheKey(businessId: string, locationId?: string | null): string {
+  return locationId ? `${businessId}::${locationId}` : `${businessId}::default`;
+}
+
+export function readCachedMpesaStickerMap(): Record<string, CachedMpesaStickerRecord> {
+  if (typeof window === 'undefined' || !window.localStorage) return {};
+  try {
+    const raw = window.localStorage.getItem(TENANT_MPESA_STICKERS_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Record<string, any>;
+    if (!parsed || typeof parsed !== 'object') return {};
+
+    const clean: Record<string, CachedMpesaStickerRecord> = {};
+    let mutated = false;
+    Object.keys(parsed).forEach((compositeKey) => {
+      const bizId = compositeKey.split('::')[0];
+      const entry = parsed[compositeKey];
+      if (entry && isCdnHttpsUrl(entry.url) && !isExpiredSignedUrl(entry.url)) {
+        clean[compositeKey] = {
+          url: entry.url,
+          r2ObjectKey:
+            typeof entry.r2ObjectKey === 'string' && isValidTenantR2Key(entry.r2ObjectKey, bizId)
+              ? entry.r2ObjectKey
+              : extractR2KeyFromUrl(entry.url),
+          fileName: typeof entry.fileName === 'string' ? entry.fileName : undefined,
+          width: typeof entry.width === 'number' ? entry.width : undefined,
+          height: typeof entry.height === 'number' ? entry.height : undefined,
+          aspectRatio: typeof entry.aspectRatio === 'string' ? entry.aspectRatio : undefined,
+          updatedAt: typeof entry.updatedAt === 'string' ? entry.updatedAt : undefined,
+          cachedAt: typeof entry.cachedAt === 'number' ? entry.cachedAt : Date.now(),
+        };
+      } else if (entry !== undefined) {
+        mutated = true;
+      }
+    });
+
+    if (mutated) {
+      window.localStorage.setItem(TENANT_MPESA_STICKERS_STORAGE_KEY, JSON.stringify(clean));
+    }
+    return clean;
+  } catch {
+    return {};
+  }
+}
+
+export function readCachedMpesaSticker(
+  businessId?: string | null,
+  locationId?: string | null
+): CachedMpesaStickerRecord | null {
+  if (!businessId || businessId === 'biz-demo') return null;
+  const map = readCachedMpesaStickerMap();
+  return map[buildMpesaStickerCacheKey(businessId, locationId)] || null;
+}
+
+export function writeCachedMpesaSticker(
+  businessId: string,
+  locationId: string | null | undefined,
+  entry: Omit<CachedMpesaStickerRecord, 'cachedAt'> | null
+): void {
+  if (!businessId || businessId === 'biz-demo') return;
+  const compositeKey = buildMpesaStickerCacheKey(businessId, locationId);
+
+  if (typeof window !== 'undefined' && window.localStorage) {
+    try {
+      const current = readCachedMpesaStickerMap();
+      if (entry && isCdnHttpsUrl(entry.url) && !isExpiredSignedUrl(entry.url)) {
+        current[compositeKey] = {
+          url: entry.url,
+          r2ObjectKey: entry.r2ObjectKey ?? extractR2KeyFromUrl(entry.url),
+          fileName: entry.fileName,
+          width: entry.width,
+          height: entry.height,
+          aspectRatio: entry.aspectRatio,
+          updatedAt: entry.updatedAt,
+          cachedAt: Date.now(),
+        };
+      } else {
+        delete current[compositeKey];
+      }
+      window.localStorage.setItem(TENANT_MPESA_STICKERS_STORAGE_KEY, JSON.stringify(current));
+    } catch {
+      // ignore localStorage quota errors
+    }
+  }
+
+  const kvKey = locationId ? `mpesa_sticker_${businessId}_${locationId}` : `mpesa_sticker_${businessId}`;
+  if (entry && isCdnHttpsUrl(entry.url)) {
+    void saveLargeKvAsset(kvKey, entry.url, entry.fileName || null).catch(() => {});
+    void warmBrandingAssetCache(entry.url).catch(() => {});
+  } else {
+    void saveLargeKvAsset(kvKey, null).catch(() => {});
+  }
+}
+
 export function syncCachedBrandingFromPlatformSettings(settings: PlatformSettings): void {
   if (typeof window === 'undefined') return;
   if (settings.platformLogo !== undefined) {
@@ -509,6 +615,7 @@ async function getAuthBearerToken(): Promise<string> {
 async function uploadBlobToR2Api(params: {
   scope: 'platform' | 'tenant' | 'product';
   slotId?: BrandingSlotId;
+  assetSlot?: 'logo' | 'mpesa_sticker';
   businessId?: string;
   productId?: string;
   blob: Blob;
@@ -525,6 +632,7 @@ async function uploadBlobToR2Api(params: {
   const formData = new FormData();
   formData.append('scope', params.scope);
   if (params.slotId) formData.append('slotId', params.slotId);
+  if (params.assetSlot) formData.append('assetSlot', params.assetSlot);
   if (params.businessId) formData.append('businessId', params.businessId);
   if (params.productId) formData.append('productId', params.productId);
   if (params.previousObjectKey) formData.append('previousObjectKey', params.previousObjectKey);
@@ -644,6 +752,48 @@ export async function uploadTenantLogoToR2(params: {
   return uploaded;
 }
 
+export async function uploadManualMpesaStickerToR2(params: {
+  businessId: string;
+  locationId?: string | null;
+  blob: Blob;
+  fileName: string;
+  contentType?: string;
+  width?: number;
+  height?: number;
+  aspectRatio?: string;
+  previousObjectKey?: string | null;
+  onProgress?: (pct: number) => void;
+}): Promise<{ publicUrl: string; objectKey: string; contentType: string; bytes: number }> {
+  if (!params.businessId || params.businessId === 'biz-demo') {
+    throw new Error('Demo store stickers cannot be uploaded to Cloudflare R2.');
+  }
+  const cleanName = params.fileName?.trim()
+    ? `mpesa-sticker-${params.fileName.trim()}`
+    : 'mpesa-sticker.webp';
+  const uploaded = await uploadBlobToR2Api({
+    scope: 'tenant',
+    assetSlot: 'mpesa_sticker',
+    businessId: params.businessId,
+    blob: params.blob,
+    fileName: cleanName,
+    contentType: params.contentType,
+    previousObjectKey: params.previousObjectKey,
+    onProgress: params.onProgress,
+  });
+
+  writeCachedMpesaSticker(params.businessId, params.locationId, {
+    url: uploaded.publicUrl,
+    r2ObjectKey: uploaded.objectKey,
+    fileName: params.fileName,
+    width: params.width,
+    height: params.height,
+    aspectRatio: params.aspectRatio,
+    updatedAt: new Date().toISOString(),
+  });
+
+  return uploaded;
+}
+
 export async function uploadProductPhotoToR2(params: {
   businessId: string;
   productId?: string;
@@ -670,6 +820,7 @@ export async function uploadProductPhotoToR2(params: {
 
 export async function deleteR2Object(params: {
   scope: 'platform' | 'tenant' | 'product';
+  assetSlot?: 'logo' | 'mpesa_sticker';
   businessId?: string;
   objectKey?: string | null;
 }): Promise<void> {
@@ -689,6 +840,7 @@ export async function deleteR2Object(params: {
       },
       body: JSON.stringify({
         scope: params.scope,
+        ...(params.assetSlot ? { assetSlot: params.assetSlot } : {}),
         businessId: params.businessId,
         objectKey: cleanKey,
       }),

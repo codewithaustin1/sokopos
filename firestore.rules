@@ -465,6 +465,59 @@ service cloud.firestore {
               isValidDarajaConfigMap(data.darajaConfig));
     }
 
+    function isValidManualMpesaConfigMap(cfg, bizId) {
+      return cfg is map &&
+             !('stickerBase64' in cfg) &&
+             cfg.keys().hasAll(['mode', 'tillNumber', 'paybillNumber', 'accountNumber']) &&
+             cfg.keys().hasOnly([
+               'enabled',
+               'useBranchOverride',
+               'mode',
+               'tillNumber',
+               'paybillNumber',
+               'accountNumber',
+               'stickerUrl',
+               'stickerR2Key',
+               'stickerFileName',
+               'stickerWidth',
+               'stickerHeight',
+               'stickerAspectRatio',
+               'inheritStoreSticker',
+               'updatedAt',
+               'updatedBy'
+             ]) &&
+             cfg.mode in ['buy_goods', 'paybill'] &&
+             cfg.tillNumber is string && cfg.tillNumber.size() <= 16 && cfg.tillNumber.matches('^[0-9]{0,16}$') &&
+             cfg.paybillNumber is string && cfg.paybillNumber.size() <= 16 && cfg.paybillNumber.matches('^[0-9]{0,16}$') &&
+             cfg.accountNumber is string && cfg.accountNumber.size() <= 48 &&
+             (!('enabled' in cfg) || cfg.enabled is bool) &&
+             (!('useBranchOverride' in cfg) || cfg.useBranchOverride is bool) &&
+             (!('inheritStoreSticker' in cfg) || cfg.inheritStoreSticker is bool) &&
+             (!('stickerUrl' in cfg) || isValidBrandingUrlOrEmpty(cfg.stickerUrl)) &&
+             (!('stickerR2Key' in cfg) || isValidTenantR2KeyOrEmpty(cfg.stickerR2Key, bizId)) &&
+             (!('stickerFileName' in cfg) || cfg.stickerFileName == null || (cfg.stickerFileName is string && cfg.stickerFileName.size() <= 160)) &&
+             (!('stickerWidth' in cfg) || isValidBrandingDimension(cfg.stickerWidth)) &&
+             (!('stickerHeight' in cfg) || isValidBrandingDimension(cfg.stickerHeight)) &&
+             (!('stickerAspectRatio' in cfg) || cfg.stickerAspectRatio == null || (cfg.stickerAspectRatio is string && cfg.stickerAspectRatio.size() <= 32)) &&
+             (!('updatedAt' in cfg) || cfg.updatedAt == null || (cfg.updatedAt is string && cfg.updatedAt.size() <= 64)) &&
+             (!('updatedBy' in cfg) || cfg.updatedBy == null || (cfg.updatedBy is string && cfg.updatedBy.size() <= 160));
+    }
+
+    function isValidEntityManualMpesa(data, bizId, isBranch) {
+      return (
+        !('manualMpesaSettings' in data) ||
+        data.manualMpesaSettings == null ||
+        isValidManualMpesaConfigMap(data.manualMpesaSettings, bizId)
+      ) && (
+        !isBranch || (
+          (!('mpesaType' in data) || data.mpesaType == null || data.mpesaType in ['buy_goods', 'paybill']) &&
+          (!('mpesaTill' in data) || data.mpesaTill == null || (data.mpesaTill is string && data.mpesaTill.size() <= 16 && data.mpesaTill.matches('^[0-9]{0,16}$'))) &&
+          (!('mpesaPaybill' in data) || data.mpesaPaybill == null || (data.mpesaPaybill is string && data.mpesaPaybill.size() <= 16 && data.mpesaPaybill.matches('^[0-9]{0,16}$'))) &&
+          (!('mpesaAccount' in data) || data.mpesaAccount == null || (data.mpesaAccount is string && data.mpesaAccount.size() <= 48))
+        )
+      );
+    }
+
     function isValidTransactionEtimsPins(data) {
       return !('etimsData' in data) ||
              data.etimsData == null ||
@@ -513,7 +566,7 @@ service cloud.firestore {
       );
       allow create: if isEmailVerified() && isValidId(businessId) && (
         !('legalConsent' in request.resource.data) || isValidLegalConsent(request.resource.data.legalConsent)
-      ) && isValidBusinessTaxFields(request.resource.data) && isValidBusinessBrandingSettings(request.resource.data, businessId) && isValidEntityDarajaConfig(request.resource.data) && isValidReferralFields(request.resource.data) && (
+      ) && isValidBusinessTaxFields(request.resource.data) && isValidBusinessBrandingSettings(request.resource.data, businessId) && isValidEntityDarajaConfig(request.resource.data) && isValidEntityManualMpesa(request.resource.data, businessId, false) && isValidReferralFields(request.resource.data) && (
         isSuperAdmin() ||
         (
           businessId != 'biz-demo' &&
@@ -540,6 +593,9 @@ service cloud.firestore {
       ) && (
         !request.resource.data.diff(resource.data).affectedKeys().hasAny(['darajaConfig']) ||
         isValidEntityDarajaConfig(request.resource.data)
+      ) && (
+        !request.resource.data.diff(resource.data).affectedKeys().hasAny(['manualMpesaSettings']) ||
+        isValidEntityManualMpesa(request.resource.data, businessId, false)
       ) && isValidReferralFields(request.resource.data) && (
         isSuperAdmin() ||
         (
@@ -549,6 +605,7 @@ service cloud.firestore {
           ) &&
           (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['taxNumber', 'taxSettings']) || isOwnerOrBusinessOwnerRole(businessId)) &&
           (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['darajaConfig']) || isOwnerOrBusinessOwnerRole(businessId)) &&
+          (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['manualMpesaSettings']) || isOwnerOrBusinessOwnerRole(businessId)) &&
           (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['referredByAffiliateId', 'referredByCode', 'referredAt']) ||
             (isOwnerOf(businessId) && hasUnsetReferralFields(resource.data))) &&
           !request.resource.data.diff(resource.data).affectedKeys().hasAny([
@@ -675,7 +732,7 @@ service cloud.firestore {
         (resource != null && resource.data.businessId is string && hasTenantAccess(resource.data.businessId))
       );
       allow list: if hasTenantListAccess(resource.data.businessId);
-      allow create: if isValidId(locationId) && isValidLocationDigitaxFields(request.resource.data) && isValidEntityDarajaConfig(request.resource.data) && (
+      allow create: if isValidId(locationId) && isValidLocationDigitaxFields(request.resource.data) && isValidEntityDarajaConfig(request.resource.data) && isValidEntityManualMpesa(request.resource.data, request.resource.data.businessId, true) && (
         isSuperAdmin() ||
         (
           isEmailVerified() &&
@@ -683,10 +740,11 @@ service cloud.firestore {
           request.resource.data.businessId.size() > 0 &&
           request.resource.data.businessId != 'biz-demo' &&
           hasTenantAccess(request.resource.data.businessId) &&
-          (!('darajaConfig' in request.resource.data) || isOwnerOrBusinessOwnerRole(request.resource.data.businessId))
+          (!('darajaConfig' in request.resource.data) || isOwnerOrBusinessOwnerRole(request.resource.data.businessId)) &&
+          (!('manualMpesaSettings' in request.resource.data) || isOwnerOrBusinessOwnerRole(request.resource.data.businessId))
         )
       );
-      allow update: if isValidId(locationId) && isValidLocationDigitaxFields(request.resource.data) && isValidEntityDarajaConfig(request.resource.data) && (
+      allow update: if isValidId(locationId) && isValidLocationDigitaxFields(request.resource.data) && isValidEntityDarajaConfig(request.resource.data) && isValidEntityManualMpesa(request.resource.data, request.resource.data.businessId, true) && (
         isSuperAdmin() ||
         (
           resource != null &&
@@ -703,7 +761,12 @@ service cloud.firestore {
               'digitaxKeyMasked',
               'digitaxKeyUpdatedAt',
               'digitaxOverrideEnabled',
-              'darajaConfig'
+              'darajaConfig',
+              'manualMpesaSettings',
+              'mpesaType',
+              'mpesaTill',
+              'mpesaPaybill',
+              'mpesaAccount'
             ]) ||
             isOwnerOrBusinessOwnerRole(resource.data.businessId)
           )

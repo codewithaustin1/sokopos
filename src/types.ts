@@ -252,6 +252,26 @@ export interface DarajaC2BReceipt {
   claimedReceiptNumber?: string;
 }
 
+export type ManualMpesaMode = 'buy_goods' | 'paybill';
+
+export interface ManualMpesaConfig {
+  enabled?: boolean;
+  useBranchOverride?: boolean;
+  mode: ManualMpesaMode;
+  tillNumber: string;
+  paybillNumber: string;
+  accountNumber: string;
+  stickerUrl?: string | null;
+  stickerR2Key?: string | null;
+  stickerFileName?: string;
+  stickerWidth?: number;
+  stickerHeight?: number;
+  stickerAspectRatio?: string;
+  inheritStoreSticker?: boolean;
+  updatedAt?: string;
+  updatedBy?: string;
+}
+
 export interface DarajaMerchantConfig {
   status: DarajaConfigStatus;
   environment: DarajaEnvironment;
@@ -302,6 +322,7 @@ export interface Business {
   referredByCode?: string; // Affiliate referral code captured on signup
   referredAt?: string; // ISO timestamp of referral attribution
   darajaConfig?: DarajaMerchantConfig;
+  manualMpesaSettings?: ManualMpesaConfig;
   subscription?: {
     status?: 'active' | 'expired' | 'trial' | 'grace_period';
     expiresAt?: string;
@@ -395,6 +416,7 @@ export interface Location {
   digitaxKeyUpdatedAt?: string;
   digitaxOverrideEnabled?: boolean;
   darajaConfig?: DarajaMerchantConfig;
+  manualMpesaSettings?: ManualMpesaConfig;
 }
 
 export interface Category {

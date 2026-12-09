@@ -1123,3 +1123,172 @@ export async function optimizeProductPhotoToWebp(
     URL.revokeObjectURL(sourceUrl);
   }
 }
+
+export interface OptimizedMpesaStickerResult {
+  blob: Blob;
+  contentType: string;
+  extension: string;
+  width: number;
+  height: number;
+  aspectRatioLabel: string;
+  sizeKb: number;
+  format: string;
+}
+
+/**
+ * Validates and optimizes a Safaricom-issued M-Pesa sticker image (PNG, JPG, WebP, SVG)
+ * while strictly preserving its natural aspect ratio (max 1400×1400 contain) so printed
+ * Till/Paybill numbers and QR matrices remain crisp and scannable on enlarge view.
+ */
+export async function optimizeMpesaStickerToBlob(
+  file: File
+): Promise<OptimizedMpesaStickerResult> {
+  const validation = validateBrandingAssetFile(file, {
+    allowIco: false,
+    maxBytes: 5 * 1024 * 1024,
+    label: 'Safaricom M-Pesa sticker',
+  });
+  if (!validation.valid) {
+    throw new Error(
+      validation.error || 'Please select a valid PNG, JPG, WebP, or SVG sticker image (max 5 MB).'
+    );
+  }
+
+  const lowerName = (file.name || '').toLowerCase();
+  const gcd = (a: number, b: number): number => (b === 0 ? a : gcd(b, a % b));
+  const formatRatio = (w: number, h: number): string => {
+    const div = gcd(Math.max(1, w), Math.max(1, h));
+    return `${Math.round(w / div)}:${Math.round(h / div)}`;
+  };
+
+  // Vector SVG sticker path
+  if (file.type === 'image/svg+xml' || lowerName.endsWith('.svg')) {
+    const rawSvg = await file.text();
+    const safeSvg = sanitizeSvgTextIfNeeded(rawSvg);
+    const blob = new Blob([safeSvg], { type: 'image/svg+xml' });
+    if (blob.size > 1024 * 1024) {
+      throw new Error('SVG sticker exceeds 1 MB. Export as PNG or WebP.');
+    }
+    const objUrl = URL.createObjectURL(blob);
+    try {
+      const check = await inspectImageAsset(objUrl);
+      const dims = check.valid
+        ? { width: check.width, height: check.height }
+        : extractSvgDimensionsFromMarkup(safeSvg) || { width: 800, height: 1000 };
+      return {
+        blob,
+        contentType: 'image/svg+xml',
+        extension: 'svg',
+        width: dims.width,
+        height: dims.height,
+        aspectRatioLabel: formatRatio(dims.width, dims.height),
+        sizeKb: Math.max(1, Math.round(blob.size / 1024)),
+        format: 'SVG',
+      };
+    } finally {
+      URL.revokeObjectURL(objUrl);
+    }
+  }
+
+  // Raster sticker path preserving natural aspect ratio up to 1400×1400
+  const MAX_EDGE = 1400;
+  const sourceObjUrl = URL.createObjectURL(file);
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error('Could not decode the selected sticker image file.'));
+      el.src = sourceObjUrl;
+    });
+
+    const origW = img.naturalWidth || img.width;
+    const origH = img.naturalHeight || img.height;
+    if (!origW || !origH) {
+      throw new Error('Selected sticker image has invalid dimensions (0 × 0).');
+    }
+
+    // Preserve pristine original raster file when already within bounds and lightweight
+    if (origW <= MAX_EDGE && origH <= MAX_EDGE && file.size <= 900 * 1024) {
+      const contentType =
+        file.type ||
+        (lowerName.endsWith('.webp')
+          ? 'image/webp'
+          : lowerName.endsWith('.png')
+          ? 'image/png'
+          : 'image/jpeg');
+      const ext =
+        contentType === 'image/webp' ? 'webp' : contentType === 'image/png' ? 'png' : 'jpg';
+      return {
+        blob: file,
+        contentType,
+        extension: ext,
+        width: origW,
+        height: origH,
+        aspectRatioLabel: formatRatio(origW, origH),
+        sizeKb: Math.max(1, Math.round(file.size / 1024)),
+        format: ext.toUpperCase(),
+      };
+    }
+
+    const scale = Math.min(1, MAX_EDGE / origW, MAX_EDGE / origH);
+    const width = Math.max(1, Math.round(origW * scale));
+    const height = Math.max(1, Math.round(origH * scale));
+
+    const canvas = document.createElement('canvas');
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) {
+      throw new Error('Canvas 2D context is unavailable in this browser.');
+    }
+
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(img, 0, 0, width, height);
+
+    const hasAlphaFormat =
+      file.type === 'image/png' ||
+      file.type === 'image/webp' ||
+      lowerName.endsWith('.png') ||
+      lowerName.endsWith('.webp');
+
+    let targetMime: 'image/webp' | 'image/png' | 'image/jpeg' = hasAlphaFormat
+      ? 'image/webp'
+      : 'image/jpeg';
+    let quality = 0.9;
+    let blob = await canvasToBlob(canvas, targetMime, quality);
+    if (!blob && targetMime === 'image/webp') {
+      targetMime = 'image/png';
+      blob = await canvasToBlob(canvas, targetMime, 0.92);
+    }
+    if (!blob) {
+      throw new Error('Failed to encode Safaricom sticker image.');
+    }
+
+    const maxBytes = 1.5 * 1024 * 1024;
+    while (blob && blob.size > maxBytes && quality >= 0.55) {
+      quality -= 0.1;
+      const nextMime = targetMime === 'image/png' ? 'image/webp' : targetMime;
+      const next = await canvasToBlob(canvas, nextMime, quality);
+      if (next) {
+        blob = next;
+        targetMime = nextMime;
+      }
+    }
+
+    const ext = targetMime === 'image/webp' ? 'webp' : targetMime === 'image/png' ? 'png' : 'jpg';
+    return {
+      blob,
+      contentType: blob.type || targetMime,
+      extension: ext,
+      width,
+      height,
+      aspectRatioLabel: formatRatio(width, height),
+      sizeKb: Math.max(1, Math.round(blob.size / 1024)),
+      format: ext.toUpperCase(),
+    };
+  } finally {
+    URL.revokeObjectURL(sourceObjUrl);
+  }
+}
+

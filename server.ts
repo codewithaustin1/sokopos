@@ -2747,6 +2747,21 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
             cleanDoc.isDeleted = Boolean(cleanDoc.isDeleted);
             Object.assign(cleanDoc, buildProductSearchIndexFields(cleanDoc));
           }
+          if (col === 'locations') {
+            delete cleanDoc.darajaConfig;
+            delete cleanDoc.manualMpesaSettings;
+            delete cleanDoc.mpesaType;
+            delete cleanDoc.mpesaTill;
+            delete cleanDoc.mpesaPaybill;
+            delete cleanDoc.mpesaAccount;
+            delete cleanDoc.digitaxBranchId;
+            delete cleanDoc.digitaxEnvironment;
+            delete cleanDoc.digitaxKraPin;
+            delete cleanDoc.digitaxHasApiKey;
+            delete cleanDoc.digitaxKeyMasked;
+            delete cleanDoc.digitaxKeyUpdatedAt;
+            delete cleanDoc.digitaxOverrideEnabled;
+          }
           if (col === 'cashiers') {
             cleanDoc.pin = '••••••••';
             if (cleanDoc.role !== undefined && cleanDoc.role !== null && String(cleanDoc.role).trim() !== '') {
@@ -14743,6 +14758,7 @@ Extract:
         const scope = scopeRaw as 'tenant' | 'platform' | 'product';
         const businessId = String(req.body?.businessId || '').trim();
         const slotIdRaw = String(req.body?.slotId || '').trim();
+        const assetSlotRaw = String(req.body?.assetSlot || '').trim().toLowerCase();
         const productIdRaw = String(req.body?.productId || '').trim();
         const previousObjectKey = String(req.body?.previousObjectKey || '').trim();
 
@@ -14759,18 +14775,26 @@ Extract:
           } catch (bizErr: any) {
             return res.status(400).json({ error: bizErr?.message || 'Invalid tenant businessId.' });
           }
+          const isMpesaStickerSlot = scope === 'tenant' && assetSlotRaw === 'mpesa_sticker';
           const allowedProductRoles = ['business_owner', 'manager', 'inventory_clerk', 'super_admin'];
+          const allowedRoles = isMpesaStickerSlot
+            ? ['business_owner', 'super_admin']
+            : scope === 'product'
+            ? allowedProductRoles
+            : ['business_owner', 'manager', 'super_admin'];
           const access = await verifyTenantCallerAccess(
             caller,
             businessId,
             true,
-            scope === 'product' ? allowedProductRoles : ['business_owner', 'manager', 'super_admin']
+            allowedRoles
           );
           if (!access.allowed) {
             return res.status(403).json({
               error:
                 access.reason === 'demo_store'
                   ? 'Demo store images cannot be uploaded to cloud object storage.'
+                  : isMpesaStickerSlot
+                  ? 'Only the Business Owner can upload Safaricom M-Pesa payment stickers.'
                   : scope === 'product'
                   ? 'Only the store owner, manager, or authorized inventory clerk can upload product catalog photos.'
                   : 'Only the store owner or an authorized manager can upload tenant branding assets.',
@@ -14841,6 +14865,7 @@ Extract:
       const scope = scopeRaw as 'tenant' | 'platform' | 'product';
       const businessId = String(req.body?.businessId || req.query?.businessId || '').trim();
       const objectKey = String(req.body?.objectKey || req.query?.objectKey || '').trim();
+      const assetSlotRaw = String(req.body?.assetSlot || req.query?.assetSlot || '').trim().toLowerCase();
 
       if (!objectKey) {
         return res.status(400).json({ error: 'objectKey is required.' });
@@ -14856,19 +14881,28 @@ Extract:
         } catch (bizErr: any) {
           return res.status(400).json({ error: bizErr?.message || 'Invalid tenant businessId.' });
         }
+        const isMpesaStickerSlot =
+          scope === 'tenant' &&
+          (assetSlotRaw === 'mpesa_sticker' || objectKey.toLowerCase().includes('mpesa-sticker'));
         const allowedProductRoles = ['business_owner', 'manager', 'inventory_clerk', 'super_admin'];
+        const allowedRoles = isMpesaStickerSlot
+          ? ['business_owner', 'super_admin']
+          : scope === 'product'
+          ? allowedProductRoles
+          : ['business_owner', 'manager', 'super_admin'];
         const access = await verifyTenantCallerAccess(
           caller,
           businessId,
           true,
-          scope === 'product' ? allowedProductRoles : ['business_owner', 'manager', 'super_admin']
+          allowedRoles
         );
         if (!access.allowed) {
           return res.status(403).json({
-            error:
-              scope === 'product'
-                ? 'Only the store owner, manager, or authorized inventory clerk can delete product catalog photos.'
-                : 'Only the store owner or an authorized manager can delete tenant branding assets.',
+            error: isMpesaStickerSlot
+              ? 'Only the Business Owner can remove Safaricom M-Pesa payment stickers.'
+              : scope === 'product'
+              ? 'Only the store owner, manager, or authorized inventory clerk can delete product catalog photos.'
+              : 'Only the store owner or an authorized manager can delete tenant branding assets.',
           });
         }
       }

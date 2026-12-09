@@ -154,6 +154,26 @@
             "updatedAt": { "type": "string", "maxLength": 64 },
             "updatedBy": { "type": "string", "maxLength": 160 }
           }
+        },
+        "manualMpesaSettings": {
+          "type": "object",
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "useBranchOverride": { "type": "boolean" },
+            "mode": { "type": "string", "enum": ["buy_goods", "paybill"] },
+            "tillNumber": { "type": "string", "pattern": "^[0-9]{0,16}$", "maxLength": 16 },
+            "paybillNumber": { "type": "string", "pattern": "^[0-9]{0,16}$", "maxLength": 16 },
+            "accountNumber": { "type": "string", "maxLength": 48 },
+            "stickerUrl": { "type": "string", "pattern": "^https://.+", "maxLength": 2048 },
+            "stickerR2Key": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+/branding/[a-zA-Z0-9_.\\-]+$", "maxLength": 512 },
+            "stickerFileName": { "type": "string", "maxLength": 160 },
+            "stickerWidth": { "type": "number" },
+            "stickerHeight": { "type": "number" },
+            "stickerAspectRatio": { "type": "string", "maxLength": 32 },
+            "inheritStoreSticker": { "type": "boolean" },
+            "updatedAt": { "type": "string", "maxLength": 64 },
+            "updatedBy": { "type": "string", "maxLength": 160 }
+          }
         }
       },
       "required": ["id", "name", "ownerEmail", "currency"]
@@ -334,6 +354,30 @@
             "c2bValidationUrl": { "type": "string", "maxLength": 512 },
             "c2bConfirmationUrl": { "type": "string", "maxLength": 512 },
             "c2bLastError": { "type": "string", "maxLength": 300 }
+          }
+        },
+        "mpesaType": { "type": "string", "enum": ["buy_goods", "paybill"] },
+        "mpesaTill": { "type": "string", "pattern": "^[0-9]{0,16}$", "maxLength": 16 },
+        "mpesaPaybill": { "type": "string", "pattern": "^[0-9]{0,16}$", "maxLength": 16 },
+        "mpesaAccount": { "type": "string", "maxLength": 48 },
+        "manualMpesaSettings": {
+          "type": "object",
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "useBranchOverride": { "type": "boolean" },
+            "mode": { "type": "string", "enum": ["buy_goods", "paybill"] },
+            "tillNumber": { "type": "string", "pattern": "^[0-9]{0,16}$", "maxLength": 16 },
+            "paybillNumber": { "type": "string", "pattern": "^[0-9]{0,16}$", "maxLength": 16 },
+            "accountNumber": { "type": "string", "maxLength": 48 },
+            "stickerUrl": { "type": "string", "pattern": "^https://.+", "maxLength": 2048 },
+            "stickerR2Key": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+/branding/[a-zA-Z0-9_.\\-]+$", "maxLength": 512 },
+            "stickerFileName": { "type": "string", "maxLength": 160 },
+            "stickerWidth": { "type": "number" },
+            "stickerHeight": { "type": "number" },
+            "stickerAspectRatio": { "type": "string", "maxLength": 32 },
+            "inheritStoreSticker": { "type": "boolean" },
+            "updatedAt": { "type": "string", "maxLength": 64 },
+            "updatedBy": { "type": "string", "maxLength": 160 }
           }
         }
       },

@@ -58,6 +58,7 @@ import { ResetStoreModal } from './ResetStoreModal';
 import { TaxManagementPanel } from './TaxManagementPanel';
 import { LoyaltySettingsPanel } from './LoyaltySettingsPanel';
 import { MerchantDarajaSettingsPanel } from './common/MerchantDarajaSettingsPanel';
+import { ManualMpesaSettingsPanel } from './common/ManualMpesaSettingsPanel';
 import { BillingHistoryPanel } from './BillingHistoryPanel';
 import { SettingsSectionHeader } from './common/SettingsSectionHeader';
 import { StaffAndRolesTab } from './settings/StaffAndRolesTab';
@@ -220,6 +221,7 @@ export const BusinessProfileSettingsModal: React.FC<BusinessProfileSettingsViewP
     updateBusinessProfile,
     saveBusinessBrandingLogo,
     uploadBusinessBrandingLogoBlob,
+    resolvedManualMpesa,
     locations,
     currentLocation,
     setCurrentLocationId,
@@ -798,9 +800,15 @@ export const BusinessProfileSettingsModal: React.FC<BusinessProfileSettingsViewP
         return (
           <span
             className={`w-1.5 h-1.5 rounded-full shrink-0 ${
-              isDarajaVerified ? 'bg-emerald-500' : 'bg-slate-300 dark:bg-slate-600'
+              isDarajaVerified || resolvedManualMpesa.configured
+                ? 'bg-emerald-500'
+                : 'bg-slate-300 dark:bg-slate-600'
             }`}
-            title={isDarajaVerified ? 'Daraja M-Pesa verified' : 'Not configured'}
+            title={
+              isDarajaVerified || resolvedManualMpesa.configured
+                ? 'M-Pesa payment details configured'
+                : 'Not configured'
+            }
           />
         );
       case 'tax':
@@ -1765,8 +1773,11 @@ export const BusinessProfileSettingsModal: React.FC<BusinessProfileSettingsViewP
           {/* TAB: M-PESA LIVE CHECKOUT (DARAJA API) */}
           {/* ========================================================= */}
           {activeTab === 'settlement' && currentBusiness && (
-            <div className="max-w-4xl mx-auto">
-              <MerchantDarajaSettingsPanel targetBusiness={currentBusiness} locations={locations} />
+            <div className="max-w-4xl mx-auto space-y-8">
+              <ManualMpesaSettingsPanel targetBusiness={currentBusiness} locations={locations} />
+              <div className="border-t border-slate-200 dark:border-slate-800 pt-8">
+                <MerchantDarajaSettingsPanel targetBusiness={currentBusiness} locations={locations} />
+              </div>
             </div>
           )}
 

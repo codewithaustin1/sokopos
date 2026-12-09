@@ -68,7 +68,13 @@ import {
   StocktakeScope,
   ShiftSummaryDispatch,
   ShiftSummarySnapshot,
+  ManualMpesaConfig,
 } from '../types';
+import {
+  resolveEffectiveManualMpesa,
+  ResolvedManualMpesaConfig,
+  sanitizeManualMpesaForFirestore,
+} from '../utils/manualMpesaConfig';
 import { normalizePricingTiersArray } from '../types/pricing';
 import { digitaxService, DigitaxApiError } from '../services/digitaxService';
 import { bluetoothPrinterService } from '../services/bluetoothPrinterService';
@@ -229,15 +235,18 @@ import {
   isLegacyDataUri,
   isValidProductR2Key,
   readCachedBrandingUrlMap,
+  readCachedMpesaSticker,
   readCachedTenantLogo,
   resolveBrandingAssetForDisplay,
   sanitizeBrandingUrlForRead,
+  uploadManualMpesaStickerToR2,
   uploadPlatformSlotToR2,
   uploadSalesBackupToR2,
   uploadTenantLogoToR2,
   verifyBrandingSlotHealth,
   warmBrandingAssetCache,
   writeCachedBrandingSlot,
+  writeCachedMpesaSticker,
   writeCachedTenantLogo,
 } from '../lib/r2StorageService';
 import {
@@ -429,6 +438,27 @@ interface PosContextType {
     height: number;
     aspectRatio: string;
   }) => Promise<BusinessBrandingSettings>;
+  resolvedManualMpesa: ResolvedManualMpesaConfig;
+  saveBusinessManualMpesaSettings: (config: ManualMpesaConfig) => Promise<ManualMpesaConfig>;
+  saveLocationManualMpesaSettings: (locationId: string, config: ManualMpesaConfig) => Promise<ManualMpesaConfig>;
+  uploadManualMpesaStickerBlob: (params: {
+    locationId?: string | null;
+    blob: Blob;
+    fileName: string;
+    contentType: string;
+    width: number;
+    height: number;
+    aspectRatio: string;
+    previousObjectKey?: string | null;
+    onProgress?: (pct: number) => void;
+  }) => Promise<{
+    stickerUrl: string;
+    stickerR2Key: string;
+    stickerFileName: string;
+    stickerWidth: number;
+    stickerHeight: number;
+    stickerAspectRatio: string;
+  }>;
   applyBusinessLocalUpdate: (businessId: string, updates: Partial<Business>, syncToFirestore?: boolean) => void;
   applyLocationLocalUpdate: (locationId: string, updates: Partial<Location>) => void;
   updateBusinessStatus: (businessId: string, status: 'active' | 'suspended') => Promise<void>;
@@ -3908,9 +3938,40 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     const oldLoc = allLocations.find((l) => l.id === id);
     if (!oldLoc) return;
 
+    const isOwnerActing =
+      isSuperAdmin ||
+      (currentUser?.authProvider !== 'credentials' &&
+        (currentUser?.role === 'business_owner' ||
+          currentUser?.isBusinessOwner ||
+          (Boolean(currentUser?.email) &&
+            Boolean(currentBusiness?.ownerEmail) &&
+            currentUser?.email?.toLowerCase() === currentBusiness?.ownerEmail?.toLowerCase())));
+
+    const safeUpdates: Partial<Location> = isOwnerActing
+      ? updates
+      : (() => {
+          const {
+            manualMpesaSettings: _omitManual,
+            mpesaType: _omitType,
+            mpesaTill: _omitTill,
+            mpesaPaybill: _omitPaybill,
+            mpesaAccount: _omitAccount,
+            darajaConfig: _omitDaraja,
+            digitaxBranchId: _omitDigitaxBranch,
+            digitaxEnvironment: _omitDigitaxEnv,
+            digitaxKraPin: _omitDigitaxPin,
+            digitaxHasApiKey: _omitDigitaxHasKey,
+            digitaxKeyMasked: _omitDigitaxMask,
+            digitaxKeyUpdatedAt: _omitDigitaxAt,
+            digitaxOverrideEnabled: _omitDigitaxOverride,
+            ...rest
+          } = updates;
+          return rest;
+        })();
+
     const updatedLoc: Location = {
       ...oldLoc,
-      ...updates,
+      ...safeUpdates,
       isPendingCloudSync: !isOnline,
     };
     setAllLocations((prev) =>
@@ -17097,29 +17158,365 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     return nextBranding;
   };
 
-  // Sync active business logo URL from Firestore into localStorage, IndexedDB, and Cache API
+  const resolvedManualMpesa = useMemo<ResolvedManualMpesaConfig>(() => {
+    const storeCached = readCachedMpesaSticker(currentBusiness?.id, null);
+    const branchCached = readCachedMpesaSticker(currentBusiness?.id, currentLocation?.id);
+    return resolveEffectiveManualMpesa(currentBusiness, currentLocation, {
+      storeStickerUrl: storeCached?.url || null,
+      branchStickerUrl: branchCached?.url || null,
+    });
+  }, [currentBusiness, currentLocation]);
+
+  const assertOwnerForManualMpesa = useCallback((): void => {
+    if (!currentBusiness) {
+      throw new Error('No active business selected.');
+    }
+    const isVerifiedOwner =
+      isSuperAdmin ||
+      (currentUser?.authProvider !== 'credentials' &&
+        (currentUser?.role === 'business_owner' ||
+          currentUser?.isBusinessOwner ||
+          (Boolean(currentUser?.email) &&
+            Boolean(currentBusiness.ownerEmail) &&
+            currentUser?.email?.toLowerCase() === currentBusiness.ownerEmail?.toLowerCase())));
+    if (!isVerifiedOwner) {
+      throw new Error('Only the Business Owner can modify Manual M-Pesa payment details or Safaricom stickers.');
+    }
+  }, [currentBusiness, currentUser, isSuperAdmin]);
+
+  const saveBusinessManualMpesaSettings = async (
+    config: ManualMpesaConfig
+  ): Promise<ManualMpesaConfig> => {
+    assertOwnerForManualMpesa();
+    if (!currentBusiness) {
+      throw new Error('No active business selected.');
+    }
+
+    const oldBiz = currentBusiness;
+    const prevUrl = oldBiz.manualMpesaSettings?.stickerUrl || null;
+    const prevR2Key =
+      oldBiz.manualMpesaSettings?.stickerR2Key ||
+      extractR2KeyFromUrl(prevUrl) ||
+      readCachedMpesaSticker(activeBusinessId, null)?.r2ObjectKey ||
+      null;
+
+    const cleanConfig: ManualMpesaConfig = sanitizeManualMpesaForFirestore(
+      {
+        ...config,
+        enabled: true,
+        updatedAt: new Date().toISOString(),
+        updatedBy: currentUser?.email || currentBusiness.ownerEmail,
+      },
+      activeBusinessId,
+      { isBranch: false }
+    ) || {
+      enabled: true,
+      mode: 'buy_goods',
+      tillNumber: '',
+      paybillNumber: '',
+      accountNumber: '',
+      stickerUrl: null,
+      stickerR2Key: null,
+      updatedAt: new Date().toISOString(),
+      updatedBy: currentUser?.email || currentBusiness.ownerEmail,
+    };
+
+    const updatedBiz: Business = {
+      ...oldBiz,
+      manualMpesaSettings: cleanConfig,
+    };
+
+    setBusinesses((prev) =>
+      prev.map((b) => (b.id === activeBusinessId ? updatedBiz : b))
+    );
+
+    if (cleanConfig.stickerUrl && activeBusinessId !== 'biz-demo') {
+      writeCachedMpesaSticker(activeBusinessId, null, {
+        url: cleanConfig.stickerUrl,
+        r2ObjectKey: cleanConfig.stickerR2Key,
+        fileName: cleanConfig.stickerFileName,
+        width: cleanConfig.stickerWidth,
+        height: cleanConfig.stickerHeight,
+        aspectRatio: cleanConfig.stickerAspectRatio,
+        updatedAt: cleanConfig.updatedAt,
+      });
+    } else if (activeBusinessId !== 'biz-demo') {
+      writeCachedMpesaSticker(activeBusinessId, null, null);
+    }
+
+    if (isOnline && activeBusinessId !== 'biz-demo') {
+      try {
+        await updateBusinessInFirestore(activeBusinessId, {
+          manualMpesaSettings: cleanConfig,
+        });
+      } catch (err) {
+        setBusinesses((prev) =>
+          prev.map((b) => (b.id === activeBusinessId ? oldBiz : b))
+        );
+        throw err;
+      }
+
+      if (prevR2Key && prevR2Key !== cleanConfig.stickerR2Key) {
+        void deleteR2Object({
+          scope: 'tenant',
+          assetSlot: 'mpesa_sticker',
+          businessId: activeBusinessId,
+          objectKey: prevR2Key,
+        });
+      }
+      if (prevUrl && prevUrl !== cleanConfig.stickerUrl) {
+        void evictBrandingAssetCache(prevUrl, cleanConfig.stickerUrl ? [cleanConfig.stickerUrl] : []);
+      }
+    }
+
+    if (isSuperAdmin) {
+      logSuperAdminAction(
+        activeBusinessId,
+        'business',
+        activeBusinessId,
+        'update',
+        `Updated store default manual M-Pesa settings for ${updatedBiz.name}`,
+        oldBiz.manualMpesaSettings,
+        cleanConfig
+      );
+    }
+    logAdminActivity({
+      category: 'security',
+      action: 'update_manual_mpesa_store_default',
+      description: `Saved store default Manual M-Pesa (${cleanConfig.mode === 'buy_goods' ? `Till ${cleanConfig.tillNumber || 'unset'}` : `Paybill ${cleanConfig.paybillNumber || 'unset'}`})`,
+      recordType: 'business',
+      recordId: activeBusinessId,
+      beforeValue: oldBiz.manualMpesaSettings,
+      afterValue: cleanConfig,
+    });
+
+    return cleanConfig;
+  };
+
+  const saveLocationManualMpesaSettings = async (
+    locationId: string,
+    config: ManualMpesaConfig
+  ): Promise<ManualMpesaConfig> => {
+    assertOwnerForManualMpesa();
+    const oldLoc = allLocations.find((l) => l.id === locationId);
+    if (!oldLoc) {
+      throw new Error('Selected store branch was not found.');
+    }
+
+    const bizId = oldLoc.businessId || activeBusinessId;
+    const prevUrl = oldLoc.manualMpesaSettings?.stickerUrl || null;
+    const prevR2Key =
+      oldLoc.manualMpesaSettings?.stickerR2Key ||
+      extractR2KeyFromUrl(prevUrl) ||
+      readCachedMpesaSticker(bizId, locationId)?.r2ObjectKey ||
+      null;
+
+    const cleanConfig: ManualMpesaConfig = sanitizeManualMpesaForFirestore(
+      {
+        ...config,
+        enabled: Boolean(config.useBranchOverride),
+        useBranchOverride: Boolean(config.useBranchOverride),
+        updatedAt: new Date().toISOString(),
+        updatedBy: currentUser?.email || currentBusiness?.ownerEmail,
+      },
+      bizId,
+      { isBranch: true }
+    ) || {
+      enabled: false,
+      useBranchOverride: false,
+      inheritStoreSticker: true,
+      mode: 'buy_goods',
+      tillNumber: '',
+      paybillNumber: '',
+      accountNumber: '',
+      stickerUrl: null,
+      stickerR2Key: null,
+      updatedAt: new Date().toISOString(),
+      updatedBy: currentUser?.email || currentBusiness?.ownerEmail,
+    };
+
+    const updatedLoc: Location = {
+      ...oldLoc,
+      manualMpesaSettings: cleanConfig,
+      mpesaType: cleanConfig.useBranchOverride ? cleanConfig.mode : currentBusiness?.manualMpesaSettings?.mode || 'buy_goods',
+      mpesaTill: cleanConfig.useBranchOverride ? cleanConfig.tillNumber : '',
+      mpesaPaybill: cleanConfig.useBranchOverride ? cleanConfig.paybillNumber : '',
+      mpesaAccount: cleanConfig.useBranchOverride ? cleanConfig.accountNumber : '',
+      isPendingCloudSync: !isOnline,
+    };
+
+    setAllLocations((prev) =>
+      prev.map((l) => (l.id === locationId ? updatedLoc : l))
+    );
+
+    if (cleanConfig.stickerUrl && bizId !== 'biz-demo') {
+      writeCachedMpesaSticker(bizId, locationId, {
+        url: cleanConfig.stickerUrl,
+        r2ObjectKey: cleanConfig.stickerR2Key,
+        fileName: cleanConfig.stickerFileName,
+        width: cleanConfig.stickerWidth,
+        height: cleanConfig.stickerHeight,
+        aspectRatio: cleanConfig.stickerAspectRatio,
+        updatedAt: cleanConfig.updatedAt,
+      });
+    } else if (bizId !== 'biz-demo') {
+      writeCachedMpesaSticker(bizId, locationId, null);
+    }
+
+    if (isOnline && bizId !== 'biz-demo') {
+      try {
+        await saveLocationToFirestore(updatedLoc);
+      } catch (err) {
+        setAllLocations((prev) =>
+          prev.map((l) => (l.id === locationId ? oldLoc : l))
+        );
+        throw err;
+      }
+
+      if (prevR2Key && prevR2Key !== cleanConfig.stickerR2Key) {
+        void deleteR2Object({
+          scope: 'tenant',
+          assetSlot: 'mpesa_sticker',
+          businessId: bizId,
+          objectKey: prevR2Key,
+        });
+      }
+      if (prevUrl && prevUrl !== cleanConfig.stickerUrl) {
+        void evictBrandingAssetCache(prevUrl, cleanConfig.stickerUrl ? [cleanConfig.stickerUrl] : []);
+      }
+    } else if (bizId !== 'biz-demo') {
+      void queueMutationToOutbox({
+        businessId: bizId,
+        collectionName: 'locations',
+        docId: locationId,
+        operation: 'upsert',
+        payload: updatedLoc,
+        label: `Branch Manual M-Pesa (${updatedLoc.name})`,
+      });
+    }
+
+    logAdminActivity({
+      category: 'branch',
+      action: 'update_manual_mpesa_branch',
+      description: cleanConfig.useBranchOverride
+        ? `Updated branch Manual M-Pesa override for ${updatedLoc.name}`
+        : `Reset ${updatedLoc.name} to inherit store default Manual M-Pesa`,
+      recordType: 'location',
+      recordId: locationId,
+      beforeValue: oldLoc.manualMpesaSettings,
+      afterValue: cleanConfig,
+    });
+
+    return cleanConfig;
+  };
+
+  const uploadManualMpesaStickerBlob = async (params: {
+    locationId?: string | null;
+    blob: Blob;
+    fileName: string;
+    contentType: string;
+    width: number;
+    height: number;
+    aspectRatio: string;
+    previousObjectKey?: string | null;
+    onProgress?: (pct: number) => void;
+  }) => {
+    assertOwnerForManualMpesa();
+    if (!currentBusiness) {
+      throw new Error('No active business selected.');
+    }
+    if (activeBusinessId === 'biz-demo' || isDemoSession) {
+      throw new Error('Demo store stickers cannot be uploaded to Cloudflare R2.');
+    }
+
+    const uploaded = await uploadManualMpesaStickerToR2({
+      businessId: activeBusinessId,
+      locationId: params.locationId,
+      blob: params.blob,
+      fileName: params.fileName,
+      contentType: params.contentType,
+      width: params.width,
+      height: params.height,
+      aspectRatio: params.aspectRatio,
+      previousObjectKey: params.previousObjectKey,
+      onProgress: params.onProgress,
+    });
+
+    return {
+      stickerUrl: uploaded.publicUrl,
+      stickerR2Key: uploaded.objectKey,
+      stickerFileName: params.fileName.slice(0, 160),
+      stickerWidth: params.width,
+      stickerHeight: params.height,
+      stickerAspectRatio: params.aspectRatio,
+    };
+  };
+
+  // Sync active business logo URL and Safaricom M-Pesa stickers from Firestore into persistent local/offline caches
   useEffect(() => {
     if (!currentBusiness || currentBusiness.id === 'biz-demo' || isDemoSession) return;
     const branding = currentBusiness.brandingSettings;
-    if (!branding) return;
-
-    const cleanUrl = sanitizeBrandingUrlForRead(branding.logoUrl);
-    if (cleanUrl) {
-      writeCachedTenantLogo(currentBusiness.id, {
-        url: cleanUrl,
-        r2ObjectKey: branding.r2ObjectKey ?? extractR2KeyFromUrl(cleanUrl),
-        logoFileName: branding.logoFileName,
-        width: branding.width,
-        height: branding.height,
-        aspectRatio: branding.aspectRatio,
-        updatedAt: branding.updatedAt,
-      });
-      void warmBrandingAssetCache(cleanUrl);
-    } else if (branding.logoUrl === null) {
-      writeCachedTenantLogo(currentBusiness.id, null);
+    if (branding) {
+      const cleanUrl = sanitizeBrandingUrlForRead(branding.logoUrl);
+      if (cleanUrl) {
+        writeCachedTenantLogo(currentBusiness.id, {
+          url: cleanUrl,
+          r2ObjectKey: branding.r2ObjectKey ?? extractR2KeyFromUrl(cleanUrl),
+          logoFileName: branding.logoFileName,
+          width: branding.width,
+          height: branding.height,
+          aspectRatio: branding.aspectRatio,
+          updatedAt: branding.updatedAt,
+        });
+        void warmBrandingAssetCache(cleanUrl);
+      } else if (branding.logoUrl === null) {
+        writeCachedTenantLogo(currentBusiness.id, null);
+      }
     }
+
+    const storeManual = currentBusiness.manualMpesaSettings;
+    if (storeManual) {
+      const cleanStickerUrl = sanitizeBrandingUrlForRead(storeManual.stickerUrl);
+      if (cleanStickerUrl) {
+        writeCachedMpesaSticker(currentBusiness.id, null, {
+          url: cleanStickerUrl,
+          r2ObjectKey: storeManual.stickerR2Key ?? extractR2KeyFromUrl(cleanStickerUrl),
+          fileName: storeManual.stickerFileName,
+          width: storeManual.stickerWidth,
+          height: storeManual.stickerHeight,
+          aspectRatio: storeManual.stickerAspectRatio,
+          updatedAt: storeManual.updatedAt,
+        });
+        void warmBrandingAssetCache(cleanStickerUrl);
+      } else if (storeManual.stickerUrl === null) {
+        writeCachedMpesaSticker(currentBusiness.id, null, null);
+      }
+    }
+
+    allLocations
+      .filter((loc) => loc.businessId === currentBusiness.id)
+      .forEach((loc) => {
+        const branchManual = loc.manualMpesaSettings;
+        if (!branchManual) return;
+        const cleanBranchSticker = sanitizeBrandingUrlForRead(branchManual.stickerUrl);
+        if (cleanBranchSticker) {
+          writeCachedMpesaSticker(currentBusiness.id, loc.id, {
+            url: cleanBranchSticker,
+            r2ObjectKey: branchManual.stickerR2Key ?? extractR2KeyFromUrl(cleanBranchSticker),
+            fileName: branchManual.stickerFileName,
+            width: branchManual.stickerWidth,
+            height: branchManual.stickerHeight,
+            aspectRatio: branchManual.stickerAspectRatio,
+            updatedAt: branchManual.updatedAt,
+          });
+          void warmBrandingAssetCache(cleanBranchSticker);
+        } else if (branchManual.stickerUrl === null) {
+          writeCachedMpesaSticker(currentBusiness.id, loc.id, null);
+        }
+      });
   }, [
     currentBusiness,
+    allLocations,
     isDemoSession,
   ]);
 
@@ -18331,6 +18728,10 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         updateBusinessProfile,
         saveBusinessBrandingLogo,
         uploadBusinessBrandingLogoBlob,
+        resolvedManualMpesa,
+        saveBusinessManualMpesaSettings,
+        saveLocationManualMpesaSettings,
+        uploadManualMpesaStickerBlob,
         applyBusinessLocalUpdate,
         applyLocationLocalUpdate,
         updateBusinessStatus,
