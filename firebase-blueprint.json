@@ -98,8 +98,19 @@
             "printerType": { "type": "string", "enum": ["system", "bluetooth"] },
             "bluetoothPrinterId": { "type": "string" },
             "bluetoothPrinterName": { "type": "string" },
-            "printerHeaderNote": { "type": "string" },
-            "printerFooterNote": { "type": "string" }
+            "printerHeaderNote": { "type": "string", "maxLength": 240 },
+            "printerFooterNote": { "type": "string", "maxLength": 320 },
+            "receiptHeaderAlignment": { "type": "string", "enum": ["left", "center", "right"] },
+            "receiptFooterAlignment": { "type": "string", "enum": ["left", "center", "right"] },
+            "receiptLogoPosition": {
+              "type": "string",
+              "enum": ["top_center", "top_left", "top_right", "below_header", "bottom_center", "hidden"]
+            },
+            "receiptLogoSize": { "type": "string", "enum": ["compact", "standard", "large"] },
+            "showReceiptBranchAddress": { "type": "boolean" },
+            "showReceiptTaxPin": { "type": "boolean" },
+            "showReceiptBarcode": { "type": "boolean" },
+            "updatedAt": { "type": "string", "maxLength": 64 }
           }
         },
         "brandingSettings": {
@@ -128,6 +139,20 @@
             "acceptedByUid": { "type": "string", "maxLength": 128 },
             "acceptedByEmail": { "type": "string", "maxLength": 200 },
             "acceptedByName": { "type": "string", "maxLength": 160 }
+          }
+        },
+        "shiftSummarySettings": {
+          "type": "object",
+          "properties": {
+            "autoEmailOnShiftClose": { "type": "boolean" },
+            "dailyAutoEmailEnabled": { "type": "boolean" },
+            "dailyEmailHour": { "type": "number" },
+            "timezone": { "type": "string", "maxLength": 64 },
+            "recipientEmails": { "type": "array" },
+            "whatsappPhone": { "type": "string", "maxLength": 32 },
+            "includeTopItems": { "type": "boolean" },
+            "updatedAt": { "type": "string", "maxLength": 64 },
+            "updatedBy": { "type": "string", "maxLength": 160 }
           }
         }
       },
@@ -328,7 +353,7 @@
         "pin": { "type": "string" },
         "role": {
           "type": "string",
-          "enum": ["manager", "supervisor", "cashier", "accountant", "inventory_clerk"]
+          "enum": ["business_owner", "manager", "supervisor", "cashier", "accountant", "inventory_clerk"]
         },
         "avatarColor": { "type": "string" },
         "shiftStartedAt": { "type": "string" },
@@ -811,6 +836,116 @@
         "updatedAt": { "type": "string", "maxLength": 64 }
       },
       "required": ["id", "businessId", "shortCode", "transactionType", "transId", "transAmount", "receivedAt", "source", "status"]
+    },
+    "PurchaseOrder": {
+      "title": "PurchaseOrder",
+      "description": "Supplier purchase order supporting partial and full GRN deliveries scoped by businessId",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "businessId": { "type": "string", "maxLength": 128 },
+        "locationId": { "type": "string", "maxLength": 128 },
+        "locationName": { "type": "string", "maxLength": 160 },
+        "poNumber": { "type": "string", "maxLength": 64 },
+        "supplierId": { "type": "string", "maxLength": 128 },
+        "supplierName": { "type": "string", "maxLength": 160 },
+        "status": { "type": "string", "enum": ["draft", "sent", "partially_received", "received", "cancelled"] },
+        "items": { "type": "array" },
+        "subtotal": { "type": "number" },
+        "taxTotal": { "type": "number" },
+        "totalAmount": { "type": "number" },
+        "expectedDeliveryDate": { "type": "string", "maxLength": 64 },
+        "notes": { "type": "string", "maxLength": 1000 },
+        "grnIds": { "type": "array" },
+        "createdById": { "type": "string", "maxLength": 128 },
+        "createdByName": { "type": "string", "maxLength": 160 },
+        "createdAt": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "businessId", "locationId", "poNumber", "supplierId", "supplierName", "status", "items", "totalAmount", "createdAt", "updatedAt"]
+    },
+    "GoodsReceivedNote": {
+      "title": "GoodsReceivedNote",
+      "description": "Immutable Goods Received Note recording supplier deliveries and weighted-average COGS updates",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "businessId": { "type": "string", "maxLength": 128 },
+        "locationId": { "type": "string", "maxLength": 128 },
+        "locationName": { "type": "string", "maxLength": 160 },
+        "grnNumber": { "type": "string", "maxLength": 64 },
+        "purchaseOrderId": { "type": "string", "maxLength": 128 },
+        "poNumber": { "type": "string", "maxLength": 64 },
+        "supplierId": { "type": "string", "maxLength": 128 },
+        "supplierName": { "type": "string", "maxLength": 160 },
+        "supplierInvoiceRef": { "type": "string", "maxLength": 128 },
+        "receivedAt": { "type": "string", "maxLength": 64 },
+        "receivedById": { "type": "string", "maxLength": 128 },
+        "receivedByName": { "type": "string", "maxLength": 160 },
+        "notes": { "type": "string", "maxLength": 1000 },
+        "items": { "type": "array" },
+        "totalReceivedQty": { "type": "number" },
+        "totalReceivedValue": { "type": "number" },
+        "createdAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "businessId", "locationId", "grnNumber", "purchaseOrderId", "poNumber", "supplierId", "supplierName", "receivedAt", "items", "totalReceivedQty", "totalReceivedValue"]
+    },
+    "StocktakeAudit": {
+      "title": "StocktakeAudit",
+      "description": "Blind-count stocktake and cycle-count audit with manager variance approval",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "businessId": { "type": "string", "maxLength": 128 },
+        "locationId": { "type": "string", "maxLength": 128 },
+        "locationName": { "type": "string", "maxLength": 160 },
+        "auditNumber": { "type": "string", "maxLength": 64 },
+        "scope": { "type": "string", "enum": ["full", "category", "supplier", "low_stock"] },
+        "scopeLabel": { "type": "string", "maxLength": 160 },
+        "blindCount": { "type": "boolean" },
+        "status": { "type": "string", "enum": ["in_progress", "pending_review", "approved", "rejected", "cancelled"] },
+        "items": { "type": "array" },
+        "totalSkus": { "type": "number" },
+        "countedSkus": { "type": "number" },
+        "totalVarianceUnits": { "type": "number" },
+        "totalVarianceValue": { "type": "number" },
+        "createdById": { "type": "string", "maxLength": 128 },
+        "createdByName": { "type": "string", "maxLength": 160 },
+        "createdAt": { "type": "string", "maxLength": 64 },
+        "submittedAt": { "type": "string", "maxLength": 64 },
+        "submittedByName": { "type": "string", "maxLength": 160 },
+        "reviewedById": { "type": "string", "maxLength": 128 },
+        "reviewedByName": { "type": "string", "maxLength": 160 },
+        "reviewedAt": { "type": "string", "maxLength": 64 },
+        "reviewNotes": { "type": "string", "maxLength": 1000 },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "businessId", "locationId", "auditNumber", "scope", "blindCount", "status", "items", "totalSkus", "countedSkus", "createdAt", "updatedAt"]
+    },
+    "ShiftSummaryDispatch": {
+      "title": "ShiftSummaryDispatch",
+      "description": "Idempotent Resend email and WhatsApp shift summary dispatch log scoped by businessId",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "businessId": { "type": "string", "maxLength": 128 },
+        "locationId": { "type": "string", "maxLength": 128 },
+        "locationName": { "type": "string", "maxLength": 160 },
+        "dispatchType": { "type": "string", "enum": ["shift_close", "daily_eod"] },
+        "dateKey": { "type": "string", "maxLength": 16 },
+        "shiftId": { "type": "string", "maxLength": 128 },
+        "shiftNumber": { "type": "string", "maxLength": 64 },
+        "channel": { "type": "string", "enum": ["email", "whatsapp"] },
+        "recipients": { "type": "array" },
+        "status": { "type": "string", "enum": ["sent", "failed", "skipped"] },
+        "subject": { "type": "string", "maxLength": 240 },
+        "summarySnapshot": { "type": "object" },
+        "providerMessageId": { "type": "string", "maxLength": 160 },
+        "errorMessage": { "type": "string", "maxLength": 500 },
+        "dispatchedAt": { "type": "string", "maxLength": 64 },
+        "dispatchedByName": { "type": "string", "maxLength": 160 }
+      },
+      "required": ["id", "businessId", "locationId", "dispatchType", "dateKey", "channel", "recipients", "status", "summarySnapshot", "dispatchedAt"]
     }
   },
   "firestore": {
@@ -853,6 +988,22 @@
     "/stock_transfers/{transferId}": {
       "schema": "StockTransfer",
       "description": "Inter-branch stock transfers scoped by businessId"
+    },
+    "/purchase_orders/{poId}": {
+      "schema": "PurchaseOrder",
+      "description": "Supplier purchase orders scoped by businessId"
+    },
+    "/goods_received_notes/{grnId}": {
+      "schema": "GoodsReceivedNote",
+      "description": "Immutable supplier goods received notes scoped by businessId"
+    },
+    "/stocktake_audits/{auditId}": {
+      "schema": "StocktakeAudit",
+      "description": "Guided blind stocktake and cycle-count audits scoped by businessId"
+    },
+    "/shift_summary_dispatches/{dispatchId}": {
+      "schema": "ShiftSummaryDispatch",
+      "description": "Automated shift and end-of-day email/WhatsApp dispatch ledger scoped by businessId"
     },
     "/sync_logs/{syncLogId}": {
       "schema": "SyncLog",

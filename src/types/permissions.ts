@@ -11,11 +11,16 @@ export type PermissionKey =
   | 'manageInventory'
   | 'viewCostPrice'
   | 'manageSuppliers'
+  | 'createPurchaseOrders'
+  | 'receiveGoods'
+  | 'conductStocktake'
+  | 'approveStocktake'
   | 'stockTransfers'
   // Shift & Cash Management
   | 'openShift'
   | 'closeShiftReconciliation'
   | 'viewShiftTotals'
+  | 'sendShiftSummaries'
   // Customers & Store Credit
   | 'viewCustomers'
   | 'manageCustomers'
@@ -182,6 +187,39 @@ export const PERMISSION_DEFINITIONS: PermissionDefinition[] = [
     riskLevel: 'medium',
   },
   {
+    key: 'createPurchaseOrders',
+    label: 'Create & Issue Purchase Orders',
+    description: 'Draft purchase orders for suppliers and mark orders as sent for branch delivery.',
+    category: 'inventory',
+    categoryLabel: 'Inventory & Stock Control',
+    riskLevel: 'medium',
+  },
+  {
+    key: 'receiveGoods',
+    label: 'Receive Goods (GRN) & Update COGS',
+    description: 'Record partial or full Goods Received Notes (GRNs) and recalculate weighted-average buying costs.',
+    category: 'inventory',
+    categoryLabel: 'Inventory & Stock Control',
+    riskLevel: 'high',
+  },
+  {
+    key: 'conductStocktake',
+    label: 'Conduct Blind Stocktake Audits',
+    description: 'Create cycle-count audits, scan barcodes, and submit physical shelf counts for review.',
+    category: 'inventory',
+    categoryLabel: 'Inventory & Stock Control',
+    riskLevel: 'medium',
+  },
+  {
+    key: 'approveStocktake',
+    label: 'Approve Stocktake Variances',
+    description: 'Inspect shrinkage/overage variances on submitted audits and apply final stock adjustments.',
+    category: 'inventory',
+    categoryLabel: 'Inventory & Stock Control',
+    badge: 'Manager Only',
+    riskLevel: 'high',
+  },
+  {
     key: 'stockTransfers',
     label: 'Inter-Branch Stock Transfers',
     description: 'Initiate and receive inventory stock transfers between store locations.',
@@ -215,6 +253,14 @@ export const PERMISSION_DEFINITIONS: PermissionDefinition[] = [
     categoryLabel: 'Shifts & Till Reconciliation',
     badge: 'Shrinkage Shield',
     riskLevel: 'medium',
+  },
+  {
+    key: 'sendShiftSummaries',
+    label: 'Send Daily Email & WhatsApp Summaries',
+    description: 'Dispatch end-of-day shift reports via Resend email and formatted WhatsApp share links.',
+    category: 'shifts',
+    categoryLabel: 'Shifts & Till Reconciliation',
+    riskLevel: 'low',
   },
 
   // Customers
@@ -312,10 +358,15 @@ export const DEFAULT_ROLE_PERMISSIONS: RolePermissionsMap = {
     manageInventory: true,
     viewCostPrice: true,
     manageSuppliers: true,
+    createPurchaseOrders: true,
+    receiveGoods: true,
+    conductStocktake: true,
+    approveStocktake: true,
     stockTransfers: true,
     openShift: true,
     closeShiftReconciliation: true,
     viewShiftTotals: true,
+    sendShiftSummaries: true,
     viewCustomers: true,
     manageCustomers: true,
     manageStoreCredit: true,
@@ -337,10 +388,15 @@ export const DEFAULT_ROLE_PERMISSIONS: RolePermissionsMap = {
     manageInventory: false,
     viewCostPrice: false,
     manageSuppliers: false,
+    createPurchaseOrders: false,
+    receiveGoods: true,
+    conductStocktake: true,
+    approveStocktake: false,
     stockTransfers: true,
     openShift: true,
     closeShiftReconciliation: true,
     viewShiftTotals: true,
+    sendShiftSummaries: true,
     viewCustomers: true,
     manageCustomers: true,
     manageStoreCredit: true,
@@ -362,10 +418,15 @@ export const DEFAULT_ROLE_PERMISSIONS: RolePermissionsMap = {
     manageInventory: false,
     viewCostPrice: false,
     manageSuppliers: false,
+    createPurchaseOrders: false,
+    receiveGoods: false,
+    conductStocktake: false,
+    approveStocktake: false,
     stockTransfers: false,
     openShift: true,
     closeShiftReconciliation: true,
     viewShiftTotals: false,
+    sendShiftSummaries: false,
     viewCustomers: true,
     manageCustomers: true,
     manageStoreCredit: false,
@@ -387,10 +448,15 @@ export const DEFAULT_ROLE_PERMISSIONS: RolePermissionsMap = {
     manageInventory: true,
     viewCostPrice: true,
     manageSuppliers: true,
+    createPurchaseOrders: true,
+    receiveGoods: true,
+    conductStocktake: true,
+    approveStocktake: false,
     stockTransfers: true,
     openShift: false,
     closeShiftReconciliation: false,
     viewShiftTotals: false,
+    sendShiftSummaries: false,
     viewCustomers: false,
     manageCustomers: false,
     manageStoreCredit: false,

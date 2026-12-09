@@ -1,7 +1,20 @@
 import { auth } from './firebase';
 import { resolveApiUrl } from './apiConfig';
 
-import type { Business, Cashier, Category, Customer, Location, Product, Supplier, Transaction } from '../types';
+import type {
+  Business,
+  Cashier,
+  Category,
+  Customer,
+  GoodsReceivedNote,
+  Location,
+  Product,
+  PurchaseOrder,
+  ShiftSummaryDispatch,
+  StocktakeAudit,
+  Supplier,
+  Transaction,
+} from '../types';
 
 export const PROTECTED_PIN_MASK = '••••••••';
 
@@ -521,6 +534,10 @@ export async function pullStaffSyncViaServer(staffToken?: string | null): Promis
   locations?: Location[];
   products?: Product[];
   transactions?: Transaction[];
+  purchaseOrders?: PurchaseOrder[];
+  goodsReceivedNotes?: GoodsReceivedNote[];
+  stocktakeAudits?: StocktakeAudit[];
+  shiftSummaryDispatches?: ShiftSummaryDispatch[];
 }> {
   const token = staffToken || getStaffTerminalToken();
   if (!token) return { success: false };
@@ -539,6 +556,10 @@ export async function pullStaffSyncViaServer(staffToken?: string | null): Promis
       locations: Array.isArray(data.locations) ? data.locations : [],
       products: Array.isArray(data.products) ? data.products : [],
       transactions: Array.isArray(data.transactions) ? data.transactions : [],
+      purchaseOrders: Array.isArray(data.purchaseOrders) ? data.purchaseOrders : [],
+      goodsReceivedNotes: Array.isArray(data.goodsReceivedNotes) ? data.goodsReceivedNotes : [],
+      stocktakeAudits: Array.isArray(data.stocktakeAudits) ? data.stocktakeAudits : [],
+      shiftSummaryDispatches: Array.isArray(data.shiftSummaryDispatches) ? data.shiftSummaryDispatches : [],
     };
   } catch {
     return { success: false };

@@ -1,8 +1,12 @@
 import { jsPDF } from 'jspdf';
-import { Transaction, Location } from '../types';
+import { Transaction, Location, BusinessHardwareSettings } from '../types';
 import { getItemDiscountedUnitPrice } from './discountUtils';
 import { isTransactionEtimsVerified } from './etimsDisplay';
 import { maskPhoneNumber, maskKraPin } from './privacyAndKraSecurity';
+import {
+  getReceiptLogoMmDimensions,
+  resolveReceiptCustomization,
+} from './receiptLayout';
 
 export interface GenerateReceiptPdfOptions {
   transaction?: Transaction | null;
@@ -13,6 +17,8 @@ export interface GenerateReceiptPdfOptions {
   customSubtitle?: string;
   customText?: string;
   etimsRelayEnabled?: boolean;
+  hardwareSettings?: BusinessHardwareSettings | null;
+  logoImage?: { dataUrl: string; width: number; height: number } | null;
 }
 
 /**
@@ -27,6 +33,8 @@ export function generateReceiptPdf({
   customTitle,
   customText,
   etimsRelayEnabled = true,
+  hardwareSettings,
+  logoImage,
 }: GenerateReceiptPdfOptions): {
   doc: jsPDF;
   blob: Blob;
@@ -38,12 +46,29 @@ export function generateReceiptPdf({
   const currency = location.currency || 'KES';
   const receiptNum = transaction?.receiptNumber || 'RCP-' + Date.now().toString().slice(-6);
   const fileName = `Receipt_${receiptNum}.pdf`;
+  const layout = resolveReceiptCustomization(hardwareSettings);
+  const logoDims = getReceiptLogoMmDimensions(layout.logoSize);
+  const hasVisibleLogo = Boolean(logoImage?.dataUrl && layout.logoPosition !== 'hidden');
+
+  const headerNoteLines = layout.headerNote
+    ? layout.headerNote.split('\n').map((l) => l.trim()).filter(Boolean)
+    : [];
+  const footerNoteLines = layout.footerNote
+    ? layout.footerNote.split('\n').map((l) => l.trim()).filter(Boolean)
+    : [];
 
   // Standard POS receipt roll: 80mm width
-  // Dynamic page height based on number of items or custom text lines
+  // Dynamic page height based on number of items or custom text/notes
   const itemCount = transaction?.items?.length || 0;
-  const extraLines = customText ? customText.split('\n').length : 0;
-  const estimatedHeight = Math.max(160, 110 + itemCount * 9 + extraLines * 5 + (transaction?.refunds?.length || 0) * 12);
+  const extraLines =
+    (customText ? customText.split('\n').length : 0) +
+    headerNoteLines.length +
+    footerNoteLines.length +
+    (hasVisibleLogo ? 4 : 0);
+  const estimatedHeight = Math.max(
+    165,
+    115 + itemCount * 9 + extraLines * 5 + (transaction?.refunds?.length || 0) * 12
+  );
 
   const doc = new jsPDF({
     orientation: 'portrait',
@@ -54,12 +79,24 @@ export function generateReceiptPdf({
   const pageWidth = 80;
   let y = 8;
 
-  // Helper for centered text
-  const printCenter = (text: string, size = 9, isBold = false) => {
+  // Helper for aligned text
+  const printAligned = (
+    text: string,
+    size = 9,
+    isBold = false,
+    align: 'left' | 'center' | 'right' = 'center'
+  ) => {
     doc.setFont('helvetica', isBold ? 'bold' : 'normal');
     doc.setFontSize(size);
-    doc.text(text, pageWidth / 2, y, { align: 'center' });
-    y += size * 0.42 + 1.2;
+    const wrapped = doc.splitTextToSize(text, pageWidth - 10);
+    const xPos = align === 'left' ? 5 : align === 'right' ? pageWidth - 5 : pageWidth / 2;
+    doc.text(wrapped, xPos, y, { align });
+    y += wrapped.length * (size * 0.42 + 0.9) + 0.6;
+  };
+
+  // Helper for centered text
+  const printCenter = (text: string, size = 9, isBold = false) => {
+    printAligned(text, size, isBold, 'center');
   };
 
   // Helper for left-right text
@@ -79,17 +116,107 @@ export function generateReceiptPdf({
     y += 3.5;
   };
 
-  // 1. Header (Store Name & Tax Credentials)
-  doc.setTextColor(20, 20, 20);
-  printCenter(storeName, 12, true);
+  const drawLogoAt = (xMm: number, yMm: number, maxW: number, maxH: number) => {
+    if (!logoImage?.dataUrl) return { w: 0, h: 0 };
+    try {
+      const ratio =
+        logoImage.width > 0 && logoImage.height > 0
+          ? logoImage.width / logoImage.height
+          : 4;
+      let drawW = maxW;
+      let drawH = drawW / ratio;
+      if (drawH > maxH) {
+        drawH = maxH;
+        drawW = drawH * ratio;
+      }
+      doc.addImage(logoImage.dataUrl, 'PNG', xMm, yMm, drawW, drawH);
+      return { w: drawW, h: drawH };
+    } catch {
+      return { w: 0, h: 0 };
+    }
+  };
 
-  if (location.name) {
-    printCenter(`${location.name}`, 8, false);
+  // 1. Header (Logo, Store Name, Tax Credentials & Custom Header)
+  doc.setTextColor(20, 20, 20);
+  if (hasVisibleLogo && layout.logoPosition === 'top_center') {
+    const ratio =
+      logoImage && logoImage.height > 0 ? logoImage.width / logoImage.height : 4;
+    let drawW = logoDims.maxWidthMm;
+    let drawH = drawW / ratio;
+    if (drawH > logoDims.maxHeightMm) {
+      drawH = logoDims.maxHeightMm;
+      drawW = drawH * ratio;
+    }
+    const drawn = drawLogoAt((pageWidth - drawW) / 2, y, logoDims.maxWidthMm, logoDims.maxHeightMm);
+    if (drawn.h > 0) y += drawn.h + 2;
   }
-  if (location.address) {
-    printCenter(`${location.address}`, 7.5, false);
+
+  if (hasVisibleLogo && (layout.logoPosition === 'top_left' || layout.logoPosition === 'top_right')) {
+    const sideMaxW = Math.min(24, logoDims.maxWidthMm * 0.72);
+    const sideMaxH = Math.min(9, logoDims.maxHeightMm);
+    const isLeft = layout.logoPosition === 'top_left';
+    const logoX = isLeft ? 5 : pageWidth - 5 - sideMaxW;
+    const drawn = drawLogoAt(logoX, y - 1, sideMaxW, sideMaxH);
+    const textAlign: 'left' | 'right' = isLeft ? 'right' : 'left';
+    const textX = isLeft ? pageWidth - 5 : 5;
+
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(10.5);
+    doc.text(storeName, textX, y + 2, { align: textAlign });
+    let blockY = y + 6;
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(7);
+    if (layout.showBranchAddress && location.name) {
+      doc.text(`${location.name}`, textX, blockY, { align: textAlign });
+      blockY += 3.2;
+    }
+    if (layout.showTaxPin) {
+      doc.text(`PIN: ${taxId}`, textX, blockY, { align: textAlign });
+      blockY += 3.2;
+    }
+    y = Math.max(y + drawn.h + 2, blockY + 1);
+  } else {
+    printAligned(storeName, 12, true, layout.headerAlignment);
+
+    if (layout.showBranchAddress) {
+      if (location.name) {
+        printAligned(`${location.name}`, 8, false, layout.headerAlignment);
+      }
+      if (location.address) {
+        printAligned(`${location.address}`, 7.5, false, layout.headerAlignment);
+      }
+    }
+    const contactParts = [
+      layout.showTaxPin ? `KRA PIN: ${taxId}` : '',
+      layout.showBranchAddress && location.phone ? `Tel: ${location.phone}` : '',
+    ].filter(Boolean);
+    if (contactParts.length > 0) {
+      printAligned(contactParts.join(' | '), 7.5, false, layout.headerAlignment);
+    }
   }
-  printCenter(`KRA PIN: ${taxId} | Tel: ${location.phone}`, 7.5, false);
+
+  if (hasVisibleLogo && layout.logoPosition === 'below_header') {
+    const ratio =
+      logoImage && logoImage.height > 0 ? logoImage.width / logoImage.height : 4;
+    let drawW = logoDims.maxWidthMm;
+    let drawH = drawW / ratio;
+    if (drawH > logoDims.maxHeightMm) {
+      drawH = logoDims.maxHeightMm;
+      drawW = drawH * ratio;
+    }
+    const logoX =
+      layout.headerAlignment === 'left'
+        ? 5
+        : layout.headerAlignment === 'right'
+        ? pageWidth - 5 - drawW
+        : (pageWidth - drawW) / 2;
+    const drawn = drawLogoAt(logoX, y, logoDims.maxWidthMm, logoDims.maxHeightMm);
+    if (drawn.h > 0) y += drawn.h + 2;
+  }
+
+  for (const hLine of headerNoteLines) {
+    printAligned(hLine, 8, true, layout.headerAlignment);
+  }
 
   y += 1;
   printDashedLine();
@@ -282,12 +409,14 @@ export function generateReceiptPdf({
   printDashedLine();
 
   // 5. Simulated thermal barcode
-  doc.setFillColor(30, 41, 59);
-  doc.rect(pageWidth / 2 - 22, y, 44, 6, 'F');
-  y += 7.5;
-  printCenter(`*${receiptNum}*`, 7, false);
+  if (layout.showBarcode) {
+    doc.setFillColor(30, 41, 59);
+    doc.rect(pageWidth / 2 - 22, y, 44, 6, 'F');
+    y += 7.5;
+    printCenter(`*${receiptNum}*`, 7, false);
+  }
 
-  // 6. Honest Fiscal eTIMS Footer
+  // 6. Honest Fiscal eTIMS Footer & Custom Footer
   y += 1;
   const etims = transaction?.etimsData;
   const isEtimsVerified = Boolean(transaction && isTransactionEtimsVerified(etims));
@@ -314,6 +443,28 @@ export function generateReceiptPdf({
     doc.setTextColor(71, 85, 105);
     printCenter(`Trader Inv: ${etims?.traderInvoiceNumber || receiptNum}`, 6.5, false);
   }
+
+  if (hasVisibleLogo && layout.logoPosition === 'bottom_center') {
+    const ratio =
+      logoImage && logoImage.height > 0 ? logoImage.width / logoImage.height : 4;
+    let drawW = logoDims.maxWidthMm;
+    let drawH = drawW / ratio;
+    if (drawH > logoDims.maxHeightMm) {
+      drawH = logoDims.maxHeightMm;
+      drawW = drawH * ratio;
+    }
+    y += 1;
+    const drawn = drawLogoAt((pageWidth - drawW) / 2, y, logoDims.maxWidthMm, logoDims.maxHeightMm);
+    if (drawn.h > 0) y += drawn.h + 2;
+  }
+
+  if (footerNoteLines.length > 0) {
+    doc.setTextColor(30, 41, 59);
+    for (const fLine of footerNoteLines) {
+      printAligned(fLine, 7.5, true, layout.footerAlignment);
+    }
+  }
+
   y += 0.5;
   doc.setTextColor(100, 116, 139);
   printCenter(

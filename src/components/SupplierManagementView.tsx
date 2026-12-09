@@ -6,8 +6,9 @@ import {
   RefreshCw,
   Upload,
   Loader2,
+  FileText,
 } from 'lucide-react';
-import { Supplier } from '../types';
+import { Supplier, PurchaseOrder } from '../types';
 import { usePos } from '../context/PosContext';
 import { SupplierFormModal } from './SupplierFormModal';
 import { LinkSupplierModal } from './LinkSupplierModal';
@@ -20,20 +21,30 @@ import { SupplierDirectoryTable } from './suppliers/SupplierDirectoryTable';
 import { SupplierMobileCardList } from './suppliers/SupplierMobileCardList';
 import { SupplierPaginationBar } from './suppliers/SupplierPaginationBar';
 import { SortDirection, SupplierSortKey } from './suppliers/supplierConstants';
+import { PurchaseOrdersConsole } from './suppliers/PurchaseOrdersConsole';
+import { CreatePurchaseOrderModal } from './suppliers/CreatePurchaseOrderModal';
+import { ReceiveGrnModal } from './suppliers/ReceiveGrnModal';
 
 export const SupplierManagementView: React.FC = () => {
   const {
     suppliers,
     products,
+    purchaseOrders,
     currentLocation,
     currentBusiness,
     refreshTenantSuppliers,
     isSuppliersLoading,
+    refreshRetailOpsData,
+    isRetailOpsLoading,
+    can,
   } = usePos();
 
   useEffect(() => {
     refreshTenantSuppliers(false).catch(() => {});
-  }, [refreshTenantSuppliers]);
+    refreshRetailOpsData(false).catch(() => {});
+  }, [refreshTenantSuppliers, refreshRetailOpsData]);
+
+  const [activeSubView, setActiveSubView] = useState<'directory' | 'orders'>('directory');
 
   // Filter, sort & pagination state
   const [searchQuery, setSearchQuery] = useState('');
@@ -58,6 +69,11 @@ export const SupplierManagementView: React.FC = () => {
   const [isAiInvoiceModalOpen, setIsAiInvoiceModalOpen] = useState(false);
   const [isCsvModalOpen, setIsCsvModalOpen] = useState(false);
 
+  const [isCreatePoModalOpen, setIsCreatePoModalOpen] = useState(false);
+  const [poInitialSupplierId, setPoInitialSupplierId] = useState<string | undefined>(undefined);
+  const [poToEdit, setPoToEdit] = useState<PurchaseOrder | null>(null);
+  const [poForGrn, setPoForGrn] = useState<PurchaseOrder | null>(null);
+
   // Focus restoration tracker for WCAG 2.1 AA modal return focus
   const lastFocusedElementRef = useRef<HTMLElement | null>(null);
 
@@ -78,6 +94,13 @@ export const SupplierManagementView: React.FC = () => {
 
   const currency = currentBusiness?.currency || currentLocation?.currency || 'KES';
   const supplierList = suppliers || [];
+  const pendingPoCount = useMemo(
+    () =>
+      purchaseOrders.filter(
+        (po) => po.status === 'sent' || po.status === 'partially_received'
+      ).length,
+    [purchaseOrders]
+  );
 
   // Single-pass map of linked products per supplier
   const linkedProductCountBySupplier = useMemo(() => {
@@ -266,6 +289,24 @@ export const SupplierManagementView: React.FC = () => {
     setIsAiInvoiceModalOpen(true);
   }, [captureTriggerFocus]);
 
+  const handleOpenCreatePo = useCallback(
+    (supplierId?: string, editPo?: PurchaseOrder) => {
+      captureTriggerFocus();
+      setPoInitialSupplierId(supplierId);
+      setPoToEdit(editPo || null);
+      setIsCreatePoModalOpen(true);
+    },
+    [captureTriggerFocus]
+  );
+
+  const handleOpenReceiveGrn = useCallback(
+    (po: PurchaseOrder) => {
+      captureTriggerFocus();
+      setPoForGrn(po);
+    },
+    [captureTriggerFocus]
+  );
+
   return (
     <div
       id="pos-suppliers-view"
@@ -295,69 +336,135 @@ export const SupplierManagementView: React.FC = () => {
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          {/* Segmented Sub-view Switcher */}
+          <div
+            role="tablist"
+            aria-label="Suppliers module views"
+            className="inline-flex bg-slate-100 p-1 rounded-lg border border-slate-200"
+          >
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeSubView === 'directory'}
+              onClick={() => setActiveSubView('directory')}
+              className={`min-h-[34px] px-3 py-1.5 rounded-md text-xs font-semibold transition cursor-pointer ${
+                activeSubView === 'directory'
+                  ? 'bg-white text-slate-900 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              Vendor Directory
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeSubView === 'orders'}
+              onClick={() => setActiveSubView('orders')}
+              className={`min-h-[34px] px-3 py-1.5 rounded-md text-xs font-semibold transition cursor-pointer inline-flex items-center gap-1.5 ${
+                activeSubView === 'orders'
+                  ? 'bg-white text-slate-900 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <span>Purchase Orders &amp; GRNs</span>
+              {pendingPoCount > 0 && (
+                <span className="font-mono tabular-nums text-[11px] text-blue-700 font-bold">
+                  ({pendingPoCount})
+                </span>
+              )}
+            </button>
+          </div>
+
           <button
             type="button"
-            onClick={() => refreshTenantSuppliers(true)}
-            disabled={isSuppliersLoading}
-            aria-label="Refresh suppliers from cloud"
+            onClick={() => {
+              void refreshTenantSuppliers(true);
+              void refreshRetailOpsData(true);
+            }}
+            disabled={isSuppliersLoading || isRetailOpsLoading}
+            aria-label="Refresh suppliers and purchase orders from cloud"
             className="min-w-[40px] min-h-[40px] px-2.5 bg-white hover:bg-slate-50 text-slate-700 rounded-lg border border-slate-300 transition cursor-pointer disabled:opacity-50 inline-flex items-center justify-center focus-visible:outline-2 focus-visible:outline-blue-600"
-            title="Refresh suppliers from cloud"
+            title="Refresh suppliers and purchase orders"
           >
             <RefreshCw
-              className={`w-4 h-4 ${isSuppliersLoading ? 'animate-spin text-blue-700' : ''}`}
+              className={`w-4 h-4 ${isSuppliersLoading || isRetailOpsLoading ? 'animate-spin text-blue-700' : ''}`}
               aria-hidden="true"
             />
           </button>
 
-          <button
-            type="button"
-            id="btn-supplier-ai-invoice"
-            onClick={handleOpenAiInvoiceModal}
-            className="min-h-[40px] bg-white hover:bg-slate-50 text-slate-800 border border-slate-300 font-semibold text-xs px-3.5 py-2 rounded-lg transition inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600"
-            title="Digitize supplier delivery notes with AI invoice scan"
-          >
-            <Sparkles className="w-3.5 h-3.5 text-indigo-600" aria-hidden="true" />
-            <span>AI Invoice Onboarding</span>
-          </button>
+          {activeSubView === 'orders' ? (
+            (can('createPurchaseOrders') || can('manageSuppliers')) && (
+              <button
+                type="button"
+                id="btn-new-purchase-order"
+                onClick={() => handleOpenCreatePo()}
+                className="min-h-[40px] bg-blue-600 hover:bg-blue-700 text-white font-semibold text-xs px-4 py-2 rounded-lg transition inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600"
+              >
+                <FileText className="w-4 h-4" aria-hidden="true" />
+                <span>Create PO</span>
+              </button>
+            )
+          ) : (
+            <>
+              <button
+                type="button"
+                id="btn-supplier-ai-invoice"
+                onClick={handleOpenAiInvoiceModal}
+                className="min-h-[40px] bg-white hover:bg-slate-50 text-slate-800 border border-slate-300 font-semibold text-xs px-3.5 py-2 rounded-lg transition inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600"
+                title="Digitize supplier delivery notes with AI invoice scan"
+              >
+                <Sparkles className="w-3.5 h-3.5 text-indigo-600" aria-hidden="true" />
+                <span>AI Invoice Onboarding</span>
+              </button>
 
-          <button
-            type="button"
-            id="btn-supplier-import-csv"
-            onClick={handleOpenCsvModal}
-            className="min-h-[40px] bg-white hover:bg-slate-50 text-slate-800 border border-slate-300 font-semibold text-xs px-3.5 py-2 rounded-lg transition inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-blue-600"
-            title="Bulk import suppliers from a CSV spreadsheet with data validation"
-          >
-            <Upload className="w-3.5 h-3.5 text-slate-600" aria-hidden="true" />
-            <span>Import CSV</span>
-          </button>
+              <button
+                type="button"
+                id="btn-supplier-import-csv"
+                onClick={handleOpenCsvModal}
+                className="min-h-[40px] bg-white hover:bg-slate-50 text-slate-800 border border-slate-300 font-semibold text-xs px-3.5 py-2 rounded-lg transition inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-blue-600"
+                title="Bulk import suppliers from a CSV spreadsheet with data validation"
+              >
+                <Upload className="w-3.5 h-3.5 text-slate-600" aria-hidden="true" />
+                <span>Import CSV</span>
+              </button>
 
-          <button
-            type="button"
-            id="btn-add-supplier"
-            onClick={handleOpenAddModal}
-            className="min-h-[40px] bg-blue-600 hover:bg-blue-700 text-white font-semibold text-xs px-4 py-2 rounded-lg transition inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600"
-          >
-            <Plus className="w-4 h-4" aria-hidden="true" />
-            <span>Add Supplier</span>
-          </button>
+              <button
+                type="button"
+                id="btn-add-supplier"
+                onClick={handleOpenAddModal}
+                className="min-h-[40px] bg-blue-600 hover:bg-blue-700 text-white font-semibold text-xs px-4 py-2 rounded-lg transition inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600"
+              >
+                <Plus className="w-4 h-4" aria-hidden="true" />
+                <span>Add Supplier</span>
+              </button>
+            </>
+          )}
         </div>
       </header>
 
       {/* Main Workspace Container */}
       <main className="p-3 sm:p-6 pb-20 lg:pb-8 flex-1 flex flex-col gap-3 sm:gap-4">
-        <SupplierKpiStrip stats={stats} currency={currency} />
+        {activeSubView === 'orders' ? (
+          <PurchaseOrdersConsole
+            currency={currency}
+            onOpenCreatePo={handleOpenCreatePo}
+            onOpenReceiveGrn={handleOpenReceiveGrn}
+          />
+        ) : (
+          <>
+            <SupplierKpiStrip stats={stats} currency={currency} />
 
-        <SupplierToolbar
-          searchQuery={searchQuery}
-          onSearchChange={handleSearchChange}
-          selectedTermFilter={selectedTermFilter}
-          onTermFilterChange={handleTermFilterChange}
-          selectedStatusFilter={selectedStatusFilter}
-          onStatusFilterChange={handleStatusFilterChange}
-          totalMatchingCount={sortedSuppliers.length}
-          hasActiveFilters={hasActiveFilters}
-          onResetFilters={handleResetFilters}
-        />
+            <SupplierToolbar
+              searchQuery={searchQuery}
+              onSearchChange={handleSearchChange}
+              selectedTermFilter={selectedTermFilter}
+              onTermFilterChange={handleTermFilterChange}
+              selectedStatusFilter={selectedStatusFilter}
+              onStatusFilterChange={handleStatusFilterChange}
+              totalMatchingCount={sortedSuppliers.length}
+              hasActiveFilters={hasActiveFilters}
+              onResetFilters={handleResetFilters}
+            />
 
         {/* Directory Container: Responsive Table (Desktop) & Stacked Cards (Mobile) */}
         <section
@@ -450,6 +557,8 @@ export const SupplierManagementView: React.FC = () => {
             </>
           )}
         </section>
+          </>
+        )}
       </main>
 
       {/* Workflow Modals */}
@@ -487,6 +596,11 @@ export const SupplierManagementView: React.FC = () => {
           handleOpenLinkModal(s);
         }}
         onOpenInvoiceModal={() => handleOpenAiInvoiceModal()}
+        onOpenCreatePo={(s) => {
+          setIsDetailModalOpen(false);
+          setActiveSubView('orders');
+          handleOpenCreatePo(s.id);
+        }}
       />
 
       <SupplierInvoiceModal
@@ -503,6 +617,26 @@ export const SupplierManagementView: React.FC = () => {
           setIsCsvModalOpen(false);
           restoreTriggerFocus();
         }}
+      />
+
+      <CreatePurchaseOrderModal
+        isOpen={isCreatePoModalOpen}
+        onClose={() => {
+          setIsCreatePoModalOpen(false);
+          setPoToEdit(null);
+          restoreTriggerFocus();
+        }}
+        initialSupplierId={poInitialSupplierId}
+        poToEdit={poToEdit}
+      />
+
+      <ReceiveGrnModal
+        isOpen={Boolean(poForGrn)}
+        onClose={() => {
+          setPoForGrn(null);
+          restoreTriggerFocus();
+        }}
+        purchaseOrder={poForGrn}
       />
     </div>
   );

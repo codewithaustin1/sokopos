@@ -24,6 +24,7 @@ interface SupplierDetailModalProps {
   onEditSupplier: (supplier: Supplier) => void;
   onOpenLinkModal: (supplier: Supplier) => void;
   onOpenInvoiceModal?: () => void;
+  onOpenCreatePo?: (supplier: Supplier) => void;
 }
 
 export const SupplierDetailModal: React.FC<SupplierDetailModalProps> = ({
@@ -33,6 +34,7 @@ export const SupplierDetailModal: React.FC<SupplierDetailModalProps> = ({
   onEditSupplier,
   onOpenLinkModal,
   onOpenInvoiceModal,
+  onOpenCreatePo,
 }) => {
   const { products, deleteSupplier, currentLocation, currentBusiness, linkProductToSupplier } =
     usePos();
@@ -548,8 +550,21 @@ export const SupplierDetailModal: React.FC<SupplierDetailModalProps> = ({
         </div>
 
         {/* Footer */}
-        <div className="px-5 py-3.5 bg-slate-50 border-t border-slate-200 flex items-center justify-between gap-3 shrink-0">
-          <div>
+        <div className="px-5 py-3.5 bg-slate-50 border-t border-slate-200 flex flex-wrap items-center justify-between gap-3 shrink-0">
+          <div className="flex flex-wrap items-center gap-3">
+            {onOpenCreatePo && (
+              <button
+                type="button"
+                onClick={() => {
+                  onClose();
+                  onOpenCreatePo(activeSupplier);
+                }}
+                className="min-h-[38px] text-xs font-semibold bg-blue-600 hover:bg-blue-700 text-white px-3.5 py-1.5 rounded-lg inline-flex items-center gap-1.5 cursor-pointer focus-visible:outline-2 focus-visible:outline-blue-600"
+              >
+                <Plus className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>Create Purchase Order</span>
+              </button>
+            )}
             {onOpenInvoiceModal && (
               <button
                 type="button"

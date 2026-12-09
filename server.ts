@@ -126,6 +126,15 @@ import {
 import { buildProductSearchIndexFields } from './src/utils/productSearchIndex';
 import { searchTenantProductsServer } from './src/server/productSearchServer';
 import { commitAtomicSaleServer } from './src/server/atomicSaleServer';
+import {
+  receiveGrnServer,
+  reviewStocktakeAuditServer,
+} from './src/server/retailOpsServer';
+import {
+  DailyShiftSummaryScheduler,
+  dispatchShiftSummaryEmailServer,
+} from './src/server/shiftSummaryService';
+import { ShiftSummarySnapshot } from './src/types';
 
 async function startServer() {
   const app = express();
@@ -2593,6 +2602,8 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
     'suppliers',
     'categories',
     'stock_transfers',
+    'purchase_orders',
+    'stocktake_audits',
     'sync_logs',
     'analytics_daily_rollups',
   ]);
@@ -2750,6 +2761,13 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
               cleanDoc.role = normalizeAllowedStaffRole(cleanDoc.role);
             }
           }
+        } else if (col === 'stocktake_audits' && cleanDoc.status === 'approved' && !isManagerRole) {
+          failed.push({
+            id: mutId,
+            error: 'Only managers or owners can approve stocktake audits.',
+            retryable: false,
+          });
+          continue;
         }
 
         const ok = await patchFirestoreDoc(col, docId, cleanDoc);
@@ -2954,6 +2972,284 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
     }
   });
 
+  // Atomic GRN Receiving & Weighted-Average COGS Update
+  app.post('/api/ops/receive-grn', async (req, res) => {
+    try {
+      const body = req.body && typeof req.body === 'object' ? req.body : {};
+      const targetBizId = String(body.businessId || '').trim();
+      const caller = await resolveTenantSearchOrPosCaller(req, res, targetBizId);
+      if (!caller) return;
+
+      if (
+        caller.authType === 'staff_terminal' &&
+        !['manager', 'supervisor', 'inventory_clerk'].includes(String(caller.staffRole || ''))
+      ) {
+        return res.status(403).json({
+          success: false,
+          code: 'INSUFFICIENT_ROLE',
+          error: 'Only Inventory Clerks, Supervisors, Managers, or Owners can receive GRN deliveries.',
+        });
+      }
+
+      const result = await receiveGrnServer({
+        businessId: caller.businessId,
+        locationId: String(body.locationId || ''),
+        locationName: typeof body.locationName === 'string' ? body.locationName : undefined,
+        purchaseOrderId: String(body.purchaseOrderId || ''),
+        grnId: String(body.grnId || ''),
+        grnNumber: String(body.grnNumber || ''),
+        supplierInvoiceRef: typeof body.supplierInvoiceRef === 'string' ? body.supplierInvoiceRef : undefined,
+        notes: typeof body.notes === 'string' ? body.notes : undefined,
+        receivedById:
+          caller.authType === 'staff_terminal' && caller.staffCashierId
+            ? caller.staffCashierId
+            : String(body.receivedById || ''),
+        receivedByName: String(body.receivedByName || 'Staff'),
+        allowOverReceive: Boolean(body.allowOverReceive),
+        items: Array.isArray(body.items) ? body.items : [],
+        fallbackBearerToken: caller.fallbackBearerToken,
+      });
+
+      if (!result.ok) {
+        return res.status(result.status).json({
+          success: false,
+          code: result.code,
+          error: result.error,
+        });
+      }
+
+      return res.json({
+        success: true,
+        idempotentReplay: Boolean(result.idempotentReplay),
+        grn: result.grn,
+        updatedPurchaseOrder: result.updatedPurchaseOrder,
+        updatedProducts: result.updatedProducts || [],
+        updatedSupplier: result.updatedSupplier || null,
+      });
+    } catch (err: any) {
+      console.error('Error in /api/ops/receive-grn:', err);
+      return res.status(500).json({
+        success: false,
+        code: 'GRN_RECEIVE_FAILED',
+        error: 'Unexpected error while committing Goods Received Note.',
+      });
+    }
+  });
+
+  // Manager/Owner Stocktake Variance Review & Atomic Approval
+  app.post('/api/ops/approve-stocktake', async (req, res) => {
+    try {
+      const body = req.body && typeof req.body === 'object' ? req.body : {};
+      const targetBizId = String(body.businessId || '').trim();
+      if (!targetBizId || targetBizId === 'biz-demo') {
+        return res.status(400).json({
+          success: false,
+          code: 'INVALID_TENANT',
+          error: 'Valid live store businessId is required.',
+        });
+      }
+
+      let fallbackBearerToken: string | undefined;
+      const staffCaller = await verifyStaffTerminalToken(req.headers.authorization);
+      if (staffCaller) {
+        if (staffCaller.businessId !== targetBizId) {
+          return res.status(403).json({
+            success: false,
+            code: 'TENANT_ACCESS_DENIED',
+            error: 'Cross-tenant access denied.',
+          });
+        }
+        if (staffCaller.role !== 'manager') {
+          return res.status(403).json({
+            success: false,
+            code: 'MANAGER_REQUIRED',
+            error: 'Manager or Store Owner approval is required to commit stocktake variances.',
+          });
+        }
+      } else {
+        const fbCaller = await requireVerifiedCaller(req, res);
+        if (!fbCaller) return;
+        const access = await verifyTenantCallerAccess(fbCaller, targetBizId, true);
+        if (!access.allowed) {
+          return res.status(403).json({
+            success: false,
+            code: 'MANAGER_REQUIRED',
+            error: 'Manager or Store Owner privileges are required to approve or reject stocktakes.',
+          });
+        }
+        fallbackBearerToken = fbCaller.bearerToken;
+      }
+
+      const result = await reviewStocktakeAuditServer({
+        businessId: targetBizId,
+        auditId: String(body.auditId || ''),
+        action: body.action === 'reject' ? 'reject' : 'approve',
+        reviewerId:
+          staffCaller?.cashierId || String(body.reviewerId || ''),
+        reviewerName: String(body.reviewerName || 'Manager'),
+        reviewNotes: typeof body.reviewNotes === 'string' ? body.reviewNotes : undefined,
+        fallbackBearerToken,
+      });
+
+      if (!result.ok) {
+        return res.status(result.status).json({
+          success: false,
+          code: result.code,
+          error: result.error,
+        });
+      }
+
+      return res.json({
+        success: true,
+        idempotentReplay: Boolean(result.idempotentReplay),
+        updatedAudit: result.updatedAudit,
+        updatedProducts: result.updatedProducts || [],
+      });
+    } catch (err: any) {
+      console.error('Error in /api/ops/approve-stocktake:', err);
+      return res.status(500).json({
+        success: false,
+        code: 'STOCKTAKE_REVIEW_FAILED',
+        error: 'Unexpected error while reviewing stocktake audit.',
+      });
+    }
+  });
+
+  // Automated & On-Demand Email + WhatsApp Shift Summary Dispatch
+  app.post('/api/ops/send-shift-summary', async (req, res) => {
+    try {
+      const body = req.body && typeof req.body === 'object' ? req.body : {};
+      const targetBizId = String(body.businessId || '').trim();
+      const caller = await resolveTenantSearchOrPosCaller(req, res, targetBizId);
+      if (!caller) return;
+
+      const bizMeta = await getCloudDocWithMeta('businesses', caller.businessId, caller.fallbackBearerToken);
+      const bizDoc = bizMeta?.data || {};
+      const configuredRecipients: string[] = Array.isArray(bizDoc?.shiftSummarySettings?.recipientEmails)
+        ? bizDoc.shiftSummarySettings.recipientEmails
+        : [];
+      const defaultRecipients =
+        configuredRecipients.length > 0
+          ? configuredRecipients
+          : bizDoc?.ownerEmail
+          ? [String(bizDoc.ownerEmail)]
+          : [];
+
+      const isManagerOrSupervisor =
+        caller.authType === 'firebase' ||
+        caller.staffRole === 'manager' ||
+        caller.staffRole === 'supervisor';
+
+      const requestedRecipients: string[] = Array.isArray(body.recipients) && body.recipients.length > 0
+        ? body.recipients.map((e: any) => String(e || '').trim()).filter(Boolean)
+        : defaultRecipients;
+
+      // Non-managers closing shifts can only dispatch to store-configured recipients
+      const effectiveRecipients = isManagerOrSupervisor ? requestedRecipients : defaultRecipients;
+
+      const rawSnapshot = (body.snapshot && typeof body.snapshot === 'object' ? body.snapshot : {}) as ShiftSummarySnapshot;
+      const locationId = String(body.locationId || 'loc-main').trim();
+      const locationName = String(body.locationName || rawSnapshot.locationName || 'Main Branch').trim();
+      const dateKey = String(body.dateKey || rawSnapshot.dateKey || new Date().toISOString().slice(0, 10)).slice(0, 10);
+      const dispatchType = body.dispatchType === 'daily_eod' ? 'daily_eod' : 'shift_close';
+      const shiftId = typeof body.shiftId === 'string' ? body.shiftId.trim() : undefined;
+      const shiftNumber = typeof body.shiftNumber === 'string' ? body.shiftNumber.trim() : undefined;
+      const dispatchId = String(
+        body.dispatchId ||
+          `${dispatchType === 'daily_eod' ? 'eod' : 'shift'}__${caller.businessId}__${shiftId || locationId}__${Date.now()}`
+      )
+        .replace(/[^a-zA-Z0-9_.-]/g, '_')
+        .slice(0, 120);
+
+      const snapshot: ShiftSummarySnapshot = {
+        businessName: String(rawSnapshot.businessName || bizDoc?.name || 'SokoPoS Store'),
+        locationName,
+        dateKey,
+        ...(shiftNumber ? { shiftNumber } : {}),
+        ...(rawSnapshot.cashierName ? { cashierName: String(rawSnapshot.cashierName) } : {}),
+        openingFloat: Number(rawSnapshot.openingFloat || 0),
+        cashSales: Number(rawSnapshot.cashSales || 0),
+        cashRefunds: Number(rawSnapshot.cashRefunds || 0),
+        mpesaSales: Number(rawSnapshot.mpesaSales || 0),
+        cardSales: Number(rawSnapshot.cardSales || 0),
+        storeCreditSales: Number(rawSnapshot.storeCreditSales || 0),
+        totalDrops: Number(rawSnapshot.totalDrops || 0),
+        totalExpenses: Number(rawSnapshot.totalExpenses || 0),
+        expectedCash: Number(rawSnapshot.expectedCash || 0),
+        ...(rawSnapshot.countedCash !== undefined ? { countedCash: Number(rawSnapshot.countedCash) } : {}),
+        ...(rawSnapshot.cashVariance !== undefined ? { cashVariance: Number(rawSnapshot.cashVariance) } : {}),
+        totalSales: Number(rawSnapshot.totalSales || 0),
+        transactionCount: Number(rawSnapshot.transactionCount || 0),
+        ...(rawSnapshot.grnCount !== undefined ? { grnCount: Number(rawSnapshot.grnCount) } : {}),
+        ...(rawSnapshot.grnTotalCost !== undefined ? { grnTotalCost: Number(rawSnapshot.grnTotalCost) } : {}),
+        ...(rawSnapshot.stocktakeCount !== undefined ? { stocktakeCount: Number(rawSnapshot.stocktakeCount) } : {}),
+        ...(rawSnapshot.stocktakeVarianceValue !== undefined ? { stocktakeVarianceValue: Number(rawSnapshot.stocktakeVarianceValue) } : {}),
+        ...(Array.isArray(rawSnapshot.topItems) ? { topItems: rawSnapshot.topItems } : {}),
+      };
+
+      const result = await dispatchShiftSummaryEmailServer({
+        businessId: caller.businessId,
+        locationId,
+        locationName,
+        dispatchId,
+        dispatchType,
+        dateKey,
+        shiftId,
+        shiftNumber,
+        recipients: effectiveRecipients,
+        currency: String(body.currency || bizDoc?.currency || 'KES'),
+        snapshot,
+        dispatchedByName: typeof body.dispatchedByName === 'string' ? body.dispatchedByName : undefined,
+        fallbackBearerToken: caller.fallbackBearerToken,
+      });
+
+      return res.status(result.ok ? 200 : result.status).json({
+        success: result.ok,
+        dispatch: result.dispatch,
+        whatsappText: result.whatsappText,
+        ...(result.error ? { error: result.error } : {}),
+      });
+    } catch (err: any) {
+      console.error('Error in /api/ops/send-shift-summary:', err);
+      return res.status(500).json({
+        success: false,
+        error: 'Unexpected error while dispatching shift summary.',
+      });
+    }
+  });
+
+  app.get('/api/ops/shift-summary-history', async (req, res) => {
+    try {
+      const targetBizId = String(req.query.businessId || '').trim();
+      const caller = await resolveTenantSearchOrPosCaller(req, res, targetBizId);
+      if (!caller) return;
+
+      const records = await queryCloudDocs(
+        'shift_summary_dispatches',
+        'businessId',
+        caller.businessId,
+        60
+      ).catch(() => []);
+
+      const sorted = (Array.isArray(records) ? records : [])
+        .filter((r) => r && r.businessId === caller.businessId)
+        .sort((a: any, b: any) =>
+          String(b?.dispatchedAt || '').localeCompare(String(a?.dispatchedAt || ''))
+        );
+
+      return res.json({
+        success: true,
+        dispatches: sorted,
+      });
+    } catch (err: any) {
+      console.error('Error in /api/ops/shift-summary-history:', err);
+      return res.status(500).json({
+        success: false,
+        error: 'Failed to load shift summary dispatch history.',
+      });
+    }
+  });
+
   app.get('/api/staff/sync-pull', async (req, res) => {
     try {
       const tokenPayload = await verifyStaffTerminalToken(req.headers.authorization);
@@ -2968,11 +3264,24 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
         return res.status(400).json({ success: false, error: 'Not applicable to demo accounts.' });
       }
 
-      const [bizDoc, locations, products, transactions] = await Promise.all([
+      const [
+        bizDoc,
+        locations,
+        products,
+        transactions,
+        purchaseOrders,
+        goodsReceivedNotes,
+        stocktakeAudits,
+        shiftSummaryDispatches,
+      ] = await Promise.all([
         getFirestoreDoc('businesses', targetBizId).catch(() => null),
         queryFirestoreDocs('locations', 'businessId', targetBizId, 100).catch(() => []),
         queryFirestoreDocs('products', 'businessId', targetBizId, 500).catch(() => []),
         queryFirestoreDocs('transactions', 'businessId', targetBizId, 200).catch(() => []),
+        queryFirestoreDocs('purchase_orders', 'businessId', targetBizId, 150).catch(() => []),
+        queryFirestoreDocs('goods_received_notes', 'businessId', targetBizId, 150).catch(() => []),
+        queryFirestoreDocs('stocktake_audits', 'businessId', targetBizId, 100).catch(() => []),
+        queryFirestoreDocs('shift_summary_dispatches', 'businessId', targetBizId, 60).catch(() => []),
       ]);
 
       return res.json({
@@ -2982,6 +3291,10 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
         locations: (Array.isArray(locations) ? locations : []).filter((l) => l && l.businessId === targetBizId),
         products: (Array.isArray(products) ? products : []).filter((p) => p && p.businessId === targetBizId),
         transactions: (Array.isArray(transactions) ? transactions : []).filter((t) => t && t.businessId === targetBizId),
+        purchaseOrders: (Array.isArray(purchaseOrders) ? purchaseOrders : []).filter((po) => po && po.businessId === targetBizId),
+        goodsReceivedNotes: (Array.isArray(goodsReceivedNotes) ? goodsReceivedNotes : []).filter((g) => g && g.businessId === targetBizId),
+        stocktakeAudits: (Array.isArray(stocktakeAudits) ? stocktakeAudits : []).filter((a) => a && a.businessId === targetBizId),
+        shiftSummaryDispatches: (Array.isArray(shiftSummaryDispatches) ? shiftSummaryDispatches : []).filter((d) => d && d.businessId === targetBizId),
         syncedAt: new Date().toISOString(),
       });
     } catch (err: any) {
@@ -8125,6 +8438,9 @@ Extract:
     },
   });
   darajaPoller.start();
+
+  const dailyShiftSummaryScheduler = new DailyShiftSummaryScheduler();
+  dailyShiftSummaryScheduler.start();
 
   app.get('/api/payments/config', (req, res) => {
     const subscriptionMpesaAdapter = resolveAdapterForPayment();
@@ -15089,6 +15405,7 @@ Extract:
     }
     await Promise.allSettled([
       darajaPoller.stop(),
+      dailyShiftSummaryScheduler.stop(),
       flushTelemetryToR2(),
     ]);
     server.close(() => {

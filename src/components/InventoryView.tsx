@@ -31,6 +31,7 @@ import {
   X,
   Lock,
   SlidersHorizontal,
+  ClipboardCheck,
 } from 'lucide-react';
 import {
   isQuotaAtOrAboveLimit,
@@ -48,6 +49,7 @@ import { ProductLabelPrintModal } from './ProductLabelPrintModal';
 import { ProductInspectorDrawer } from './inventory/ProductInspectorDrawer';
 import { BulkInventoryActionModal, BulkActionMode } from './inventory/BulkInventoryActionModal';
 import { InventoryCsvModal } from './inventory/InventoryCsvModal';
+import { StocktakeAuditsConsole } from './inventory/StocktakeAuditsConsole';
 import { exportProductsToCsv } from '../utils/inventoryCsv';
 import { ParsedProductPackage } from '../types/aiVision';
 import {
@@ -85,6 +87,8 @@ export const InventoryView: React.FC = () => {
     searchCatalogPageOnServer,
     can,
     refreshTenantSuppliers,
+    stocktakeAudits,
+    refreshRetailOpsData,
     entitlements,
     isSuperAdmin,
     requireCapability,
@@ -98,10 +102,19 @@ export const InventoryView: React.FC = () => {
   const maxProducts = isSuperAdmin ? -1 : entitlements.limits.maxProducts;
   const isAtProductLimit = isQuotaAtOrAboveLimit(products.length, maxProducts);
   const canUseTransfers = isSuperAdmin || entitlements.capabilities.stockTransfers;
+  const [activeInventoryTab, setActiveInventoryTab] = useState<'catalog' | 'stocktakes'>('catalog');
+  const pendingAuditCount = useMemo(
+    () =>
+      stocktakeAudits.filter(
+        (a) => a.status === 'in_progress' || a.status === 'pending_review' || a.status === 'rejected'
+      ).length,
+    [stocktakeAudits]
+  );
 
   useEffect(() => {
     refreshTenantSuppliers(false).catch(() => {});
-  }, [refreshTenantSuppliers]);
+    refreshRetailOpsData(false).catch(() => {});
+  }, [refreshTenantSuppliers, refreshRetailOpsData]);
 
   // Search, Filter, Sort & Pagination State
   const INVENTORY_PAGE_SIZE = 25;
@@ -663,11 +676,53 @@ export const InventoryView: React.FC = () => {
           </p>
         </div>
 
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          {/* Segmented Catalog vs Stocktake Audits Switcher */}
+          <div
+            role="tablist"
+            aria-label="Inventory module views"
+            className="inline-flex bg-slate-100 p-1 rounded-lg border border-slate-200"
+          >
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeInventoryTab === 'catalog'}
+              onClick={() => setActiveInventoryTab('catalog')}
+              className={`min-h-[32px] px-2.5 sm:px-3 py-1 rounded-md text-xs font-semibold transition cursor-pointer ${
+                activeInventoryTab === 'catalog'
+                  ? 'bg-white text-slate-900 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              Product Catalog
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeInventoryTab === 'stocktakes'}
+              onClick={() => setActiveInventoryTab('stocktakes')}
+              className={`min-h-[32px] px-2.5 sm:px-3 py-1 rounded-md text-xs font-semibold transition cursor-pointer inline-flex items-center gap-1.5 ${
+                activeInventoryTab === 'stocktakes'
+                  ? 'bg-white text-slate-900 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <span>Stocktake Audits</span>
+              {pendingAuditCount > 0 && (
+                <span className="font-mono tabular-nums text-[11px] font-bold text-blue-700">
+                  ({pendingAuditCount})
+                </span>
+              )}
+            </button>
+          </div>
+
           <button
             id="btn-refresh-inventory-fresh"
             type="button"
-            onClick={() => fetchFreshInventoryFromServer(undefined, true)}
+            onClick={() => {
+              void fetchFreshInventoryFromServer(undefined, true);
+              void refreshRetailOpsData(true);
+            }}
             disabled={isInventoryLoading}
             className="p-2 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-600 transition cursor-pointer disabled:opacity-50 shrink-0"
             title="Refresh inventory from cloud server"
@@ -808,6 +863,17 @@ export const InventoryView: React.FC = () => {
                     {!canUseTransfers && <Lock className="w-3 h-3 text-slate-400 shrink-0" />}
                   </button>
                 )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsToolsMenuOpen(false);
+                    setActiveInventoryTab('stocktakes');
+                  }}
+                  className="w-full px-3 py-2 text-left text-xs text-slate-700 hover:bg-slate-50 flex items-center gap-2.5 cursor-pointer"
+                >
+                  <ClipboardCheck className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                  <span className="flex-1">Stocktake &amp; Cycle Counts</span>
+                </button>
             </DropdownSurface>
           </div>
 
@@ -827,6 +893,10 @@ export const InventoryView: React.FC = () => {
 
       {/* Main Content */}
       <div className="flex-1 flex flex-col gap-3 p-3 sm:p-5 pb-24 md:pb-8">
+        {activeInventoryTab === 'stocktakes' ? (
+          <StocktakeAuditsConsole />
+        ) : (
+          <>
         {/* Low Stock Callout */}
         {lowStockItems.length > 0 && (
           <div className="bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-900/70 rounded-xl px-4 py-2.5 flex items-center justify-between gap-3 shrink-0">
@@ -1888,6 +1958,8 @@ export const InventoryView: React.FC = () => {
             </div>
           )}
         </div>
+          </>
+        )}
       </div>
 
       {/* Slide-Over Product Inspector Drawer */}

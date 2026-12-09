@@ -717,7 +717,16 @@ service cloud.firestore {
 
     function isValidCashierRole(data) {
       return !('role' in data) ||
-             (data.role is string && data.role in ['manager', 'supervisor', 'cashier', 'accountant', 'inventory_clerk']);
+             (data.role is string && data.role in ['business_owner', 'manager', 'supervisor', 'cashier', 'accountant', 'inventory_clerk']);
+    }
+
+    function canAssignCashierRole(bizId, data) {
+      return isValidCashierRole(data) && (
+        !('role' in data) ||
+        data.role != 'business_owner' ||
+        isSuperAdmin() ||
+        isOwnerOrBusinessOwnerRole(bizId)
+      );
     }
 
     // Cashiers / Staff Collection (Tenant cashiers & staff accounts)
@@ -735,7 +744,8 @@ service cloud.firestore {
           request.resource.data.businessId.size() > 0 &&
           request.resource.data.businessId != 'biz-demo' &&
           (isEmailVerified() || isStaffPinManager(request.resource.data.businessId)) &&
-          hasTenantAccess(request.resource.data.businessId)
+          hasTenantAccess(request.resource.data.businessId) &&
+          canAssignCashierRole(request.resource.data.businessId, request.resource.data)
         )
       );
       allow update: if isValidId(cashierId) &&
@@ -746,12 +756,23 @@ service cloud.firestore {
           resource.data.businessId is string &&
           (isEmailVerified() || isStaffPinManager(resource.data.businessId)) &&
           hasTenantAccess(resource.data.businessId) &&
-          request.resource.data.businessId == resource.data.businessId
+          request.resource.data.businessId == resource.data.businessId &&
+          canAssignCashierRole(resource.data.businessId, request.resource.data) &&
+          (
+            !('role' in resource.data) ||
+            resource.data.role != 'business_owner' ||
+            isOwnerOrBusinessOwnerRole(resource.data.businessId)
+          )
         )
       );
       allow delete: if isEmailVerified() && isValidId(cashierId) && (
         isSuperAdmin() ||
-        (resource != null && resource.data.businessId is string && hasTenantAccess(resource.data.businessId))
+        (
+          resource != null &&
+          resource.data.businessId is string &&
+          hasTenantAccess(resource.data.businessId) &&
+          (!('role' in resource.data) || resource.data.role != 'business_owner' || isOwnerOrBusinessOwnerRole(resource.data.businessId))
+        )
       );
 
       // Private Server-Only Credentials Subcollection:
@@ -1503,6 +1524,200 @@ service cloud.firestore {
       );
       allow list: if hasTenantListAccess(resource.data.businessId);
       allow write: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // Deeper Retail Operations: POs, GRNs, Blind Stocktakes & Shift Summaries
+    // -------------------------------------------------------------------------
+    function isTenantManagerOrOwner(bizId) {
+      return isSuperAdmin() ||
+             isOwnerOrBusinessOwnerRole(bizId) ||
+             isStaffPinManager(bizId) ||
+             (
+               isEmailVerified() &&
+               !isStaffPinSession() &&
+               exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+               get(/databases/$(database)/documents/users/$(request.auth.uid)).data.businessId == bizId &&
+               get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role in ['business_owner', 'manager']
+             );
+    }
+
+    function isValidPurchaseOrder(data, poId) {
+      return data.keys().hasAll([
+               'id', 'businessId', 'locationId', 'poNumber',
+               'supplierId', 'supplierName', 'status', 'items',
+               'totalAmount', 'createdAt', 'updatedAt'
+             ]) &&
+             isValidId(data.id) &&
+             data.id == poId &&
+             isValidId(data.businessId) &&
+             isValidId(data.locationId) &&
+             data.poNumber is string && data.poNumber.size() > 0 && data.poNumber.size() <= 64 &&
+             isValidId(data.supplierId) &&
+             data.supplierName is string && data.supplierName.size() > 0 && data.supplierName.size() <= 160 &&
+             data.status in ['draft', 'sent', 'partially_received', 'received', 'cancelled'] &&
+             data.items is list && data.items.size() > 0 && data.items.size() <= 200 &&
+             data.totalAmount is number && data.totalAmount >= 0 &&
+             data.createdAt is string && data.createdAt.size() <= 64 &&
+             data.updatedAt is string && data.updatedAt.size() <= 64;
+    }
+
+    match /purchase_orders/{poId} {
+      allow get: if isSignedIn() && isValidId(poId) && (
+        isSuperAdmin() ||
+        (resource != null && resource.data.businessId is string && hasTenantAccess(resource.data.businessId))
+      );
+      allow list: if hasTenantListAccess(resource.data.businessId);
+      allow create: if isValidId(poId) &&
+        isValidPurchaseOrder(request.resource.data, poId) && (
+          isSuperAdmin() ||
+          (request.resource.data.businessId != 'biz-demo' && hasTenantAccess(request.resource.data.businessId))
+        );
+      allow update: if isValidId(poId) &&
+        isValidPurchaseOrder(request.resource.data, poId) && (
+          isSuperAdmin() ||
+          (
+            resource != null &&
+            resource.data.businessId is string &&
+            hasTenantAccess(resource.data.businessId) &&
+            request.resource.data.businessId == resource.data.businessId
+          )
+        );
+      allow delete: if isEmailVerified() && isValidId(poId) && (
+        isSuperAdmin() ||
+        (
+          resource != null &&
+          resource.data.businessId is string &&
+          hasTenantAccess(resource.data.businessId) &&
+          resource.data.status == 'draft'
+        )
+      );
+    }
+
+    function isValidGoodsReceivedNote(data, grnId) {
+      return data.keys().hasAll([
+               'id', 'businessId', 'locationId', 'grnNumber',
+               'purchaseOrderId', 'poNumber', 'supplierId', 'supplierName',
+               'receivedAt', 'items', 'totalReceivedQty', 'totalReceivedValue'
+             ]) &&
+             isValidId(data.id) &&
+             data.id == grnId &&
+             isValidId(data.businessId) &&
+             isValidId(data.locationId) &&
+             data.grnNumber is string && data.grnNumber.size() > 0 && data.grnNumber.size() <= 64 &&
+             isValidId(data.purchaseOrderId) &&
+             data.poNumber is string && data.poNumber.size() > 0 && data.poNumber.size() <= 64 &&
+             isValidId(data.supplierId) &&
+             data.supplierName is string && data.supplierName.size() > 0 && data.supplierName.size() <= 160 &&
+             data.receivedAt is string && data.receivedAt.size() <= 64 &&
+             data.items is list && data.items.size() > 0 && data.items.size() <= 200 &&
+             data.totalReceivedQty is number && data.totalReceivedQty > 0 &&
+             data.totalReceivedValue is number && data.totalReceivedValue >= 0;
+    }
+
+    match /goods_received_notes/{grnId} {
+      allow get: if isSignedIn() && isValidId(grnId) && (
+        isSuperAdmin() ||
+        (resource != null && resource.data.businessId is string && hasTenantAccess(resource.data.businessId))
+      );
+      allow list: if hasTenantListAccess(resource.data.businessId);
+      allow create: if isValidId(grnId) &&
+        isValidGoodsReceivedNote(request.resource.data, grnId) && (
+          isSuperAdmin() ||
+          (request.resource.data.businessId != 'biz-demo' && hasTenantAccess(request.resource.data.businessId))
+        );
+      allow update, delete: if isSuperAdmin() && isValidId(grnId);
+    }
+
+    function isValidStocktakeAudit(data, auditId) {
+      return data.keys().hasAll([
+               'id', 'businessId', 'locationId', 'auditNumber',
+               'scope', 'blindCount', 'status', 'items',
+               'totalSkus', 'countedSkus', 'createdAt', 'updatedAt'
+             ]) &&
+             isValidId(data.id) &&
+             data.id == auditId &&
+             isValidId(data.businessId) &&
+             isValidId(data.locationId) &&
+             data.auditNumber is string && data.auditNumber.size() > 0 && data.auditNumber.size() <= 64 &&
+             data.scope in ['full', 'category', 'supplier', 'low_stock'] &&
+             data.blindCount is bool &&
+             data.status in ['in_progress', 'pending_review', 'approved', 'rejected', 'cancelled'] &&
+             data.items is list && data.items.size() > 0 && data.items.size() <= 1000 &&
+             data.totalSkus is number && data.totalSkus > 0 &&
+             data.countedSkus is number && data.countedSkus >= 0 &&
+             data.createdAt is string && data.createdAt.size() <= 64 &&
+             data.updatedAt is string && data.updatedAt.size() <= 64;
+    }
+
+    match /stocktake_audits/{auditId} {
+      allow get: if isSignedIn() && isValidId(auditId) && (
+        isSuperAdmin() ||
+        (resource != null && resource.data.businessId is string && hasTenantAccess(resource.data.businessId))
+      );
+      allow list: if hasTenantListAccess(resource.data.businessId);
+      allow create: if isValidId(auditId) &&
+        isValidStocktakeAudit(request.resource.data, auditId) &&
+        request.resource.data.status in ['in_progress', 'pending_review'] && (
+          isSuperAdmin() ||
+          (request.resource.data.businessId != 'biz-demo' && hasTenantAccess(request.resource.data.businessId))
+        );
+      allow update: if isValidId(auditId) &&
+        isValidStocktakeAudit(request.resource.data, auditId) && (
+          isSuperAdmin() ||
+          (
+            resource != null &&
+            resource.data.businessId is string &&
+            hasTenantAccess(resource.data.businessId) &&
+            request.resource.data.businessId == resource.data.businessId &&
+            (
+              request.resource.data.status != 'approved' ||
+              isTenantManagerOrOwner(resource.data.businessId)
+            )
+          )
+        );
+      allow delete: if isEmailVerified() && isValidId(auditId) && (
+        isSuperAdmin() ||
+        (
+          resource != null &&
+          resource.data.businessId is string &&
+          hasTenantAccess(resource.data.businessId) &&
+          resource.data.status in ['in_progress', 'cancelled']
+        )
+      );
+    }
+
+    function isValidShiftSummaryDispatch(data, dispatchId) {
+      return data.keys().hasAll([
+               'id', 'businessId', 'locationId', 'dispatchType',
+               'dateKey', 'channel', 'recipients', 'status',
+               'summarySnapshot', 'dispatchedAt'
+             ]) &&
+             isValidId(data.id) &&
+             data.id == dispatchId &&
+             isValidId(data.businessId) &&
+             isValidId(data.locationId) &&
+             data.dispatchType in ['shift_close', 'daily_eod'] &&
+             isValidDateKey(data.dateKey) &&
+             data.channel in ['email', 'whatsapp'] &&
+             data.recipients is list &&
+             data.status in ['sent', 'failed', 'skipped'] &&
+             data.summarySnapshot is map &&
+             data.dispatchedAt is string && data.dispatchedAt.size() <= 64;
+    }
+
+    match /shift_summary_dispatches/{dispatchId} {
+      allow get: if isSignedIn() && isValidId(dispatchId) && (
+        isSuperAdmin() ||
+        (resource != null && resource.data.businessId is string && hasTenantAccess(resource.data.businessId))
+      );
+      allow list: if hasTenantListAccess(resource.data.businessId);
+      allow create: if isValidId(dispatchId) &&
+        isValidShiftSummaryDispatch(request.resource.data, dispatchId) && (
+          isSuperAdmin() ||
+          (request.resource.data.businessId != 'biz-demo' && hasTenantAccess(request.resource.data.businessId))
+        );
+      allow update, delete: if isSuperAdmin() && isValidId(dispatchId);
     }
 
     // -------------------------------------------------------------------------

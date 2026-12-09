@@ -12,8 +12,9 @@ import {
   AlertCircle,
   Download,
 } from 'lucide-react';
-import { Transaction, Location } from '../types';
+import { Transaction, Location, BusinessHardwareSettings } from '../types';
 import { formatTransactionReceiptText, normalizePhoneNumber } from '../utils/receiptFormatter';
+import { resolveReceiptCustomization } from '../utils/receiptLayout';
 import { WhatsAppLogo, TelegramLogo, EmailOpenLogo, SmsBubbleLogo, InstagramLogo } from './ChannelLogos';
 import { generateReceiptPdf } from '../utils/receiptPdfGenerator';
 import { ModalOverlay } from './common/MotionPrimitives';
@@ -30,6 +31,8 @@ interface ReceiptShareModalProps {
   businessName?: string;
   businessTaxNumber?: string;
   etimsRelayEnabled?: boolean;
+  hardwareSettings?: BusinessHardwareSettings | null;
+  logoImage?: { dataUrl: string; width: number; height: number } | null;
   showToast: (message: string, type: 'success' | 'error' | 'info') => void;
 }
 
@@ -45,6 +48,8 @@ export const ReceiptShareModal: React.FC<ReceiptShareModalProps> = ({
   businessName,
   businessTaxNumber,
   etimsRelayEnabled = true,
+  hardwareSettings,
+  logoImage,
   showToast,
 }) => {
   // Pre-fill phone if available on payment details or defaultPhone
@@ -56,6 +61,11 @@ export const ReceiptShareModal: React.FC<ReceiptShareModalProps> = ({
   const [isSharingPdf, setIsSharingPdf] = useState(false);
   const [activeTab, setActiveTab] = useState<'channels' | 'preview'>('channels');
 
+  const receiptLayout = useMemo(
+    () => resolveReceiptCustomization(hardwareSettings),
+    [hardwareSettings]
+  );
+
   // Format digital receipt text
   const receiptText = useMemo(() => {
     if (customText) return customText;
@@ -65,11 +75,24 @@ export const ReceiptShareModal: React.FC<ReceiptShareModalProps> = ({
         location,
         businessName,
         businessTaxNumber,
-        { etimsRelayEnabled }
+        {
+          etimsRelayEnabled,
+          headerNote: receiptLayout.headerNote,
+          footerNote: receiptLayout.footerNote,
+        }
       );
     }
     return '';
-  }, [customText, transaction, location, businessName, businessTaxNumber, etimsRelayEnabled]);
+  }, [
+    customText,
+    transaction,
+    location,
+    businessName,
+    businessTaxNumber,
+    etimsRelayEnabled,
+    receiptLayout.headerNote,
+    receiptLayout.footerNote,
+  ]);
 
   const receiptTitle = customTitle || (transaction ? `Receipt #${transaction.receiptNumber}` : 'Digital Receipt');
   const receiptSubtitle =
@@ -93,6 +116,8 @@ export const ReceiptShareModal: React.FC<ReceiptShareModalProps> = ({
       customSubtitle: receiptSubtitle,
       customText: customText || receiptText,
       etimsRelayEnabled,
+      hardwareSettings,
+      logoImage,
     });
   };
 

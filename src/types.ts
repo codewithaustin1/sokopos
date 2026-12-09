@@ -50,6 +50,17 @@ export type UserRole =
   | 'inventory_clerk'
   | 'partner';
 
+export type ReceiptLogoPosition =
+  | 'top_center'
+  | 'top_left'
+  | 'top_right'
+  | 'below_header'
+  | 'bottom_center'
+  | 'hidden';
+
+export type ReceiptLogoSize = 'compact' | 'standard' | 'large';
+export type ReceiptTextAlignment = 'left' | 'center' | 'right';
+
 export interface BusinessHardwareSettings {
   autoPrintReceipt?: boolean;
   receiptFormat?: '80mm' | '58mm' | 'standard';
@@ -58,6 +69,13 @@ export interface BusinessHardwareSettings {
   bluetoothPrinterName?: string;
   printerHeaderNote?: string;
   printerFooterNote?: string;
+  receiptHeaderAlignment?: ReceiptTextAlignment;
+  receiptFooterAlignment?: ReceiptTextAlignment;
+  receiptLogoPosition?: ReceiptLogoPosition;
+  receiptLogoSize?: ReceiptLogoSize;
+  showReceiptBranchAddress?: boolean;
+  showReceiptTaxPin?: boolean;
+  showReceiptBarcode?: boolean;
   updatedAt?: string;
 }
 
@@ -276,6 +294,7 @@ export interface Business {
   taxSettings?: BusinessTaxSettings;
   loyaltySettings?: BusinessLoyaltySettings;
   securitySettings?: BusinessSecuritySettings;
+  shiftSummarySettings?: BusinessShiftSummarySettings;
   legalConsent?: BusinessLegalConsent;
   rolePermissions?: import('./types/permissions').RolePermissionsMap;
   appointedDemoCashierId?: string; // Appointed cashier profile for public try-demo routing
@@ -305,6 +324,18 @@ export interface BusinessSecuritySettings {
   enforceForStaff?: boolean;
   targetEmail?: string;
   updatedAt?: string;
+}
+
+export interface BusinessShiftSummarySettings {
+  autoEmailOnShiftClose?: boolean;
+  dailyAutoEmailEnabled?: boolean;
+  dailyEmailHour?: number; // 0-23 local store hour (e.g. 21 for 9:00 PM)
+  timezone?: string; // IANA timezone e.g. 'Africa/Nairobi'
+  recipientEmails?: string[];
+  whatsappPhone?: string;
+  includeTopItems?: boolean;
+  updatedAt?: string;
+  updatedBy?: string;
 }
 
 export * from './types/pricing';
@@ -1006,4 +1037,189 @@ export interface AffiliatePayout {
   requestedAt: string;
   reviewedAt?: string;
 }
+
+// ---------------------------------------------------------------------------
+// Deeper Retail Operations: Purchase Orders, GRNs, Guided Stocktakes, Summaries
+// ---------------------------------------------------------------------------
+export type PurchaseOrderStatus =
+  | 'draft'
+  | 'sent'
+  | 'partially_received'
+  | 'received'
+  | 'cancelled';
+
+export interface PurchaseOrderLineItem {
+  productId: string;
+  productName: string;
+  sku: string;
+  barcode?: string;
+  orderedQty: number;
+  receivedQty: number;
+  unitCost: number;
+  taxRate?: number;
+  lineTotal: number;
+}
+
+export interface PurchaseOrder {
+  id: string;
+  businessId: string;
+  locationId: string;
+  locationName: string;
+  poNumber: string;
+  supplierId: string;
+  supplierName: string;
+  status: PurchaseOrderStatus;
+  items: PurchaseOrderLineItem[];
+  subtotal: number;
+  taxTotal: number;
+  totalAmount: number;
+  expectedDeliveryDate?: string;
+  notes?: string;
+  grnIds: string[];
+  createdById: string;
+  createdByName: string;
+  createdAt: string;
+  updatedAt: string;
+  isPendingCloudSync?: boolean;
+}
+
+export interface GoodsReceivedNoteLineItem {
+  productId: string;
+  productName: string;
+  sku: string;
+  barcode?: string;
+  receivedQty: number;
+  unitCost: number;
+  previousStock: number;
+  newStock: number;
+  previousBuyingPrice: number;
+  newWeightedBuyingPrice: number;
+  lineTotal: number;
+}
+
+export interface GoodsReceivedNote {
+  id: string;
+  businessId: string;
+  locationId: string;
+  locationName: string;
+  grnNumber: string;
+  purchaseOrderId: string;
+  poNumber: string;
+  supplierId: string;
+  supplierName: string;
+  supplierInvoiceRef?: string;
+  receivedAt: string;
+  receivedById: string;
+  receivedByName: string;
+  notes?: string;
+  items: GoodsReceivedNoteLineItem[];
+  totalReceivedQty: number;
+  totalReceivedValue: number;
+  createdAt: string;
+}
+
+export type StocktakeScope = 'full_branch' | 'full' | 'category' | 'supplier' | 'low_stock';
+export type StocktakeStatus =
+  | 'in_progress'
+  | 'pending_review'
+  | 'approved'
+  | 'rejected'
+  | 'cancelled';
+
+export interface StocktakeLineItem {
+  productId: string;
+  productName: string;
+  sku: string;
+  barcode: string;
+  category: string;
+  buyingPrice: number;
+  countedQty: number | null;
+  countedAt?: string;
+  countedByName?: string;
+  expectedQtyAtSubmit?: number;
+  expectedQtyAtApproval?: number;
+  varianceQty?: number;
+  varianceValue?: number;
+  lineNote?: string;
+}
+
+export interface StocktakeAudit {
+  id: string;
+  businessId: string;
+  locationId: string;
+  locationName: string;
+  auditNumber: string;
+  scope: StocktakeScope;
+  scopeLabel?: string;
+  categoryFilter?: string;
+  supplierIdFilter?: string;
+  notes?: string;
+  blindCount: boolean;
+  status: StocktakeStatus;
+  items: StocktakeLineItem[];
+  totalSkus: number;
+  countedSkus: number;
+  totalVarianceUnits?: number;
+  totalVarianceValue?: number;
+  createdById: string;
+  createdByName: string;
+  createdAt: string;
+  submittedAt?: string;
+  submittedById?: string;
+  submittedByName?: string;
+  reviewedById?: string;
+  reviewedByName?: string;
+  reviewedAt?: string;
+  reviewNotes?: string;
+  updatedAt: string;
+  isPendingCloudSync?: boolean;
+}
+
+export interface ShiftSummarySnapshot {
+  businessName: string;
+  locationName: string;
+  dateKey: string;
+  shiftNumber?: string;
+  cashierName?: string;
+  openingFloat: number;
+  cashSales: number;
+  cashRefunds: number;
+  mpesaSales: number;
+  cardSales: number;
+  storeCreditSales?: number;
+  loyaltySales?: number;
+  totalDrops: number;
+  totalExpenses: number;
+  expectedCash: number;
+  countedCash?: number;
+  cashVariance?: number;
+  totalSales: number;
+  transactionCount: number;
+  grnCount?: number;
+  grnTotalCost?: number;
+  stocktakeCount?: number;
+  stocktakeVarianceValue?: number;
+  topItems?: Array<{ productName: string; quantity: number; revenue: number }>;
+}
+
+export interface ShiftSummaryDispatch {
+  id: string;
+  businessId: string;
+  locationId: string;
+  locationName: string;
+  dispatchType: 'shift_close' | 'daily_eod';
+  dateKey: string;
+  shiftId?: string;
+  shiftNumber?: string;
+  channel: 'email' | 'whatsapp';
+  recipients: string[];
+  status: 'sent' | 'failed' | 'skipped';
+  subject?: string;
+  summarySnapshot: ShiftSummarySnapshot;
+  providerMessageId?: string;
+  errorMessage?: string;
+  dispatchedAt: string;
+  dispatchedByName?: string;
+}
+
 

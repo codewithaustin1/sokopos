@@ -8,7 +8,11 @@ import {
   Transaction,
 } from '../types';
 import { buildProductSearchIndexFields } from '../utils/productSearchIndex';
-import { resolveKraTaxTypeCode, roundCurrency2 } from '../utils/etimsFiscalMapper';
+import {
+  resolveKraTaxTypeCode,
+  roundCurrency2,
+  sanitizeEtimsDataPinsForFirestore,
+} from '../utils/etimsFiscalMapper';
 import {
   CloudBatchWriteItem,
   commitCloudBatch,
@@ -643,7 +647,9 @@ export async function commitAtomicSaleServer(
       status: 'completed',
       syncedToCloud: true,
       syncTimestamp: nowIso,
-      ...(input.etimsData ? { etimsData: input.etimsData as any } : {}),
+      ...(input.etimsData
+        ? { etimsData: sanitizeEtimsDataPinsForFirestore(input.etimsData) as any }
+        : {}),
     };
 
     // Build updated product documents & search indexes

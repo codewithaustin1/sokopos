@@ -57,6 +57,17 @@ import {
   IndustrySolutionId,
   BrandingSlotId,
   DarajaC2BReceipt,
+  BusinessShiftSummarySettings,
+  PurchaseOrder,
+  PurchaseOrderLineItem,
+  PurchaseOrderStatus,
+  GoodsReceivedNote,
+  GoodsReceivedNoteLineItem,
+  StocktakeAudit,
+  StocktakeLineItem,
+  StocktakeScope,
+  ShiftSummaryDispatch,
+  ShiftSummarySnapshot,
 } from '../types';
 import { normalizePricingTiersArray } from '../types/pricing';
 import { digitaxService, DigitaxApiError } from '../services/digitaxService';
@@ -71,7 +82,16 @@ import {
   formatTraderInvoiceNumber,
   deriveKraCreditNoteReasonCode,
   resolveKraTaxTypeCode,
+  roundCurrency2,
+  sanitizeKraPinForFirestore,
 } from '../utils/etimsFiscalMapper';
+import { buildShiftSummarySnapshotFromShift } from '../utils/shiftSummaryFormatter';
+import {
+  receiveGrnOnServer,
+  reviewStocktakeAuditOnServer,
+  sendShiftSummaryEmailOnServer,
+  fetchShiftSummaryHistoryFromServer,
+} from '../lib/retailOpsService';
 import {
   ANONYMIZED_CUSTOMER_NAME,
   buildAnonymizedPhoneToken,
@@ -181,6 +201,14 @@ import {
   flushOutboxMutationToFirestore,
   isFirestoreQuotaCooldownActive,
   OutboxDispatchResult,
+  registerTenantPermissionSelfHeal,
+  getPurchaseOrdersFromFirestore,
+  savePurchaseOrderToFirestore,
+  deletePurchaseOrderFromFirestore,
+  getGoodsReceivedNotesFromFirestore,
+  getStocktakeAuditsFromFirestore,
+  saveStocktakeAuditToFirestore,
+  getShiftSummaryDispatchesFromFirestore,
 } from '../lib/firestoreService';
 import {
   BUNDLED_STATIC_FAVICON_PATH,
@@ -656,6 +684,65 @@ interface PosContextType {
   deleteSupplier: (id: string) => Promise<boolean>;
   refreshTenantSuppliers: (force?: boolean) => Promise<void>;
   isSuppliersLoading: boolean;
+
+  // Deeper Retail Operations: Purchase Orders, GRNs, Stocktake Audits & Shift Summaries
+  purchaseOrders: PurchaseOrder[];
+  goodsReceivedNotes: GoodsReceivedNote[];
+  stocktakeAudits: StocktakeAudit[];
+  shiftSummaryDispatches: ShiftSummaryDispatch[];
+  isRetailOpsLoading: boolean;
+  refreshRetailOpsData: (force?: boolean) => Promise<void>;
+  savePurchaseOrder: (params: {
+    id?: string;
+    poNumber?: string;
+    supplierId: string;
+    locationId: string;
+    status?: PurchaseOrderStatus;
+    expectedDeliveryDate?: string;
+    notes?: string;
+    items: PurchaseOrderLineItem[];
+  }) => Promise<PurchaseOrder>;
+  updatePurchaseOrderStatus: (poId: string, status: PurchaseOrderStatus) => Promise<boolean>;
+  deleteDraftPurchaseOrder: (poId: string) => Promise<boolean>;
+  receiveGrnForPo: (params: {
+    purchaseOrderId: string;
+    locationId?: string;
+    supplierInvoiceRef?: string;
+    notes?: string;
+    allowOverReceive?: boolean;
+    items: Array<{ productId: string; receivedQty: number; unitCost: number }>;
+  }) => Promise<{ ok: boolean; grn?: GoodsReceivedNote; updatedPo?: PurchaseOrder; error?: string }>;
+  createStocktakeAudit: (params: {
+    locationId?: string;
+    scope: StocktakeScope;
+    categoryFilter?: string;
+    supplierIdFilter?: string;
+    blindCount?: boolean;
+    notes?: string;
+  }) => Promise<StocktakeAudit>;
+  updateStocktakeCount: (auditId: string, productId: string, countedQty: number | null) => Promise<void>;
+  submitStocktakeAuditForReview: (auditId: string) => Promise<StocktakeAudit | null>;
+  reviewStocktakeAudit: (params: {
+    auditId: string;
+    action: 'approve' | 'reject';
+    reviewNotes?: string;
+  }) => Promise<{ ok: boolean; audit?: StocktakeAudit; error?: string }>;
+  sendShiftSummaryEmail: (params: {
+    shift?: ShiftSession;
+    snapshot?: ShiftSummarySnapshot;
+    dispatchType?: 'shift_close' | 'daily_eod';
+    recipients?: string[];
+    locationId?: string;
+    locationName?: string;
+    dateKey?: string;
+    silent?: boolean;
+  }) => Promise<{
+    ok: boolean;
+    dispatch?: ShiftSummaryDispatch;
+    whatsappText?: string;
+    error?: string;
+  }>;
+  updateShiftSummarySettings: (settings: BusinessShiftSummarySettings) => Promise<boolean>;
 
   // Paginated Inventory & Bounded Cloud Lookup
   fetchFreshInventoryFromServer: (businessIdOverride?: string, showFeedback?: boolean) => Promise<Product[]>;
@@ -1779,17 +1866,26 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     if (isOnlineRef.current && auth.currentUser && (auth.currentUser.emailVerified || isSuperAdminEmail)) {
       try {
         if (remoteBusinessIds.has(winner.id) && !isSuperAdminEmail) {
-          await withTimeout(updateBusinessInFirestore(winner.id, { lastLoginAt: winner.lastLoginAt }), 4000, undefined);
+          await withTimeout(updateBusinessInFirestore(winner.id, { lastLoginAt: winner.lastLoginAt }), 6500, undefined);
         } else if (isSuperAdminEmail) {
-          await withTimeout(saveBusinessToFirestore(winner), 4000, undefined);
+          await withTimeout(saveBusinessToFirestore(winner), 6500, undefined);
         } else {
-          await withTimeout(
+          const firstEnsure = await withTimeout(
             ensureBusinessDocInFirestore(winner, normalizedEmail, {
               skipInitialGet: !isExistingAccount,
             }),
-            4000,
+            6500,
             { ok: false, error: 'Timed out syncing business profile' }
           );
+          if (!firstEnsure.ok) {
+            await withTimeout(
+              ensureBusinessDocInFirestore(winner, normalizedEmail, {
+                skipInitialGet: false,
+              }),
+              6500,
+              { ok: false, error: 'Timed out retrying business profile sync' }
+            );
+          }
         }
       } catch (e) {
         console.warn('Firestore sync winner note:', e);
@@ -1972,20 +2068,24 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
 
         const capturedAttr = isSuperAdminEmail ? null : getCapturedReferralAttribution();
         if (isOnlineRef.current) {
-          await withTimeout(
-            saveUserProfileToFirestore({
-              uid: fbUser.uid,
-              email: fbUser.email,
-              role,
-              businessId: targetBizId,
-              displayName: fbUser.displayName || '',
-              ...(capturedAttr?.affiliateId ? { referredByAffiliateId: capturedAttr.affiliateId } : {}),
-              ...(capturedAttr?.code ? { referredByCode: capturedAttr.code } : {}),
-              ...(capturedAttr ? { referredAt: new Date().toISOString() } : {}),
-            }),
-            3500,
+          const profilePayload = {
+            uid: fbUser.uid,
+            email: fbUser.email,
+            role,
+            businessId: targetBizId,
+            displayName: fbUser.displayName || '',
+            ...(capturedAttr?.affiliateId ? { referredByAffiliateId: capturedAttr.affiliateId } : {}),
+            ...(capturedAttr?.code ? { referredByCode: capturedAttr.code } : {}),
+            ...(capturedAttr ? { referredAt: new Date().toISOString() } : {}),
+          };
+          const savedProfile = await withTimeout(
+            saveUserProfileToFirestore(profilePayload),
+            6500,
             false
           );
+          if (!savedProfile) {
+            await withTimeout(saveUserProfileToFirestore(profilePayload), 6500, false);
+          }
         }
         if (authTransitionEpochRef.current !== eventEpoch || isTearingDownSessionRef.current || activeManualLoginRef.current) {
           return;
@@ -2167,6 +2267,58 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
   businessesRef.current = businesses;
   const currentBusinessRef = useRef<Business>(currentBusiness);
   currentBusinessRef.current = currentBusiness;
+
+  useEffect(() => {
+    registerTenantPermissionSelfHeal(async (bizId: string) => {
+      const fbUser = auth.currentUser;
+      if (!fbUser || !fbUser.email || isDemoBusinessId(bizId)) return false;
+      try {
+        const tokenRes = await fbUser.getIdTokenResult().catch(() => null);
+        if (fbUser.emailVerified && tokenRes?.claims?.email_verified !== true) {
+          await fbUser.getIdToken(true).catch(() => {});
+        }
+        const normalizedEmail = fbUser.email.trim().toLowerCase();
+        const isSuperAdminEmail = normalizedEmail === SUPER_ADMIN_EMAIL.toLowerCase();
+        if (!fbUser.emailVerified && !isSuperAdminEmail && fbUser.uid !== SUPER_ADMIN_UID) {
+          return false;
+        }
+        const activeBiz =
+          currentBusinessRef.current?.id === bizId
+            ? currentBusinessRef.current
+            : businessesRef.current.find((b) => b.id === bizId);
+        if (
+          !isSuperAdminEmail &&
+          activeBiz &&
+          activeBiz.ownerEmail?.toLowerCase().trim() === normalizedEmail
+        ) {
+          await withTimeout(
+            ensureBusinessDocInFirestore(activeBiz, normalizedEmail, { skipInitialGet: false }),
+            6500,
+            { ok: false, error: 'Timed out healing business record' }
+          );
+        }
+        const role: UserRole = isSuperAdminEmail
+          ? 'super_admin'
+          : currentUserRef.current?.role || 'business_owner';
+        const targetBizId = isSuperAdminEmail ? 'biz-upfront' : bizId;
+        const saved = await withTimeout(
+          saveUserProfileToFirestore({
+            uid: fbUser.uid,
+            email: fbUser.email,
+            role,
+            businessId: targetBizId,
+            displayName: fbUser.displayName || '',
+          }),
+          6500,
+          false
+        );
+        return Boolean(saved);
+      } catch {
+        return false;
+      }
+    });
+    return () => registerTenantPermissionSelfHeal(null);
+  }, []);
 
   const firebaseUid = firebaseUser?.uid || null;
   const firebaseEmail = (firebaseUser?.email || '').toLowerCase().trim();
@@ -7058,6 +7210,80 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     return true;
   };
 
+  // 10.6 Deeper Retail Operations Store (POs, GRNs, Stocktake Audits, Shift Summary Dispatches)
+  const DEMO_RETAIL_OPS_KEY = 'sokopos_demo_retail_ops_v1';
+  const loadDemoRetailOps = () => {
+    try {
+      const raw = localStorage.getItem(DEMO_RETAIL_OPS_KEY);
+      if (!raw) return null;
+      return JSON.parse(raw) as {
+        purchaseOrders?: PurchaseOrder[];
+        goodsReceivedNotes?: GoodsReceivedNote[];
+        stocktakeAudits?: StocktakeAudit[];
+        shiftSummaryDispatches?: ShiftSummaryDispatch[];
+      };
+    } catch {
+      return null;
+    }
+  };
+  const initialDemoOps = useMemo(() => loadDemoRetailOps(), []);
+  const [allPurchaseOrders, setAllPurchaseOrders] = useState<PurchaseOrder[]>(
+    () => (Array.isArray(initialDemoOps?.purchaseOrders) ? initialDemoOps!.purchaseOrders : [])
+  );
+  const [allGoodsReceivedNotes, setAllGoodsReceivedNotes] = useState<GoodsReceivedNote[]>(
+    () => (Array.isArray(initialDemoOps?.goodsReceivedNotes) ? initialDemoOps!.goodsReceivedNotes : [])
+  );
+  const [allStocktakeAudits, setAllStocktakeAudits] = useState<StocktakeAudit[]>(
+    () => (Array.isArray(initialDemoOps?.stocktakeAudits) ? initialDemoOps!.stocktakeAudits : [])
+  );
+  const [allShiftSummaryDispatches, setAllShiftSummaryDispatches] = useState<ShiftSummaryDispatch[]>(
+    () => (Array.isArray(initialDemoOps?.shiftSummaryDispatches) ? initialDemoOps!.shiftSummaryDispatches : [])
+  );
+  const [isRetailOpsLoading, setIsRetailOpsLoading] = useState(false);
+
+  useEffect(() => {
+    try {
+      const demoPayload = {
+        purchaseOrders: allPurchaseOrders.filter((x) => isDemoBusinessId(x.businessId)),
+        goodsReceivedNotes: allGoodsReceivedNotes.filter((x) => isDemoBusinessId(x.businessId)),
+        stocktakeAudits: allStocktakeAudits.filter((x) => isDemoBusinessId(x.businessId)),
+        shiftSummaryDispatches: allShiftSummaryDispatches.filter((x) => isDemoBusinessId(x.businessId)),
+      };
+      localStorage.setItem(DEMO_RETAIL_OPS_KEY, JSON.stringify(demoPayload));
+    } catch {
+      // Ignore storage quota errors in demo mode
+    }
+  }, [allPurchaseOrders, allGoodsReceivedNotes, allStocktakeAudits, allShiftSummaryDispatches]);
+
+  const purchaseOrders = useMemo(
+    () =>
+      allPurchaseOrders
+        .filter((po) => po.businessId === activeBusinessId)
+        .sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || ''))),
+    [allPurchaseOrders, activeBusinessId]
+  );
+  const goodsReceivedNotes = useMemo(
+    () =>
+      allGoodsReceivedNotes
+        .filter((grn) => grn.businessId === activeBusinessId)
+        .sort((a, b) => String(b.receivedAt || '').localeCompare(String(a.receivedAt || ''))),
+    [allGoodsReceivedNotes, activeBusinessId]
+  );
+  const stocktakeAudits = useMemo(
+    () =>
+      allStocktakeAudits
+        .filter((a) => a.businessId === activeBusinessId)
+        .sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || ''))),
+    [allStocktakeAudits, activeBusinessId]
+  );
+  const shiftSummaryDispatches = useMemo(
+    () =>
+      allShiftSummaryDispatches
+        .filter((d) => d.businessId === activeBusinessId)
+        .sort((a, b) => String(b.dispatchedAt || '').localeCompare(String(a.dispatchedAt || ''))),
+    [allShiftSummaryDispatches, activeBusinessId]
+  );
+
   // 11. Multi-Tenant Transactions Store (persisted in IndexedDB)
   const [allTransactions, setAllTransactions] = useState<Transaction[]>(INITIAL_TRANSACTIONS);
   const allTransactionsRef = useRef<Transaction[]>(allTransactions);
@@ -8575,7 +8801,11 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       const roleKey = activeRole as ConfigurableStaffRole;
       const currentRoleMap = rolePermissions[roleKey];
       if (!currentRoleMap) return false;
-      return Boolean(currentRoleMap[permission]);
+      const val = currentRoleMap[permission];
+      if (val === undefined) {
+        return Boolean(DEFAULT_ROLE_PERMISSIONS[roleKey]?.[permission]);
+      }
+      return Boolean(val);
     },
     [currentUser?.role, currentCashier?.role, isSuperAdmin, rolePermissions]
   );
@@ -8605,6 +8835,1057 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       }
     },
     [currentBusiness, activeBusinessId, isOnline, showToast, isSuperAdmin, requireCapability]
+  );
+
+  // Deeper Retail Operations Actions (POs, GRNs, Stocktake Audits & Shift Summaries)
+  const lastRetailOpsFetchRef = useRef<Record<string, number>>({});
+
+  const refreshRetailOpsData = useCallback(
+    async (force = false) => {
+      if (!isOnline || !activeBusinessId || isDemoBusinessId(activeBusinessId)) return;
+      const lastFetched = lastRetailOpsFetchRef.current[activeBusinessId] || 0;
+      if (!force && Date.now() - lastFetched < 120_000) return;
+
+      setIsRetailOpsLoading(true);
+      try {
+        if (auth.currentUser) {
+          const [remotePos, remoteGrns, remoteAudits, remoteDispatches] = await Promise.all([
+            getPurchaseOrdersFromFirestore(activeBusinessId),
+            getGoodsReceivedNotesFromFirestore(activeBusinessId),
+            getStocktakeAuditsFromFirestore(activeBusinessId),
+            getShiftSummaryDispatchesFromFirestore(activeBusinessId).then((rows) =>
+              rows.length > 0 ? rows : fetchShiftSummaryHistoryFromServer(activeBusinessId)
+            ),
+          ]);
+          lastRetailOpsFetchRef.current[activeBusinessId] = Date.now();
+          setAllPurchaseOrders((prev) => [
+            ...prev.filter((x) => x.businessId !== activeBusinessId),
+            ...remotePos,
+          ]);
+          setAllGoodsReceivedNotes((prev) => [
+            ...prev.filter((x) => x.businessId !== activeBusinessId),
+            ...remoteGrns,
+          ]);
+          setAllStocktakeAudits((prev) => [
+            ...prev.filter((x) => x.businessId !== activeBusinessId),
+            ...remoteAudits,
+          ]);
+          setAllShiftSummaryDispatches((prev) => [
+            ...prev.filter((x) => x.businessId !== activeBusinessId),
+            ...remoteDispatches,
+          ]);
+        } else if (getStaffTerminalToken()) {
+          const pull = await pullStaffSyncViaServer();
+          if (pull.success && pull.businessId === activeBusinessId) {
+            lastRetailOpsFetchRef.current[activeBusinessId] = Date.now();
+            if (Array.isArray(pull.purchaseOrders)) {
+              setAllPurchaseOrders((prev) => [
+                ...prev.filter((x) => x.businessId !== activeBusinessId),
+                ...pull.purchaseOrders!,
+              ]);
+            }
+            if (Array.isArray(pull.goodsReceivedNotes)) {
+              setAllGoodsReceivedNotes((prev) => [
+                ...prev.filter((x) => x.businessId !== activeBusinessId),
+                ...pull.goodsReceivedNotes!,
+              ]);
+            }
+            if (Array.isArray(pull.stocktakeAudits)) {
+              setAllStocktakeAudits((prev) => [
+                ...prev.filter((x) => x.businessId !== activeBusinessId),
+                ...pull.stocktakeAudits!,
+              ]);
+            }
+            if (Array.isArray(pull.shiftSummaryDispatches)) {
+              setAllShiftSummaryDispatches((prev) => [
+                ...prev.filter((x) => x.businessId !== activeBusinessId),
+                ...pull.shiftSummaryDispatches!,
+              ]);
+            }
+          }
+        }
+      } catch (err) {
+        console.warn('Retail operations hydration notice:', err);
+      } finally {
+        setIsRetailOpsLoading(false);
+      }
+    },
+    [activeBusinessId, isOnline]
+  );
+
+  useEffect(() => {
+    if (!isOnline || !activeBusinessId || isDemoBusinessId(activeBusinessId)) return;
+    if (!auth.currentUser && !getStaffTerminalToken()) return;
+    void refreshRetailOpsData(false);
+  }, [activeBusinessId, isOnline, refreshRetailOpsData]);
+
+  const savePurchaseOrder = useCallback(
+    async (params: {
+      id?: string;
+      poNumber?: string;
+      supplierId: string;
+      locationId: string;
+      status?: PurchaseOrderStatus;
+      expectedDeliveryDate?: string;
+      notes?: string;
+      items: PurchaseOrderLineItem[];
+    }): Promise<PurchaseOrder> => {
+      if (!can('createPurchaseOrders') && !can('manageSuppliers')) {
+        throw new Error('You do not have permission to create or edit purchase orders.');
+      }
+      const supp = suppliers.find((s) => s.id === params.supplierId);
+      if (!supp) throw new Error('Selected supplier not found.');
+      const loc = locations.find((l) => l.id === params.locationId) || currentLocation;
+      const nowIso = new Date().toISOString();
+      const existing = params.id ? purchaseOrders.find((p) => p.id === params.id) : undefined;
+      const poId =
+        existing?.id || `po-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      const dateTag = nowIso.slice(2, 10).replace(/-/g, '');
+      const poNumber =
+        existing?.poNumber ||
+        params.poNumber ||
+        `PO-${dateTag}-${Math.floor(1000 + Math.random() * 9000)}`;
+
+      const cleanItems: PurchaseOrderLineItem[] = (params.items || [])
+        .filter((it) => it.productId && Number(it.orderedQty) > 0)
+        .map((it) => {
+          const orderedQty = Math.max(0.001, Number(it.orderedQty));
+          const unitCost = roundCurrency2(Math.max(0, Number(it.unitCost || 0)));
+          const taxRate = Number(it.taxRate || 0);
+          return {
+            ...it,
+            orderedQty,
+            receivedQty: Number(it.receivedQty || 0),
+            unitCost,
+            lineTotal: roundCurrency2(orderedQty * unitCost),
+            taxRate,
+          };
+        });
+
+      const subtotal = roundCurrency2(cleanItems.reduce((s, i) => s + i.lineTotal, 0));
+      const taxTotal = roundCurrency2(
+        cleanItems.reduce((s, i) => s + i.lineTotal * Number(i.taxRate || 0), 0)
+      );
+      const poRecord: PurchaseOrder = {
+        id: poId,
+        businessId: activeBusinessId,
+        locationId: loc.id,
+        locationName: loc.name,
+        poNumber,
+        supplierId: supp.id,
+        supplierName: supp.name,
+        status: params.status || existing?.status || 'draft',
+        items: cleanItems,
+        subtotal,
+        taxTotal,
+        totalAmount: roundCurrency2(subtotal + taxTotal),
+        ...(params.expectedDeliveryDate ? { expectedDeliveryDate: params.expectedDeliveryDate } : {}),
+        ...(params.notes ? { notes: params.notes.trim() } : {}),
+        createdById: existing?.createdById || currentCashier.id,
+        createdByName: existing?.createdByName || currentCashier.name,
+        createdAt: existing?.createdAt || nowIso,
+        updatedAt: nowIso,
+        grnIds: existing?.grnIds || [],
+        isPendingCloudSync: !isDemoBusinessId(activeBusinessId) && !isOnline,
+      };
+
+      setAllPurchaseOrders((prev) => {
+        const exists = prev.some((p) => p.id === poId);
+        return exists ? prev.map((p) => (p.id === poId ? poRecord : p)) : [poRecord, ...prev];
+      });
+
+      if (!isDemoBusinessId(activeBusinessId)) {
+        if (isOnline && auth.currentUser) {
+          savePurchaseOrderToFirestore(poRecord).catch((err) => {
+            console.warn('Direct PO save fallback to outbox:', err);
+            void queueMutationToOutbox({
+              businessId: activeBusinessId,
+              collectionName: 'purchase_orders',
+              docId: poId,
+              operation: 'upsert',
+              payload: poRecord,
+              label: `Save PO ${poNumber}`,
+            });
+          });
+        } else {
+          void queueMutationToOutbox({
+            businessId: activeBusinessId,
+            collectionName: 'purchase_orders',
+            docId: poId,
+            operation: 'upsert',
+            payload: poRecord,
+            label: `Save PO ${poNumber}`,
+          });
+        }
+      }
+
+      logAdminActivity({
+        category: 'inventory',
+        action: existing ? 'update_purchase_order' : 'create_purchase_order',
+        description: `${existing ? 'Updated' : 'Created'} Purchase Order #${poNumber} for ${supp.name} (${cleanItems.length} SKUs, ${loc.currency} ${poRecord.totalAmount.toFixed(2)})`,
+        recordType: 'purchase_order',
+        recordId: poId,
+      });
+
+      showToast(
+        `Purchase Order #${poNumber} ${poRecord.status === 'sent' ? 'sent to supplier' : 'saved'}`,
+        'success'
+      );
+      return poRecord;
+    },
+    [
+      can,
+      suppliers,
+      locations,
+      currentLocation,
+      purchaseOrders,
+      activeBusinessId,
+      currentCashier,
+      isOnline,
+      queueMutationToOutbox,
+      logAdminActivity,
+      showToast,
+    ]
+  );
+
+  const updatePurchaseOrderStatus = useCallback(
+    async (poId: string, status: PurchaseOrderStatus): Promise<boolean> => {
+      const target = purchaseOrders.find((p) => p.id === poId);
+      if (!target) return false;
+      const updated: PurchaseOrder = {
+        ...target,
+        status,
+        updatedAt: new Date().toISOString(),
+        isPendingCloudSync: !isDemoBusinessId(activeBusinessId) && !isOnline,
+      };
+      setAllPurchaseOrders((prev) => prev.map((p) => (p.id === poId ? updated : p)));
+      if (!isDemoBusinessId(activeBusinessId)) {
+        if (isOnline && auth.currentUser) {
+          savePurchaseOrderToFirestore(updated).catch(() =>
+            queueMutationToOutbox({
+              businessId: activeBusinessId,
+              collectionName: 'purchase_orders',
+              docId: poId,
+              operation: 'upsert',
+              payload: updated,
+              label: `PO ${target.poNumber} status -> ${status}`,
+            })
+          );
+        } else {
+          void queueMutationToOutbox({
+            businessId: activeBusinessId,
+            collectionName: 'purchase_orders',
+            docId: poId,
+            operation: 'upsert',
+            payload: updated,
+            label: `PO ${target.poNumber} status -> ${status}`,
+          });
+        }
+      }
+      showToast(`PO #${target.poNumber} marked as ${status.replace('_', ' ')}`, 'info');
+      return true;
+    },
+    [purchaseOrders, activeBusinessId, isOnline, queueMutationToOutbox, showToast]
+  );
+
+  const deleteDraftPurchaseOrder = useCallback(
+    async (poId: string): Promise<boolean> => {
+      const target = purchaseOrders.find((p) => p.id === poId);
+      if (!target || target.status !== 'draft') {
+        showToast('Only draft purchase orders can be deleted.', 'warning');
+        return false;
+      }
+      setAllPurchaseOrders((prev) => prev.filter((p) => p.id !== poId));
+      if (!isDemoBusinessId(activeBusinessId)) {
+        if (isOnline && auth.currentUser) {
+          deletePurchaseOrderFromFirestore(poId).catch(() =>
+            queueMutationToOutbox({
+              businessId: activeBusinessId,
+              collectionName: 'purchase_orders',
+              docId: poId,
+              operation: 'delete',
+              payload: { id: poId, businessId: activeBusinessId },
+              label: `Delete draft PO ${target.poNumber}`,
+            })
+          );
+        } else {
+          void queueMutationToOutbox({
+            businessId: activeBusinessId,
+            collectionName: 'purchase_orders',
+            docId: poId,
+            operation: 'delete',
+            payload: { id: poId, businessId: activeBusinessId },
+            label: `Delete draft PO ${target.poNumber}`,
+          });
+        }
+      }
+      showToast(`Draft PO #${target.poNumber} deleted`, 'info');
+      return true;
+    },
+    [purchaseOrders, activeBusinessId, isOnline, queueMutationToOutbox, showToast]
+  );
+
+  const receiveGrnForPo = useCallback(
+    async (params: {
+      purchaseOrderId: string;
+      locationId?: string;
+      supplierInvoiceRef?: string;
+      notes?: string;
+      allowOverReceive?: boolean;
+      items: Array<{ productId: string; receivedQty: number; unitCost: number }>;
+    }): Promise<{ ok: boolean; grn?: GoodsReceivedNote; updatedPo?: PurchaseOrder; error?: string }> => {
+      if (!can('receiveGoods') && !can('manageSuppliers')) {
+        const msg = 'You do not have permission to receive goods against purchase orders.';
+        showToast(msg, 'error');
+        return { ok: false, error: msg };
+      }
+
+      const po = purchaseOrders.find((p) => p.id === params.purchaseOrderId);
+      if (!po) return { ok: false, error: 'Purchase order not found.' };
+
+      const targetLocId = params.locationId || po.locationId || currentLocation.id;
+      const targetLoc = locations.find((l) => l.id === targetLocId) || currentLocation;
+      const nowIso = new Date().toISOString();
+      const grnId = `grn-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      const grnNumber = `GRN-${nowIso.slice(2, 10).replace(/-/g, '')}-${Math.floor(1000 + Math.random() * 9000)}`;
+
+      if (isDemoBusinessId(activeBusinessId)) {
+        const validLines = params.items.filter((i) => Number(i.receivedQty) > 0);
+        if (validLines.length === 0) {
+          return { ok: false, error: 'Enter a received quantity greater than 0 for at least one line.' };
+        }
+        const grnLines: GoodsReceivedNoteLineItem[] = [];
+        const prodUpdates = new Map<string, Product>();
+        let totalReceivedQty = 0;
+        let totalReceivedValue = 0;
+
+        for (const reqLine of validLines) {
+          const prod = allProducts.find((p) => p.id === reqLine.productId && p.businessId === activeBusinessId);
+          if (!prod) continue;
+          const prevBranchStock = Number(prod.stockByLocation?.[targetLocId] ?? 0);
+          const totalExisting = Object.values(prod.stockByLocation || {}).reduce(
+            (s, v) => s + Math.max(0, Number(v) || 0),
+            0
+          );
+          const prevCost = Math.max(0, Number(prod.buyingPrice || 0));
+          const recvQty = Number(reqLine.receivedQty);
+          const unitCost = roundCurrency2(Math.max(0, Number(reqLine.unitCost)));
+          const newWeightedCost =
+            totalExisting <= 0
+              ? unitCost
+              : roundCurrency2((totalExisting * prevCost + recvQty * unitCost) / (totalExisting + recvQty));
+          const newBranchStock = Math.round((Math.max(0, prevBranchStock) + recvQty) * 1000) / 1000;
+          const lineTotal = roundCurrency2(recvQty * unitCost);
+
+          prodUpdates.set(prod.id, {
+            ...prod,
+            buyingPrice: newWeightedCost,
+            stockByLocation: { ...(prod.stockByLocation || {}), [targetLocId]: newBranchStock },
+            updatedAt: nowIso,
+          });
+          grnLines.push({
+            productId: prod.id,
+            productName: prod.name,
+            sku: prod.sku,
+            barcode: prod.barcode,
+            receivedQty: recvQty,
+            unitCost,
+            previousStock: prevBranchStock,
+            newStock: newBranchStock,
+            previousBuyingPrice: prevCost,
+            newWeightedBuyingPrice: newWeightedCost,
+            lineTotal,
+          });
+          totalReceivedQty += recvQty;
+          totalReceivedValue = roundCurrency2(totalReceivedValue + lineTotal);
+        }
+
+        const updatedPoItems = po.items.map((line) => {
+          const match = validLines.find((v) => v.productId === line.productId);
+          if (!match) return line;
+          const nextCost = roundCurrency2(Number(match.unitCost));
+          return {
+            ...line,
+            receivedQty: Number(line.receivedQty || 0) + Number(match.receivedQty),
+            unitCost: nextCost,
+            lineTotal: roundCurrency2(line.orderedQty * nextCost),
+          };
+        });
+        const allComplete = updatedPoItems.every((l) => l.receivedQty >= l.orderedQty - 0.0001);
+        const updatedPo: PurchaseOrder = {
+          ...po,
+          status: allComplete ? 'received' : 'partially_received',
+          items: updatedPoItems,
+          grnIds: [...(po.grnIds || []), grnId],
+          updatedAt: nowIso,
+        };
+        const newGrn: GoodsReceivedNote = {
+          id: grnId,
+          businessId: activeBusinessId,
+          locationId: targetLocId,
+          locationName: targetLoc.name,
+          grnNumber,
+          purchaseOrderId: po.id,
+          poNumber: po.poNumber,
+          supplierId: po.supplierId,
+          supplierName: po.supplierName,
+          supplierInvoiceRef: params.supplierInvoiceRef,
+          receivedAt: nowIso,
+          receivedById: currentCashier.id,
+          receivedByName: currentCashier.name,
+          notes: params.notes,
+          items: grnLines,
+          totalReceivedQty,
+          totalReceivedValue,
+          createdAt: nowIso,
+        };
+        setAllProducts((prev) => prev.map((p) => prodUpdates.get(p.id) || p));
+        setAllPurchaseOrders((prev) => prev.map((p) => (p.id === po.id ? updatedPo : p)));
+        setAllGoodsReceivedNotes((prev) => [newGrn, ...prev]);
+        setAllSuppliers((prev) =>
+          prev.map((s) =>
+            s.id === po.supplierId
+              ? {
+                  ...s,
+                  totalInvoiced: roundCurrency2(Number(s.totalInvoiced || 0) + totalReceivedValue),
+                  ordersCount: Number(s.ordersCount || 0) + 1,
+                  lastDeliveryDate: nowIso,
+                }
+              : s
+          )
+        );
+        soundFx.playSuccess();
+        showToast(
+          `GRN #${grnNumber} posted (${grnLines.length} SKUs received & weighted COGS updated)`,
+          'success'
+        );
+        return { ok: true, grn: newGrn, updatedPo };
+      }
+
+      if (!isOnline) {
+        const msg = 'Internet connection required to commit GRN stock and weighted-average cost atomically.';
+        showToast(msg, 'error');
+        return { ok: false, error: msg };
+      }
+
+      const apiRes = await receiveGrnOnServer({
+        businessId: activeBusinessId,
+        locationId: targetLocId,
+        locationName: targetLoc.name,
+        purchaseOrderId: po.id,
+        grnId,
+        grnNumber,
+        supplierInvoiceRef: params.supplierInvoiceRef,
+        notes: params.notes,
+        receivedById: currentCashier.id,
+        receivedByName: currentCashier.name,
+        allowOverReceive: params.allowOverReceive,
+        items: params.items,
+      });
+
+      if (!apiRes.ok || !apiRes.grn || !apiRes.updatedPurchaseOrder) {
+        showToast(apiRes.error || 'Failed to receive GRN delivery.', 'error');
+        return { ok: false, error: apiRes.error || 'GRN commit failed.' };
+      }
+
+      if (apiRes.updatedProducts && apiRes.updatedProducts.length > 0) {
+        const prodMap = new Map(apiRes.updatedProducts.map((p) => [p.id, p]));
+        setAllProducts((prev) => prev.map((p) => prodMap.get(p.id) || p));
+      }
+      if (apiRes.updatedSupplier) {
+        const updSup = apiRes.updatedSupplier;
+        setAllSuppliers((prev) => prev.map((s) => (s.id === updSup.id ? updSup : s)));
+      }
+      setAllPurchaseOrders((prev) =>
+        prev.map((p) => (p.id === apiRes.updatedPurchaseOrder!.id ? apiRes.updatedPurchaseOrder! : p))
+      );
+      setAllGoodsReceivedNotes((prev) =>
+        prev.some((g) => g.id === apiRes.grn!.id) ? prev : [apiRes.grn!, ...prev]
+      );
+
+      logAdminActivity({
+        category: 'inventory',
+        action: 'receive_grn',
+        description: `Received GRN #${apiRes.grn.grnNumber} against PO #${po.poNumber} (${apiRes.grn.totalReceivedQty} units, ${targetLoc.currency} ${apiRes.grn.totalReceivedValue.toFixed(2)})`,
+        recordType: 'goods_received_note',
+        recordId: apiRes.grn.id,
+      });
+      soundFx.playSuccess();
+      showToast(
+        `GRN #${apiRes.grn.grnNumber} received & weighted-average COGS updated!`,
+        'success'
+      );
+      return { ok: true, grn: apiRes.grn, updatedPo: apiRes.updatedPurchaseOrder };
+    },
+    [
+      can,
+      purchaseOrders,
+      locations,
+      currentLocation,
+      activeBusinessId,
+      allProducts,
+      currentCashier,
+      isOnline,
+      logAdminActivity,
+      showToast,
+    ]
+  );
+
+  const createStocktakeAudit = useCallback(
+    async (params: {
+      locationId?: string;
+      scope: StocktakeScope;
+      categoryFilter?: string;
+      supplierIdFilter?: string;
+      blindCount?: boolean;
+      notes?: string;
+    }): Promise<StocktakeAudit> => {
+      if (!can('conductStocktake') && !can('manageInventory')) {
+        throw new Error('You do not have permission to start a stocktake audit.');
+      }
+      const loc = locations.find((l) => l.id === (params.locationId || currentLocation.id)) || currentLocation;
+      const nowIso = new Date().toISOString();
+      const auditId = `st-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      const auditNumber = `ST-${nowIso.slice(2, 10).replace(/-/g, '')}-${Math.floor(100 + Math.random() * 900)}`;
+
+      const scopedProducts = products.filter((p) => {
+        if (p.isDeleted) return false;
+        if (params.scope === 'category' && params.categoryFilter) {
+          return p.category === params.categoryFilter;
+        }
+        if (params.scope === 'supplier' && params.supplierIdFilter) {
+          return p.supplierId === params.supplierIdFilter;
+        }
+        if (params.scope === 'low_stock') {
+          const qty = Number(p.stockByLocation?.[loc.id] ?? 0);
+          return qty <= Number(p.reorderPoint ?? 5);
+        }
+        return true;
+      });
+
+      const lineItems: StocktakeLineItem[] = scopedProducts.map((p) => ({
+        productId: p.id,
+        productName: p.name,
+        sku: p.sku,
+        barcode: p.barcode,
+        category: p.category,
+        buyingPrice: roundCurrency2(Number(p.buyingPrice || 0)),
+        countedQty: null,
+      }));
+
+      const scopeLabel =
+        params.scope === 'category'
+          ? params.categoryFilter || 'Category'
+          : params.scope === 'supplier'
+          ? suppliers.find((s) => s.id === params.supplierIdFilter)?.name || 'Supplier'
+          : params.scope === 'low_stock'
+          ? 'Low Stock Watchlist'
+          : 'Full Branch Catalog';
+
+      const newAudit: StocktakeAudit = {
+        id: auditId,
+        businessId: activeBusinessId,
+        locationId: loc.id,
+        locationName: loc.name,
+        auditNumber,
+        scope: params.scope,
+        scopeLabel,
+        ...(params.categoryFilter ? { categoryFilter: params.categoryFilter } : {}),
+        ...(params.supplierIdFilter ? { supplierIdFilter: params.supplierIdFilter } : {}),
+        blindCount: params.blindCount !== false,
+        status: 'in_progress',
+        items: lineItems,
+        totalSkus: lineItems.length,
+        countedSkus: 0,
+        totalVarianceUnits: 0,
+        totalVarianceValue: 0,
+        createdById: currentCashier.id,
+        createdByName: currentCashier.name,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+        ...(params.notes ? { notes: params.notes.trim() } : {}),
+        isPendingCloudSync: !isDemoBusinessId(activeBusinessId) && !isOnline,
+      };
+
+      setAllStocktakeAudits((prev) => [newAudit, ...prev]);
+
+      if (!isDemoBusinessId(activeBusinessId)) {
+        if (isOnline && auth.currentUser) {
+          saveStocktakeAuditToFirestore(newAudit).catch(() =>
+            queueMutationToOutbox({
+              businessId: activeBusinessId,
+              collectionName: 'stocktake_audits',
+              docId: auditId,
+              operation: 'upsert',
+              payload: newAudit,
+              label: `Create Stocktake #${auditNumber}`,
+            })
+          );
+        } else {
+          void queueMutationToOutbox({
+            businessId: activeBusinessId,
+            collectionName: 'stocktake_audits',
+            docId: auditId,
+            operation: 'upsert',
+            payload: newAudit,
+            label: `Create Stocktake #${auditNumber}`,
+          });
+        }
+      }
+
+      showToast(
+        `Stocktake #${auditNumber} started (${lineItems.length} SKUs · ${newAudit.blindCount ? 'Blind Mode' : 'Open Count'})`,
+        'success'
+      );
+      return newAudit;
+    },
+    [
+      can,
+      locations,
+      currentLocation,
+      products,
+      suppliers,
+      activeBusinessId,
+      currentCashier,
+      isOnline,
+      queueMutationToOutbox,
+      showToast,
+    ]
+  );
+
+  const updateStocktakeCount = useCallback(
+    async (auditId: string, productId: string, countedQty: number | null): Promise<void> => {
+      const target = stocktakeAudits.find((a) => a.id === auditId);
+      if (!target || (target.status !== 'in_progress' && target.status !== 'rejected')) return;
+      const nowIso = new Date().toISOString();
+      const cleanQty =
+        countedQty === null || countedQty === undefined || Number.isNaN(Number(countedQty))
+          ? null
+          : Math.max(0, Math.round(Number(countedQty) * 1000) / 1000);
+
+      const updatedItems = target.items.map((line) =>
+        line.productId === productId ? { ...line, countedQty: cleanQty } : line
+      );
+      const countedSkus = updatedItems.filter((l) => l.countedQty !== null && l.countedQty !== undefined).length;
+      const updatedAudit: StocktakeAudit = {
+        ...target,
+        items: updatedItems,
+        countedSkus,
+        updatedAt: nowIso,
+      };
+
+      setAllStocktakeAudits((prev) => prev.map((a) => (a.id === auditId ? updatedAudit : a)));
+
+      if (!isDemoBusinessId(activeBusinessId)) {
+        if (isOnline && auth.currentUser) {
+          saveStocktakeAuditToFirestore(updatedAudit).catch(() => {});
+        } else {
+          void queueMutationToOutbox({
+            businessId: activeBusinessId,
+            collectionName: 'stocktake_audits',
+            docId: auditId,
+            operation: 'upsert',
+            payload: updatedAudit,
+            label: `Update count on Stocktake #${target.auditNumber}`,
+          });
+        }
+      }
+    },
+    [stocktakeAudits, activeBusinessId, isOnline, queueMutationToOutbox]
+  );
+
+  const submitStocktakeAuditForReview = useCallback(
+    async (auditId: string): Promise<StocktakeAudit | null> => {
+      const target = stocktakeAudits.find((a) => a.id === auditId);
+      if (!target) return null;
+      const countedCount = target.items.filter((l) => l.countedQty !== null && l.countedQty !== undefined).length;
+      if (countedCount === 0) {
+        showToast('Count at least one item before submitting for manager approval.', 'warning');
+        return null;
+      }
+
+      const nowIso = new Date().toISOString();
+      let totalVarianceUnits = 0;
+      let totalVarianceValue = 0;
+
+      const updatedItems: StocktakeLineItem[] = target.items.map((line) => {
+        if (line.countedQty === null || line.countedQty === undefined) return line;
+        const prod = products.find((p) => p.id === line.productId);
+        const expected = Number(prod?.stockByLocation?.[target.locationId] ?? 0);
+        const unitCost = Number(prod?.buyingPrice ?? line.buyingPrice ?? 0);
+        const varianceQty = Math.round((Number(line.countedQty) - expected) * 1000) / 1000;
+        const varianceValue = roundCurrency2(varianceQty * unitCost);
+        totalVarianceUnits += varianceQty;
+        totalVarianceValue = roundCurrency2(totalVarianceValue + varianceValue);
+        return {
+          ...line,
+          buyingPrice: roundCurrency2(unitCost),
+          expectedQtyAtSubmit: expected,
+          varianceQty,
+          varianceValue,
+        };
+      });
+
+      const submittedAudit: StocktakeAudit = {
+        ...target,
+        status: 'pending_review',
+        items: updatedItems,
+        countedSkus: countedCount,
+        totalVarianceUnits: Math.round(totalVarianceUnits * 1000) / 1000,
+        totalVarianceValue,
+        submittedById: currentCashier.id,
+        submittedByName: currentCashier.name,
+        submittedAt: nowIso,
+        updatedAt: nowIso,
+      };
+
+      setAllStocktakeAudits((prev) => prev.map((a) => (a.id === auditId ? submittedAudit : a)));
+
+      if (!isDemoBusinessId(activeBusinessId)) {
+        if (isOnline && auth.currentUser) {
+          saveStocktakeAuditToFirestore(submittedAudit).catch(() =>
+            queueMutationToOutbox({
+              businessId: activeBusinessId,
+              collectionName: 'stocktake_audits',
+              docId: auditId,
+              operation: 'upsert',
+              payload: submittedAudit,
+              label: `Submit Stocktake #${target.auditNumber}`,
+            })
+          );
+        } else {
+          void queueMutationToOutbox({
+            businessId: activeBusinessId,
+            collectionName: 'stocktake_audits',
+            docId: auditId,
+            operation: 'upsert',
+            payload: submittedAudit,
+            label: `Submit Stocktake #${target.auditNumber}`,
+          });
+        }
+      }
+
+      soundFx.playPaymentSuccess();
+      showToast(
+        `Stocktake #${target.auditNumber} submitted for Manager variance approval`,
+        'success'
+      );
+      return submittedAudit;
+    },
+    [
+      stocktakeAudits,
+      products,
+      currentCashier,
+      activeBusinessId,
+      isOnline,
+      queueMutationToOutbox,
+      showToast,
+    ]
+  );
+
+  const reviewStocktakeAudit = useCallback(
+    async (params: {
+      auditId: string;
+      action: 'approve' | 'reject';
+      reviewNotes?: string;
+    }): Promise<{ ok: boolean; audit?: StocktakeAudit; error?: string }> => {
+      if (!can('approveStocktake')) {
+        const msg = 'Manager or Owner privileges are required to approve or return stocktakes.';
+        showToast(msg, 'error');
+        return { ok: false, error: msg };
+      }
+
+      const target = stocktakeAudits.find((a) => a.id === params.auditId);
+      if (!target) return { ok: false, error: 'Stocktake audit not found.' };
+
+      if (isDemoBusinessId(activeBusinessId)) {
+        const nowIso = new Date().toISOString();
+        if (params.action === 'reject') {
+          const rejected: StocktakeAudit = {
+            ...target,
+            status: 'rejected',
+            reviewedById: currentCashier.id,
+            reviewedByName: currentCashier.name,
+            reviewedAt: nowIso,
+            reviewNotes: params.reviewNotes,
+            updatedAt: nowIso,
+          };
+          setAllStocktakeAudits((prev) => prev.map((a) => (a.id === target.id ? rejected : a)));
+          showToast(`Stocktake #${target.auditNumber} returned for recount`, 'info');
+          return { ok: true, audit: rejected };
+        }
+
+        const prodUpdates = new Map<string, Product>();
+        let totalVarianceUnits = 0;
+        let totalVarianceValue = 0;
+        const updatedItems = target.items.map((line) => {
+          if (line.countedQty === null || line.countedQty === undefined) return line;
+          const prod = allProducts.find((p) => p.id === line.productId && p.businessId === activeBusinessId);
+          const liveStock = Number(prod?.stockByLocation?.[target.locationId] ?? line.expectedQtyAtSubmit ?? 0);
+          const unitCost = Number(prod?.buyingPrice ?? line.buyingPrice ?? 0);
+          const varianceQty = Math.round((Number(line.countedQty) - liveStock) * 1000) / 1000;
+          const varianceValue = roundCurrency2(varianceQty * unitCost);
+          totalVarianceUnits += varianceQty;
+          totalVarianceValue = roundCurrency2(totalVarianceValue + varianceValue);
+
+          if (prod && Math.abs(varianceQty) > 0.0001) {
+            prodUpdates.set(prod.id, {
+              ...prod,
+              stockByLocation: { ...(prod.stockByLocation || {}), [target.locationId]: Number(line.countedQty) },
+              updatedAt: nowIso,
+            });
+          }
+          return {
+            ...line,
+            expectedQtyAtApproval: liveStock,
+            varianceQty,
+            varianceValue,
+          };
+        });
+
+        const approved: StocktakeAudit = {
+          ...target,
+          status: 'approved',
+          items: updatedItems,
+          totalVarianceUnits: Math.round(totalVarianceUnits * 1000) / 1000,
+          totalVarianceValue,
+          reviewedById: currentCashier.id,
+          reviewedByName: currentCashier.name,
+          reviewedAt: nowIso,
+          reviewNotes: params.reviewNotes,
+          updatedAt: nowIso,
+        };
+        if (prodUpdates.size > 0) {
+          setAllProducts((prev) => prev.map((p) => prodUpdates.get(p.id) || p));
+        }
+        setAllStocktakeAudits((prev) => prev.map((a) => (a.id === target.id ? approved : a)));
+        soundFx.playSuccess();
+        showToast(
+          `Stocktake #${target.auditNumber} approved (${prodUpdates.size} SKU stock levels updated)`,
+          'success'
+        );
+        return { ok: true, audit: approved };
+      }
+
+      if (!isOnline) {
+        const msg = 'Internet connection required to atomically approve and commit stocktake adjustments.';
+        showToast(msg, 'error');
+        return { ok: false, error: msg };
+      }
+
+      const apiRes = await reviewStocktakeAuditOnServer({
+        businessId: activeBusinessId,
+        auditId: target.id,
+        action: params.action,
+        reviewerId: currentCashier.id,
+        reviewerName: currentCashier.name,
+        reviewNotes: params.reviewNotes,
+      });
+
+      if (!apiRes.ok || !apiRes.updatedAudit) {
+        showToast(apiRes.error || 'Failed to review stocktake audit.', 'error');
+        return { ok: false, error: apiRes.error };
+      }
+
+      if (apiRes.updatedProducts && apiRes.updatedProducts.length > 0) {
+        const prodMap = new Map(apiRes.updatedProducts.map((p) => [p.id, p]));
+        setAllProducts((prev) => prev.map((p) => prodMap.get(p.id) || p));
+      }
+      setAllStocktakeAudits((prev) =>
+        prev.map((a) => (a.id === apiRes.updatedAudit!.id ? apiRes.updatedAudit! : a))
+      );
+
+      logAdminActivity({
+        category: 'inventory',
+        action: params.action === 'approve' ? 'approve_stocktake' : 'reject_stocktake',
+        description: `${params.action === 'approve' ? 'Approved' : 'Returned'} Stocktake #${target.auditNumber} (${apiRes.updatedProducts?.length || 0} stock adjustments)`,
+        recordType: 'stocktake_audit',
+        recordId: target.id,
+      });
+      soundFx.playSuccess();
+      showToast(
+        params.action === 'approve'
+          ? `Stocktake #${target.auditNumber} approved & branch stock updated!`
+          : `Stocktake #${target.auditNumber} returned for recount.`,
+        params.action === 'approve' ? 'success' : 'info'
+      );
+      return { ok: true, audit: apiRes.updatedAudit };
+    },
+    [can, stocktakeAudits, activeBusinessId, allProducts, currentCashier, isOnline, logAdminActivity, showToast]
+  );
+
+  const updateShiftSummarySettings = useCallback(
+    async (settings: BusinessShiftSummarySettings): Promise<boolean> => {
+      if (!currentBusiness) return false;
+      const cleanEmails = Array.from(
+        new Set(
+          (settings.recipientEmails || [])
+            .map((e) => String(e || '').trim().toLowerCase())
+            .filter((e) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(e))
+        )
+      ).slice(0, 10);
+      const cleanSettings: BusinessShiftSummarySettings = {
+        ...settings,
+        recipientEmails: cleanEmails,
+        whatsappPhone: settings.whatsappPhone ? settings.whatsappPhone.trim() : undefined,
+        dailyEmailHour: Math.max(0, Math.min(23, Number(settings.dailyEmailHour ?? 21))),
+        timezone: settings.timezone || 'Africa/Nairobi',
+        updatedAt: new Date().toISOString(),
+      };
+
+      setBusinesses((prev) =>
+        prev.map((b) =>
+          b.id === activeBusinessId ? { ...b, shiftSummarySettings: cleanSettings } : b
+        )
+      );
+      if (isOnline && !isDemoBusinessId(activeBusinessId)) {
+        await updateBusinessInFirestore(activeBusinessId, {
+          shiftSummarySettings: cleanSettings,
+        }).catch((err) => console.warn('Shift summary settings Firestore sync:', err));
+      }
+      showToast('Shift & EOD Summary settings saved', 'success');
+      return true;
+    },
+    [currentBusiness, activeBusinessId, isOnline, showToast]
+  );
+
+  const sendShiftSummaryEmail = useCallback(
+    async (params: {
+      shift?: ShiftSession;
+      snapshot?: ShiftSummarySnapshot;
+      dispatchType?: 'shift_close' | 'daily_eod';
+      recipients?: string[];
+      locationId?: string;
+      locationName?: string;
+      dateKey?: string;
+      silent?: boolean;
+    }): Promise<{
+      ok: boolean;
+      dispatch?: ShiftSummaryDispatch;
+      whatsappText?: string;
+      error?: string;
+    }> => {
+      const dispatchType = params.dispatchType || 'shift_close';
+      const targetLoc =
+        locations.find((l) => l.id === (params.shift?.locationId || params.locationId)) ||
+        currentLocation;
+      const dateKey =
+        params.dateKey ||
+        params.shift?.closedAt?.slice(0, 10) ||
+        new Date().toISOString().slice(0, 10);
+
+      const snapshot: ShiftSummarySnapshot =
+        params.snapshot ||
+        (params.shift
+          ? buildShiftSummarySnapshotFromShift({
+              businessName: currentBusiness?.name || 'SokoPoS Store',
+              locationName: targetLoc.name,
+              shift: params.shift,
+              transactions,
+              grns: goodsReceivedNotes,
+              audits: stocktakeAudits,
+            })
+          : {
+              businessName: currentBusiness?.name || 'SokoPoS Store',
+              locationName: params.locationName || targetLoc.name,
+              dateKey,
+              openingFloat: 0,
+              cashSales: 0,
+              cashRefunds: 0,
+              mpesaSales: 0,
+              cardSales: 0,
+              storeCreditSales: 0,
+              totalDrops: 0,
+              totalExpenses: 0,
+              expectedCash: 0,
+              totalSales: 0,
+              transactionCount: 0,
+            });
+
+      const cfgRecipients = currentBusiness?.shiftSummarySettings?.recipientEmails || [];
+      const recipients =
+        params.recipients && params.recipients.length > 0
+          ? params.recipients
+          : cfgRecipients.length > 0
+          ? cfgRecipients
+          : currentBusiness?.ownerEmail
+          ? [currentBusiness.ownerEmail]
+          : [];
+
+      if (isDemoBusinessId(activeBusinessId)) {
+        const previewDispatch: ShiftSummaryDispatch = {
+          id: `disp-demo-${Date.now()}`,
+          businessId: activeBusinessId,
+          locationId: targetLoc.id,
+          locationName: targetLoc.name,
+          dispatchType,
+          dateKey,
+          ...(params.shift ? { shiftId: params.shift.id, shiftNumber: params.shift.shiftNumber } : {}),
+          channel: 'email',
+          recipients: recipients.length > 0 ? recipients : ['owner@demo-store.local'],
+          status: 'sent',
+          subject: `Demo Preview — ${snapshot.businessName} (${dateKey})`,
+          summarySnapshot: snapshot,
+          dispatchedAt: new Date().toISOString(),
+          dispatchedByName: currentCashier.name,
+        };
+        setAllShiftSummaryDispatches((prev) => [previewDispatch, ...prev]);
+        if (!params.silent) {
+          showToast('Demo email preview logged in dispatch history.', 'success');
+        }
+        return { ok: true, dispatch: previewDispatch };
+      }
+
+      if (!isOnline) {
+        const msg = 'Cannot send shift summary email while offline.';
+        if (!params.silent) showToast(msg, 'warning');
+        return { ok: false, error: msg };
+      }
+
+      const apiRes = await sendShiftSummaryEmailOnServer({
+        businessId: activeBusinessId,
+        locationId: targetLoc.id,
+        locationName: targetLoc.name,
+        dispatchType,
+        dateKey,
+        shiftId: params.shift?.id,
+        shiftNumber: params.shift?.shiftNumber,
+        recipients,
+        currency: targetLoc.currency || currentBusiness?.currency || 'KES',
+        snapshot,
+        dispatchedByName: currentCashier.name,
+      });
+
+      if (apiRes.dispatch) {
+        setAllShiftSummaryDispatches((prev) => [
+          apiRes.dispatch!,
+          ...prev.filter((d) => d.id !== apiRes.dispatch!.id),
+        ]);
+      }
+      if (!params.silent) {
+        if (apiRes.ok) {
+          showToast(
+            `Summary email sent to ${apiRes.dispatch?.recipients.join(', ') || 'configured recipients'}`,
+            'success'
+          );
+        } else {
+          showToast(apiRes.error || 'Email delivery failed (check Resend / recipients)', 'warning');
+        }
+      }
+      return apiRes;
+    },
+    [
+      locations,
+      currentLocation,
+      currentBusiness,
+      transactions,
+      goodsReceivedNotes,
+      stocktakeAudits,
+      activeBusinessId,
+      currentCashier,
+      isOnline,
+      showToast,
+    ]
   );
 
   const hasDiscountPermission = (cashier?: Cashier): boolean => {
@@ -9124,12 +10405,17 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
           etimsUrl: finalSale?.etims_url || latestTx.etimsData?.etimsUrl,
           offlineUrl: finalSale?.offline_url || latestTx.etimsData?.offlineUrl,
           status: resolvedStatus,
-          taxPin: configuredTaxPin || latestTx.etimsData?.taxPin,
-          customerTin:
+          taxPin: sanitizeKraPinForFirestore(
+            configuredTaxPin || latestTx.etimsData?.taxPin,
+            { clearInvalidWithEmptyString: true }
+          ),
+          customerTin: sanitizeKraPinForFirestore(
             finalSale?.customer_pin ||
-            finalSale?.customer_tin ||
-            options.buyerPin ||
-            latestTx.etimsData?.customerTin,
+              finalSale?.customer_tin ||
+              options.buyerPin ||
+              latestTx.etimsData?.customerTin,
+            { clearInvalidWithEmptyString: true }
+          ),
           customerName: finalSale?.customer_name || latestTx.customerName || undefined,
           verifiedAt: isSigned ? new Date().toISOString() : undefined,
           attemptCount,
@@ -9180,7 +10466,17 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
           traderInvoiceNumber:
             latestTx.etimsData?.traderInvoiceNumber ||
             formatTraderInvoiceNumber(latestTx.receiptNumber),
-          taxPin: configuredTaxPin || latestTx.etimsData?.taxPin,
+          taxPin: sanitizeKraPinForFirestore(
+            configuredTaxPin || latestTx.etimsData?.taxPin,
+            { clearInvalidWithEmptyString: true }
+          ),
+          ...(latestTx.etimsData?.customerTin !== undefined
+            ? {
+                customerTin: sanitizeKraPinForFirestore(latestTx.etimsData.customerTin, {
+                  clearInvalidWithEmptyString: true,
+                }),
+              }
+            : {}),
           status: retryable ? 'PENDING' : 'FAILED',
           attemptCount,
           lastAttemptAt: attemptIso,
@@ -9837,13 +11133,15 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     const traderInvNum = formatTraderInvoiceNumber(receiptNum);
     const isSandboxEtims = Boolean(currentUser?.isDemoSession || isDemoBusinessId(activeBusinessId));
     const shouldAutoTransmitEtims = currentBusiness?.taxSettings?.autoTransmitEtims !== false;
-    const configuredTaxPin =
-      currentBusiness?.taxSettings?.taxNumber || currentBusiness?.taxNumber || undefined;
+    const configuredTaxPin = sanitizeKraPinForFirestore(
+      currentBusiness?.taxSettings?.taxNumber || currentBusiness?.taxNumber
+    );
+    const sanitizedCustomerTin = sanitizeKraPinForFirestore(customer?.kraPin);
     const initialEtimsData: DigitaxEtimsData | undefined = shouldAutoTransmitEtims
       ? {
           traderInvoiceNumber: traderInvNum,
           taxPin: configuredTaxPin,
-          customerTin: customer?.kraPin || undefined,
+          customerTin: sanitizedCustomerTin,
           customerName: customer?.name || undefined,
           status: isSandboxEtims ? 'COMPLETED' : 'PENDING',
           attemptCount: 0,
@@ -11456,6 +12754,18 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         `Shift #${targetShift.shiftNumber} closed & OPFS archive snapshot recorded. Variance: ${currentLocation.currency} ${variance.toFixed(2)}`,
         variance === 0 ? 'success' : 'info'
       );
+
+      if (
+        currentBusiness?.shiftSummarySettings?.autoEmailOnShiftClose &&
+        !isDemoBusinessId(activeBusinessId)
+      ) {
+        void sendShiftSummaryEmail({
+          shift: closedShift,
+          dispatchType: 'shift_close',
+          silent: true,
+        });
+      }
+
       return closedShift;
     },
     [
@@ -11483,6 +12793,8 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       allAnalyticsSavedViews,
       outboxItems,
       refreshStorageQuotaTelemetry,
+      currentBusiness?.shiftSummarySettings?.autoEmailOnShiftClose,
+      sendShiftSummaryEmail,
     ]
   );
 
@@ -12049,7 +13361,8 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         .filter((tx) => tx.businessId === activeBusinessId && !tx.syncedToCloud)
         .forEach((t) => {
           const id = `transactions:${t.id}`;
-          if (!existingIds.has(id)) {
+          const atomicId = `atomic_sales:${t.id}`;
+          if (!existingIds.has(id) && !existingIds.has(atomicId)) {
             sweepAdditions.push(
               buildOutboxEntry({
                 businessId: activeBusinessId,
@@ -12559,6 +13872,30 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
           );
           return [...merged, ...otherTenants];
         });
+      }
+      if (Array.isArray(pull.purchaseOrders)) {
+        setAllPurchaseOrders((prev) => [
+          ...prev.filter((x) => x.businessId !== activeBusinessId),
+          ...pull.purchaseOrders!,
+        ]);
+      }
+      if (Array.isArray(pull.goodsReceivedNotes)) {
+        setAllGoodsReceivedNotes((prev) => [
+          ...prev.filter((x) => x.businessId !== activeBusinessId),
+          ...pull.goodsReceivedNotes!,
+        ]);
+      }
+      if (Array.isArray(pull.stocktakeAudits)) {
+        setAllStocktakeAudits((prev) => [
+          ...prev.filter((x) => x.businessId !== activeBusinessId),
+          ...pull.stocktakeAudits!,
+        ]);
+      }
+      if (Array.isArray(pull.shiftSummaryDispatches)) {
+        setAllShiftSummaryDispatches((prev) => [
+          ...prev.filter((x) => x.businessId !== activeBusinessId),
+          ...pull.shiftSummaryDispatches!,
+        ]);
       }
     };
 
@@ -13327,7 +14664,16 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
               currentTenantLocal.forEach((t) => map.set(t.id, t));
               remoteTxs.forEach((r) => map.set(r.id, { ...r, syncedToCloud: true }));
 
-              const pendingOffline = Array.from(map.values()).filter((t) => !t.syncedToCloud);
+              const queuedTxOrAtomicIds = new Set(
+                outboxItemsRef.current
+                  .filter(
+                    (e) => e.collectionName === 'atomic_sales' || e.collectionName === 'transactions'
+                  )
+                  .map((e) => e.docId)
+              );
+              const pendingOffline = Array.from(map.values()).filter(
+                (t) => !t.syncedToCloud && !queuedTxOrAtomicIds.has(t.id)
+              );
               if (pendingOffline.length > 0) {
                 flushPendingDocsBatch(
                   pendingOffline.map((tx) => ({
@@ -13497,20 +14843,24 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
 
         const capturedAttr = isSuperAdminEmail ? null : getCapturedReferralAttribution();
         if (isOnlineRef.current) {
-          await withTimeout(
-            saveUserProfileToFirestore({
-              uid: firebaseUser.uid,
-              email: firebaseUser.email,
-              role,
-              businessId: targetBizId,
-              displayName: firebaseUser.displayName || '',
-              ...(capturedAttr?.affiliateId ? { referredByAffiliateId: capturedAttr.affiliateId } : {}),
-              ...(capturedAttr?.code ? { referredByCode: capturedAttr.code } : {}),
-              ...(capturedAttr ? { referredAt: new Date().toISOString() } : {}),
-            }),
-            3500,
+          const profilePayload = {
+            uid: firebaseUser.uid,
+            email: firebaseUser.email,
+            role,
+            businessId: targetBizId,
+            displayName: firebaseUser.displayName || '',
+            ...(capturedAttr?.affiliateId ? { referredByAffiliateId: capturedAttr.affiliateId } : {}),
+            ...(capturedAttr?.code ? { referredByCode: capturedAttr.code } : {}),
+            ...(capturedAttr ? { referredAt: new Date().toISOString() } : {}),
+          };
+          const savedProfile = await withTimeout(
+            saveUserProfileToFirestore(profilePayload),
+            6500,
             false
           );
+          if (!savedProfile) {
+            await withTimeout(saveUserProfileToFirestore(profilePayload), 6500, false);
+          }
         }
         void finalizeReferralAttribution({
           uid: firebaseUser.uid,
@@ -13709,6 +15059,22 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
           sessionStorage.removeItem('sokopos_pending_store_name');
         }
 
+        let tokenResult = await firebaseUser.getIdTokenResult().catch(() => null);
+        let idToken = tokenResult?.token || '';
+        if (
+          isOnlineRef.current &&
+          firebaseUser.emailVerified &&
+          tokenResult?.claims?.email_verified !== true
+        ) {
+          try {
+            idToken = await withTimeout(firebaseUser.getIdToken(true), 4500, idToken);
+            tokenResult =
+              (await firebaseUser.getIdTokenResult().catch(() => tokenResult)) || tokenResult;
+          } catch {
+            // Retain cached token on transient stall
+          }
+        }
+
         const { winner: matchedBiz, isExistingAccount } = await prioritizeAccountAndPurgeConflicts(
           normalizedEmail,
           firebaseUser.displayName || undefined,
@@ -13726,8 +15092,9 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
           ? 'business_owner'
           : 'manager';
 
-        const idToken = await firebaseUser.getIdToken().catch(() => '');
-        const tokenResult = await firebaseUser.getIdTokenResult().catch(() => null);
+        if (!idToken) {
+          idToken = await firebaseUser.getIdToken().catch(() => '');
+        }
         const expirationTime = tokenResult?.expirationTime
           ? new Date(tokenResult.expirationTime).getTime()
           : Date.now() + 3600 * 1000;
@@ -13759,20 +15126,24 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
 
         const capturedAttr = isSuperAdminEmail ? null : getCapturedReferralAttribution();
         if (isOnlineRef.current) {
-          await withTimeout(
-            saveUserProfileToFirestore({
-              uid: firebaseUser.uid,
-              email: firebaseUser.email,
-              role,
-              businessId: targetBizId,
-              displayName: firebaseUser.displayName || '',
-              ...(capturedAttr?.affiliateId ? { referredByAffiliateId: capturedAttr.affiliateId } : {}),
-              ...(capturedAttr?.code ? { referredByCode: capturedAttr.code } : {}),
-              ...(capturedAttr ? { referredAt: new Date().toISOString() } : {}),
-            }),
-            3500,
+          const profilePayload = {
+            uid: firebaseUser.uid,
+            email: firebaseUser.email,
+            role,
+            businessId: targetBizId,
+            displayName: firebaseUser.displayName || '',
+            ...(capturedAttr?.affiliateId ? { referredByAffiliateId: capturedAttr.affiliateId } : {}),
+            ...(capturedAttr?.code ? { referredByCode: capturedAttr.code } : {}),
+            ...(capturedAttr ? { referredAt: new Date().toISOString() } : {}),
+          };
+          const savedProfile = await withTimeout(
+            saveUserProfileToFirestore(profilePayload),
+            6500,
             false
           );
+          if (!savedProfile) {
+            await withTimeout(saveUserProfileToFirestore(profilePayload), 6500, false);
+          }
         }
         void finalizeReferralAttribution({
           uid: firebaseUser.uid,
@@ -14176,20 +15547,24 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
 
       const capturedAttr = isSuperAdminEmail ? null : getCapturedReferralAttribution();
       if (isOnlineRef.current) {
-        await withTimeout(
-          saveUserProfileToFirestore({
-            uid: refreshedUser.uid,
-            email: refreshedUser.email!,
-            role,
-            businessId: targetBizId,
-            displayName: refreshedUser.displayName || '',
-            ...(capturedAttr?.affiliateId ? { referredByAffiliateId: capturedAttr.affiliateId } : {}),
-            ...(capturedAttr?.code ? { referredByCode: capturedAttr.code } : {}),
-            ...(capturedAttr ? { referredAt: new Date().toISOString() } : {}),
-          }),
-          3500,
+        const profilePayload = {
+          uid: refreshedUser.uid,
+          email: refreshedUser.email!,
+          role,
+          businessId: targetBizId,
+          displayName: refreshedUser.displayName || '',
+          ...(capturedAttr?.affiliateId ? { referredByAffiliateId: capturedAttr.affiliateId } : {}),
+          ...(capturedAttr?.code ? { referredByCode: capturedAttr.code } : {}),
+          ...(capturedAttr ? { referredAt: new Date().toISOString() } : {}),
+        };
+        const savedProfile = await withTimeout(
+          saveUserProfileToFirestore(profilePayload),
+          6500,
           false
         );
+        if (!savedProfile) {
+          await withTimeout(saveUserProfileToFirestore(profilePayload), 6500, false);
+        }
       }
       void finalizeReferralAttribution({
         uid: refreshedUser.uid,
@@ -15471,13 +16846,20 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         }
       }
       if (updates.hardwareSettings !== undefined) {
-        const headerChanged =
-          updates.hardwareSettings.printerHeaderNote !== undefined &&
-          updates.hardwareSettings.printerHeaderNote !== (currentBusiness.hardwareSettings?.printerHeaderNote || '');
-        const footerChanged =
-          updates.hardwareSettings.printerFooterNote !== undefined &&
-          updates.hardwareSettings.printerFooterNote !== (currentBusiness.hardwareSettings?.printerFooterNote || '');
-        if ((headerChanged || footerChanged) && !requireCapability('customReceiptBranding')) {
+        const prevHw = currentBusiness.hardwareSettings || {};
+        const nextHw = updates.hardwareSettings;
+        const customizationChanged =
+          (nextHw.printerHeaderNote !== undefined && nextHw.printerHeaderNote !== (prevHw.printerHeaderNote || '')) ||
+          (nextHw.printerFooterNote !== undefined && nextHw.printerFooterNote !== (prevHw.printerFooterNote || '')) ||
+          (nextHw.receiptHeaderAlignment !== undefined && nextHw.receiptHeaderAlignment !== prevHw.receiptHeaderAlignment) ||
+          (nextHw.receiptFooterAlignment !== undefined && nextHw.receiptFooterAlignment !== prevHw.receiptFooterAlignment) ||
+          (nextHw.receiptLogoPosition !== undefined && nextHw.receiptLogoPosition !== prevHw.receiptLogoPosition) ||
+          (nextHw.receiptLogoSize !== undefined && nextHw.receiptLogoSize !== prevHw.receiptLogoSize) ||
+          (nextHw.showReceiptBranchAddress !== undefined && nextHw.showReceiptBranchAddress !== prevHw.showReceiptBranchAddress) ||
+          (nextHw.showReceiptTaxPin !== undefined && nextHw.showReceiptTaxPin !== prevHw.showReceiptTaxPin) ||
+          (nextHw.showReceiptBarcode !== undefined && nextHw.showReceiptBarcode !== prevHw.showReceiptBarcode);
+        if (customizationChanged && !isOwnerActing) {
+          showToast('Only the store owner can customize receipt headers, footers, and logo positioning.', 'error');
           return;
         }
       }
@@ -17110,6 +18492,24 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         deleteSupplier,
         refreshTenantSuppliers,
         isSuppliersLoading,
+
+        // Deeper Retail Operations
+        purchaseOrders,
+        goodsReceivedNotes,
+        stocktakeAudits,
+        shiftSummaryDispatches,
+        isRetailOpsLoading,
+        refreshRetailOpsData,
+        savePurchaseOrder,
+        updatePurchaseOrderStatus,
+        deleteDraftPurchaseOrder,
+        receiveGrnForPo,
+        createStocktakeAudit,
+        updateStocktakeCount,
+        submitStocktakeAuditForReview,
+        reviewStocktakeAudit,
+        sendShiftSummaryEmail,
+        updateShiftSummarySettings,
 
         fetchFreshInventoryFromServer,
         isInventoryLoading,

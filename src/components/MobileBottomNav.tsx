@@ -42,6 +42,12 @@ export const MobileBottomNav: React.FC<MobileBottomNavProps> = ({
     setIsMobileMenuOpen(false);
   };
 
+  const registerLabel = t('nav_sell', 'Register');
+  const inventoryLabel = t('nav_inventory', 'Inventory');
+  const analyticsLabel = t('nav_analytics', 'Analytics');
+  const syncLabel = !isOnline ? t('action_offline', 'Offline') : t('action_sync', 'Sync');
+  const menuLabel = t('nav_settings', 'Menu');
+
   return (
     <nav
       id="mobile-bottom-navigation"
@@ -52,66 +58,75 @@ export const MobileBottomNav: React.FC<MobileBottomNavProps> = ({
       <button
         type="button"
         onClick={() => handleNavClick('register')}
-        className={`flex-1 min-h-[44px] flex flex-col items-center justify-center py-1 px-1 rounded-lg transition-colors duration-150 cursor-pointer relative ${
+        aria-label={registerLabel}
+        aria-current={currentTab === 'register' ? 'page' : undefined}
+        title={registerLabel}
+        className={`flex-1 min-h-[45px] flex items-center justify-center py-1 px-1 rounded-lg transition-colors duration-150 cursor-pointer relative ${
           currentTab === 'register'
-            ? 'text-blue-600 dark:text-blue-400 font-bold'
-            : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200 font-medium'
+            ? 'text-blue-600 dark:text-blue-400'
+            : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
         }`}
       >
         <div className="relative">
-          <ShoppingCart className={`w-5 h-5 ${currentTab === 'register' ? 'stroke-[2.25]' : 'stroke-[1.75]'}`} />
+          <ShoppingCart className={`w-5 h-5 ${currentTab === 'register' ? 'stroke-[2.25]' : 'stroke-[1.75]'}`} aria-hidden="true" />
           {totalCartItems > 0 && (
             <span className="absolute -top-1.5 -right-2.5 bg-blue-600 text-white text-[10px] font-mono font-bold tabular-nums rounded-full h-4 min-w-[16px] px-1 flex items-center justify-center">
               {totalCartItems}
             </span>
           )}
         </div>
-        <span className="text-[10px] tracking-tight mt-0.5">{t('nav_sell', 'Register')}</span>
       </button>
 
       {/* Inventory Tab */}
       <button
         type="button"
         onClick={() => handleNavClick('inventory')}
-        className={`flex-1 min-h-[44px] flex flex-col items-center justify-center py-1 px-1 rounded-lg transition-colors duration-150 cursor-pointer ${
+        aria-label={inventoryLabel}
+        aria-current={currentTab === 'inventory' ? 'page' : undefined}
+        title={inventoryLabel}
+        className={`flex-1 min-h-[45px] flex items-center justify-center py-1 px-1 rounded-lg transition-colors duration-150 cursor-pointer ${
           currentTab === 'inventory'
-            ? 'text-blue-600 dark:text-blue-400 font-bold'
-            : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200 font-medium'
+            ? 'text-blue-600 dark:text-blue-400'
+            : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
         }`}
       >
-        <Package className={`w-5 h-5 ${currentTab === 'inventory' ? 'stroke-[2.25]' : 'stroke-[1.75]'}`} />
-        <span className="text-[10px] tracking-tight mt-0.5">{t('nav_inventory', 'Inventory')}</span>
+        <Package className={`w-5 h-5 ${currentTab === 'inventory' ? 'stroke-[2.25]' : 'stroke-[1.75]'}`} aria-hidden="true" />
       </button>
 
       {/* Analytics Tab */}
       <button
         type="button"
         onClick={() => handleNavClick('analytics')}
-        className={`flex-1 min-h-[44px] flex flex-col items-center justify-center py-1 px-1 rounded-lg transition-colors duration-150 cursor-pointer relative ${
+        aria-label={analyticsLabel}
+        aria-current={currentTab === 'analytics' ? 'page' : undefined}
+        title={analyticsLabel}
+        className={`flex-1 min-h-[45px] flex items-center justify-center py-1 px-1 rounded-lg transition-colors duration-150 cursor-pointer relative ${
           currentTab === 'analytics'
-            ? 'text-blue-600 dark:text-blue-400 font-bold'
-            : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200 font-medium'
+            ? 'text-blue-600 dark:text-blue-400'
+            : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
         }`}
       >
         <div className="relative">
-          <BarChart3 className={`w-5 h-5 ${currentTab === 'analytics' ? 'stroke-[2.25]' : 'stroke-[1.75]'}`} />
+          <BarChart3 className={`w-5 h-5 ${currentTab === 'analytics' ? 'stroke-[2.25]' : 'stroke-[1.75]'}`} aria-hidden="true" />
           {!isSuperAdmin && !entitlements.capabilities.analytics && (
             <Lock className="w-2.5 h-2.5 text-slate-400 dark:text-slate-500 absolute -top-1 -right-2" aria-label="Requires plan upgrade" />
           )}
         </div>
-        <span className="text-[10px] tracking-tight mt-0.5">{t('nav_analytics', 'Analytics')}</span>
       </button>
 
       {/* Cloud Sync Tab */}
       <button
         type="button"
         onClick={() => handleNavClick('cloud-sync')}
-        className={`flex-1 min-h-[44px] flex flex-col items-center justify-center py-1 px-1 rounded-lg transition-colors duration-150 cursor-pointer relative whitespace-nowrap ${
+        aria-label={syncLabel}
+        aria-current={currentTab === 'cloud-sync' ? 'page' : undefined}
+        title={syncLabel}
+        className={`flex-1 min-h-[45px] flex items-center justify-center py-1 px-1 rounded-lg transition-colors duration-150 cursor-pointer relative ${
           currentTab === 'cloud-sync'
-            ? 'text-blue-600 dark:text-blue-400 font-bold'
+            ? 'text-blue-600 dark:text-blue-400'
             : !isOnline
-            ? 'text-amber-700 dark:text-amber-400 font-semibold'
-            : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200 font-medium'
+            ? 'text-amber-700 dark:text-amber-400'
+            : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
         }`}
       >
         <div className="relative">
@@ -119,6 +134,7 @@ export const MobileBottomNav: React.FC<MobileBottomNavProps> = ({
             className={`w-5 h-5 ${syncStatus === 'syncing' ? 'animate-spin text-blue-600 dark:text-blue-400' : ''} ${
               currentTab === 'cloud-sync' ? 'stroke-[2.25]' : 'stroke-[1.75]'
             }`}
+            aria-hidden="true"
           />
           {pendingOfflineCount > 0 && (
             <span className="absolute -top-1.5 -right-2.5 bg-amber-600 text-white text-[10px] font-mono font-bold tabular-nums rounded-md h-4 min-w-[16px] px-1 flex items-center justify-center">
@@ -126,23 +142,22 @@ export const MobileBottomNav: React.FC<MobileBottomNavProps> = ({
             </span>
           )}
         </div>
-        <span className="text-[10px] tracking-tight mt-0.5 tabular-nums">
-          {!isOnline ? t('action_offline', 'Offline') : t('action_sync', 'Sync')}
-        </span>
       </button>
 
       {/* More Menu Drawer Trigger */}
       <button
         type="button"
         onClick={toggleMobileMenu}
-        className={`flex-1 min-h-[44px] flex flex-col items-center justify-center py-1 px-1 rounded-lg transition-colors duration-150 cursor-pointer whitespace-nowrap ${
+        aria-label={menuLabel}
+        aria-expanded={isMobileMenuOpen}
+        title={menuLabel}
+        className={`flex-1 min-h-[45px] flex items-center justify-center py-1 px-1 rounded-lg transition-colors duration-150 cursor-pointer ${
           isMobileMenuOpen
-            ? 'text-blue-600 dark:text-blue-400 font-bold'
-            : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200 font-medium'
+            ? 'text-blue-600 dark:text-blue-400'
+            : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
         }`}
       >
-        <Menu className="w-5 h-5 stroke-[1.75]" />
-        <span className="text-[10px] tracking-tight mt-0.5">{t('nav_settings', 'Menu')}</span>
+        <Menu className="w-5 h-5 stroke-[1.75]" aria-hidden="true" />
       </button>
     </nav>
   );

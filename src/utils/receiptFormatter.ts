@@ -7,18 +7,23 @@ export function formatTransactionReceiptText(
   location: Location,
   businessName?: string,
   businessTaxNumber?: string,
-  options?: { etimsRelayEnabled?: boolean }
+  options?: { etimsRelayEnabled?: boolean; headerNote?: string; footerNote?: string }
 ): string {
   const store = businessName || 'SokoPoS Retail';
   const currency = location.currency || 'KES';
   const dateStr = new Date(transaction.timestamp).toLocaleString();
   const taxId = businessTaxNumber || location.taxId;
+  const headerLines = (options?.headerNote || '')
+    .split('\n')
+    .map((l) => l.trim())
+    .filter(Boolean);
 
   const lines: string[] = [
     `🧾 ${store.toUpperCase()}`,
     `${location.name}`,
     `${location.address}`,
     `Tel: ${location.phone} | PIN: ${taxId}`,
+    ...headerLines,
     '----------------------------------------',
     `Receipt: ${transaction.receiptNumber}`,
     `Date: ${dateStr}`,
@@ -172,6 +177,11 @@ export function formatTransactionReceiptText(
       lines.push(`Trader Invoice: ${etims?.traderInvoiceNumber || transaction.receiptNumber}`);
     }
   }
+  const footerLines = (options?.footerNote || '')
+    .split('\n')
+    .map((l) => l.trim())
+    .filter(Boolean);
+  footerLines.forEach((line) => lines.push(line));
   lines.push('Thank you for shopping with us! • Asante!');
   lines.push(
     isEtimsVerified || etimsRelayEnabled
@@ -213,18 +223,23 @@ export function formatRefundVoucherText(
   location: Location,
   businessName?: string,
   businessTaxNumber?: string,
-  options?: { etimsRelayEnabled?: boolean }
+  options?: { etimsRelayEnabled?: boolean; headerNote?: string; footerNote?: string }
 ): string {
   const store = businessName || 'SokoPoS Retail';
   const currency = location.currency || 'KES';
   const dateStr = new Date(refund.timestamp).toLocaleString();
   const taxId = businessTaxNumber || location.taxId;
+  const headerLines = (options?.headerNote || '')
+    .split('\n')
+    .map((l) => l.trim())
+    .filter(Boolean);
 
   const lines: string[] = [
     `🔄 ${store.toUpperCase()} - OFFICIAL CREDIT NOTE`,
     `${location.name}`,
     `${location.address}`,
     `Tel: ${location.phone} | PIN: ${taxId}`,
+    ...headerLines,
     '----------------------------------------',
     `Credit Note: ${refund.refundNumber}`,
     `Original Sale: #${refund.receiptNumber}`,
@@ -269,6 +284,11 @@ export function formatRefundVoucherText(
       lines.push('KRA CREDIT NOTE: PENDING FISCALIZATION');
     }
   }
+  const footerLines = (options?.footerNote || '')
+    .split('\n')
+    .map((l) => l.trim())
+    .filter(Boolean);
+  footerLines.forEach((line) => lines.push(line));
   lines.push('Customer copy');
   lines.push('Powered by Sokoplus Horizon');
 

@@ -114,9 +114,14 @@ class BluetoothPrinterService {
     location: Location,
     options: {
       businessName?: string;
+      businessTaxNumber?: string;
       format?: '58mm' | '80mm';
       headerNote?: string;
       footerNote?: string;
+      headerAlignment?: 'left' | 'center' | 'right';
+      footerAlignment?: 'left' | 'center' | 'right';
+      showBranchAddress?: boolean;
+      showTaxPin?: boolean;
       etimsRelayEnabled?: boolean;
     } = {}
   ) {
@@ -127,20 +132,35 @@ class BluetoothPrinterService {
     const { format = '58mm' } = options;
     const is80mm = format === '80mm';
     const charWidth = is80mm ? 48 : 32;
+    const alignCmd = (align?: 'left' | 'center' | 'right') =>
+      align === 'left'
+        ? COMMANDS.ALIGN_LEFT
+        : align === 'right'
+        ? COMMANDS.ALIGN_RIGHT
+        : COMMANDS.ALIGN_CENTER;
 
     let printData = COMMANDS.INITIALIZE;
 
     // Header
-    printData += COMMANDS.ALIGN_CENTER;
+    printData += alignCmd(options.headerAlignment);
     printData += COMMANDS.DOUBLE_ON + (options.businessName || 'SOKOPOS RETAIL').toUpperCase() + '\n' + COMMANDS.NORMAL;
-    printData += location.name + '\n';
-    if (location.address) printData += location.address + '\n';
-    printData += `KRA PIN: ${location.taxId}\n`;
-    printData += `Tel: ${location.phone}\n`;
+    if (options.showBranchAddress !== false) {
+      printData += location.name + '\n';
+      if (location.address) printData += location.address + '\n';
+      if (location.phone) printData += `Tel: ${location.phone}\n`;
+    }
+    if (options.showTaxPin !== false) {
+      printData += `KRA PIN: ${options.businessTaxNumber || location.taxId}\n`;
+    }
+    if (options.headerNote && options.headerNote.trim()) {
+      for (const line of options.headerNote.trim().split('\n')) {
+        if (line.trim()) printData += line.trim() + '\n';
+      }
+    }
+    printData += COMMANDS.ALIGN_LEFT;
     printData += '-'.repeat(charWidth) + '\n';
 
     // Metadata
-    printData += COMMANDS.ALIGN_LEFT;
     printData += `Receipt: ${transaction.receiptNumber}\n`;
     printData += `Date: ${new Date(transaction.timestamp).toLocaleString()}\n`;
     printData += `Cashier: ${transaction.cashierName}\n`;
@@ -192,10 +212,14 @@ class BluetoothPrinterService {
     printData += '-'.repeat(charWidth) + '\n';
 
     // Footer
-    printData += COMMANDS.ALIGN_CENTER;
-    if (options.headerNote) printData += options.headerNote + '\n';
-    if (options.footerNote) printData += options.footerNote + '\n';
+    if (options.footerNote && options.footerNote.trim()) {
+      printData += alignCmd(options.footerAlignment);
+      for (const line of options.footerNote.trim().split('\n')) {
+        if (line.trim()) printData += line.trim() + '\n';
+      }
+    }
 
+    printData += COMMANDS.ALIGN_CENTER;
     const etimsRelayEnabled = options.etimsRelayEnabled !== false;
     const etims = transaction.etimsData;
     const isEtimsVerified = isTransactionEtimsVerified(etims);

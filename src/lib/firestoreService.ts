@@ -40,6 +40,10 @@ import {
   BrandingSlotId,
   IndustrySolutionId,
   DarajaC2BReceipt,
+  PurchaseOrder,
+  GoodsReceivedNote,
+  StocktakeAudit,
+  ShiftSummaryDispatch,
 } from '../types';
 import {
   AnalyticsDailyRollup,
@@ -57,6 +61,40 @@ import {
   syncCachedBrandingFromPlatformSettings,
 } from './r2StorageService';
 import { buildProductSearchIndexFields } from '../utils/productSearchIndex';
+import {
+  sanitizeEtimsDataPinsForFirestore,
+  sanitizeKraPinForFirestore,
+} from '../utils/etimsFiscalMapper';
+
+function sanitizeBusinessTaxForFirestore(biz: Record<string, any>): Record<string, any> {
+  const next: Record<string, any> = { ...biz };
+  delete next.digitaxApiKey;
+  delete next.digitax_api_key;
+  delete next.darajaConsumerKey;
+  delete next.darajaConsumerSecret;
+  delete next.darajaPasskey;
+
+  if ('taxNumber' in next) {
+    next.taxNumber = sanitizeKraPinForFirestore(next.taxNumber, { clearInvalidWithEmptyString: true }) ?? '';
+  }
+
+  if (next.taxSettings && typeof next.taxSettings === 'object') {
+    const ts: Record<string, any> = { ...next.taxSettings };
+    delete ts.digitaxApiKey;
+    delete ts.digitax_api_key;
+    if ('taxNumber' in ts) {
+      ts.taxNumber = sanitizeKraPinForFirestore(ts.taxNumber, { clearInvalidWithEmptyString: true }) ?? '';
+    }
+    if ('digitaxBranchId' in ts) {
+      const rawBranch = typeof ts.digitaxBranchId === 'string' ? ts.digitaxBranchId.trim() : '';
+      ts.digitaxBranchId =
+        rawBranch && rawBranch.length <= 32 && /^[a-zA-Z0-9_.\-]+$/.test(rawBranch) ? rawBranch : '';
+    }
+    next.taxSettings = ts;
+  }
+
+  return next;
+}
 
 function sanitizeBusinessBrandingForFirestore(
   branding?: Business['brandingSettings'] | null
@@ -477,7 +515,9 @@ export async function ensureBusinessDocInFirestore(
     const docRef = doc(db, 'businesses', biz.id);
     const nowIso = new Date().toISOString();
 
-    const safeProfile = stripProtectedBusinessFields(biz as Record<string, any>) as typeof biz;
+    const safeProfile = sanitizeBusinessTaxForFirestore(
+      stripProtectedBusinessFields(biz as Record<string, any>)
+    ) as typeof biz;
 
     const normalizedReferralFields: Record<string, string> = {};
     if (biz.referredByAffiliateId && String(biz.referredByAffiliateId).trim()) {
@@ -1879,6 +1919,17 @@ export async function flushPendingDocsBatch(
           ? { ...item.data, pin: '••••••••' }
           : item.collectionName === 'products'
           ? { ...item.data, updatedAt: item.data.updatedAt || new Date().toISOString(), isDeleted: Boolean(item.data.isDeleted) }
+          : item.collectionName === 'transactions'
+          ? {
+              ...item.data,
+              ...(item.data.etimsData
+                ? {
+                    etimsData: sanitizeEtimsDataPinsForFirestore(item.data.etimsData, {
+                      clearInvalidWithEmptyString: true,
+                    }),
+                  }
+                : {}),
+            }
           : item.data;
       batch.set(doc(db, item.collectionName, item.id), sanitizeForFirestore(payload), { merge: true });
     }
@@ -3230,6 +3281,116 @@ export type OutboxDispatchResult =
   | { status: 'skipped_offline_or_quota'; reason: string }
   | { status: 'failed'; retryable: boolean; error: string; errorCode: string };
 
+export type TenantPermissionSelfHealHandler = (businessId: string) => Promise<boolean>;
+
+let registeredTenantSelfHealHandler: TenantPermissionSelfHealHandler | null = null;
+const tenantSelfHealAttemptAt = new Map<string, number>();
+
+export function registerTenantPermissionSelfHeal(
+  handler: TenantPermissionSelfHealHandler | null
+): void {
+  registeredTenantSelfHealHandler = handler;
+}
+
+async function attemptTenantPermissionSelfHeal(businessId: string): Promise<boolean> {
+  if (!auth.currentUser || isDemoBusinessId(businessId)) return false;
+  try {
+    // Refresh token claims first so recent email verification (`email_verified: true`) propagates to rules
+    await auth.currentUser.getIdToken(true).catch(() => {});
+    if (!isCurrentUserEmailVerifiedOrSuperAdmin()) {
+      return false;
+    }
+    const lastHealAt = tenantSelfHealAttemptAt.get(businessId) || 0;
+    if (Date.now() - lastHealAt < 8000) {
+      return true;
+    }
+    tenantSelfHealAttemptAt.set(businessId, Date.now());
+    if (registeredTenantSelfHealHandler) {
+      return await registeredTenantSelfHealHandler(businessId);
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function executeOutboxWriteToFirestore(entry: {
+  businessId: string;
+  collectionName: string;
+  docId: string;
+  operation: 'upsert' | 'delete';
+  payload: Record<string, any>;
+  scopedFields?: Record<string, any>;
+}): Promise<void> {
+  if (!db) throw new Error('Firestore is unavailable.');
+
+  if (entry.operation === 'delete') {
+    if (entry.collectionName === 'products') {
+      try {
+        await updateDoc(doc(db, 'products', entry.docId), {
+          isDeleted: true,
+          updatedAt: new Date().toISOString(),
+        });
+      } catch (delErr: any) {
+        if (delErr?.code !== 'not-found') throw delErr;
+      }
+      return;
+    }
+    await deleteDoc(doc(db, entry.collectionName, entry.docId));
+    return;
+  }
+
+  if (entry.scopedFields && Object.keys(entry.scopedFields).length > 0) {
+    const rawScoped: Record<string, any> = { ...entry.scopedFields };
+    if (entry.collectionName === 'transactions' && rawScoped.etimsData) {
+      rawScoped.etimsData = sanitizeEtimsDataPinsForFirestore(rawScoped.etimsData, {
+        clearInvalidWithEmptyString: true,
+      });
+    }
+    const cleanScoped = sanitizeForFirestore(rawScoped);
+    try {
+      await updateDoc(doc(db, entry.collectionName, entry.docId), cleanScoped);
+      return;
+    } catch (scopedErr: any) {
+      if (scopedErr?.code !== 'not-found') {
+        throw scopedErr;
+      }
+    }
+  }
+
+  const rawPayload: Record<string, any> = { ...entry.payload };
+  if (entry.collectionName === 'transactions') {
+    rawPayload.businessId = rawPayload.businessId || entry.businessId;
+    rawPayload.syncedToCloud = true;
+    rawPayload.syncTimestamp = rawPayload.syncTimestamp || new Date().toISOString();
+    if (rawPayload.etimsData) {
+      rawPayload.etimsData = sanitizeEtimsDataPinsForFirestore(rawPayload.etimsData, {
+        clearInvalidWithEmptyString: true,
+      });
+    }
+  } else if (
+    entry.collectionName === 'products' ||
+    entry.collectionName === 'locations' ||
+    entry.collectionName === 'cashiers' ||
+    entry.collectionName === 'purchase_orders' ||
+    entry.collectionName === 'stocktake_audits'
+  ) {
+    rawPayload.isPendingCloudSync = false;
+    if (entry.collectionName === 'products') {
+      rawPayload.updatedAt = rawPayload.updatedAt || new Date().toISOString();
+      rawPayload.isDeleted = Boolean(rawPayload.isDeleted);
+      Object.assign(rawPayload, buildProductSearchIndexFields(rawPayload));
+    }
+  }
+
+  if (entry.collectionName === 'cashiers') {
+    rawPayload.pin = '••••••••';
+  }
+
+  const cleanPayload = sanitizeForFirestore(rawPayload);
+  await setDoc(doc(db, entry.collectionName, entry.docId), cleanPayload, { merge: true });
+}
+
 /**
  * Dispatches a single transactional Sync Outbox mutation to Firestore with
  * strict sanitization, demo-tenant exclusion, cashier PIN masking, and quota guards.
@@ -3261,57 +3422,7 @@ export async function flushOutboxMutationToFirestore(entry: {
 
   const path = `${entry.collectionName}/${entry.docId}`;
   try {
-    if (entry.operation === 'delete') {
-      if (entry.collectionName === 'products') {
-        try {
-          await updateDoc(doc(db, 'products', entry.docId), {
-            isDeleted: true,
-            updatedAt: new Date().toISOString(),
-          });
-        } catch (delErr: any) {
-          if (delErr?.code !== 'not-found') throw delErr;
-        }
-        return { status: 'acked' };
-      }
-      await deleteDoc(doc(db, entry.collectionName, entry.docId));
-      return { status: 'acked' };
-    }
-
-    if (entry.scopedFields && Object.keys(entry.scopedFields).length > 0) {
-      const cleanScoped = sanitizeForFirestore(entry.scopedFields);
-      try {
-        await updateDoc(doc(db, entry.collectionName, entry.docId), cleanScoped);
-        return { status: 'acked' };
-      } catch (scopedErr: any) {
-        if (scopedErr?.code !== 'not-found') {
-          throw scopedErr;
-        }
-      }
-    }
-
-    const rawPayload = { ...entry.payload };
-    if (entry.collectionName === 'transactions') {
-      rawPayload.syncedToCloud = true;
-      rawPayload.syncTimestamp = rawPayload.syncTimestamp || new Date().toISOString();
-    } else if (
-      entry.collectionName === 'products' ||
-      entry.collectionName === 'locations' ||
-      entry.collectionName === 'cashiers'
-    ) {
-      rawPayload.isPendingCloudSync = false;
-      if (entry.collectionName === 'products') {
-        rawPayload.updatedAt = rawPayload.updatedAt || new Date().toISOString();
-        rawPayload.isDeleted = Boolean(rawPayload.isDeleted);
-        Object.assign(rawPayload, buildProductSearchIndexFields(rawPayload));
-      }
-    }
-
-    if (entry.collectionName === 'cashiers') {
-      rawPayload.pin = '••••••••';
-    }
-
-    const cleanPayload = sanitizeForFirestore(rawPayload);
-    await setDoc(doc(db, entry.collectionName, entry.docId), cleanPayload, { merge: true });
+    await executeOutboxWriteToFirestore(entry);
     return { status: 'acked' };
   } catch (error: any) {
     if (isFirestoreQuotaError(error)) {
@@ -3322,8 +3433,34 @@ export async function flushOutboxMutationToFirestore(entry: {
       };
     }
 
-    const code = String(error?.code || 'unknown');
-    const message = error instanceof Error ? error.message : String(error);
+    let finalError = error;
+    const initialCode = String(error?.code || 'unknown');
+    const initialMessage = error instanceof Error ? error.message : String(error);
+    if (
+      (initialCode === 'permission-denied' || initialMessage.includes('Missing or insufficient permissions')) &&
+      isCurrentUserEmailVerifiedOrSuperAdmin()
+    ) {
+      const healed = await attemptTenantPermissionSelfHeal(entry.businessId);
+      if (healed) {
+        try {
+          await executeOutboxWriteToFirestore(entry);
+          return { status: 'acked' };
+        } catch (retryErr: any) {
+          finalError = retryErr;
+        }
+      }
+    }
+
+    if (isFirestoreQuotaError(finalError)) {
+      markFirestoreQuotaExceeded();
+      return {
+        status: 'skipped_offline_or_quota',
+        reason: 'Firestore daily quota exhausted; cooled down for 5 minutes',
+      };
+    }
+
+    const code = String(finalError?.code || 'unknown');
+    const message = finalError instanceof Error ? finalError.message : String(finalError);
     const nonRetryable =
       code === 'permission-denied' ||
       code === 'invalid-argument' ||
@@ -3331,7 +3468,7 @@ export async function flushOutboxMutationToFirestore(entry: {
 
     try {
       handleFirestoreError(
-        error,
+        finalError,
         entry.operation === 'delete' ? OperationType.DELETE : OperationType.WRITE,
         path
       );
@@ -3350,5 +3487,206 @@ export async function flushOutboxMutationToFirestore(entry: {
       error: message,
       errorCode: code,
     };
+  }
+}
+
+// -------------------------------------------------------------
+// Deeper Retail Operations Firestore APIs (POs, GRNs, Stocktake Audits, Summary Dispatches)
+// -------------------------------------------------------------
+export async function getPurchaseOrdersFromFirestore(
+  businessId: string,
+  maxDocs = 150
+): Promise<PurchaseOrder[]> {
+  if (!db || !businessId || isDemoBusinessId(businessId) || !auth.currentUser || isFirestoreQuotaCooldownActive()) {
+    return [];
+  }
+  const path = 'purchase_orders';
+  try {
+    const q = query(
+      collection(db, path),
+      where('businessId', '==', businessId),
+      orderBy('updatedAt', 'desc'),
+      limit(maxDocs)
+    );
+    const snap = await getDocs(q);
+    return snap.docs.map((d) => d.data() as PurchaseOrder);
+  } catch (error: any) {
+    if (!auth.currentUser || isFirestoreQuotaError(error)) {
+      if (isFirestoreQuotaError(error)) markFirestoreQuotaExceeded();
+      return [];
+    }
+    if (error?.code === 'failed-precondition' || String(error?.message || '').toLowerCase().includes('index')) {
+      try {
+        const fallbackQ = query(collection(db, path), where('businessId', '==', businessId), limit(maxDocs));
+        const fallbackSnap = await getDocs(fallbackQ);
+        return fallbackSnap.docs
+          .map((d) => d.data() as PurchaseOrder)
+          .sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')));
+      } catch (fallbackErr) {
+        if (isFirestoreQuotaError(fallbackErr)) {
+          markFirestoreQuotaExceeded();
+          return [];
+        }
+        handleFirestoreError(fallbackErr, OperationType.LIST, path);
+      }
+    }
+    handleFirestoreError(error, OperationType.LIST, path);
+    return [];
+  }
+}
+
+export async function savePurchaseOrderToFirestore(po: PurchaseOrder): Promise<void> {
+  if (!db || !auth.currentUser || isDemoBusinessId(po.businessId) || isDemoRecordId(po.id)) return;
+  const path = `purchase_orders/${po.id}`;
+  try {
+    await setDoc(doc(db, 'purchase_orders', po.id), sanitizeForFirestore(po), { merge: true });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function deletePurchaseOrderFromFirestore(poId: string): Promise<void> {
+  if (!db || !auth.currentUser || !poId || isDemoRecordId(poId)) return;
+  const path = `purchase_orders/${poId}`;
+  try {
+    await deleteDoc(doc(db, 'purchase_orders', poId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+export async function getGoodsReceivedNotesFromFirestore(
+  businessId: string,
+  maxDocs = 150
+): Promise<GoodsReceivedNote[]> {
+  if (!db || !businessId || isDemoBusinessId(businessId) || !auth.currentUser || isFirestoreQuotaCooldownActive()) {
+    return [];
+  }
+  const path = 'goods_received_notes';
+  try {
+    const q = query(
+      collection(db, path),
+      where('businessId', '==', businessId),
+      orderBy('receivedAt', 'desc'),
+      limit(maxDocs)
+    );
+    const snap = await getDocs(q);
+    return snap.docs.map((d) => d.data() as GoodsReceivedNote);
+  } catch (error: any) {
+    if (!auth.currentUser || isFirestoreQuotaError(error)) {
+      if (isFirestoreQuotaError(error)) markFirestoreQuotaExceeded();
+      return [];
+    }
+    if (error?.code === 'failed-precondition' || String(error?.message || '').toLowerCase().includes('index')) {
+      try {
+        const fallbackQ = query(collection(db, path), where('businessId', '==', businessId), limit(maxDocs));
+        const fallbackSnap = await getDocs(fallbackQ);
+        return fallbackSnap.docs
+          .map((d) => d.data() as GoodsReceivedNote)
+          .sort((a, b) => String(b.receivedAt || '').localeCompare(String(a.receivedAt || '')));
+      } catch (fallbackErr) {
+        if (isFirestoreQuotaError(fallbackErr)) {
+          markFirestoreQuotaExceeded();
+          return [];
+        }
+        handleFirestoreError(fallbackErr, OperationType.LIST, path);
+      }
+    }
+    handleFirestoreError(error, OperationType.LIST, path);
+    return [];
+  }
+}
+
+export async function getStocktakeAuditsFromFirestore(
+  businessId: string,
+  maxDocs = 100
+): Promise<StocktakeAudit[]> {
+  if (!db || !businessId || isDemoBusinessId(businessId) || !auth.currentUser || isFirestoreQuotaCooldownActive()) {
+    return [];
+  }
+  const path = 'stocktake_audits';
+  try {
+    const q = query(
+      collection(db, path),
+      where('businessId', '==', businessId),
+      orderBy('updatedAt', 'desc'),
+      limit(maxDocs)
+    );
+    const snap = await getDocs(q);
+    return snap.docs.map((d) => d.data() as StocktakeAudit);
+  } catch (error: any) {
+    if (!auth.currentUser || isFirestoreQuotaError(error)) {
+      if (isFirestoreQuotaError(error)) markFirestoreQuotaExceeded();
+      return [];
+    }
+    if (error?.code === 'failed-precondition' || String(error?.message || '').toLowerCase().includes('index')) {
+      try {
+        const fallbackQ = query(collection(db, path), where('businessId', '==', businessId), limit(maxDocs));
+        const fallbackSnap = await getDocs(fallbackQ);
+        return fallbackSnap.docs
+          .map((d) => d.data() as StocktakeAudit)
+          .sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')));
+      } catch (fallbackErr) {
+        if (isFirestoreQuotaError(fallbackErr)) {
+          markFirestoreQuotaExceeded();
+          return [];
+        }
+        handleFirestoreError(fallbackErr, OperationType.LIST, path);
+      }
+    }
+    handleFirestoreError(error, OperationType.LIST, path);
+    return [];
+  }
+}
+
+export async function saveStocktakeAuditToFirestore(audit: StocktakeAudit): Promise<void> {
+  if (!db || !auth.currentUser || isDemoBusinessId(audit.businessId) || isDemoRecordId(audit.id)) return;
+  const path = `stocktake_audits/${audit.id}`;
+  try {
+    await setDoc(doc(db, 'stocktake_audits', audit.id), sanitizeForFirestore(audit), { merge: true });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function getShiftSummaryDispatchesFromFirestore(
+  businessId: string,
+  maxDocs = 60
+): Promise<ShiftSummaryDispatch[]> {
+  if (!db || !businessId || isDemoBusinessId(businessId) || !auth.currentUser || isFirestoreQuotaCooldownActive()) {
+    return [];
+  }
+  const path = 'shift_summary_dispatches';
+  try {
+    const q = query(
+      collection(db, path),
+      where('businessId', '==', businessId),
+      orderBy('dispatchedAt', 'desc'),
+      limit(maxDocs)
+    );
+    const snap = await getDocs(q);
+    return snap.docs.map((d) => d.data() as ShiftSummaryDispatch);
+  } catch (error: any) {
+    if (!auth.currentUser || isFirestoreQuotaError(error)) {
+      if (isFirestoreQuotaError(error)) markFirestoreQuotaExceeded();
+      return [];
+    }
+    if (error?.code === 'failed-precondition' || String(error?.message || '').toLowerCase().includes('index')) {
+      try {
+        const fallbackQ = query(collection(db, path), where('businessId', '==', businessId), limit(maxDocs));
+        const fallbackSnap = await getDocs(fallbackQ);
+        return fallbackSnap.docs
+          .map((d) => d.data() as ShiftSummaryDispatch)
+          .sort((a, b) => String(b.dispatchedAt || '').localeCompare(String(a.dispatchedAt || '')));
+      } catch (fallbackErr) {
+        if (isFirestoreQuotaError(fallbackErr)) {
+          markFirestoreQuotaExceeded();
+          return [];
+        }
+        handleFirestoreError(fallbackErr, OperationType.LIST, path);
+      }
+    }
+    handleFirestoreError(error, OperationType.LIST, path);
+    return [];
   }
 }

@@ -54,6 +54,8 @@ export type OutboxCollectionName =
   | 'categories'
   | 'customers'
   | 'suppliers'
+  | 'purchase_orders'
+  | 'stocktake_audits'
   | 'stock_transfers'
   | 'sync_logs'
   | 'analytics_daily_rollups'

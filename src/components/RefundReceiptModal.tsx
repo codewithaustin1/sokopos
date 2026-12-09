@@ -26,6 +26,15 @@ import {
   isPlaceholderOrRepeatedKraPin,
   canViewUnmaskedCustomerPii,
 } from '../utils/privacyAndKraSecurity';
+import {
+  extractLogoDataUrlFromElement,
+  getReceiptFlexJustifyClass,
+  getReceiptLogoSizeClass,
+  getReceiptTextAlignmentClass,
+  resolveReceiptCustomization,
+} from '../utils/receiptLayout';
+import { BUNDLED_STATIC_LOGO_PATH, readCachedTenantLogo } from '../lib/r2StorageService';
+import { useCachedBrandingAsset } from '../hooks/useCachedBrandingAsset';
 import { ModalOverlay } from './common/MotionPrimitives';
 
 export const RefundReceiptModal: React.FC = () => {
@@ -43,6 +52,7 @@ export const RefundReceiptModal: React.FC = () => {
     retryRefundCreditNote,
   } = usePos();
   const receiptRef = useRef<HTMLDivElement | null>(null);
+  const logoImgRef = useRef<HTMLImageElement | null>(null);
   const [isShareModalOpen, setIsShareModalOpen] = useState(false);
   const [isBluetoothPrinting, setIsBluetoothPrinting] = useState(false);
   const [isRetryingCreditNote, setIsRetryingCreditNote] = useState(false);
@@ -58,6 +68,17 @@ export const RefundReceiptModal: React.FC = () => {
   const isDemoRefund = Boolean(
     isDemoSession || currentUser?.isDemoSession || (originalTx && isDemoBusinessId(originalTx.businessId))
   );
+  const receiptLayout = resolveReceiptCustomization(currentBusiness?.hardwareSettings);
+  const cachedTenantLogo =
+    !isDemoRefund && currentBusiness?.id && !isDemoBusinessId(currentBusiness.id)
+      ? readCachedTenantLogo(currentBusiness.id)
+      : null;
+  const receiptLogoSource =
+    currentBusiness?.brandingSettings?.logoUrl ||
+    cachedTenantLogo?.url ||
+    currentBusiness?.brandingSettings?.logoBase64 ||
+    null;
+  const resolvedReceiptLogo = useCachedBrandingAsset(receiptLogoSource, BUNDLED_STATIC_LOGO_PATH);
   const etimsRelayEnabled = isEtimsRelayEnabled(currentBusiness?.taxSettings);
   const etimsCn = refund?.etimsCreditNote;
   const isCnVerified = Boolean(!isDemoRefund && isCreditNoteEtimsVerified(etimsCn));
@@ -115,8 +136,14 @@ export const RefundReceiptModal: React.FC = () => {
 
         await bluetoothPrinterService.printReceipt(mockTx, currentLocation, {
           businessName: currentBusiness?.name,
+          businessTaxNumber: currentBusiness?.taxNumber,
           format: receiptFormat === 'standard' ? '80mm' : receiptFormat,
-          headerNote: 'OFFICIAL CREDIT NOTE',
+          headerNote: ['OFFICIAL CREDIT NOTE', receiptLayout.headerNote].filter(Boolean).join('\n'),
+          footerNote: receiptLayout.footerNote,
+          headerAlignment: receiptLayout.headerAlignment,
+          footerAlignment: receiptLayout.footerAlignment,
+          showBranchAddress: receiptLayout.showBranchAddress,
+          showTaxPin: receiptLayout.showTaxPin,
           etimsRelayEnabled,
         });
         showToast('Credit note sent to Bluetooth printer', 'success');
@@ -157,7 +184,11 @@ export const RefundReceiptModal: React.FC = () => {
         currentLocation,
         currentBusiness?.name,
         currentBusiness?.taxNumber,
-        { etimsRelayEnabled }
+        {
+          etimsRelayEnabled,
+          headerNote: receiptLayout.headerNote,
+          footerNote: receiptLayout.footerNote,
+        }
       )
     : '';
 
@@ -184,32 +215,138 @@ export const RefundReceiptModal: React.FC = () => {
         <div
           ref={receiptRef}
           id="receipt-printable-canvas"
-          className="receipt-printable-canvas bg-white print:bg-white w-full max-w-[380px] rounded-xl shadow-xl border border-slate-300 dark:border-slate-700 print:border-0 p-4 sm:p-6 flex flex-col justify-between text-slate-800 print:text-black font-mono text-xs select-text"
+          className={`receipt-printable-canvas receipt-format-${receiptFormat || 'standard'} bg-white print:bg-white w-full max-w-[380px] rounded-xl shadow-xl border border-slate-300 dark:border-slate-700 print:border-0 p-4 sm:p-6 flex flex-col justify-between text-slate-800 print:text-black font-mono text-xs select-text`}
         >
           {/* Header */}
-          <div className="text-center space-y-1 pb-3 border-b border-dashed border-slate-300">
-            <div className="inline-flex items-center gap-1 bg-amber-100 text-amber-900 px-2 py-0.5 rounded-md text-[10px] font-black uppercase tracking-wider mb-1">
-              <RotateCcw className="w-3 h-3" /> Official Credit Note
+          <div className="space-y-1.5 pb-3 border-b border-dashed border-slate-300">
+            <div className="text-center">
+              <div className="inline-flex items-center gap-1 bg-amber-100 text-amber-900 px-2 py-0.5 rounded-md text-[10px] font-black uppercase tracking-wider mb-1">
+                <RotateCcw className="w-3 h-3" /> Official Credit Note
+              </div>
             </div>
-            <h2 className="text-lg font-black tracking-tight text-slate-900 font-sans leading-none uppercase">
-              {currentBusiness?.name || 'SokoPoS Retail'}
-            </h2>
-            <p className="text-[10px] text-slate-500">
-              {currentLocation.name} • {currentLocation.address}
-            </p>
-            <p className="text-[10px] text-slate-500">
-              KRA PIN: {currentBusiness?.taxNumber || currentLocation.taxId}
-              {isDemoRefund
-                ? ' (Demo)'
-                : isPlaceholderOrRepeatedKraPin(currentBusiness?.taxNumber || currentLocation.taxId)
-                ? ' (Sample PIN)'
-                : currentBusiness?.taxSettings?.taxPinVerificationStatus === 'mismatch'
-                ? ' (CU Mismatch)'
-                : currentBusiness?.taxSettings?.taxPinVerificationStatus === 'unverified'
-                ? ' (Unverified)'
-                : ''}{' '}
-              • Tel: {currentLocation.phone}
-            </p>
+
+            {receiptLogoSource && receiptLayout.logoPosition === 'top_center' && (
+              <div className="flex justify-center pb-1">
+                <img
+                  ref={logoImgRef}
+                  src={resolvedReceiptLogo.src}
+                  alt={`${currentBusiness?.name || 'Business'} Logo`}
+                  referrerPolicy="no-referrer"
+                  onError={resolvedReceiptLogo.handleImageError}
+                  className={`${getReceiptLogoSizeClass(receiptLayout.logoSize, receiptFormat === '58mm')} object-contain`}
+                />
+              </div>
+            )}
+
+            {receiptLogoSource &&
+            (receiptLayout.logoPosition === 'top_left' ||
+              receiptLayout.logoPosition === 'top_right') ? (
+              <div
+                className={`flex items-start justify-between gap-2.5 ${
+                  receiptLayout.logoPosition === 'top_right' ? 'flex-row-reverse' : 'flex-row'
+                }`}
+              >
+                <img
+                  ref={logoImgRef}
+                  src={resolvedReceiptLogo.src}
+                  alt={`${currentBusiness?.name || 'Business'} Logo`}
+                  referrerPolicy="no-referrer"
+                  onError={resolvedReceiptLogo.handleImageError}
+                  className={`${getReceiptLogoSizeClass(receiptLayout.logoSize, receiptFormat === '58mm')} object-contain shrink-0`}
+                />
+                <div
+                  className={`min-w-0 flex-1 space-y-0.5 ${
+                    receiptLayout.logoPosition === 'top_left' ? 'text-right' : 'text-left'
+                  }`}
+                >
+                  <h2 className="text-base font-black tracking-tight text-slate-900 font-sans leading-tight uppercase break-words">
+                    {currentBusiness?.name || 'SokoPoS Retail'}
+                  </h2>
+                  {receiptLayout.showBranchAddress && (
+                    <p className="text-[10px] text-slate-500 leading-snug">
+                      {currentLocation.name}
+                      {currentLocation.address ? ` • ${currentLocation.address}` : ''}
+                      {currentLocation.phone ? ` • Tel: ${currentLocation.phone}` : ''}
+                    </p>
+                  )}
+                  {receiptLayout.showTaxPin && (
+                    <p className="text-[10px] text-slate-500">
+                      KRA PIN: {currentBusiness?.taxNumber || currentLocation.taxId}
+                      {isDemoRefund
+                        ? ' (Demo)'
+                        : isPlaceholderOrRepeatedKraPin(
+                            currentBusiness?.taxNumber || currentLocation.taxId
+                          )
+                        ? ' (Sample PIN)'
+                        : currentBusiness?.taxSettings?.taxPinVerificationStatus === 'mismatch'
+                        ? ' (CU Mismatch)'
+                        : currentBusiness?.taxSettings?.taxPinVerificationStatus === 'unverified'
+                        ? ' (Unverified)'
+                        : ''}
+                    </p>
+                  )}
+                </div>
+              </div>
+            ) : (
+              <div className={`${getReceiptTextAlignmentClass(receiptLayout.headerAlignment)} space-y-1`}>
+                <h2 className="text-lg font-black tracking-tight text-slate-900 font-sans leading-none uppercase">
+                  {currentBusiness?.name || 'SokoPoS Retail'}
+                </h2>
+                {receiptLayout.showBranchAddress && (
+                  <p className="text-[10px] text-slate-500">
+                    {currentLocation.name}
+                    {currentLocation.address ? ` • ${currentLocation.address}` : ''}
+                  </p>
+                )}
+                {(receiptLayout.showTaxPin || receiptLayout.showBranchAddress) && (
+                  <p className="text-[10px] text-slate-500">
+                    {receiptLayout.showTaxPin && (
+                      <>
+                        KRA PIN: {currentBusiness?.taxNumber || currentLocation.taxId}
+                        {isDemoRefund
+                          ? ' (Demo)'
+                          : isPlaceholderOrRepeatedKraPin(
+                              currentBusiness?.taxNumber || currentLocation.taxId
+                            )
+                          ? ' (Sample PIN)'
+                          : currentBusiness?.taxSettings?.taxPinVerificationStatus === 'mismatch'
+                          ? ' (CU Mismatch)'
+                          : currentBusiness?.taxSettings?.taxPinVerificationStatus === 'unverified'
+                          ? ' (Unverified)'
+                          : ''}
+                      </>
+                    )}
+                    {receiptLayout.showTaxPin && receiptLayout.showBranchAddress && currentLocation.phone
+                      ? ' • '
+                      : ''}
+                    {receiptLayout.showBranchAddress && currentLocation.phone
+                      ? `Tel: ${currentLocation.phone}`
+                      : ''}
+                  </p>
+                )}
+              </div>
+            )}
+
+            {receiptLogoSource && receiptLayout.logoPosition === 'below_header' && (
+              <div className={`flex ${getReceiptFlexJustifyClass(receiptLayout.headerAlignment)} pt-1`}>
+                <img
+                  ref={logoImgRef}
+                  src={resolvedReceiptLogo.src}
+                  alt={`${currentBusiness?.name || 'Business'} Logo`}
+                  referrerPolicy="no-referrer"
+                  onError={resolvedReceiptLogo.handleImageError}
+                  className={`${getReceiptLogoSizeClass(receiptLayout.logoSize, receiptFormat === '58mm')} object-contain`}
+                />
+              </div>
+            )}
+
+            {receiptLayout.headerNote && (
+              <p
+                className={`text-[10px] font-bold text-slate-700 pt-0.5 whitespace-pre-line break-words leading-snug ${getReceiptTextAlignmentClass(receiptLayout.headerAlignment)}`}
+              >
+                {receiptLayout.headerNote}
+              </p>
+            )}
           </div>
 
           {/* Meta Details */}
@@ -333,12 +470,16 @@ export const RefundReceiptModal: React.FC = () => {
 
           {/* Barcode Graphic & Footer */}
           <div className="pt-3 flex flex-col items-center text-center">
-            <div className="w-56 h-8 bg-slate-900 rounded-sm flex items-center justify-center text-white text-[9px] tracking-widest font-mono select-none">
-              |||| ||| ||||| || |||||| |||| ||
-            </div>
-            <span className="text-[10px] font-mono text-slate-400 mt-1">
-              *{refund.refundNumber}*
-            </span>
+            {receiptLayout.showBarcode && (
+              <>
+                <div className="receipt-barcode-box w-56 h-8 bg-slate-900 rounded-sm flex items-center justify-center text-white text-[9px] tracking-widest font-mono select-none">
+                  |||| ||| ||||| || |||||| |||| ||
+                </div>
+                <span className="text-[10px] font-mono text-slate-400 mt-1">
+                  *{refund.refundNumber}*
+                </span>
+              </>
+            )}
 
             <p className="text-[10px] text-slate-400 mt-2">
               {totalRestockedCount > 0
@@ -454,6 +595,27 @@ export const RefundReceiptModal: React.FC = () => {
               </div>
             )}
 
+            {receiptLogoSource && receiptLayout.logoPosition === 'bottom_center' && (
+              <div className="flex justify-center pt-2">
+                <img
+                  ref={logoImgRef}
+                  src={resolvedReceiptLogo.src}
+                  alt={`${currentBusiness?.name || 'Business'} Logo`}
+                  referrerPolicy="no-referrer"
+                  onError={resolvedReceiptLogo.handleImageError}
+                  className={`${getReceiptLogoSizeClass(receiptLayout.logoSize, receiptFormat === '58mm')} object-contain`}
+                />
+              </div>
+            )}
+
+            {receiptLayout.footerNote && (
+              <p
+                className={`w-full text-[10px] font-bold text-slate-800 pt-1.5 whitespace-pre-line break-words leading-snug ${getReceiptTextAlignmentClass(receiptLayout.footerAlignment)}`}
+              >
+                {receiptLayout.footerNote}
+              </p>
+            )}
+
             <p className="text-[10px] text-slate-400 mt-2">Powered by Sokoplus Horizon</p>
             <p className="text-[10px] text-slate-500 font-sans font-bold mt-1">
               Customer copy
@@ -521,6 +683,8 @@ export const RefundReceiptModal: React.FC = () => {
           businessName={currentBusiness?.name}
           businessTaxNumber={currentBusiness?.taxNumber}
           etimsRelayEnabled={etimsRelayEnabled}
+          hardwareSettings={currentBusiness?.hardwareSettings}
+          logoImage={extractLogoDataUrlFromElement(logoImgRef.current)}
           showToast={showToast}
         />
       )}

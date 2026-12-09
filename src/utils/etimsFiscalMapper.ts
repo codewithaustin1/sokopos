@@ -9,7 +9,7 @@ import type {
 } from '../types';
 import { getItemDiscountedUnitPrice } from './discountUtils';
 import { resolveDynamicTaxRate } from './taxResolver';
-import { validateKraPinStrict } from './privacyAndKraSecurity';
+import { KRA_PIN_REGEX, validateKraPinStrict } from './privacyAndKraSecurity';
 
 export const VALID_KRA_TAX_CODES: readonly KraTaxTypeCode[] = ['A', 'B', 'C', 'D', 'E'] as const;
 export const VALID_CREDIT_NOTE_REASONS = ['01', '02', '03', '04', '05', '06'] as const;
@@ -100,6 +100,52 @@ export function normalizeAndValidateKraPin(pin?: string | null): {
     isValid: check.isValid,
     reason: check.reason,
   };
+}
+
+/**
+ * Sanitizes a KRA PIN string so it strictly satisfies Firestore's `isValidKraPinOrEmpty`
+ * rule (`null`, `''`, or 11-char uppercase `^[AP][0-9]{9}[A-Z]$`).
+ * Passing `clearInvalidWithEmptyString: true` emits `''` on invalid/empty values so
+ * `setDoc(..., { merge: true })` overwrites any previously poisoned value in Firestore.
+ */
+export function sanitizeKraPinForFirestore(
+  pin?: string | null,
+  options?: { clearInvalidWithEmptyString?: boolean }
+): string | undefined {
+  const fallback = options?.clearInvalidWithEmptyString ? '' : undefined;
+  if (typeof pin !== 'string') return fallback;
+  const normalized = pin.trim().toUpperCase().replace(/\s+/g, '');
+  if (!normalized) {
+    return options?.clearInvalidWithEmptyString || pin === '' ? '' : undefined;
+  }
+  return KRA_PIN_REGEX.test(normalized) ? normalized : fallback;
+}
+
+export function sanitizeEtimsDataPinsForFirestore<T extends Record<string, any> | null | undefined>(
+  etimsData: T,
+  options?: { clearInvalidWithEmptyString?: boolean }
+): T {
+  if (!etimsData || typeof etimsData !== 'object') {
+    return etimsData;
+  }
+  const next: Record<string, any> = { ...etimsData };
+  if ('taxPin' in next) {
+    const cleanTaxPin = sanitizeKraPinForFirestore(next.taxPin, options);
+    if (cleanTaxPin !== undefined) {
+      next.taxPin = cleanTaxPin;
+    } else {
+      delete next.taxPin;
+    }
+  }
+  if ('customerTin' in next) {
+    const cleanCustomerTin = sanitizeKraPinForFirestore(next.customerTin, options);
+    if (cleanCustomerTin !== undefined) {
+      next.customerTin = cleanCustomerTin;
+    } else {
+      delete next.customerTin;
+    }
+  }
+  return next as T;
 }
 
 /**

@@ -33,6 +33,7 @@ import { trackPlatformEvent } from './lib/telemetryService';
 import { auth } from './lib/firebase';
 import { prefetchEssentialPosChunks, schedulePosBackgroundPrefetch } from './utils/chunkPrefetch';
 import { lazyWithRetry, SilentLazyBoundary } from './utils/lazyWithRetry';
+import { WorkspaceTabErrorBoundary } from './components/common/WorkspaceTabErrorBoundary';
 
 // Lazy-loaded POS Workspace Chrome & Feature Modules (split out of initial public landing TTI)
 const Header = lazyWithRetry(() => import('./components/Header').then((m) => ({ default: m.Header })));
@@ -993,48 +994,53 @@ function PosAppContent() {
               isSellingMode ? 'pb-0' : 'pb-14 lg:pb-0'
             } min-w-0 min-h-0`}
           >
-            <Suspense fallback={<PosWorkspaceFallback />}>
-              {(isSellingMode || currentTab === 'register') && (
-                <RegisterView
-                  onProceedToPayment={handleOpenPayment}
-                  openBarcodeScanner={() => setIsScannerOpen(true)}
-                  onNavigateTab={handleSetCurrentTab}
-                />
-              )}
-              {!isSellingMode && currentTab === 'inventory' && <InventoryView />}
-              {!isSellingMode && currentTab === 'suppliers' && <SupplierManagementView />}
-              {!isSellingMode && currentTab === 'analytics' && (
-                <AnalyticsView
-                  onNavigateToReports={() => handleSetCurrentTab('reports')}
-                  onNavigateToInventory={() => handleSetCurrentTab('inventory')}
-                  onNavigateToRegister={() => handleSetCurrentTab('register')}
-                />
-              )}
-              {!isSellingMode && currentTab === 'reports' && <ReportsView />}
-              {!isSellingMode && currentTab === 'cloud-sync' && <CloudSyncView />}
-              {!isSellingMode && currentTab === 'staff' && <StaffManagementView />}
-              {!isSellingMode && currentTab === 'shifts' && <ShiftManagementView />}
-              {!isSellingMode && currentTab === 'customers' && (
-                <CustomerManagementView
-                  onAssignCustomerToCart={(cust) => {
-                    setSelectedCustomer(cust);
-                    setCurrentTab('register');
-                  }}
-                />
-              )}
-              {!isSellingMode && currentTab === 'settings' && (
-                <BusinessProfileSettingsModal
-                  initialTab={businessSettingsDefaultTab}
-                  onClose={handleCloseSettings}
-                />
-              )}
-              {!isSellingMode && !isDemoSession && currentTab === 'super-admin' && isSuperAdmin && (
-                <SuperAdminDashboardModal
-                  defaultTab={superAdminModalDefaultTab}
-                  onClose={() => setCurrentTab('register')}
-                />
-              )}
-            </Suspense>
+            <WorkspaceTabErrorBoundary
+              resetKey={isSellingMode ? 'register' : currentTab}
+              onReturnToRegister={() => handleSetCurrentTab('register')}
+            >
+              <Suspense fallback={<PosWorkspaceFallback />}>
+                {(isSellingMode || currentTab === 'register') && (
+                  <RegisterView
+                    onProceedToPayment={handleOpenPayment}
+                    openBarcodeScanner={() => setIsScannerOpen(true)}
+                    onNavigateTab={handleSetCurrentTab}
+                  />
+                )}
+                {!isSellingMode && currentTab === 'inventory' && <InventoryView />}
+                {!isSellingMode && currentTab === 'suppliers' && <SupplierManagementView />}
+                {!isSellingMode && currentTab === 'analytics' && (
+                  <AnalyticsView
+                    onNavigateToReports={() => handleSetCurrentTab('reports')}
+                    onNavigateToInventory={() => handleSetCurrentTab('inventory')}
+                    onNavigateToRegister={() => handleSetCurrentTab('register')}
+                  />
+                )}
+                {!isSellingMode && currentTab === 'reports' && <ReportsView />}
+                {!isSellingMode && currentTab === 'cloud-sync' && <CloudSyncView />}
+                {!isSellingMode && currentTab === 'staff' && <StaffManagementView />}
+                {!isSellingMode && currentTab === 'shifts' && <ShiftManagementView />}
+                {!isSellingMode && currentTab === 'customers' && (
+                  <CustomerManagementView
+                    onAssignCustomerToCart={(cust) => {
+                      setSelectedCustomer(cust);
+                      setCurrentTab('register');
+                    }}
+                  />
+                )}
+                {!isSellingMode && currentTab === 'settings' && (
+                  <BusinessProfileSettingsModal
+                    initialTab={businessSettingsDefaultTab}
+                    onClose={handleCloseSettings}
+                  />
+                )}
+                {!isSellingMode && !isDemoSession && currentTab === 'super-admin' && isSuperAdmin && (
+                  <SuperAdminDashboardModal
+                    defaultTab={superAdminModalDefaultTab}
+                    onClose={() => setCurrentTab('register')}
+                  />
+                )}
+              </Suspense>
+            </WorkspaceTabErrorBoundary>
           </main>
         )}
       </div>

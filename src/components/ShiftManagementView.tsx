@@ -16,11 +16,22 @@ import {
   Cloud,
   CloudOff,
   RefreshCw,
+  BellRing,
+  Mail,
+  MessageSquare,
+  Send,
+  Loader2,
 } from 'lucide-react';
 import { usePos } from '../context/PosContext';
 import { ShiftSession, ExpenseCategory } from '../types';
 import { ShiftReconciliationSlipModal } from './ShiftReconciliationSlipModal';
 import { ShiftInitializationCard } from './shift/ShiftInitializationCard';
+import { ShiftSummarySettingsModal } from './shifts/ShiftSummarySettingsModal';
+import {
+  buildDailyEodSnapshot,
+  buildShiftSummarySnapshotFromShift,
+  buildWhatsAppShareUrl,
+} from '../utils/shiftSummaryFormatter';
 import {
   FlipList,
   FlipItem,
@@ -62,6 +73,12 @@ export const ShiftManagementView: React.FC = () => {
     syncStatus,
     triggerCloudSync,
     pendingOfflineCount,
+    goodsReceivedNotes,
+    stocktakeAudits,
+    shiftSummaryDispatches,
+    sendShiftSummaryEmail,
+    can,
+    isSuperAdmin,
     t,
   } = usePos();
 
@@ -102,6 +119,9 @@ export const ShiftManagementView: React.FC = () => {
 
   // Search in History
   const [historySearchQuery, setHistorySearchQuery] = useState<string>('');
+  const [isSummarySettingsOpen, setIsSummarySettingsOpen] = useState<boolean>(false);
+  const [isSendingDailyEod, setIsSendingDailyEod] = useState<boolean>(false);
+  const [sendingShiftId, setSendingShiftId] = useState<string | null>(null);
 
   // Calculate live statistics for active shift
   const liveStats = useMemo(() => {
@@ -361,6 +381,74 @@ export const ShiftManagementView: React.FC = () => {
     });
   }, [shiftHistory, historySearchQuery]);
 
+  const canSendSummaries = can('sendShiftSummaries') || isSuperAdmin;
+  const canManageSummarySettings = can('manageStoreSettings') || isSuperAdmin;
+  const managerWhatsappPhone =
+    currentBusiness?.shiftSummarySettings?.whatsappPhone || currentBusiness?.phone;
+
+  const todayDateKey = new Date().toISOString().slice(0, 10);
+  const todayEodSnapshot = useMemo(() => {
+    const allBranchShifts = [
+      ...(activeShift ? [activeShift] : []),
+      ...shiftHistory,
+    ];
+    return buildDailyEodSnapshot({
+      businessName: currentBusiness?.name || 'SokoPoS Store',
+      locationId: currentLocation.id,
+      locationName: currentLocation.name,
+      dateKey: todayDateKey,
+      shifts: allBranchShifts,
+      transactions,
+      grns: goodsReceivedNotes,
+      audits: stocktakeAudits,
+      includeTopItems: currentBusiness?.shiftSummarySettings?.includeTopItems !== false,
+    });
+  }, [
+    activeShift,
+    shiftHistory,
+    currentBusiness?.name,
+    currentBusiness?.shiftSummarySettings?.includeTopItems,
+    currentLocation.id,
+    currentLocation.name,
+    todayDateKey,
+    transactions,
+    goodsReceivedNotes,
+    stocktakeAudits,
+  ]);
+
+  const todayEodWhatsappUrl = useMemo(() => {
+    return buildWhatsAppShareUrl(todayEodSnapshot, managerWhatsappPhone, currency, true);
+  }, [todayEodSnapshot, managerWhatsappPhone, currency]);
+
+  const handleSendDailyEodEmail = async () => {
+    if (isSendingDailyEod) return;
+    setIsSendingDailyEod(true);
+    try {
+      await sendShiftSummaryEmail({
+        snapshot: todayEodSnapshot,
+        dispatchType: 'daily_eod',
+        locationId: currentLocation.id,
+        locationName: currentLocation.name,
+        dateKey: todayDateKey,
+      });
+    } finally {
+      setIsSendingDailyEod(false);
+    }
+  };
+
+  const handleEmailSingleShift = async (shiftItem: ShiftSession) => {
+    if (sendingShiftId) return;
+    setSendingShiftId(shiftItem.id);
+    try {
+      await sendShiftSummaryEmail({
+        shift: shiftItem,
+        dispatchType: 'shift_close',
+      });
+    } finally {
+      setSendingShiftId(null);
+    }
+  };
+
   return (
     <div className="flex-1 flex flex-col h-full bg-slate-50 overflow-y-auto min-w-0">
       {/* View Header */}
@@ -467,6 +555,18 @@ export const ShiftManagementView: React.FC = () => {
               <span>Audit History ({shiftHistory.length})</span>
             </button>
           </div>
+
+          {canManageSummarySettings && (
+            <button
+              type="button"
+              onClick={() => setIsSummarySettingsOpen(true)}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 min-h-[38px] rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700 transition cursor-pointer whitespace-nowrap shrink-0"
+              title="Configure Automated Email & WhatsApp Shift Summaries"
+            >
+              <BellRing className="w-3.5 h-3.5 text-blue-600" />
+              <span>Summary Alerts</span>
+            </button>
+          )}
         </div>
       </div>
 
@@ -855,7 +955,8 @@ export const ShiftManagementView: React.FC = () => {
             )}
           </>
         ) : (
-          /* ================= SHIFT AUDIT HISTORY TAB ================= */
+          <div className="space-y-6">
+          {/* ================= SHIFT AUDIT HISTORY TAB ================= */}
           <div className="bg-white rounded-2xl p-5 sm:p-6 border border-slate-200 space-y-4">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
               <div>
@@ -965,17 +1066,52 @@ export const ShiftManagementView: React.FC = () => {
                             )}
                           </td>
                           <td className="px-4 py-3 text-right">
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setSelectedSlipShift(s);
-                                setIsMidShiftAuditSlip(s.status === 'open');
-                                setIsSlipModalOpen(true);
-                              }}
-                              className="px-2.5 py-1 text-xs font-semibold text-blue-600 hover:text-blue-800 hover:bg-blue-50 rounded-lg transition cursor-pointer whitespace-nowrap"
-                            >
-                              View Slip
-                            </button>
+                            <div className="inline-flex items-center justify-end gap-1">
+                              <a
+                                href={buildWhatsAppShareUrl(
+                                  buildShiftSummarySnapshotFromShift({
+                                    shift: s,
+                                    businessName: currentBusiness?.name || 'SokoPoS Store',
+                                    locationName: s.locationName || currentLocation.name,
+                                  }),
+                                  managerWhatsappPhone,
+                                  currency,
+                                  false
+                                )}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="p-1.5 rounded-lg text-emerald-700 hover:bg-emerald-50 transition"
+                                title="Share Shift Summary on WhatsApp"
+                              >
+                                <MessageSquare className="w-3.5 h-3.5" />
+                              </a>
+                              {canSendSummaries && (
+                                <button
+                                  type="button"
+                                  disabled={sendingShiftId === s.id}
+                                  onClick={() => handleEmailSingleShift(s)}
+                                  className="p-1.5 rounded-lg text-indigo-600 hover:bg-indigo-50 transition cursor-pointer disabled:opacity-50"
+                                  title="Email Z-Report via Resend"
+                                >
+                                  {sendingShiftId === s.id ? (
+                                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                  ) : (
+                                    <Mail className="w-3.5 h-3.5" />
+                                  )}
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setSelectedSlipShift(s);
+                                  setIsMidShiftAuditSlip(s.status === 'open');
+                                  setIsSlipModalOpen(true);
+                                }}
+                                className="px-2.5 py-1 text-xs font-semibold text-blue-600 hover:text-blue-800 hover:bg-blue-50 rounded-lg transition cursor-pointer whitespace-nowrap"
+                              >
+                                View Slip
+                              </button>
+                            </div>
                           </td>
                         </FlipTableRow>
                       );
@@ -985,6 +1121,147 @@ export const ShiftManagementView: React.FC = () => {
               </table>
             </div>
           </div>
+
+          {/* ================= DAILY EOD DIGEST & DISPATCH LOG ================= */}
+          <div className="bg-white rounded-2xl p-5 sm:p-6 border border-slate-200 space-y-5">
+            <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+              <div>
+                <h2 className="text-base sm:text-lg font-bold text-slate-900 tracking-tight">
+                  Daily End-of-Day Digest &amp; Dispatch History
+                </h2>
+                <p className="text-xs text-slate-500">
+                  Consolidates {currentLocation.name} sales, drawer balances, GRN receipts, and approved stocktakes for {todayDateKey}.
+                </p>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <a
+                  href={todayEodWhatsappUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 min-h-[40px] rounded-xl border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 text-xs font-bold transition"
+                >
+                  <MessageSquare className="w-3.5 h-3.5" />
+                  <span>Share EOD on WhatsApp</span>
+                </a>
+                {canSendSummaries && (
+                  <button
+                    type="button"
+                    onClick={handleSendDailyEodEmail}
+                    disabled={isSendingDailyEod}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 min-h-[40px] rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold transition cursor-pointer disabled:opacity-50"
+                  >
+                    {isSendingDailyEod ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Send className="w-3.5 h-3.5" />
+                    )}
+                    <span>{isSendingDailyEod ? 'Sending Digest...' : 'Send Daily EOD Email'}</span>
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 bg-slate-50 p-3.5 rounded-xl border border-slate-200 text-xs">
+              <div>
+                <span className="text-[11px] text-slate-500 block">Today&apos;s Gross Sales</span>
+                <span className="font-mono tabular-nums font-bold text-slate-900 text-sm">
+                  {currency} {todayEodSnapshot.totalSales.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                </span>
+              </div>
+              <div>
+                <span className="text-[11px] text-slate-500 block">Completed Orders</span>
+                <span className="font-mono tabular-nums font-bold text-slate-900 text-sm">
+                  {todayEodSnapshot.transactionCount}
+                </span>
+              </div>
+              <div>
+                <span className="text-[11px] text-slate-500 block">GRNs Received</span>
+                <span className="font-mono tabular-nums font-bold text-slate-900 text-sm">
+                  {todayEodSnapshot.grnCount || 0} ({currency} {(todayEodSnapshot.grnTotalCost || 0).toLocaleString()})
+                </span>
+              </div>
+              <div>
+                <span className="text-[11px] text-slate-500 block">Approved Stocktakes</span>
+                <span className="font-mono tabular-nums font-bold text-slate-900 text-sm">
+                  {todayEodSnapshot.stocktakeCount || 0}
+                </span>
+              </div>
+            </div>
+
+            <div className="overflow-x-auto rounded-xl border border-slate-200">
+              <table className="w-full text-left text-xs">
+                <thead className="bg-slate-50 text-[11px] font-semibold text-slate-600 border-b border-slate-200">
+                  <tr>
+                    <th className="px-4 py-2.5">Dispatched</th>
+                    <th className="px-4 py-2.5">Type</th>
+                    <th className="px-4 py-2.5">Branch / Shift</th>
+                    <th className="px-4 py-2.5">Recipients</th>
+                    <th className="px-4 py-2.5 text-right">Turnover</th>
+                    <th className="px-4 py-2.5 text-right">Status</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {shiftSummaryDispatches.length === 0 ? (
+                    <tr>
+                      <td colSpan={6} className="py-8 text-center text-slate-500">
+                        No summary email dispatches logged yet. Use &ldquo;Send Daily EOD Email&rdquo; or enable auto-dispatch on shift close.
+                      </td>
+                    </tr>
+                  ) : (
+                    shiftSummaryDispatches.slice(0, 20).map((disp) => (
+                      <tr key={disp.id} className="hover:bg-slate-50/70">
+                        <td className="px-4 py-2.5 font-mono tabular-nums text-slate-600 whitespace-nowrap">
+                          {new Date(disp.dispatchedAt).toLocaleString([], {
+                            month: 'short',
+                            day: 'numeric',
+                            hour: '2-digit',
+                            minute: '2-digit',
+                          })}
+                        </td>
+                        <td className="px-4 py-2.5 font-semibold text-slate-800 whitespace-nowrap">
+                          {disp.dispatchType === 'daily_eod' ? 'Daily EOD Digest' : 'Shift Close Z-Report'}
+                        </td>
+                        <td className="px-4 py-2.5 text-slate-600">
+                          <div>{disp.locationName}</div>
+                          {disp.shiftNumber && (
+                            <div className="text-[11px] font-mono text-slate-400">#{disp.shiftNumber}</div>
+                          )}
+                        </td>
+                        <td className="px-4 py-2.5 font-mono text-[11px] text-slate-600">
+                          {disp.recipients.join(', ') || '—'}
+                          {disp.errorMessage && (
+                            <div className="text-rose-600 font-sans mt-0.5">{disp.errorMessage}</div>
+                          )}
+                        </td>
+                        <td className="px-4 py-2.5 text-right font-mono tabular-nums font-semibold text-slate-900 whitespace-nowrap">
+                          {currency} {Number(disp.summarySnapshot?.totalSales || 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                        </td>
+                        <td className="px-4 py-2.5 text-right whitespace-nowrap">
+                          <span
+                            className={`inline-block px-2 py-0.5 rounded-md text-[11px] font-semibold ${
+                              disp.status === 'sent'
+                                ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                                : disp.status === 'failed'
+                                ? 'bg-rose-50 text-rose-700 border border-rose-200'
+                                : 'bg-amber-50 text-amber-700 border border-amber-200'
+                            }`}
+                          >
+                            {disp.status === 'sent'
+                              ? 'Sent'
+                              : disp.status === 'failed'
+                              ? 'Failed'
+                              : 'Skipped'}
+                          </span>
+                        </td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
         )}
       </div>
 
@@ -1476,6 +1753,12 @@ export const ShiftManagementView: React.FC = () => {
         isOpen={isSlipModalOpen}
         onClose={() => setIsSlipModalOpen(false)}
         isMidShiftXReport={isMidShiftAuditSlip}
+      />
+
+      {/* ================= SUMMARY ALERT RULES MODAL ================= */}
+      <ShiftSummarySettingsModal
+        isOpen={isSummarySettingsOpen}
+        onClose={() => setIsSummarySettingsOpen(false)}
       />
     </div>
   );

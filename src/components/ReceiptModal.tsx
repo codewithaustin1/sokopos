@@ -12,6 +12,7 @@ import {
   Bluetooth,
   Clock,
   RefreshCw,
+  SlidersHorizontal,
 } from 'lucide-react';
 import QRCode from 'qrcode';
 import { usePos } from '../context/PosContext';
@@ -31,6 +32,13 @@ import {
   maskKraPin,
   isPlaceholderOrRepeatedKraPin,
 } from '../utils/privacyAndKraSecurity';
+import {
+  extractLogoDataUrlFromElement,
+  getReceiptFlexJustifyClass,
+  getReceiptLogoSizeClass,
+  getReceiptTextAlignmentClass,
+  resolveReceiptCustomization,
+} from '../utils/receiptLayout';
 import { ModalOverlay } from './common/MotionPrimitives';
 import { BUNDLED_STATIC_LOGO_PATH, readCachedTenantLogo } from '../lib/r2StorageService';
 import { useCachedBrandingAsset } from '../hooks/useCachedBrandingAsset';
@@ -42,9 +50,11 @@ export const ReceiptModal: React.FC = () => {
     currentLocation,
     currentBusiness,
     currentUser,
+    isSuperAdmin,
     isDemoSession,
     showToast,
     openReturnsModal,
+    openBusinessSettings,
     retryTransactionEtims,
     autoPrintReceipt,
     toggleAutoPrintReceipt,
@@ -53,6 +63,7 @@ export const ReceiptModal: React.FC = () => {
     isSellingMode,
   } = usePos();
   const receiptRef = useRef<HTMLDivElement | null>(null);
+  const logoImgRef = useRef<HTMLImageElement | null>(null);
   const hasAutoPrintedRef = useRef<string | null>(null);
   const [isAutoPrinting, setIsAutoPrinting] = useState<boolean>(false);
   const [isBluetoothPrinting, setIsBluetoothPrinting] = useState<boolean>(false);
@@ -84,6 +95,14 @@ export const ReceiptModal: React.FC = () => {
     currentBusiness?.brandingSettings?.logoBase64 ||
     null;
   const resolvedReceiptLogo = useCachedBrandingAsset(receiptLogoSource, BUNDLED_STATIC_LOGO_PATH);
+  const receiptLayout = resolveReceiptCustomization(currentBusiness?.hardwareSettings);
+  const canCustomizeReceipt = Boolean(
+    isSuperAdmin ||
+      currentUser?.role === 'business_owner' ||
+      (currentUser?.email &&
+        currentBusiness?.ownerEmail &&
+        currentUser.email.trim().toLowerCase() === currentBusiness.ownerEmail.trim().toLowerCase())
+  );
 
   // Generate KRA eTIMS verification QR code ONLY from a genuinely verified Digitax/KRA URL
   useEffect(() => {
@@ -124,7 +143,14 @@ export const ReceiptModal: React.FC = () => {
       try {
         await bluetoothPrinterService.printReceipt(activeReceipt, currentLocation, {
           businessName: currentBusiness?.name,
+          businessTaxNumber: currentBusiness?.taxNumber,
           format: receiptFormat === 'standard' ? '80mm' : receiptFormat,
+          headerNote: receiptLayout.headerNote,
+          footerNote: receiptLayout.footerNote,
+          headerAlignment: receiptLayout.headerAlignment,
+          footerAlignment: receiptLayout.footerAlignment,
+          showBranchAddress: receiptLayout.showBranchAddress,
+          showTaxPin: receiptLayout.showTaxPin,
           etimsRelayEnabled,
         });
         showToast('Receipt sent to Bluetooth printer', 'success');
@@ -223,6 +249,8 @@ export const ReceiptModal: React.FC = () => {
       businessName: currentBusiness?.name,
       businessTaxNumber: currentBusiness?.taxNumber,
       etimsRelayEnabled,
+      hardwareSettings: currentBusiness?.hardwareSettings,
+      logoImage: extractLogoDataUrlFromElement(logoImgRef.current),
     });
     const link = document.createElement('a');
     link.href = url;
@@ -339,23 +367,40 @@ export const ReceiptModal: React.FC = () => {
             </div>
           </div>
 
-          <button
-            id="receipt-auto-print-quick-toggle"
-            type="button"
-            role="switch"
-            aria-checked={autoPrintReceipt}
-            onClick={toggleAutoPrintReceipt}
-            className={`relative inline-flex h-5 w-10 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-hidden focus:ring-2 focus:ring-emerald-500 focus:ring-offset-1 ${
-              autoPrintReceipt ? 'bg-emerald-600' : 'bg-slate-300 dark:bg-slate-700'
-            }`}
-            title={autoPrintReceipt ? 'Turn off Auto-Print' : 'Turn on Auto-Print'}
-          >
-            <span
-              className={`pointer-events-none inline-block h-4 w-4 transform rounded-full bg-white shadow-xs ring-0 transition duration-200 ease-in-out ${
-                autoPrintReceipt ? 'translate-x-5' : 'translate-x-0'
+          <div className="flex items-center gap-2 shrink-0">
+            {canCustomizeReceipt && (
+              <button
+                id="receipt-customize-layout-btn"
+                type="button"
+                onClick={() => {
+                  setActiveReceipt(null);
+                  openBusinessSettings('hardware');
+                }}
+                className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 text-[11px] font-medium text-slate-700 dark:text-slate-300 transition cursor-pointer"
+                title="Customize receipt header, footer, and logo layout"
+              >
+                <SlidersHorizontal className="w-3 h-3" />
+                <span>Customize</span>
+              </button>
+            )}
+            <button
+              id="receipt-auto-print-quick-toggle"
+              type="button"
+              role="switch"
+              aria-checked={autoPrintReceipt}
+              onClick={toggleAutoPrintReceipt}
+              className={`relative inline-flex h-5 w-10 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-hidden focus:ring-2 focus:ring-emerald-500 focus:ring-offset-1 ${
+                autoPrintReceipt ? 'bg-emerald-600' : 'bg-slate-300 dark:bg-slate-700'
               }`}
-            />
-          </button>
+              title={autoPrintReceipt ? 'Turn off Auto-Print' : 'Turn on Auto-Print'}
+            >
+              <span
+                className={`pointer-events-none inline-block h-4 w-4 transform rounded-full bg-white shadow-xs ring-0 transition duration-200 ease-in-out ${
+                  autoPrintReceipt ? 'translate-x-5' : 'translate-x-0'
+                }`}
+              />
+            </button>
+          </div>
         </div>
 
         {/* Printable Thermal Receipt Canvas */}
@@ -365,55 +410,147 @@ export const ReceiptModal: React.FC = () => {
           className={`receipt-printable-canvas receipt-format-${receiptFormat || 'standard'} bg-white print:bg-white w-full ${receiptMaxWidthClass} rounded-xl border border-slate-200 dark:border-slate-700 print:border-0 p-4 sm:p-6 flex flex-col justify-between text-slate-800 print:text-black font-mono text-xs select-text`}
         >
           {/* Header */}
-          <div className="text-center space-y-1 pb-3 border-b border-dashed border-slate-300">
-            {isFullyRefunded && (
-              <div className="inline-flex items-center gap-1 bg-red-100 text-red-900 px-2.5 py-0.5 rounded-md text-[10px] font-black uppercase tracking-wider mb-1">
-                <AlertTriangle className="w-3 h-3 text-red-600" /> Fully Refunded
+          <div className="space-y-1.5 pb-3 border-b border-dashed border-slate-300">
+            {(isFullyRefunded || isPartiallyRefunded || displayReceipt.isReprint) && (
+              <div className="text-center space-y-1">
+                {isFullyRefunded && (
+                  <div className="inline-flex items-center gap-1 bg-red-100 text-red-900 px-2.5 py-0.5 rounded-md text-[10px] font-black uppercase tracking-wider mb-1">
+                    <AlertTriangle className="w-3 h-3 text-red-600" /> Fully Refunded
+                  </div>
+                )}
+                {isPartiallyRefunded && (
+                  <div className="inline-flex items-center gap-1 bg-amber-100 text-amber-900 px-2.5 py-0.5 rounded-md text-[10px] font-black uppercase tracking-wider mb-1">
+                    <RotateCcw className="w-3 h-3 text-amber-700" /> Partially Refunded
+                  </div>
+                )}
+                {displayReceipt.isReprint && (
+                  <div className="inline-flex items-center gap-1 bg-blue-100 text-blue-900 border border-blue-200 px-2.5 py-0.5 rounded-md text-[10px] font-black uppercase tracking-wider mb-1">
+                    <Printer className="w-3 h-3 text-blue-700" /> Duplicate Receipt • Manager Reprint
+                  </div>
+                )}
               </div>
             )}
-            {isPartiallyRefunded && (
-              <div className="inline-flex items-center gap-1 bg-amber-100 text-amber-900 px-2.5 py-0.5 rounded-md text-[10px] font-black uppercase tracking-wider mb-1">
-                <RotateCcw className="w-3 h-3 text-amber-700" /> Partially Refunded
-              </div>
-            )}
-            {displayReceipt.isReprint && (
-              <div className="inline-flex items-center gap-1 bg-blue-100 text-blue-900 border border-blue-200 px-2.5 py-0.5 rounded-md text-[10px] font-black uppercase tracking-wider mb-1">
-                <Printer className="w-3 h-3 text-blue-700" /> Duplicate Receipt • Manager Reprint
-              </div>
-            )}
-            {receiptLogoSource && (
-              <div className="flex justify-center pb-1.5">
+
+            {receiptLogoSource && receiptLayout.logoPosition === 'top_center' && (
+              <div className="flex justify-center pb-1">
                 <img
+                  ref={logoImgRef}
                   src={resolvedReceiptLogo.src}
                   alt={`${currentBusiness?.name || 'Business'} Logo`}
                   referrerPolicy="no-referrer"
                   onError={resolvedReceiptLogo.handleImageError}
-                  className="h-9 max-w-[160px] object-contain"
+                  className={`${getReceiptLogoSizeClass(receiptLayout.logoSize, receiptFormat === '58mm')} object-contain`}
                 />
               </div>
             )}
-            <h2 className="text-lg font-black tracking-tight text-slate-900 font-sans leading-none uppercase">
-              {currentBusiness?.name || 'SokoPoS Retail'}
-            </h2>
-            <p className="text-[10px] text-slate-500">
-              {currentLocation.name} • {currentLocation.address}
-            </p>
-            <p className="text-[10px] text-slate-500">
-              KRA PIN: {currentBusiness?.taxNumber || currentLocation.taxId}
-              {isDemoReceipt
-                ? ' (Demo)'
-                : isPlaceholderOrRepeatedKraPin(currentBusiness?.taxNumber || currentLocation.taxId)
-                ? ' (Sample PIN)'
-                : currentBusiness?.taxSettings?.taxPinVerificationStatus === 'mismatch'
-                ? ' (CU Mismatch)'
-                : currentBusiness?.taxSettings?.taxPinVerificationStatus === 'unverified'
-                ? ' (Unverified)'
-                : ''}{' '}
-              • Tel: {currentLocation.phone}
-            </p>
-            {currentBusiness?.hardwareSettings?.printerHeaderNote && (
-              <p className="text-[10px] font-bold text-slate-700 pt-0.5">
-                {currentBusiness.hardwareSettings.printerHeaderNote}
+
+            {receiptLogoSource &&
+            (receiptLayout.logoPosition === 'top_left' ||
+              receiptLayout.logoPosition === 'top_right') ? (
+              <div
+                className={`flex items-start justify-between gap-2.5 ${
+                  receiptLayout.logoPosition === 'top_right' ? 'flex-row-reverse' : 'flex-row'
+                }`}
+              >
+                <img
+                  ref={logoImgRef}
+                  src={resolvedReceiptLogo.src}
+                  alt={`${currentBusiness?.name || 'Business'} Logo`}
+                  referrerPolicy="no-referrer"
+                  onError={resolvedReceiptLogo.handleImageError}
+                  className={`${getReceiptLogoSizeClass(receiptLayout.logoSize, receiptFormat === '58mm')} object-contain shrink-0`}
+                />
+                <div
+                  className={`min-w-0 flex-1 space-y-0.5 ${
+                    receiptLayout.logoPosition === 'top_left' ? 'text-right' : 'text-left'
+                  }`}
+                >
+                  <h2 className="text-base font-black tracking-tight text-slate-900 font-sans leading-tight uppercase break-words">
+                    {currentBusiness?.name || 'SokoPoS Retail'}
+                  </h2>
+                  {receiptLayout.showBranchAddress && (
+                    <p className="text-[10px] text-slate-500 leading-snug">
+                      {currentLocation.name}
+                      {currentLocation.address ? ` • ${currentLocation.address}` : ''}
+                      {currentLocation.phone ? ` • Tel: ${currentLocation.phone}` : ''}
+                    </p>
+                  )}
+                  {receiptLayout.showTaxPin && (
+                    <p className="text-[10px] text-slate-500">
+                      KRA PIN: {currentBusiness?.taxNumber || currentLocation.taxId}
+                      {isDemoReceipt
+                        ? ' (Demo)'
+                        : isPlaceholderOrRepeatedKraPin(
+                            currentBusiness?.taxNumber || currentLocation.taxId
+                          )
+                        ? ' (Sample PIN)'
+                        : currentBusiness?.taxSettings?.taxPinVerificationStatus === 'mismatch'
+                        ? ' (CU Mismatch)'
+                        : currentBusiness?.taxSettings?.taxPinVerificationStatus === 'unverified'
+                        ? ' (Unverified)'
+                        : ''}
+                    </p>
+                  )}
+                </div>
+              </div>
+            ) : (
+              <div className={`${getReceiptTextAlignmentClass(receiptLayout.headerAlignment)} space-y-1`}>
+                <h2 className="text-lg font-black tracking-tight text-slate-900 font-sans leading-none uppercase">
+                  {currentBusiness?.name || 'SokoPoS Retail'}
+                </h2>
+                {receiptLayout.showBranchAddress && (
+                  <p className="text-[10px] text-slate-500">
+                    {currentLocation.name}
+                    {currentLocation.address ? ` • ${currentLocation.address}` : ''}
+                  </p>
+                )}
+                {(receiptLayout.showTaxPin || receiptLayout.showBranchAddress) && (
+                  <p className="text-[10px] text-slate-500">
+                    {receiptLayout.showTaxPin && (
+                      <>
+                        KRA PIN: {currentBusiness?.taxNumber || currentLocation.taxId}
+                        {isDemoReceipt
+                          ? ' (Demo)'
+                          : isPlaceholderOrRepeatedKraPin(
+                              currentBusiness?.taxNumber || currentLocation.taxId
+                            )
+                          ? ' (Sample PIN)'
+                          : currentBusiness?.taxSettings?.taxPinVerificationStatus === 'mismatch'
+                          ? ' (CU Mismatch)'
+                          : currentBusiness?.taxSettings?.taxPinVerificationStatus === 'unverified'
+                          ? ' (Unverified)'
+                          : ''}
+                      </>
+                    )}
+                    {receiptLayout.showTaxPin && receiptLayout.showBranchAddress && currentLocation.phone
+                      ? ' • '
+                      : ''}
+                    {receiptLayout.showBranchAddress && currentLocation.phone
+                      ? `Tel: ${currentLocation.phone}`
+                      : ''}
+                  </p>
+                )}
+              </div>
+            )}
+
+            {receiptLogoSource && receiptLayout.logoPosition === 'below_header' && (
+              <div className={`flex ${getReceiptFlexJustifyClass(receiptLayout.headerAlignment)} pt-1`}>
+                <img
+                  ref={logoImgRef}
+                  src={resolvedReceiptLogo.src}
+                  alt={`${currentBusiness?.name || 'Business'} Logo`}
+                  referrerPolicy="no-referrer"
+                  onError={resolvedReceiptLogo.handleImageError}
+                  className={`${getReceiptLogoSizeClass(receiptLayout.logoSize, receiptFormat === '58mm')} object-contain`}
+                />
+              </div>
+            )}
+
+            {receiptLayout.headerNote && (
+              <p
+                className={`text-[10px] font-bold text-slate-700 pt-0.5 whitespace-pre-line break-words leading-snug ${getReceiptTextAlignmentClass(receiptLayout.headerAlignment)}`}
+              >
+                {receiptLayout.headerNote}
               </p>
             )}
           </div>
@@ -780,13 +917,17 @@ export const ReceiptModal: React.FC = () => {
 
           {/* Barcode Graphic & Footer */}
           <div className="pt-4 flex flex-col items-center text-center">
-            {/* Styled Simulated Thermal Barcode */}
-            <div className="receipt-barcode-box w-56 h-9 bg-slate-900 rounded-sm flex items-center justify-center text-white text-[9px] tracking-widest font-mono select-none">
-              ||||| | |||||| ||| ||||| ||||| ||||
-            </div>
-            <span className="text-[10px] font-mono text-slate-400 mt-1">
-              *{displayReceipt.receiptNumber}*
-            </span>
+            {receiptLayout.showBarcode && (
+              <>
+                {/* Styled Simulated Thermal Barcode */}
+                <div className="receipt-barcode-box w-56 h-9 bg-slate-900 rounded-sm flex items-center justify-center text-white text-[9px] tracking-widest font-mono select-none">
+                  ||||| | |||||| ||| ||||| ||||| ||||
+                </div>
+                <span className="text-[10px] font-mono text-slate-400 mt-1">
+                  *{displayReceipt.receiptNumber}*
+                </span>
+              </>
+            )}
 
             {/* Scannable KRA eTIMS Dynamic QR Code (Only rendered when genuinely KRA-verified) */}
             {qrCodeDataUrl ? (
@@ -914,9 +1055,24 @@ export const ReceiptModal: React.FC = () => {
               </a>
             )}
 
-            {currentBusiness?.hardwareSettings?.printerFooterNote && (
-              <p className="text-[10px] font-bold text-slate-800 pt-1">
-                {currentBusiness.hardwareSettings.printerFooterNote}
+            {receiptLogoSource && receiptLayout.logoPosition === 'bottom_center' && (
+              <div className="flex justify-center pt-2">
+                <img
+                  ref={logoImgRef}
+                  src={resolvedReceiptLogo.src}
+                  alt={`${currentBusiness?.name || 'Business'} Logo`}
+                  referrerPolicy="no-referrer"
+                  onError={resolvedReceiptLogo.handleImageError}
+                  className={`${getReceiptLogoSizeClass(receiptLayout.logoSize, receiptFormat === '58mm')} object-contain`}
+                />
+              </div>
+            )}
+
+            {receiptLayout.footerNote && (
+              <p
+                className={`w-full text-[10px] font-bold text-slate-800 pt-1.5 whitespace-pre-line break-words leading-snug ${getReceiptTextAlignmentClass(receiptLayout.footerAlignment)}`}
+              >
+                {receiptLayout.footerNote}
               </p>
             )}
             <p className="text-[10px] text-slate-400 mt-2">
@@ -1008,6 +1164,8 @@ export const ReceiptModal: React.FC = () => {
           businessName={currentBusiness?.name}
           businessTaxNumber={currentBusiness?.taxNumber}
           etimsRelayEnabled={etimsRelayEnabled}
+          hardwareSettings={currentBusiness?.hardwareSettings}
+          logoImage={extractLogoDataUrlFromElement(logoImgRef.current)}
           showToast={showToast}
         />
       )}
