@@ -3564,7 +3564,7 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
                         }`}
                       >
                         <Mail className={`w-3.5 h-3.5 shrink-0 ${ownerLoginMethod === 'otp' ? 'text-[#28a745]' : ''}`} />
-                        <span>Email Code</span>
+                        <span>Email OTP</span>
                       </button>
                     </div>
 

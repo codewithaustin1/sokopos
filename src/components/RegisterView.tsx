@@ -1670,26 +1670,31 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
             )}
 
             {!isDemoSession && (isDarajaVerified || c2bReceipts.length > 0) && (
-              <button
-                id="register-c2b-inbox-btn"
-                type="button"
-                onClick={() => setIsC2BInboxOpen(true)}
-                className={`min-h-[40px] px-2.5 py-1.5 border text-xs font-bold rounded-lg transition-colors duration-150 flex items-center gap-1.5 cursor-pointer whitespace-nowrap ${
-                  availableC2BCount > 0
-                    ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-300 dark:border-emerald-700 text-emerald-800 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-900/50'
-                    : 'bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 border-slate-300 dark:border-slate-700 text-slate-900 dark:text-slate-100'
-                }`}
-                title="Shared Branch Live M-Pesa C2B Inbox"
+              <motion.div
+                animate={availableC2BCount > 0 ? { scale: [1, 1.03, 1] } : { scale: 1 }}
+                transition={availableC2BCount > 0 ? { repeat: Infinity, duration: 2.5, ease: 'easeInOut' } : undefined}
               >
-                {c2bStreamStatus === 'connected' ? (
-                  <span className="w-2 h-2 rounded-full bg-emerald-500 shrink-0" />
-                ) : (
-                  <Inbox className="w-3.5 h-3.5 text-slate-600 dark:text-slate-300 shrink-0" />
-                )}
-                <span className="font-mono tabular-nums">
-                  {availableC2BCount > 0 ? `M-Pesa (${availableC2BCount})` : 'M-Pesa Inbox'}
-                </span>
-              </button>
+                <button
+                  id="register-c2b-inbox-btn"
+                  type="button"
+                  onClick={() => setIsC2BInboxOpen(true)}
+                  className={`min-h-[40px] px-2.5 py-1.5 border text-xs font-bold rounded-lg transition-colors duration-150 flex items-center gap-1.5 cursor-pointer whitespace-nowrap ${
+                    availableC2BCount > 0
+                      ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-300 dark:border-emerald-700 text-emerald-800 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-900/50'
+                      : 'bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 border-slate-300 dark:border-slate-700 text-slate-900 dark:text-slate-100'
+                  }`}
+                  title="Shared Branch Live M-Pesa C2B Inbox"
+                >
+                  {c2bStreamStatus === 'connected' ? (
+                    <span className="w-2 h-2 rounded-full bg-emerald-500 shrink-0" />
+                  ) : (
+                    <Inbox className="w-3.5 h-3.5 text-slate-600 dark:text-slate-300 shrink-0" />
+                  )}
+                  <span className="font-mono tabular-nums">
+                    {availableC2BCount > 0 ? `M-Pesa (${availableC2BCount})` : 'M-Pesa Inbox'}
+                  </span>
+                </button>
+              </motion.div>
             )}
           </div>
 

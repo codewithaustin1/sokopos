@@ -1,4 +1,5 @@
 import React from 'react';
+import { motion } from 'framer-motion';
 import {
   ShoppingCart,
   Package,
@@ -130,12 +131,17 @@ export const MobileBottomNav: React.FC<MobileBottomNavProps> = ({
         }`}
       >
         <div className="relative">
-          <RefreshCw
-            className={`w-5 h-5 ${syncStatus === 'syncing' ? 'animate-spin text-blue-600 dark:text-blue-400' : ''} ${
-              currentTab === 'cloud-sync' ? 'stroke-[2.25]' : 'stroke-[1.75]'
-            }`}
-            aria-hidden="true"
-          />
+          <motion.div
+            animate={syncStatus === 'syncing' ? { opacity: [0.4, 1, 0.4] } : { opacity: 1 }}
+            transition={syncStatus === 'syncing' ? { repeat: Infinity, duration: 1.8, ease: 'easeInOut' } : undefined}
+          >
+            <RefreshCw
+              className={`w-5 h-5 ${syncStatus === 'syncing' ? 'animate-spin text-blue-600 dark:text-blue-400' : ''} ${
+                currentTab === 'cloud-sync' ? 'stroke-[2.25]' : 'stroke-[1.75]'
+              }`}
+              aria-hidden="true"
+            />
+          </motion.div>
           {pendingOfflineCount > 0 && (
             <span className="absolute -top-1.5 -right-2.5 bg-amber-600 text-white text-[10px] font-mono font-bold tabular-nums rounded-md h-4 min-w-[16px] px-1 flex items-center justify-center">
               {pendingOfflineCount}
