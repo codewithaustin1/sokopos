@@ -17,7 +17,9 @@ import {
   CloudBatchWriteItem,
   commitCloudBatch,
   getCloudDocWithMeta,
+  getServerFirestoreQuotaStatus,
 } from './cloudStateStore';
+import { patchR2InventoryMirrorProducts } from './r2InventoryMirror';
 import { sanitizeBusinessIdForR2 } from './r2Storage';
 
 export interface StockConflictDetail {
@@ -86,8 +88,10 @@ export interface AtomicSaleCommitResult {
     | 'CREDIT_LIMIT_EXCEEDED'
     | 'C2B_ALREADY_CLAIMED'
     | 'CONCURRENCY_CONFLICT'
+    | 'FIRESTORE_QUOTA_EXCEEDED'
     | 'COMMIT_FAILED';
   error?: string;
+  retryAfterSeconds?: number;
   conflicts?: StockConflictDetail[];
 }
 
@@ -270,6 +274,17 @@ export async function commitAtomicSaleServer(
     requiredQtyByProductId.set(prodId, roundQty((requiredQtyByProductId.get(prodId) || 0) + qty));
   }
 
+  const preQuotaStatus = getServerFirestoreQuotaStatus();
+  if (preQuotaStatus.active) {
+    return {
+      ok: false,
+      status: 503,
+      code: 'FIRESTORE_QUOTA_EXCEEDED',
+      retryAfterSeconds: preQuotaStatus.retryAfterSeconds,
+      error: `Firestore daily quota cooldown active (${preQuotaStatus.retryAfterSeconds}s remaining). Sale preserved locally until sync resumes.`,
+    };
+  }
+
   const uniqueProductIds = Array.from(requiredQtyByProductId.keys());
   const customerId =
     input.customerId && VALID_DOC_ID_RE.test(String(input.customerId).trim())
@@ -305,8 +320,19 @@ export async function commitAtomicSaleServer(
       existingTxMeta === null ||
       (customerId && customerMeta === null) ||
       (c2bDocId && c2bMeta === null) ||
-      rollupMeta === null
+      rollupMeta === null ||
+      productMetas.some((m) => m === null)
     ) {
+      const readQuotaStatus = getServerFirestoreQuotaStatus();
+      if (readQuotaStatus.active) {
+        return {
+          ok: false,
+          status: 503,
+          code: 'FIRESTORE_QUOTA_EXCEEDED',
+          retryAfterSeconds: readQuotaStatus.retryAfterSeconds,
+          error: `Firestore quota exhausted (RESOURCE_EXHAUSTED). Sale queued locally and will auto-resume in ${readQuotaStatus.retryAfterSeconds}s.`,
+        };
+      }
       return {
         ok: false,
         status: 503,
@@ -754,6 +780,7 @@ export async function commitAtomicSaleServer(
 
     const commitRes = await commitCloudBatch(writes, bearer);
     if (commitRes.ok) {
+      void patchR2InventoryMirrorProducts(businessId, updatedProducts, 'atomic_sale_patch').catch(() => {});
       return {
         ok: true,
         status: 200,
@@ -762,6 +789,18 @@ export async function commitAtomicSaleServer(
         updatedCustomer,
         updatedRollup: nextRollup,
         updatedC2BReceipt: nextC2BReceipt,
+      };
+    }
+
+    if (commitRes.quotaExhausted || getServerFirestoreQuotaStatus().active) {
+      const postQuotaStatus = getServerFirestoreQuotaStatus();
+      const retryAfter = commitRes.retryAfterSeconds || postQuotaStatus.retryAfterSeconds || 300;
+      return {
+        ok: false,
+        status: 503,
+        code: 'FIRESTORE_QUOTA_EXCEEDED',
+        retryAfterSeconds: retryAfter,
+        error: `Firestore quota exhausted (RESOURCE_EXHAUSTED). Sale safely queued locally until sync resumes (${retryAfter}s).`,
       };
     }
 

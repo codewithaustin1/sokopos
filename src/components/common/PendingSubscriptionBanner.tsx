@@ -71,7 +71,12 @@ export const PendingSubscriptionBanner: React.FC = () => {
       } else if (res.status === 'failed' || res.status === 'abandoned') {
         showToast(res.error || res.gatewayResponse || 'Payment was not completed.', 'error');
       } else {
-        showToast('Still awaiting M-Pesa PIN confirmation on your phone.', 'info');
+        showToast(
+          pendingSubscriptionCheckout.channel === 'card'
+            ? 'Still awaiting IntaSend checkout confirmation.'
+            : 'Still awaiting M-Pesa PIN confirmation on your phone.',
+          'info'
+        );
       }
     } finally {
       setIsChecking(false);
@@ -124,6 +129,19 @@ export const PendingSubscriptionBanner: React.FC = () => {
       </div>
 
       <div className="flex items-center gap-2 shrink-0">
+        {!isConfirmed &&
+          !isFailed &&
+          pendingSubscriptionCheckout.channel === 'card' &&
+          pendingSubscriptionCheckout.authorizationUrl && (
+            <a
+              href={pendingSubscriptionCheckout.authorizationUrl}
+              id="btn-banner-open-checkout"
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-white dark:bg-slate-900 border border-amber-300 dark:border-amber-700 text-amber-900 dark:text-amber-200 hover:bg-amber-100/70 dark:hover:bg-amber-900/40 font-semibold transition whitespace-nowrap"
+            >
+              <span>Open Checkout</span>
+              <ArrowRight className="w-3 h-3" />
+            </a>
+          )}
         {!isConfirmed && !isFailed && (
           <button
             type="button"

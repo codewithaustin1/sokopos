@@ -1,14 +1,23 @@
 import { resolveApiUrl } from './apiConfig';
 
+export type ClientSubscriptionProvider = 'daraja' | 'intasend';
+export type ClientRecordProvider = 'paystack' | 'daraja' | 'intasend';
 export type ClientPaymentChannel = 'mpesa_stk' | 'card';
 export type ClientPaymentFlowType = 'pos_sale' | 'subscription';
 
 export interface PaymentConfigResponse {
-  provider: 'daraja';
+  provider: ClientSubscriptionProvider;
   configured: boolean;
-  subscriptionMpesaProvider?: 'daraja';
+  subscriptionMpesaProvider?: ClientSubscriptionProvider;
+  availableSubscriptionProviders?: ClientSubscriptionProvider[];
   darajaConfigured?: boolean;
   darajaEnv?: 'sandbox' | 'production';
+  intasendConfigured?: boolean;
+  intasendEnv?: 'sandbox' | 'production';
+  intasendCheckoutConfigured?: boolean;
+  intasendWebhookReady?: boolean;
+  intasendWebhookPath?: string;
+  intasendChannels?: ClientPaymentChannel[];
   transactionType?: 'CustomerPayBillOnline' | 'CustomerBuyGoodsOnline';
   callbackReady?: boolean;
   r2VaultConfigured?: boolean;
@@ -18,7 +27,8 @@ export interface PaymentConfigResponse {
 
 export interface InitiatePaymentRequest {
   flowType: ClientPaymentFlowType;
-  channel: 'mpesa_stk';
+  channel: ClientPaymentChannel;
+  provider?: ClientSubscriptionProvider;
   amountKes: number;
   phone?: string;
   email?: string;
@@ -30,7 +40,7 @@ export interface InitiatePaymentRequest {
 
 export interface ExistingPendingIntent {
   reference: string;
-  provider: 'paystack' | 'daraja';
+  provider: ClientRecordProvider;
   channel: ClientPaymentChannel;
   planId?: string;
   billingCycle?: 'monthly' | 'annual';
@@ -49,7 +59,7 @@ export interface PendingSubscriptionCheckout {
   planId: 'free' | 'starter' | 'business' | 'premium';
   billingCycle: 'monthly' | 'annual';
   amountKes: number;
-  provider?: 'paystack' | 'daraja';
+  provider?: ClientRecordProvider;
   channel: ClientPaymentChannel;
   phone?: string;
   payerEmail?: string;
@@ -59,7 +69,7 @@ export interface PendingSubscriptionCheckout {
 
 export interface SubscriptionPaymentRecord {
   reference: string;
-  provider: 'paystack' | 'daraja';
+  provider: ClientRecordProvider;
   flowType: ClientPaymentFlowType;
   channel: ClientPaymentChannel;
   amountKes: number;
@@ -69,6 +79,7 @@ export interface SubscriptionPaymentRecord {
   billingCycle?: 'monthly' | 'annual';
   durationDays?: number;
   checkoutRequestId?: string;
+  authorizationUrl?: string;
   mpesaReceiptNumber?: string;
   phone?: string;
   customerEmail?: string;
@@ -84,7 +95,7 @@ export interface InitiatePaymentResponse {
   code?: string;
   reason?: string;
   expectedAmountKes?: number;
-  provider?: 'daraja';
+  provider?: ClientSubscriptionProvider;
   mode?: 'redirect' | 'stk_push';
   reference?: string;
   checkoutRequestId?: string;
@@ -100,10 +111,11 @@ export interface InitiatePaymentResponse {
 export interface VerifyPaymentResponse {
   verified: boolean;
   code?: string;
-  provider?: 'paystack' | 'daraja';
+  provider?: ClientRecordProvider;
   reference: string;
   status: 'success' | 'pending' | 'failed' | 'abandoned';
   amountKes?: number;
+  currency?: string;
   channel?: string;
   billingCycle?: 'monthly' | 'annual';
   phone?: string;
@@ -141,6 +153,7 @@ export interface AdminPaymentSummary {
   successCount: number;
   failedCount: number;
   darajaCount: number;
+  intasendCount?: number;
   paystackCount: number;
   settledSubscriptionKes: number;
 }
@@ -253,6 +266,9 @@ export async function getPaymentGatewayConfig(): Promise<PaymentConfigResponse> 
     provider: 'daraja',
     configured: false,
     subscriptionMpesaProvider: 'daraja',
+    availableSubscriptionProviders: [],
+    darajaConfigured: false,
+    intasendConfigured: false,
     channels: ['mpesa_stk'],
   };
 }
@@ -293,6 +309,7 @@ export async function initiateServerPayment(
         success: false,
         code: data?.code,
         reason: data?.reason,
+        provider: data?.provider,
         expectedAmountKes:
           typeof data?.expectedAmountKes === 'number' ? data.expectedAmountKes : undefined,
         existingIntent: data?.existingIntent,

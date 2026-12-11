@@ -10,19 +10,22 @@ import { getJsonFromR2, getR2ConfigStatus, putJsonToR2 } from './r2Storage';
 
 export interface PersistedSubscriptionIntent {
   reference: string;
-  provider: 'daraja' | 'paystack';
+  provider: 'daraja' | 'paystack' | 'intasend';
   flowType: 'subscription';
   channel: 'mpesa_stk' | 'card';
   amountKes: number;
   status: 'pending' | 'pay_offline' | 'success' | 'failed' | 'abandoned';
   businessId?: string;
   darajaEnv?: 'sandbox' | 'production';
+  gatewayEnv?: 'sandbox' | 'production';
   ownerEmail?: string;
   planId?: string;
   billingCycle?: 'monthly' | 'annual';
   durationDays?: number;
   checkoutRequestId?: string;
   merchantRequestId?: string;
+  checkoutSignature?: string;
+  authorizationUrl?: string;
   mpesaReceiptNumber?: string;
   phone?: string;
   customerEmail?: string;
@@ -287,7 +290,7 @@ export async function listPendingSubscriptionIntents(): Promise<PersistedSubscri
     if (!raw?.reference) continue;
     const item = raw as PersistedSubscriptionIntent;
     if (
-      item.provider === 'daraja' &&
+      (item.provider === 'daraja' || item.provider === 'intasend') &&
       item.flowType === 'subscription' &&
       Boolean(item.checkoutRequestId) &&
       (item.status === 'pending' || item.status === 'pay_offline')
@@ -299,7 +302,7 @@ export async function listPendingSubscriptionIntents(): Promise<PersistedSubscri
 
   for (const item of intentRamCache.values()) {
     if (
-      item.provider === 'daraja' &&
+      (item.provider === 'daraja' || item.provider === 'intasend') &&
       item.flowType === 'subscription' &&
       Boolean(item.checkoutRequestId) &&
       (item.status === 'pending' || item.status === 'pay_offline') &&

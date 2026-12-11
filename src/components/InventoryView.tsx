@@ -60,6 +60,7 @@ import {
   FlipTableRow,
 } from './common/MotionPrimitives';
 import { ProductThumbnail } from './common/ProductThumbnail';
+import { ResilienceSyncBanner } from './common/ResilienceSyncBanner';
 import { warmCatalogProductPhotoBatch } from '../lib/r2StorageService';
 
 type SortField = 'name' | 'sku' | 'buyingPrice' | 'sellingPrice' | 'margin' | 'stock';
@@ -80,6 +81,7 @@ export const InventoryView: React.FC = () => {
     fetchFreshInventoryFromServer,
     isInventoryLoading,
     inventoryLastFetchedAt,
+    inventorySource,
     hasMoreCloudProducts,
     isLoadingMoreProducts,
     isSearchingCloudProducts,
@@ -666,6 +668,8 @@ export const InventoryView: React.FC = () => {
             <span>
               {isInventoryLoading
                 ? 'Refreshing from cloud...'
+                : inventorySource === 'r2_mirror'
+                ? 'R2 Mirror active'
                 : inventoryLastFetchedAt
                 ? `Synced ${new Date(inventoryLastFetchedAt).toLocaleTimeString([], {
                     hour: '2-digit',
@@ -893,6 +897,7 @@ export const InventoryView: React.FC = () => {
 
       {/* Main Content */}
       <div className="flex-1 flex flex-col gap-3 p-3 sm:p-5 pb-24 md:pb-8">
+        <ResilienceSyncBanner variant="strip" />
         {activeInventoryTab === 'stocktakes' ? (
           <StocktakeAuditsConsole />
         ) : (

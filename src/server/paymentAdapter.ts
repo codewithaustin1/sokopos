@@ -1,8 +1,8 @@
 import crypto from 'crypto';
 
-export type PaymentProviderName = 'daraja';
-export type PaymentRecordProvider = 'daraja' | 'paystack';
-export type PaymentChannel = 'mpesa_stk';
+export type PaymentProviderName = 'daraja' | 'intasend';
+export type PaymentRecordProvider = 'daraja' | 'paystack' | 'intasend';
+export type PaymentChannel = 'mpesa_stk' | 'card';
 export type PaymentRecordChannel = 'mpesa_stk' | 'card';
 export type PaymentFlowType = 'pos_sale' | 'subscription';
 
@@ -29,14 +29,42 @@ export interface MpesaStkInitResult {
   error?: string;
 }
 
+export interface HostedCheckoutInitParams {
+  amountKes: number;
+  email: string;
+  reference: string;
+  redirectUrl: string;
+  phone?: string;
+  firstName?: string;
+  lastName?: string;
+  metadata?: Record<string, any>;
+}
+
+export interface HostedCheckoutInitResult {
+  success: boolean;
+  provider: 'intasend';
+  reference: string;
+  checkoutId?: string;
+  checkoutUrl?: string;
+  signature?: string;
+  status: 'pending' | 'failed';
+  displayText: string;
+  error?: string;
+}
+
 export interface PaymentVerificationResult {
   verified: boolean;
   provider: PaymentRecordProvider;
   reference: string;
   status: 'success' | 'pending' | 'failed' | 'abandoned';
   amountKes?: number;
+  currency?: string;
   channel?: string;
   mpesaReceiptNumber?: string;
+  invoiceId?: string;
+  checkoutId?: string;
+  netAmount?: number;
+  charges?: number;
   gatewayResponse?: string;
   paidAt?: string;
   metadata?: Record<string, any>;
@@ -967,6 +995,528 @@ export class DarajaAdapter implements PaymentProviderAdapter {
   }
 }
 
-export function getActivePaymentAdapter(): PaymentProviderAdapter {
+export class IntaSendAdapter implements PaymentProviderAdapter {
+  readonly providerName: PaymentProviderName = 'intasend';
+  private static readonly BASE_URL = 'https://api.intasend.com/api/v1';
+  private static readonly statusCache = new Map<
+    string,
+    { result: PaymentVerificationResult; fetchedAt: number }
+  >();
+  private static readonly statusInFlight = new Map<string, Promise<PaymentVerificationResult>>();
+
+  private getSecretKey(): string {
+    return cleanDarajaEnvValue(process.env.INTASEND_SECRET_KEY);
+  }
+
+  private getPublicKey(): string {
+    return cleanDarajaEnvValue(process.env.INTASEND_PUBLIC_KEY);
+  }
+
+  private getWebhookChallenge(): string {
+    return cleanDarajaEnvValue(process.env.INTASEND_WEBHOOK_CHALLENGE);
+  }
+
+  getEnvironment(): 'sandbox' | 'production' {
+    const secret = this.getSecretKey();
+    const pub = this.getPublicKey();
+    if (secret.startsWith('ISSecretKey_live_') || (!secret && pub.startsWith('ISPubKey_live_'))) {
+      return 'production';
+    }
+    if (secret.startsWith('ISSecretKey_test_') || (!secret && pub.startsWith('ISPubKey_test_'))) {
+      return 'sandbox';
+    }
+    const envRaw = cleanDarajaEnvValue(process.env.INTASEND_ENV || 'sandbox').toLowerCase();
+    return envRaw === 'production' || envRaw === 'live' ? 'production' : 'sandbox';
+  }
+
+  isConfigured(): boolean {
+    return Boolean(this.getSecretKey());
+  }
+
+  isHostedCheckoutConfigured(): boolean {
+    return Boolean(this.getSecretKey() && this.getPublicKey());
+  }
+
+  isWebhookConfigured(): boolean {
+    return Boolean(this.getWebhookChallenge());
+  }
+
+  async initiateMpesaStk(params: MpesaStkInitParams): Promise<MpesaStkInitResult> {
+    const secretKey = this.getSecretKey();
+    if (!secretKey) {
+      return {
+        success: false,
+        provider: this.providerName,
+        reference: params.reference,
+        status: 'failed',
+        displayText: 'IntaSend API credentials are not configured on the server.',
+        error: 'INTASEND_SECRET_KEY must be configured on the server.',
+      };
+    }
+
+    const msisdn = normalizeDarajaMsisdn(params.phone);
+    if (!/^254(7|1)\d{8}$/.test(msisdn)) {
+      return {
+        success: false,
+        provider: this.providerName,
+        reference: params.reference,
+        status: 'failed',
+        displayText: 'Enter a valid Safaricom M-Pesa phone number (e.g. 07XX or 01XX).',
+        error: 'Phone number must be a valid 12-digit Kenyan mobile number (2547XXXXXXXX or 2541XXXXXXXX).',
+      };
+    }
+
+    const amountKes = Math.round(Number(params.amountKes));
+    if (!Number.isFinite(amountKes) || amountKes < 1) {
+      return {
+        success: false,
+        provider: this.providerName,
+        reference: params.reference,
+        status: 'failed',
+        displayText: 'Invalid KES amount.',
+        error: 'Amount must be at least KES 1.',
+      };
+    }
+
+    try {
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 20_000);
+      let resp: Response;
+      let data: any = {};
+      try {
+        resp = await fetch(`${IntaSendAdapter.BASE_URL}/payment/mpesa-stk-push/`, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${secretKey}`,
+            'Content-Type': 'application/json',
+            Accept: 'application/json',
+          },
+          body: JSON.stringify({
+            amount: amountKes,
+            phone_number: msisdn,
+            api_ref: params.reference,
+          }),
+          signal: controller.signal,
+        });
+        data = await resp.json().catch(() => ({}));
+      } finally {
+        clearTimeout(timeout);
+      }
+
+      const invoiceId = String(data?.invoice?.invoice_id || data?.id || '').trim();
+      if (!resp.ok || !invoiceId) {
+        const errMsg =
+          data?.errors?.[0]?.detail ||
+          data?.detail ||
+          data?.message ||
+          data?.error ||
+          `IntaSend M-Pesa STK Push failed (${resp.status}).`;
+        return {
+          success: false,
+          provider: this.providerName,
+          reference: params.reference,
+          status: 'failed',
+          displayText: errMsg,
+          error: errMsg,
+        };
+      }
+
+      const msg = `IntaSend M-Pesa prompt sent to +${msisdn}. Enter your M-Pesa PIN to pay KES ${amountKes.toLocaleString()}.`;
+      return {
+        success: true,
+        provider: this.providerName,
+        reference: params.reference,
+        checkoutRequestId: invoiceId,
+        customerMessage: msg,
+        status: 'pending',
+        displayText: msg,
+      };
+    } catch (err: any) {
+      return {
+        success: false,
+        provider: this.providerName,
+        reference: params.reference,
+        status: 'failed',
+        displayText: err?.message || 'Unable to reach IntaSend payment API.',
+        error: err?.message || 'IntaSend M-Pesa STK Push request failed.',
+      };
+    }
+  }
+
+  async initiateHostedCheckout(params: HostedCheckoutInitParams): Promise<HostedCheckoutInitResult> {
+    const secretKey = this.getSecretKey();
+    const publicKey = this.getPublicKey();
+    if (!secretKey || !publicKey) {
+      return {
+        success: false,
+        provider: 'intasend',
+        reference: params.reference,
+        status: 'failed',
+        displayText: 'IntaSend Hosted Checkout requires both INTASEND_PUBLIC_KEY and INTASEND_SECRET_KEY.',
+        error: 'IntaSend Hosted Checkout keys are not configured on the server.',
+      };
+    }
+
+    const amountKes = Math.round(Number(params.amountKes));
+    if (!Number.isFinite(amountKes) || amountKes < 1) {
+      return {
+        success: false,
+        provider: 'intasend',
+        reference: params.reference,
+        status: 'failed',
+        displayText: 'Invalid KES amount.',
+        error: 'Amount must be at least KES 1.',
+      };
+    }
+
+    if (!params.email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(params.email.trim())) {
+      return {
+        success: false,
+        provider: 'intasend',
+        reference: params.reference,
+        status: 'failed',
+        displayText: 'A valid billing email address is required for card checkout.',
+        error: 'Valid customer email is required for IntaSend Hosted Checkout.',
+      };
+    }
+
+    if (!params.redirectUrl || !/^https?:\/\//i.test(params.redirectUrl)) {
+      return {
+        success: false,
+        provider: 'intasend',
+        reference: params.reference,
+        status: 'failed',
+        displayText: 'Checkout return URL is missing.',
+        error: 'Valid redirect_url is required for IntaSend Hosted Checkout.',
+      };
+    }
+
+    const normalizedPhone = params.phone ? normalizeDarajaMsisdn(params.phone) : '';
+    const hasValidPhone = /^254(7|1)\d{8}$/.test(normalizedPhone);
+
+    try {
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 20_000);
+      let resp: Response;
+      let data: any = {};
+      try {
+        resp = await fetch(`${IntaSendAdapter.BASE_URL}/checkout/`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Accept: 'application/json',
+            'X-IntaSend-Public-API-Key': publicKey,
+          },
+          body: JSON.stringify({
+            public_key: publicKey,
+            amount: amountKes,
+            currency: 'KES',
+            email: params.email.trim(),
+            first_name: (params.firstName || 'SokoPoS').trim().slice(0, 60),
+            last_name: (params.lastName || 'Merchant').trim().slice(0, 60),
+            ...(hasValidPhone ? { phone_number: normalizedPhone } : {}),
+            api_ref: params.reference,
+            redirect_url: params.redirectUrl,
+          }),
+          signal: controller.signal,
+        });
+        data = await resp.json().catch(() => ({}));
+      } finally {
+        clearTimeout(timeout);
+      }
+
+      const checkoutId = String(data?.id || '').trim();
+      const checkoutUrl = String(data?.url || '').trim();
+      if (!resp.ok || !checkoutId || !checkoutUrl) {
+        const errMsg =
+          data?.errors?.[0]?.detail ||
+          data?.detail ||
+          data?.message ||
+          data?.error ||
+          `IntaSend Hosted Checkout initialization failed (${resp.status}).`;
+        return {
+          success: false,
+          provider: 'intasend',
+          reference: params.reference,
+          status: 'failed',
+          displayText: errMsg,
+          error: errMsg,
+        };
+      }
+
+      return {
+        success: true,
+        provider: 'intasend',
+        reference: params.reference,
+        checkoutId,
+        checkoutUrl,
+        signature: data?.signature ? String(data.signature) : undefined,
+        status: 'pending',
+        displayText: 'Redirecting to IntaSend secure checkout for Card or M-Pesa authorization.',
+      };
+    } catch (err: any) {
+      return {
+        success: false,
+        provider: 'intasend',
+        reference: params.reference,
+        status: 'failed',
+        displayText: err?.message || 'Unable to reach IntaSend Hosted Checkout API.',
+        error: err?.message || 'IntaSend Hosted Checkout request failed.',
+      };
+    }
+  }
+
+  async verifyTransaction(
+    lookupKey: string,
+    options?: { isCheckoutId?: boolean; signature?: string }
+  ): Promise<PaymentVerificationResult> {
+    const secretKey = this.getSecretKey();
+    if (!secretKey) {
+      return {
+        verified: false,
+        provider: this.providerName,
+        reference: lookupKey,
+        status: 'failed',
+        error: 'IntaSend secret key is not configured on the server.',
+      };
+    }
+    if (!lookupKey) {
+      return {
+        verified: false,
+        provider: this.providerName,
+        reference: lookupKey,
+        status: 'failed',
+        error: 'Invoice or checkout identifier is required for IntaSend status verification.',
+      };
+    }
+
+    const looksLikeCheckoutUuid =
+      options?.isCheckoutId ||
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(lookupKey) ||
+      lookupKey.includes('-');
+    const cacheKey = `${this.getEnvironment()}:${looksLikeCheckoutUuid ? 'chk' : 'inv'}:${lookupKey}`;
+    const cached = IntaSendAdapter.statusCache.get(cacheKey);
+    const cacheTtlMs = cached?.result.status === 'pending' ? 4_000 : 30_000;
+    if (cached && Date.now() - cached.fetchedAt < cacheTtlMs) {
+      return cached.result;
+    }
+
+    const existingFlight = IntaSendAdapter.statusInFlight.get(cacheKey);
+    if (existingFlight) {
+      return existingFlight;
+    }
+
+    const runVerification = async (): Promise<PaymentVerificationResult> => {
+      try {
+        const requestBody = looksLikeCheckoutUuid
+          ? {
+              checkout_id: lookupKey,
+              ...(options?.signature ? { signature: options.signature } : {}),
+            }
+          : { invoice_id: lookupKey };
+
+        const controller = new AbortController();
+        const timeout = setTimeout(() => controller.abort(), 15_000);
+        let resp: Response;
+        let data: any = {};
+        try {
+          resp = await fetch(`${IntaSendAdapter.BASE_URL}/payment/status/`, {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${secretKey}`,
+              'Content-Type': 'application/json',
+              Accept: 'application/json',
+            },
+            body: JSON.stringify(requestBody),
+            signal: controller.signal,
+          });
+          data = await resp.json().catch(() => ({}));
+        } finally {
+          clearTimeout(timeout);
+        }
+
+        if (resp.status === 401 || resp.status === 403) {
+          const authErr =
+            data?.detail || data?.message || `IntaSend authentication failed (${resp.status}).`;
+          return {
+            verified: false,
+            provider: this.providerName,
+            reference: lookupKey,
+            status: 'failed',
+            gatewayResponse: authErr,
+            error: authErr,
+          };
+        }
+
+        if (resp.status === 429 || resp.status >= 500) {
+          return {
+            verified: false,
+            provider: this.providerName,
+            reference: lookupKey,
+            status: 'pending',
+            gatewayResponse: `IntaSend verification temporarily deferred (${resp.status}).`,
+          };
+        }
+
+        const invoice = data?.invoice || (data?.invoice_id || data?.state ? data : null);
+        if (!invoice) {
+          // A hosted checkout link before user completes payment returns { id, paid: false } or no invoice yet
+          if (resp.status === 404 && !looksLikeCheckoutUuid) {
+            return {
+              verified: false,
+              provider: this.providerName,
+              reference: lookupKey,
+              status: 'pending',
+              gatewayResponse: 'Awaiting IntaSend invoice confirmation.',
+            };
+          }
+          return {
+            verified: false,
+            provider: this.providerName,
+            reference: lookupKey,
+            status: 'pending',
+            checkoutId: looksLikeCheckoutUuid ? lookupKey : undefined,
+            gatewayResponse:
+              data?.detail || data?.message || 'Awaiting customer authorization on IntaSend.',
+          };
+        }
+
+        const state = String(invoice.state || '').trim().toUpperCase();
+        const rawAmount = Number(invoice.value ?? invoice.net_amount);
+        const amountKes = Number.isFinite(rawAmount) ? rawAmount : undefined;
+        const currency = invoice.currency ? String(invoice.currency).trim().toUpperCase() : 'KES';
+        const providerRaw = String(invoice.provider || '');
+        const channel = /card|visa|mastercard|apple|google/i.test(providerRaw)
+          ? 'card'
+          : 'mpesa_stk';
+        const receipt =
+          String(invoice.mpesa_reference || invoice.provider_ref || '').trim() || undefined;
+        const invoiceId = invoice.invoice_id ? String(invoice.invoice_id).trim() : undefined;
+
+        if (state === 'COMPLETE') {
+          return {
+            verified: true,
+            provider: this.providerName,
+            reference: invoice.api_ref ? String(invoice.api_ref) : lookupKey,
+            status: 'success',
+            amountKes,
+            currency,
+            channel,
+            mpesaReceiptNumber: receipt,
+            invoiceId,
+            checkoutId: looksLikeCheckoutUuid ? lookupKey : undefined,
+            netAmount: Number.isFinite(Number(invoice.net_amount))
+              ? Number(invoice.net_amount)
+              : undefined,
+            charges: Number.isFinite(Number(invoice.charges)) ? Number(invoice.charges) : undefined,
+            gatewayResponse: `IntaSend ${providerRaw || channel} payment COMPLETE`,
+            paidAt: invoice.updated_at ? String(invoice.updated_at) : new Date().toISOString(),
+          };
+        }
+
+        if (state === 'CANCELED' || state === 'CANCELLED') {
+          const reason =
+            String(invoice.failed_reason || '').trim() || 'IntaSend payment was cancelled.';
+          return {
+            verified: false,
+            provider: this.providerName,
+            reference: invoice.api_ref ? String(invoice.api_ref) : lookupKey,
+            status: 'abandoned',
+            amountKes,
+            currency,
+            channel,
+            invoiceId,
+            checkoutId: looksLikeCheckoutUuid ? lookupKey : undefined,
+            gatewayResponse: reason,
+            error: reason,
+          };
+        }
+
+        if (state === 'FAILED') {
+          const reason =
+            String(invoice.failed_reason || invoice.failed_code || '').trim() ||
+            'IntaSend payment failed or was declined.';
+          return {
+            verified: false,
+            provider: this.providerName,
+            reference: invoice.api_ref ? String(invoice.api_ref) : lookupKey,
+            status: 'failed',
+            amountKes,
+            currency,
+            channel,
+            invoiceId,
+            checkoutId: looksLikeCheckoutUuid ? lookupKey : undefined,
+            gatewayResponse: reason,
+            error: reason,
+          };
+        }
+
+        return {
+          verified: false,
+          provider: this.providerName,
+          reference: invoice.api_ref ? String(invoice.api_ref) : lookupKey,
+          status: 'pending',
+          amountKes,
+          currency,
+          channel,
+          invoiceId,
+          checkoutId: looksLikeCheckoutUuid ? lookupKey : undefined,
+          gatewayResponse: `IntaSend status: ${state || 'PENDING'}`,
+        };
+      } catch (err: any) {
+        return {
+          verified: false,
+          provider: this.providerName,
+          reference: lookupKey,
+          status: 'pending',
+          gatewayResponse: err?.message || 'Temporary network notice querying IntaSend payment status.',
+        };
+      }
+    };
+
+    const promise = runVerification()
+      .then((res) => {
+        IntaSendAdapter.statusCache.set(cacheKey, { result: res, fetchedAt: Date.now() });
+        if (IntaSendAdapter.statusCache.size > 300) {
+          const oldestKey = IntaSendAdapter.statusCache.keys().next().value;
+          if (oldestKey) IntaSendAdapter.statusCache.delete(oldestKey);
+        }
+        return res;
+      })
+      .finally(() => {
+        IntaSendAdapter.statusInFlight.delete(cacheKey);
+      });
+
+    IntaSendAdapter.statusInFlight.set(cacheKey, promise);
+    return promise;
+  }
+
+  verifyWebhookChallenge(providedChallenge?: string | null): boolean {
+    const expected = this.getWebhookChallenge();
+    const provided = String(providedChallenge || '').trim();
+    if (!expected || !provided) return false;
+    const expectedBuf = Buffer.from(expected, 'utf8');
+    const providedBuf = Buffer.from(provided, 'utf8');
+    if (expectedBuf.length !== providedBuf.length) return false;
+    return crypto.timingSafeEqual(expectedBuf, providedBuf);
+  }
+
+  verifyWebhookSignature(rawBody: string, signature: string | undefined): boolean {
+    if (signature && this.verifyWebhookChallenge(signature)) {
+      return true;
+    }
+    try {
+      const parsed = JSON.parse(rawBody || '{}');
+      return this.verifyWebhookChallenge(parsed?.challenge);
+    } catch {
+      return false;
+    }
+  }
+}
+
+export function getActivePaymentAdapter(provider?: PaymentProviderName): PaymentProviderAdapter {
+  if (provider === 'intasend') {
+    return new IntaSendAdapter();
+  }
   return new DarajaAdapter();
 }

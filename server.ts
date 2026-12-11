@@ -35,10 +35,12 @@ import {
   cleanDarajaEnvValue,
   DarajaAdapter,
   getActivePaymentAdapter,
+  IntaSendAdapter,
   parseDarajaStkCallback,
   PaymentChannel,
   PaymentFlowType,
   PaymentProviderAdapter,
+  PaymentProviderName,
   PaymentRecordChannel,
   PaymentRecordProvider,
 } from './src/server/paymentAdapter';
@@ -90,13 +92,23 @@ import {
 import {
   commitCloudWrite,
   deleteCloudDoc,
+  formatCloudErrorSummary,
   getCloudDoc,
   getCloudDocWithMeta,
+  getServerFirestoreQuotaStatus,
+  isAdcFirestoreDenied,
+  isServerFirestoreQuotaError,
+  markAdcFirestoreDenied,
   queryCloudDocs,
   readLegacyJsonFileSafe,
   resolveSharedSecretKey,
   setCloudDoc,
+  tripServerFirestoreQuotaCooldown,
 } from './src/server/cloudStateStore';
+import {
+  readR2InventoryMirror,
+  upsertR2InventoryMirrorSnapshot,
+} from './src/server/r2InventoryMirror';
 import {
   CANONICAL_ORIGIN,
   injectRouteSeoIntoHtml,
@@ -1188,7 +1200,10 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
 
       if (!resp.ok) {
         const errText = await resp.text().catch(() => '');
-        console.warn(`Firebase Service Account token exchange failed (${resp.status}):`, errText);
+        console.warn(
+          `Firebase Service Account token exchange failed (${resp.status}):`,
+          formatCloudErrorSummary(errText)
+        );
         if (resp.status === 400 || resp.status === 401 || resp.status === 403) {
           serviceAccountDenied = true;
         }
@@ -1202,8 +1217,8 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
         };
         return cachedServiceAccountToken.token;
       }
-    } catch (err) {
-      console.warn('Firebase Service Account JWT exchange error:', err);
+    } catch (err: any) {
+      console.warn('Firebase Service Account JWT exchange error:', formatCloudErrorSummary(err?.message || String(err)));
     }
     return null;
   }
@@ -1252,7 +1267,10 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
 
       if (!resp.ok) {
         const errText = await resp.text().catch(() => '');
-        console.warn(`Identity Toolkit OAuth exchange failed (${resp.status}):`, errText);
+        console.warn(
+          `Identity Toolkit OAuth exchange failed (${resp.status}):`,
+          formatCloudErrorSummary(errText)
+        );
         return null;
       }
       const data: any = await resp.json();
@@ -1263,8 +1281,8 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
         };
         return cachedIdentityToolkitToken.token;
       }
-    } catch (err) {
-      console.warn('Identity Toolkit JWT exchange error:', err);
+    } catch (err: any) {
+      console.warn('Identity Toolkit JWT exchange error:', formatCloudErrorSummary(err?.message || String(err)));
     }
     return null;
   }
@@ -1323,7 +1341,10 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
 
       if (!lookupResp.ok) {
         const errBody = await lookupResp.text().catch(() => '');
-        console.warn(`Identity Toolkit accounts:lookup failed (${lookupResp.status}):`, errBody);
+        console.warn(
+          `Identity Toolkit accounts:lookup failed (${lookupResp.status}):`,
+          formatCloudErrorSummary(errBody)
+        );
         return {
           ok: false,
           code: 'IDENTITY_LOOKUP_FAILED',
@@ -1350,7 +1371,10 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
 
         if (!createResp.ok) {
           const errBody = await createResp.text().catch(() => '');
-          console.warn(`Identity Toolkit accounts:create failed (${createResp.status}):`, errBody);
+          console.warn(
+            `Identity Toolkit accounts:create failed (${createResp.status}):`,
+            formatCloudErrorSummary(errBody)
+          );
           return {
             ok: false,
             code: 'IDENTITY_CREATE_FAILED',
@@ -1513,7 +1537,10 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
       });
       if (!lookupResp.ok) {
         const errBody = await lookupResp.text().catch(() => '');
-        console.warn(`Identity Toolkit accounts:lookup failed (${lookupResp.status}):`, errBody);
+        console.warn(
+          `Identity Toolkit accounts:lookup failed (${lookupResp.status}):`,
+          formatCloudErrorSummary(errBody)
+        );
         return {
           ok: false,
           found: false,
@@ -1594,7 +1621,7 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
     if (saToken) {
       return { token: saToken, source: 'service_account' };
     }
-    if (Date.now() >= gcpTokenFirestoreCooldownUntil) {
+    if (!isAdcFirestoreDenied() && Date.now() >= gcpTokenFirestoreCooldownUntil) {
       const adcToken = await getGcpAccessToken();
       if (adcToken) {
         return { token: adcToken, source: 'adc' };
@@ -1668,6 +1695,9 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
 
   async function hydrateStaffCredentialsFromFirestore(force = false): Promise<Record<string, StoredStaffCredential>> {
     const creds = loadStaffCredentials();
+    if (getServerFirestoreQuotaStatus().active) {
+      return creds;
+    }
     if (!force && Date.now() - lastFirestoreHydrationAt < 15_000 && lastFirestoreHydrationAt > 0) {
       return creds;
     }
@@ -1680,14 +1710,22 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
     try {
       let pageToken: string | undefined;
       do {
+        if (getServerFirestoreQuotaStatus().active) break;
         const url = `${firestoreDocBaseUrl()}?pageSize=500${pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : ''}`;
         const resp = await fetch(url, {
           headers: { Authorization: `Bearer ${admin.token}` },
         });
         if (!resp.ok) {
+          const errText = await resp.text().catch(() => '');
+          if (isServerFirestoreQuotaError(resp.status, errText)) {
+            tripServerFirestoreQuotaCooldown(`LIST staff_credentials (${resp.status}): ${errText}`);
+            break;
+          }
           if ((resp.status === 401 || resp.status === 403) && admin.source === 'adc') {
             cachedAdcToken = null;
-            gcpTokenFirestoreCooldownUntil = Date.now() + GCP_FIRESTORE_DENIED_COOLDOWN_MS;
+            gcpTokenFirestoreCooldownUntil =
+              Date.now() + (resp.status === 403 ? 60 * 60_000 : GCP_FIRESTORE_DENIED_COOLDOWN_MS);
+            markAdcFirestoreDenied(resp.status);
           }
           break;
         }
@@ -1719,13 +1757,14 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
       } while (pageToken);
 
       lastFirestoreHydrationAt = Date.now();
-    } catch (err) {
-      console.warn('Firestore staff_credentials hydration notice:', err);
+    } catch (err: any) {
+      console.warn('Firestore staff_credentials hydration notice:', err?.message || err);
     }
     return creds;
   }
 
   async function persistStaffCredentialToFirestore(cred: StoredStaffCredential, preferredBearerToken?: string): Promise<boolean> {
+    if (getServerFirestoreQuotaStatus().active) return false;
     const candidates = await resolveFirestoreCandidateTokens(preferredBearerToken);
     if (candidates.length === 0) return false;
 
@@ -1757,18 +1796,31 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
           lastFirestoreHydrationAt = 0;
           return true;
         }
+        const errText = await resp.text().catch(() => '');
+        if (isServerFirestoreQuotaError(resp.status, errText)) {
+          tripServerFirestoreQuotaCooldown(
+            `PATCH staff_credentials/${cred.cashierId} (${resp.status}): ${errText}`
+          );
+          return false;
+        }
         if ((resp.status === 401 || resp.status === 403) && source === 'adc') {
           cachedAdcToken = null;
-          gcpTokenFirestoreCooldownUntil = Date.now() + GCP_FIRESTORE_DENIED_COOLDOWN_MS;
+          gcpTokenFirestoreCooldownUntil =
+            Date.now() + (resp.status === 403 ? 60 * 60_000 : GCP_FIRESTORE_DENIED_COOLDOWN_MS);
+          markAdcFirestoreDenied(resp.status);
+          continue;
         }
         const hasNext = i < candidates.length - 1;
         if (!hasNext) {
-          const errText = await resp.text().catch(() => '');
-          console.warn('Firestore staff_credentials persist status:', resp.status, errText);
+          console.warn(
+            'Firestore staff_credentials persist status:',
+            resp.status,
+            formatCloudErrorSummary(errText)
+          );
         }
-      } catch (err) {
+      } catch (err: any) {
         if (i === candidates.length - 1) {
-          console.warn('Firestore staff_credentials persist notice:', err);
+          console.warn('Firestore staff_credentials persist notice:', err?.message || err);
         }
       }
     }
@@ -2629,6 +2681,16 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
         });
       }
 
+      const preQuotaStatus = getServerFirestoreQuotaStatus();
+      if (preQuotaStatus.active) {
+        return res.status(503).json({
+          success: false,
+          code: 'FIRESTORE_QUOTA_EXCEEDED',
+          retryAfterSeconds: preQuotaStatus.retryAfterSeconds,
+          error: `Firestore daily quota cooldown active (${preQuotaStatus.retryAfterSeconds}s remaining). Queued mutations safely paused.`,
+        });
+      }
+
       const adminToken = await getAdminFirestoreToken();
       if (!adminToken) {
         return res.status(503).json({
@@ -2786,8 +2848,21 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
         }
 
         const ok = await patchFirestoreDoc(col, docId, cleanDoc);
-        if (ok) ackedIds.push(mutId);
-        else failed.push({ id: mutId, error: 'Firestore sync patch failed.', retryable: true });
+        if (ok) {
+          ackedIds.push(mutId);
+        } else {
+          const midQuotaStatus = getServerFirestoreQuotaStatus();
+          if (midQuotaStatus.active) {
+            return res.status(503).json({
+              success: false,
+              code: 'FIRESTORE_QUOTA_EXCEEDED',
+              retryAfterSeconds: midQuotaStatus.retryAfterSeconds,
+              ackedIds,
+              error: `Firestore quota exhausted mid-batch; pausing remaining mutations (${midQuotaStatus.retryAfterSeconds}s).`,
+            });
+          }
+          failed.push({ id: mutId, error: 'Firestore sync patch failed.', retryable: true });
+        }
       }
 
       return res.json({ success: true, ackedIds, failed });
@@ -2880,8 +2955,13 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
       });
 
       if (!result.ok) {
+        if (result.retryAfterSeconds) {
+          res.setHeader('Retry-After', String(result.retryAfterSeconds));
+        }
         return res.status(503).json({
           success: false,
+          code: result.quotaExhausted ? 'FIRESTORE_QUOTA_EXCEEDED' : 'SEARCH_UNAVAILABLE',
+          ...(result.retryAfterSeconds ? { retryAfterSeconds: result.retryAfterSeconds } : {}),
           error: result.error || 'Server-side product search unavailable.',
         });
       }
@@ -2893,12 +2973,94 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
         hasMore: result.hasMore,
         backfilledCount: result.backfilledCount,
         mode: result.mode,
+        source: result.source || (result.mode === 'r2_mirror' ? 'r2_mirror' : 'firestore'),
+        quotaExhausted: Boolean(result.quotaExhausted),
+        ...(result.retryAfterSeconds ? { retryAfterSeconds: result.retryAfterSeconds } : {}),
+        ...(result.mirrorUpdatedAt ? { mirrorUpdatedAt: result.mirrorUpdatedAt } : {}),
       });
     } catch (err: any) {
       console.error('Error in /api/products/search:', err);
       return res.status(500).json({
         success: false,
         error: 'Failed to execute server-side product search.',
+      });
+    }
+  });
+
+  // Sync & Warm Tenant Cloudflare R2 Inventory Fallback Mirror (Catalog mutations, CSV imports, periodic sync)
+  app.post('/api/products/mirror/sync', async (req, res) => {
+    try {
+      const body = req.body && typeof req.body === 'object' ? req.body : {};
+      const targetBizId = String(body.businessId || '').trim();
+      const caller = await resolveTenantSearchOrPosCaller(req, res, targetBizId);
+      if (!caller) return;
+
+      const products = Array.isArray(body.products) ? body.products.slice(0, 5000) : [];
+      const deletedIds = Array.isArray(body.deletedIds)
+        ? body.deletedIds.slice(0, 1000).map((id: unknown) => String(id || '').trim()).filter(Boolean)
+        : undefined;
+      const categories = Array.isArray(body.categories) ? body.categories.slice(0, 500) : undefined;
+      const locations = Array.isArray(body.locations) ? body.locations.slice(0, 200) : undefined;
+      const allowedSources = new Set([
+        'catalog_mutation',
+        'csv_import',
+        'periodic_sync',
+        'atomic_sale_patch',
+      ]);
+      const source = allowedSources.has(String(body.source || ''))
+        ? (String(body.source) as 'catalog_mutation' | 'csv_import' | 'periodic_sync' | 'atomic_sale_patch')
+        : 'periodic_sync';
+
+      const syncRes = await upsertR2InventoryMirrorSnapshot({
+        businessId: caller.businessId,
+        products,
+        deletedIds,
+        categories,
+        locations,
+        replaceCatalog: Boolean(body.replaceCatalog),
+        source,
+      });
+
+      return res.json({
+        success: syncRes.ok,
+        productCount: syncRes.productCount,
+        updatedAt: syncRes.updatedAt,
+        r2Persisted: syncRes.r2Persisted,
+      });
+    } catch (err: any) {
+      console.error('Error in /api/products/mirror/sync:', err);
+      return res.status(500).json({
+        success: false,
+        error: 'Failed to update R2 inventory mirror.',
+      });
+    }
+  });
+
+  // Authenticated Cold-Start / Quota-Failover R2 Inventory Mirror Read
+  app.get('/api/products/mirror', async (req, res) => {
+    try {
+      const targetBizId = String(req.query?.businessId || '').trim();
+      const caller = await resolveTenantSearchOrPosCaller(req, res, targetBizId);
+      if (!caller) return;
+
+      const snapshot = await readR2InventoryMirror(caller.businessId);
+      const quotaStatus = getServerFirestoreQuotaStatus();
+      return res.json({
+        success: true,
+        found: Boolean(snapshot),
+        updatedAt: snapshot?.updatedAt || null,
+        productCount: snapshot?.productCount || 0,
+        products: snapshot?.products || [],
+        categories: snapshot?.categories || [],
+        locations: snapshot?.locations || [],
+        quotaExhausted: quotaStatus.active,
+        retryAfterSeconds: quotaStatus.active ? quotaStatus.retryAfterSeconds : 0,
+      });
+    } catch (err: any) {
+      console.error('Error in GET /api/products/mirror:', err);
+      return res.status(500).json({
+        success: false,
+        error: 'Failed to read R2 inventory mirror.',
       });
     }
   });
@@ -2959,10 +3121,16 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
       });
 
       if (!commitResult.ok) {
+        if (commitResult.retryAfterSeconds) {
+          res.setHeader('Retry-After', String(commitResult.retryAfterSeconds));
+        }
         return res.status(commitResult.status).json({
           success: false,
           code: commitResult.code,
           error: commitResult.error,
+          ...(commitResult.retryAfterSeconds
+            ? { retryAfterSeconds: commitResult.retryAfterSeconds }
+            : {}),
           ...(commitResult.conflicts ? { conflicts: commitResult.conflicts } : {}),
           ...(commitResult.updatedProducts ? { updatedProducts: commitResult.updatedProducts } : {}),
         });
@@ -4343,8 +4511,9 @@ Instructions:
           parsedData = JSON.parse(text);
         }
       } catch (geminiError: any) {
-        console.error('Gemini invoice parsing error:', geminiError?.message);
-        lastError = geminiError;
+        const cleanGeminiErr = formatCloudErrorSummary(geminiError?.message || String(geminiError || ''));
+        console.error('Gemini invoice parsing error:', cleanGeminiErr);
+        lastError = new Error(cleanGeminiErr);
       }
 
       if (!parsedData || !Array.isArray(parsedData.lineItems) || parsedData.lineItems.length === 0) {
@@ -4442,7 +4611,10 @@ Extract:
           parsedData = JSON.parse(text);
         }
       } catch (geminiError: any) {
-        console.warn('Gemini package parsing fallback activated:', geminiError?.message);
+        console.warn(
+          'Gemini package parsing fallback activated:',
+          formatCloudErrorSummary(geminiError?.message || String(geminiError || ''))
+        );
       }
 
       // Robust fallback if Gemini was offline, key missing, or test sample passed
@@ -4744,7 +4916,7 @@ Extract:
     docId: string,
     preferredBearerToken?: string
   ): Promise<boolean> {
-    if (!docId) return false;
+    if (!docId || getServerFirestoreQuotaStatus().active) return false;
     const candidates = await resolveFirestoreCandidateTokens(preferredBearerToken, true);
     if (candidates.length === 0) return false;
     const url = `${firestoreCollectionUrl(collection)}/${encodeURIComponent(docId)}`;
@@ -4756,9 +4928,16 @@ Extract:
           headers: { Authorization: `Bearer ${token}` },
         });
         if (resp.ok || resp.status === 404) return true;
+        const errText = await resp.text().catch(() => '');
+        if (isServerFirestoreQuotaError(resp.status, errText)) {
+          tripServerFirestoreQuotaCooldown(`DELETE ${collection}/${docId} (${resp.status}): ${errText}`);
+          return false;
+        }
         if ((resp.status === 401 || resp.status === 403) && source === 'adc') {
           cachedAdcToken = null;
-          gcpTokenFirestoreCooldownUntil = Date.now() + GCP_FIRESTORE_DENIED_COOLDOWN_MS;
+          gcpTokenFirestoreCooldownUntil =
+            Date.now() + (resp.status === 403 ? 60 * 60_000 : GCP_FIRESTORE_DENIED_COOLDOWN_MS);
+          markAdcFirestoreDenied(resp.status);
         }
       } catch {
         // try next token
@@ -7945,12 +8124,15 @@ Extract:
     businessId?: string;
     locationId?: string;
     darajaEnv?: 'sandbox' | 'production';
+    gatewayEnv?: 'sandbox' | 'production';
     ownerEmail?: string;
+    customerEmail?: string;
     planId?: string;
     billingCycle?: 'monthly' | 'annual';
     durationDays?: number;
     checkoutRequestId?: string;
     merchantRequestId?: string;
+    checkoutSignature?: string;
     mpesaReceiptNumber?: string;
     authorizationUrl?: string;
     phone?: string;
@@ -7965,11 +8147,23 @@ Extract:
   }
 
   const darajaAdapter = new DarajaAdapter();
+  const intasendAdapter = new IntaSendAdapter();
   const paymentIntents = new Map<string, StoredPaymentIntent>();
   const checkoutRequestToRef = new Map<string, string>();
   const processedSubscriptionRefs = new Set<string>();
 
-  function resolveAdapterForPayment(): PaymentProviderAdapter {
+  function normalizeRecordProvider(raw?: any): PaymentRecordProvider {
+    if (raw === 'paystack') return 'paystack';
+    if (raw === 'intasend') return 'intasend';
+    return 'daraja';
+  }
+
+  function resolveAdapterForPayment(preferredProvider?: any): PaymentProviderAdapter {
+    if (preferredProvider === 'intasend') return intasendAdapter;
+    if (preferredProvider === 'daraja') return darajaAdapter;
+    if (!darajaAdapter.isConfigured() && intasendAdapter.isConfigured()) {
+      return intasendAdapter;
+    }
     return darajaAdapter;
   }
 
@@ -7984,12 +8178,16 @@ Extract:
       status: intent.status,
       businessId: intent.businessId,
       darajaEnv: intent.darajaEnv,
+      gatewayEnv: intent.gatewayEnv,
       ownerEmail: intent.ownerEmail,
+      customerEmail: intent.customerEmail,
       planId: intent.planId,
       billingCycle: intent.billingCycle,
       durationDays: intent.durationDays,
       checkoutRequestId: intent.checkoutRequestId,
       merchantRequestId: intent.merchantRequestId,
+      checkoutSignature: intent.checkoutSignature,
+      authorizationUrl: intent.authorizationUrl,
       mpesaReceiptNumber: intent.mpesaReceiptNumber,
       phone: intent.phone,
       resolvedBy: intent.resolvedBy,
@@ -8265,6 +8463,16 @@ Extract:
     getIntentStatus: async (reference) =>
       paymentIntents.get(reference)?.status ||
       (await getSubscriptionIntentByRefAsync(reference).catch(() => null))?.status,
+    isAnyGatewayConfigured: () => darajaAdapter.isConfigured() || intasendAdapter.isConfigured(),
+    verifyTaskTransaction: async (task) => {
+      if (task.provider === 'intasend') {
+        return intasendAdapter.verifyTransaction(task.checkoutRequestId, {
+          isCheckoutId: task.channel === 'card',
+          signature: task.checkoutSignature,
+        });
+      }
+      return darajaAdapter.verifyTransaction(task.checkoutRequestId);
+    },
     fetchPendingFromStore: async () => {
       const taskMap = new Map<string, PendingDarajaSubscriptionTask>();
 
@@ -8279,6 +8487,9 @@ Extract:
         taskMap.set(item.reference, {
           reference: item.reference,
           checkoutRequestId: item.checkoutRequestId,
+          provider: item.provider === 'intasend' ? 'intasend' : 'daraja',
+          channel: item.channel === 'card' ? 'card' : 'mpesa_stk',
+          checkoutSignature: item.checkoutSignature,
           businessId: item.businessId,
           planId: item.planId,
           billingCycle: item.billingCycle === 'annual' ? 'annual' : 'monthly',
@@ -8294,13 +8505,16 @@ Extract:
       const docs = await queryFirestoreDocs('payment_records', 'status', 'pending', 50).catch(() => []);
       for (const doc of docs) {
         if (
-          doc.provider === 'daraja' &&
+          (doc.provider === 'daraja' || doc.provider === 'intasend') &&
           doc.flowType === 'subscription' &&
           doc.checkoutRequestId &&
           doc.reference
         ) {
           const ref = String(doc.reference);
           const checkoutRequestId = String(doc.checkoutRequestId);
+          const docProvider: 'daraja' | 'intasend' =
+            doc.provider === 'intasend' ? 'intasend' : 'daraja';
+          const docChannel: 'mpesa_stk' | 'card' = doc.channel === 'card' ? 'card' : 'mpesa_stk';
           const vaultRecord = await getSubscriptionIntentByRefAsync(ref).catch(() => null);
           if (vaultRecord && vaultRecord.status !== 'pending' && vaultRecord.status !== 'pay_offline') {
             continue;
@@ -8310,9 +8524,9 @@ Extract:
           if (!paymentIntents.has(ref)) {
             paymentIntents.set(ref, {
               reference: ref,
-              provider: 'daraja',
+              provider: docProvider,
               flowType: 'subscription',
-              channel: 'mpesa_stk',
+              channel: docChannel,
               amountKes: Number(doc.amountKes || 0),
               status: 'pending',
               businessId: doc.businessId ? String(doc.businessId) : undefined,
@@ -8321,6 +8535,7 @@ Extract:
               durationDays: doc.durationDays ? Number(doc.durationDays) : undefined,
               checkoutRequestId,
               merchantRequestId: doc.merchantRequestId ? String(doc.merchantRequestId) : undefined,
+              authorizationUrl: doc.authorizationUrl ? String(doc.authorizationUrl) : undefined,
               phone: doc.phone ? String(doc.phone) : undefined,
               createdAt: String(doc.createdAt || new Date().toISOString()),
             });
@@ -8329,6 +8544,8 @@ Extract:
             taskMap.set(ref, {
               reference: ref,
               checkoutRequestId,
+              provider: docProvider,
+              channel: docChannel,
               businessId: doc.businessId ? String(doc.businessId) : undefined,
               planId: doc.planId ? String(doc.planId) : undefined,
               billingCycle: doc.billingCycle === 'annual' ? 'annual' : 'monthly',
@@ -8346,6 +8563,53 @@ Extract:
     },
     onResolvedSuccess: async (task, verification) => {
       const nowIso = verification.paidAt || new Date().toISOString();
+      const resolvedProvider: 'daraja' | 'intasend' =
+        task.provider === 'intasend' || verification.provider === 'intasend' ? 'intasend' : 'daraja';
+      const resolvedChannel: PaymentRecordChannel =
+        task.channel === 'card' || verification.channel === 'card' ? 'card' : 'mpesa_stk';
+      const resolvedBy = resolvedProvider === 'intasend' ? 'intasend_poller' : 'stk_query_poller';
+
+      if (
+        (verification.currency && verification.currency !== 'KES') ||
+        (task.amountKes > 0 &&
+          verification.amountKes !== undefined &&
+          Math.round(verification.amountKes) < Math.round(task.amountKes))
+      ) {
+        const mismatchReason = `Verified amount/currency (${verification.currency || 'KES'} ${
+          verification.amountKes ?? 0
+        }) did not match expected KES ${task.amountKes}.`;
+        const failedIntent: StoredPaymentIntent = {
+          reference: task.reference,
+          provider: resolvedProvider,
+          flowType: 'subscription',
+          channel: resolvedChannel,
+          amountKes: task.amountKes,
+          businessId: task.businessId,
+          planId: task.planId,
+          billingCycle: task.billingCycle,
+          durationDays: task.durationDays,
+          checkoutRequestId: task.checkoutRequestId,
+          phone: task.phone,
+          status: 'failed',
+          resolvedBy,
+          gatewayResponse: mismatchReason,
+          createdAt: new Date(task.createdAtMs).toISOString(),
+          updatedAt: nowIso,
+        };
+        paymentIntents.set(task.reference, failedIntent);
+        await syncIntentToSubscriptionVault(failedIntent);
+        await patchFirestoreDoc('payment_records', task.reference, {
+          reference: task.reference,
+          provider: resolvedProvider,
+          status: 'failed',
+          gatewayResponse: mismatchReason,
+          resolvedBy,
+          pollAttempts: task.pollAttempts,
+          updatedAt: nowIso,
+        }).catch(() => {});
+        return;
+      }
+
       const existing =
         paymentIntents.get(task.reference) ||
         (await getSubscriptionIntentByRefAsync(task.reference).catch(() => null)) ||
@@ -8353,9 +8617,9 @@ Extract:
       const updatedIntent: StoredPaymentIntent = {
         ...(existing || {
           reference: task.reference,
-          provider: 'daraja',
+          provider: resolvedProvider,
           flowType: 'subscription',
-          channel: 'mpesa_stk',
+          channel: resolvedChannel,
           amountKes: task.amountKes,
           businessId: task.businessId,
           planId: task.planId,
@@ -8366,8 +8630,13 @@ Extract:
           createdAt: new Date(task.createdAtMs).toISOString(),
         }),
         status: 'success',
-        resolvedBy: 'stk_query_poller',
-        gatewayResponse: verification.gatewayResponse || 'Approved via Daraja STK Query',
+        channel: resolvedChannel,
+        resolvedBy,
+        gatewayResponse:
+          verification.gatewayResponse ||
+          (resolvedProvider === 'intasend'
+            ? 'Approved via IntaSend status verification'
+            : 'Approved via Daraja STK Query'),
         paidAt: nowIso,
         updatedAt: new Date().toISOString(),
         ...(verification.mpesaReceiptNumber
@@ -8379,16 +8648,16 @@ Extract:
       if (task.businessId) {
         const activatedSub = await activateSubscriptionFromPayment({
           reference: task.reference,
-          provider: 'daraja',
+          provider: resolvedProvider,
           businessId: task.businessId,
           planId: task.planId,
           billingCycle: task.billingCycle,
           durationDays: task.durationDays,
           amountKes: task.amountKes,
-          channel: 'mpesa_stk',
+          channel: resolvedChannel,
           paidAt: nowIso,
           mpesaReceiptNumber: updatedIntent.mpesaReceiptNumber,
-          telemetrySessionPrefix: 'daraja-poller',
+          telemetrySessionPrefix: `${resolvedProvider}-poller`,
         });
         if (activatedSub) {
           updatedIntent.activatedSubscription = activatedSub;
@@ -8400,10 +8669,11 @@ Extract:
 
       await patchFirestoreDoc('payment_records', task.reference, {
         reference: task.reference,
-        provider: 'daraja',
+        provider: resolvedProvider,
+        channel: resolvedChannel,
         status: 'success',
         gatewayResponse: updatedIntent.gatewayResponse,
-        resolvedBy: 'stk_query_poller',
+        resolvedBy,
         pollAttempts: task.pollAttempts,
         ...(updatedIntent.mpesaReceiptNumber
           ? { mpesaReceiptNumber: updatedIntent.mpesaReceiptNumber }
@@ -8414,6 +8684,11 @@ Extract:
     },
     onResolvedFailed: async (task, terminalStatus, reason) => {
       const nowIso = new Date().toISOString();
+      const resolvedProvider: 'daraja' | 'intasend' =
+        task.provider === 'intasend' ? 'intasend' : 'daraja';
+      const resolvedChannel: PaymentRecordChannel =
+        task.channel === 'card' ? 'card' : 'mpesa_stk';
+      const resolvedBy = resolvedProvider === 'intasend' ? 'intasend_poller' : 'stk_query_poller';
       const existing =
         paymentIntents.get(task.reference) ||
         (await getSubscriptionIntentByRefAsync(task.reference).catch(() => null)) ||
@@ -8421,9 +8696,9 @@ Extract:
       const failedIntent: StoredPaymentIntent = {
         ...(existing || {
           reference: task.reference,
-          provider: 'daraja',
+          provider: resolvedProvider,
           flowType: 'subscription',
-          channel: 'mpesa_stk',
+          channel: resolvedChannel,
           amountKes: task.amountKes,
           businessId: task.businessId,
           planId: task.planId,
@@ -8434,7 +8709,7 @@ Extract:
           createdAt: new Date(task.createdAtMs).toISOString(),
         }),
         status: terminalStatus,
-        resolvedBy: 'stk_query_poller',
+        resolvedBy,
         gatewayResponse: reason,
         updatedAt: nowIso,
       };
@@ -8443,10 +8718,10 @@ Extract:
 
       await patchFirestoreDoc('payment_records', task.reference, {
         reference: task.reference,
-        provider: 'daraja',
+        provider: resolvedProvider,
         status: terminalStatus,
         gatewayResponse: reason,
-        resolvedBy: 'stk_query_poller',
+        resolvedBy,
         pollAttempts: task.pollAttempts,
         updatedAt: nowIso,
       }).catch(() => {});
@@ -8459,19 +8734,39 @@ Extract:
 
   app.get('/api/payments/config', (req, res) => {
     const subscriptionMpesaAdapter = resolveAdapterForPayment();
+    const darajaConfigured = darajaAdapter.isConfigured();
     const darajaEnv = darajaAdapter.getEnvironment();
+    const intasendConfigured = intasendAdapter.isConfigured();
+    const intasendEnv = intasendAdapter.getEnvironment();
+    const intasendCheckoutConfigured = intasendAdapter.isHostedCheckoutConfigured();
+    const intasendWebhookReady = intasendAdapter.isWebhookConfigured();
+    const availableSubscriptionProviders: PaymentProviderName[] = [];
+    if (darajaConfigured) availableSubscriptionProviders.push('daraja');
+    if (intasendConfigured) availableSubscriptionProviders.push('intasend');
+    const intasendChannels: PaymentChannel[] = intasendConfigured
+      ? intasendCheckoutConfigured
+        ? ['mpesa_stk', 'card']
+        : ['mpesa_stk']
+      : [];
     const callbackInfo = resolveDarajaCallbackOriginInfo(req);
     return res.json({
       provider: subscriptionMpesaAdapter.providerName,
-      configured: subscriptionMpesaAdapter.isConfigured(),
+      configured: darajaConfigured || intasendConfigured,
       subscriptionMpesaProvider: subscriptionMpesaAdapter.providerName,
-      darajaConfigured: darajaAdapter.isConfigured(),
+      availableSubscriptionProviders,
+      darajaConfigured,
       darajaEnv,
+      intasendConfigured,
+      intasendEnv,
+      intasendCheckoutConfigured,
+      intasendWebhookReady,
+      intasendWebhookPath: '/api/payments/intasend/webhook',
+      intasendChannels,
       transactionType: darajaAdapter.getTransactionType(),
       callbackReady: darajaEnv !== 'production' || callbackInfo.isPublicHttps,
       r2VaultConfigured: getR2ConfigStatus().configured,
       firestoreAdminConfigured: hasServiceAccountCredentials(),
-      channels: ['mpesa_stk'],
+      channels: intasendCheckoutConfigured ? ['mpesa_stk', 'card'] : ['mpesa_stk'],
     });
   });
 
@@ -8515,7 +8810,7 @@ Extract:
         const biz = bizId ? bizMap.get(bizId) : undefined;
         mergedMap.set(ref, {
           reference: ref,
-          provider: doc.provider === 'paystack' ? 'paystack' : 'daraja',
+          provider: normalizeRecordProvider(doc.provider),
           flowType: doc.flowType === 'pos_sale' ? 'pos_sale' : 'subscription',
           channel: doc.channel === 'card' ? 'card' : 'mpesa_stk',
           amountKes: Number(doc.amountKes || 0),
@@ -8535,6 +8830,7 @@ Extract:
           durationDays: doc.durationDays ? Number(doc.durationDays) : undefined,
           checkoutRequestId: doc.checkoutRequestId ? String(doc.checkoutRequestId) : undefined,
           merchantRequestId: doc.merchantRequestId ? String(doc.merchantRequestId) : undefined,
+          authorizationUrl: doc.authorizationUrl ? String(doc.authorizationUrl) : undefined,
           mpesaReceiptNumber: doc.mpesaReceiptNumber ? String(doc.mpesaReceiptNumber) : undefined,
           phone: doc.phone ? String(doc.phone) : undefined,
           customerEmail: doc.customerEmail ? String(doc.customerEmail) : undefined,
@@ -8576,6 +8872,7 @@ Extract:
           durationDays: intent.durationDays || prev?.durationDays,
           checkoutRequestId: intent.checkoutRequestId || prev?.checkoutRequestId,
           merchantRequestId: intent.merchantRequestId || prev?.merchantRequestId,
+          authorizationUrl: intent.authorizationUrl || prev?.authorizationUrl,
           mpesaReceiptNumber: intent.mpesaReceiptNumber || prev?.mpesaReceiptNumber,
           phone: intent.phone || prev?.phone,
           ownerEmail: intent.ownerEmail || prev?.ownerEmail,
@@ -8601,6 +8898,7 @@ Extract:
         successCount: records.filter((r) => r.status === 'success').length,
         failedCount: records.filter((r) => r.status === 'failed' || r.status === 'abandoned').length,
         darajaCount: records.filter((r) => r.provider === 'daraja').length,
+        intasendCount: records.filter((r) => r.provider === 'intasend').length,
         paystackCount: records.filter((r) => r.provider === 'paystack').length,
         settledSubscriptionKes: records
           .filter((r) => r.status === 'success' && r.flowType === 'subscription')
@@ -8649,12 +8947,24 @@ Extract:
               headers: { Authorization: `Bearer ${token}` },
             });
             if (!resp.ok) {
+              const errText = await resp.text().catch(() => '');
+              if (isServerFirestoreQuotaError(resp.status, errText)) {
+                const retryAfter = tripServerFirestoreQuotaCooldown(`LIST businesses (${resp.status}): ${errText}`);
+                return res.status(503).json({
+                  success: false,
+                  businesses: [],
+                  code: 'FIRESTORE_QUOTA_EXCEEDED',
+                  retryAfterSeconds: retryAfter,
+                  error: `Firestore daily quota exhausted (${retryAfter}s cooldown).`,
+                });
+              }
               if ((resp.status === 401 || resp.status === 403) && source === 'adc') {
                 cachedAdcToken = null;
-                gcpTokenFirestoreCooldownUntil = Date.now() + GCP_FIRESTORE_DENIED_COOLDOWN_MS;
+                gcpTokenFirestoreCooldownUntil =
+                  Date.now() + (resp.status === 403 ? 60 * 60_000 : GCP_FIRESTORE_DENIED_COOLDOWN_MS);
+                markAdcFirestoreDenied(resp.status);
               }
-              const errText = await resp.text().catch(() => '');
-              lastStatusError = `Firestore returned HTTP ${resp.status}${errText ? `: ${errText.slice(0, 160)}` : ''}`;
+              lastStatusError = `Firestore returned HTTP ${resp.status}${errText ? `: ${formatCloudErrorSummary(errText)}` : ''}`;
               failed = true;
               break;
             }
@@ -9143,7 +9453,7 @@ Extract:
 
       const baseRecord = {
         reference: cleanRef,
-        provider: (memRecord?.provider || (dbRecord?.provider === 'paystack' ? 'paystack' : 'daraja')) as PaymentRecordProvider,
+        provider: (memRecord?.provider || normalizeRecordProvider(dbRecord?.provider)) as PaymentRecordProvider,
         flowType: (memRecord?.flowType || (dbRecord?.flowType === 'pos_sale' ? 'pos_sale' : 'subscription')) as PaymentFlowType,
         channel: (memRecord?.channel || (dbRecord?.channel === 'card' ? 'card' : 'mpesa_stk')) as PaymentChannel | 'card',
         amountKes: Number(memRecord?.amountKes ?? dbRecord?.amountKes ?? 0),
@@ -10424,11 +10734,11 @@ Extract:
 
   app.post('/api/payments/initiate', async (req, res) => {
     try {
-      const { flowType, channel, amountKes, phone, email, businessId, planId, metadata } = req.body || {};
+      const { flowType, channel, provider, amountKes, phone, email, businessId, planId, metadata } = req.body || {};
 
       const resolvedFlow: PaymentFlowType = flowType === 'subscription' ? 'subscription' : 'pos_sale';
-      if (channel === 'card') {
-        if (resolvedFlow === 'pos_sale') {
+      if (resolvedFlow === 'pos_sale') {
+        if (channel === 'card') {
           return res.status(422).json({
             success: false,
             code: 'PDQ_TERMINAL_ONLY',
@@ -10436,13 +10746,15 @@ Extract:
               'Card payments on the POS register use your external bank PDQ terminal. Complete the sale directly at the register.',
           });
         }
-        return res.status(422).json({
-          success: false,
-          code: 'CARD_CHECKOUT_REMOVED',
-          error: 'Store subscriptions use Safaricom M-Pesa STK Push via Daraja only.',
-        });
+        if (provider === 'intasend') {
+          return res.status(422).json({
+            success: false,
+            code: 'INTASEND_SUBSCRIPTION_ONLY',
+            error:
+              'IntaSend is reserved for platform subscription billing. POS register sales use your store Safaricom Daraja credentials.',
+          });
+        }
       }
-      const resolvedChannel: PaymentChannel = 'mpesa_stk';
 
       const bearerToken = extractBearerToken(req);
       let verifiedCaller: AuthenticatedCaller | null = null;
@@ -10502,6 +10814,7 @@ Extract:
       let adapter: PaymentProviderAdapter;
       let resolvedPosLocationId: string | undefined;
       let resolvedPosDarajaEnv: 'sandbox' | 'production' | undefined;
+      let resolvedChannel: PaymentChannel = 'mpesa_stk';
 
       if (resolvedFlow === 'pos_sale') {
         const cleanBizId = String(businessId || '').trim();
@@ -10535,7 +10848,24 @@ Extract:
         resolvedPosLocationId = resolvedMerchant.locationId || rawLocId;
         resolvedPosDarajaEnv = resolvedMerchant.credentials.environment;
       } else {
-        adapter = resolveAdapterForPayment();
+        if (provider !== undefined && provider !== 'daraja' && provider !== 'intasend') {
+          return res.status(400).json({
+            success: false,
+            code: 'INVALID_PAYMENT_PROVIDER',
+            error: 'Subscription payment provider must be either Safaricom Daraja or IntaSend.',
+          });
+        }
+        adapter = resolveAdapterForPayment(provider);
+        resolvedChannel = channel === 'card' ? 'card' : 'mpesa_stk';
+
+        if (adapter.providerName === 'daraja' && resolvedChannel === 'card') {
+          return res.status(422).json({
+            success: false,
+            code: 'CARD_REQUIRES_INTASEND',
+            error:
+              'Card and hosted checkout are handled through IntaSend. Switch gateway to IntaSend or pay with Safaricom Daraja M-Pesa STK Push.',
+          });
+        }
       }
 
       if (!adapter.isConfigured()) {
@@ -10543,7 +10873,25 @@ Extract:
           success: false,
           code: 'GATEWAY_NOT_CONFIGURED',
           provider: adapter.providerName,
-          error: 'Safaricom Daraja credentials are not configured on the server.',
+          error:
+            adapter.providerName === 'intasend'
+              ? 'IntaSend API credentials are not configured on the server.'
+              : 'Safaricom Daraja credentials are not configured on the server.',
+        });
+      }
+
+      if (
+        resolvedFlow === 'subscription' &&
+        adapter.providerName === 'intasend' &&
+        resolvedChannel === 'card' &&
+        !intasendAdapter.isHostedCheckoutConfigured()
+      ) {
+        return res.status(422).json({
+          success: false,
+          code: 'INTASEND_CHECKOUT_NOT_CONFIGURED',
+          provider: 'intasend',
+          error:
+            'IntaSend Hosted Checkout requires both INTASEND_PUBLIC_KEY and INTASEND_SECRET_KEY on the server.',
         });
       }
 
@@ -10681,7 +11029,7 @@ Extract:
                 if (Number.isFinite(ageMs) && ageMs >= 0 && ageMs <= PENDING_WINDOW_MS) {
                   activePending = {
                     reference: String(doc.reference),
-                    provider: doc.provider === 'paystack' ? 'paystack' : 'daraja',
+                    provider: normalizeRecordProvider(doc.provider),
                     flowType: 'subscription',
                     channel: doc.channel === 'card' ? 'card' : 'mpesa_stk',
                     amountKes: Number(doc.amountKes || 0),
@@ -10743,6 +11091,7 @@ Extract:
         ...(metadata || {}),
         flowType: resolvedFlow,
         channel: resolvedChannel,
+        provider: adapter.providerName,
         businessId: businessId || 'unknown',
         ...(resolvedPosLocationId ? { locationId: resolvedPosLocationId } : {}),
         ...(resolvedPosDarajaEnv ? { darajaEnv: resolvedPosDarajaEnv } : {}),
@@ -10751,8 +11100,125 @@ Extract:
       };
 
       const callbackInfo = resolveDarajaCallbackOriginInfo(req);
+
+      if (resolvedFlow === 'subscription' && adapter.providerName === 'intasend' && resolvedChannel === 'card') {
+        const redirectUrl = `${callbackInfo.originUrl}/?payment_ref=${encodeURIComponent(reference)}`;
+        const rawPayerLabel = String(
+          metadata?.customerName ||
+            metadata?.businessName ||
+            verifiedCaller?.email?.split('@')[0] ||
+            ''
+        )
+          .replace(/[^a-zA-Z0-9\s]/g, ' ')
+          .trim();
+        const callerNameParts = rawPayerLabel.split(/\s+/).filter(Boolean);
+        const firstName = callerNameParts[0] || 'SokoPoS';
+        const lastName = callerNameParts.slice(1).join(' ') || 'Merchant';
+
+        const hostedResult = await intasendAdapter.initiateHostedCheckout({
+          amountKes: effectiveAmountKes,
+          email: payerEmail,
+          reference,
+          redirectUrl,
+          phone: phone ? String(phone) : undefined,
+          firstName,
+          lastName,
+          metadata: sharedMeta,
+        });
+
+        if (!hostedResult.success || !hostedResult.checkoutUrl) {
+          return res.status(400).json(hostedResult);
+        }
+
+        const nowIso = new Date().toISOString();
+        const intasendEnv = intasendAdapter.getEnvironment();
+        const intentRecord: StoredPaymentIntent = {
+          reference: hostedResult.reference,
+          provider: 'intasend',
+          flowType: 'subscription',
+          channel: 'card',
+          amountKes: effectiveAmountKes,
+          status: 'pending',
+          businessId,
+          gatewayEnv: intasendEnv,
+          ownerEmail: subscriptionOwnerEmail || verifiedCaller?.email || payerEmail,
+          customerEmail: payerEmail,
+          planId: normalizedPlanId || planId,
+          billingCycle,
+          durationDays,
+          checkoutRequestId: hostedResult.checkoutId,
+          checkoutSignature: hostedResult.signature,
+          authorizationUrl: hostedResult.checkoutUrl,
+          ...(phone ? { phone: String(phone) } : {}),
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        };
+        paymentIntents.set(hostedResult.reference, intentRecord);
+        if (hostedResult.checkoutId) {
+          checkoutRequestToRef.set(hostedResult.checkoutId, hostedResult.reference);
+        }
+
+        await syncIntentToSubscriptionVault(intentRecord);
+
+        await patchFirestoreDoc(
+          'payment_records',
+          hostedResult.reference,
+          {
+            reference: hostedResult.reference,
+            provider: 'intasend',
+            flowType: 'subscription',
+            channel: 'card',
+            amountKes: effectiveAmountKes,
+            status: 'pending',
+            businessId: businessId || '',
+            ownerEmail: subscriptionOwnerEmail || verifiedCaller?.email || payerEmail,
+            planId: normalizedPlanId || planId || '',
+            billingCycle,
+            durationDays: durationDays || 30,
+            checkoutRequestId: hostedResult.checkoutId || '',
+            authorizationUrl: hostedResult.checkoutUrl,
+            phone: String(phone || ''),
+            customerEmail: payerEmail,
+            createdAt: nowIso,
+            updatedAt: nowIso,
+          },
+          undefined,
+          bearerToken
+        ).catch(() => {});
+
+        if (hostedResult.checkoutId) {
+          darajaPoller.enlistPendingTransaction({
+            reference: hostedResult.reference,
+            checkoutRequestId: hostedResult.checkoutId,
+            provider: 'intasend',
+            channel: 'card',
+            checkoutSignature: hostedResult.signature,
+            businessId,
+            planId: normalizedPlanId || planId,
+            billingCycle,
+            durationDays,
+            amountKes: effectiveAmountKes,
+            phone: phone ? String(phone) : undefined,
+            createdAtMs: Date.now(),
+            status: 'pending',
+          });
+        }
+
+        return res.json({
+          success: true,
+          provider: 'intasend',
+          mode: 'redirect',
+          reference: hostedResult.reference,
+          checkoutRequestId: hostedResult.checkoutId,
+          authorizationUrl: hostedResult.checkoutUrl,
+          status: 'pending',
+          displayText: hostedResult.displayText,
+        });
+      }
+
       if (
         resolvedFlow === 'subscription' &&
+        adapter.providerName === 'daraja' &&
         darajaAdapter.getEnvironment() === 'production' &&
         !callbackInfo.isPublicHttps
       ) {
@@ -10807,6 +11273,10 @@ Extract:
       }
 
       const nowIso = new Date().toISOString();
+      const subGatewayEnv =
+        result.provider === 'intasend'
+          ? intasendAdapter.getEnvironment()
+          : darajaAdapter.getEnvironment();
       const intentRecord: StoredPaymentIntent = {
         reference: result.reference,
         provider: result.provider,
@@ -10818,10 +11288,12 @@ Extract:
         ...(resolvedPosLocationId ? { locationId: resolvedPosLocationId } : {}),
         ...(resolvedPosDarajaEnv
           ? { darajaEnv: resolvedPosDarajaEnv }
-          : resolvedFlow === 'subscription'
+          : resolvedFlow === 'subscription' && result.provider === 'daraja'
           ? { darajaEnv: darajaAdapter.getEnvironment() }
           : {}),
+        ...(resolvedFlow === 'subscription' ? { gatewayEnv: subGatewayEnv } : {}),
         ownerEmail: subscriptionOwnerEmail || verifiedCaller?.email || payerEmail,
+        customerEmail: payerEmail,
         planId: normalizedPlanId || planId,
         billingCycle: resolvedFlow === 'subscription' ? billingCycle : undefined,
         durationDays,
@@ -10884,7 +11356,7 @@ Extract:
       ).catch(() => {});
 
       if (
-        result.provider === 'daraja' &&
+        (result.provider === 'daraja' || result.provider === 'intasend') &&
         resolvedFlow === 'subscription' &&
         result.checkoutRequestId &&
         (result.status === 'pending' || result.status === 'pay_offline')
@@ -10892,6 +11364,8 @@ Extract:
         darajaPoller.enlistPendingTransaction({
           reference: result.reference,
           checkoutRequestId: result.checkoutRequestId,
+          provider: result.provider,
+          channel: 'mpesa_stk',
           businessId,
           planId: normalizedPlanId || planId,
           billingCycle,
@@ -10910,6 +11384,181 @@ Extract:
     } catch (err: any) {
       console.error('Error in /api/payments/initiate:', err);
       return res.status(500).json({ success: false, error: err?.message || 'Payment initiation failed.' });
+    }
+  });
+
+  app.post('/api/payments/intasend/webhook', async (req, res) => {
+    try {
+      const providedChallenge = String(req.body?.challenge || req.headers['x-intasend-challenge'] || '').trim();
+      if (!intasendAdapter.verifyWebhookChallenge(providedChallenge)) {
+        return res.status(401).json({ success: false, error: 'Invalid or missing IntaSend webhook challenge.' });
+      }
+
+      const apiRef = String(req.body?.api_ref || '').trim();
+      const invoiceId = String(req.body?.invoice_id || '').trim();
+      const checkoutId = String(req.body?.checkout_id || req.body?.id || '').trim();
+
+      let ref =
+        apiRef ||
+        (invoiceId ? checkoutRequestToRef.get(invoiceId) : undefined) ||
+        (checkoutId ? checkoutRequestToRef.get(checkoutId) : undefined) ||
+        '';
+      let intent = ref ? paymentIntents.get(ref) : undefined;
+
+      if (!intent && ref) {
+        const vaultByRef = await getSubscriptionIntentByRefAsync(ref).catch(() => null);
+        if (vaultByRef) {
+          intent = { ...vaultByRef };
+          paymentIntents.set(ref, intent);
+        }
+      }
+
+      for (const lookupId of [invoiceId, checkoutId]) {
+        if (!intent && lookupId) {
+          const diskSub = await getSubscriptionIntentByCheckoutRequestId(lookupId).catch(() => null);
+          if (diskSub) {
+            ref = diskSub.reference;
+            intent = { ...diskSub };
+            checkoutRequestToRef.set(lookupId, ref);
+            paymentIntents.set(ref, intent);
+            break;
+          }
+        }
+      }
+
+      if (!intent && ref) {
+        const dbDoc = await getFirestoreDoc('payment_records', ref).catch(() => null);
+        if (dbDoc && dbDoc.reference) {
+          intent = {
+            reference: String(dbDoc.reference),
+            provider: normalizeRecordProvider(dbDoc.provider),
+            flowType: dbDoc.flowType === 'pos_sale' ? 'pos_sale' : 'subscription',
+            channel: dbDoc.channel === 'card' ? 'card' : 'mpesa_stk',
+            amountKes: Number(dbDoc.amountKes || 0),
+            status: (dbDoc.status as StoredPaymentIntent['status']) || 'pending',
+            businessId: dbDoc.businessId ? String(dbDoc.businessId) : undefined,
+            planId: dbDoc.planId ? String(dbDoc.planId) : undefined,
+            billingCycle: dbDoc.billingCycle === 'annual' ? 'annual' : 'monthly',
+            durationDays: dbDoc.durationDays ? Number(dbDoc.durationDays) : undefined,
+            checkoutRequestId: dbDoc.checkoutRequestId ? String(dbDoc.checkoutRequestId) : undefined,
+            authorizationUrl: dbDoc.authorizationUrl ? String(dbDoc.authorizationUrl) : undefined,
+            phone: dbDoc.phone ? String(dbDoc.phone) : undefined,
+            createdAt: String(dbDoc.createdAt || new Date().toISOString()),
+          };
+          paymentIntents.set(ref, intent);
+        }
+      }
+
+      if (!intent || intent.flowType !== 'subscription' || intent.provider !== 'intasend') {
+        return res.status(200).json({ received: true, ignored: true });
+      }
+
+      const verifyKey = invoiceId || intent.checkoutRequestId || ref;
+      const liveCheck = await intasendAdapter.verifyTransaction(verifyKey, {
+        isCheckoutId: !invoiceId && intent.channel === 'card',
+        signature: intent.checkoutSignature,
+      });
+
+      const nowIso = liveCheck.paidAt || new Date().toISOString();
+      if (liveCheck.verified && liveCheck.status === 'success') {
+        const paidKes = Number(liveCheck.amountKes || intent.amountKes || 0);
+        if (
+          (liveCheck.currency && liveCheck.currency !== 'KES') ||
+          (intent.amountKes > 0 && paidKes > 0 && Math.round(paidKes) < Math.round(intent.amountKes))
+        ) {
+          const mismatchMsg = `IntaSend webhook amount/currency (${liveCheck.currency || 'KES'} ${paidKes}) did not match expected KES ${intent.amountKes}.`;
+          intent.status = 'failed';
+          intent.resolvedBy = 'intasend_webhook';
+          intent.gatewayResponse = mismatchMsg;
+          intent.updatedAt = nowIso;
+          paymentIntents.set(intent.reference, intent);
+          await syncIntentToSubscriptionVault(intent);
+          await patchFirestoreDoc('payment_records', intent.reference, {
+            reference: intent.reference,
+            provider: 'intasend',
+            status: 'failed',
+            resolvedBy: 'intasend_webhook',
+            gatewayResponse: mismatchMsg,
+            updatedAt: nowIso,
+          }).catch(() => {});
+          darajaPoller.markResolved(intent.reference);
+          return res.status(200).json({ received: true, verified: false });
+        }
+
+        const resolvedChannel: PaymentRecordChannel =
+          liveCheck.channel === 'card' || intent.channel === 'card' ? 'card' : 'mpesa_stk';
+        const resolvedReceipt =
+          liveCheck.mpesaReceiptNumber ||
+          (req.body?.mpesa_reference ? String(req.body.mpesa_reference).trim() : undefined) ||
+          intent.mpesaReceiptNumber;
+
+        intent.status = 'success';
+        intent.channel = resolvedChannel;
+        intent.resolvedBy = 'intasend_webhook';
+        intent.gatewayResponse = liveCheck.gatewayResponse || 'Approved via IntaSend webhook';
+        intent.paidAt = nowIso;
+        intent.updatedAt = nowIso;
+        if (resolvedReceipt) intent.mpesaReceiptNumber = resolvedReceipt;
+
+        if (intent.businessId) {
+          const activatedSub = await activateSubscriptionFromPayment({
+            reference: intent.reference,
+            provider: 'intasend',
+            businessId: intent.businessId,
+            planId: intent.planId,
+            billingCycle: intent.billingCycle,
+            durationDays: intent.durationDays,
+            amountKes: intent.amountKes || paidKes,
+            channel: resolvedChannel,
+            paidAt: nowIso,
+            mpesaReceiptNumber: resolvedReceipt,
+            telemetrySessionPrefix: 'intasend-webhook',
+          });
+          if (activatedSub) {
+            intent.activatedSubscription = activatedSub;
+          }
+        }
+
+        paymentIntents.set(intent.reference, intent);
+        await syncIntentToSubscriptionVault(intent);
+        await patchFirestoreDoc('payment_records', intent.reference, {
+          reference: intent.reference,
+          provider: 'intasend',
+          channel: resolvedChannel,
+          status: 'success',
+          resolvedBy: 'intasend_webhook',
+          ...(resolvedReceipt ? { mpesaReceiptNumber: resolvedReceipt } : {}),
+          gatewayResponse: intent.gatewayResponse,
+          paidAt: nowIso,
+          updatedAt: nowIso,
+        }).catch(() => {});
+        darajaPoller.markResolved(intent.reference);
+        return res.status(200).json({ received: true, status: 'success' });
+      }
+
+      if (liveCheck.status === 'failed' || liveCheck.status === 'abandoned') {
+        intent.status = liveCheck.status;
+        intent.resolvedBy = 'intasend_webhook';
+        intent.gatewayResponse = liveCheck.error || liveCheck.gatewayResponse || 'IntaSend payment failed';
+        intent.updatedAt = nowIso;
+        paymentIntents.set(intent.reference, intent);
+        await syncIntentToSubscriptionVault(intent);
+        await patchFirestoreDoc('payment_records', intent.reference, {
+          reference: intent.reference,
+          provider: 'intasend',
+          status: liveCheck.status,
+          resolvedBy: 'intasend_webhook',
+          gatewayResponse: intent.gatewayResponse,
+          updatedAt: nowIso,
+        }).catch(() => {});
+        darajaPoller.markResolved(intent.reference);
+        return res.status(200).json({ received: true, status: liveCheck.status });
+      }
+
+      return res.status(200).json({ received: true, status: 'pending' });
+    } catch (err: any) {
+      console.error('Error in /api/payments/intasend/webhook:', err);
+      return res.status(200).json({ received: true });
     }
   });
 
@@ -11272,7 +11921,7 @@ Extract:
         if (dbRecord && dbRecord.reference) {
           cached = {
             reference: String(dbRecord.reference),
-            provider: dbRecord.provider === 'paystack' ? 'paystack' : 'daraja',
+            provider: normalizeRecordProvider(dbRecord.provider),
             flowType: dbRecord.flowType === 'pos_sale' ? 'pos_sale' : 'subscription',
             channel: dbRecord.channel === 'card' ? 'card' : 'mpesa_stk',
             amountKes: Number(dbRecord.amountKes || 0),
@@ -11288,6 +11937,7 @@ Extract:
             durationDays: dbRecord.durationDays ? Number(dbRecord.durationDays) : undefined,
             checkoutRequestId: dbRecord.checkoutRequestId ? String(dbRecord.checkoutRequestId) : undefined,
             merchantRequestId: dbRecord.merchantRequestId ? String(dbRecord.merchantRequestId) : undefined,
+            authorizationUrl: dbRecord.authorizationUrl ? String(dbRecord.authorizationUrl) : undefined,
             mpesaReceiptNumber: dbRecord.mpesaReceiptNumber ? String(dbRecord.mpesaReceiptNumber) : undefined,
             phone: dbRecord.phone ? String(dbRecord.phone) : undefined,
             gatewayResponse: dbRecord.gatewayResponse ? String(dbRecord.gatewayResponse) : undefined,
@@ -11434,12 +12084,12 @@ Extract:
         return res.status(404).json({
           verified: false,
           code: 'PAYMENT_REFERENCE_NOT_FOUND',
-          provider: 'daraja',
+          provider: cached?.provider || 'daraja',
           reference,
           status: 'failed',
           flowType: 'subscription',
           error:
-            'Subscription payment reference not found or missing its M-Pesa checkout session. Please start a new M-Pesa payment.',
+            'Subscription payment reference not found or missing its checkout session. Please start a new payment.',
         });
       }
 
@@ -11457,13 +12107,23 @@ Extract:
           });
         }
         verifyAdapter = new DarajaAdapter(resolvedMerchant.credentials);
+      } else if (cached?.provider === 'intasend') {
+        verifyAdapter = intasendAdapter;
       } else {
-        verifyAdapter = getActivePaymentAdapter();
+        verifyAdapter = getActivePaymentAdapter(cached?.provider === 'daraja' ? 'daraja' : undefined);
       }
 
       const verifyLookupKey = cached?.checkoutRequestId || reference;
 
-      const verification = await verifyAdapter.verifyTransaction(verifyLookupKey);
+      const verification =
+        verifyAdapter.providerName === 'intasend'
+          ? await intasendAdapter.verifyTransaction(verifyLookupKey, {
+              isCheckoutId: cached?.channel === 'card',
+              signature: cached?.checkoutSignature,
+            })
+          : await verifyAdapter.verifyTransaction(verifyLookupKey);
+      const resolvedByTag =
+        verifyAdapter.providerName === 'intasend' ? 'intasend_status_api' : 'daraja_stk_query';
       const clientReference = cached?.reference || reference;
 
       const resolvedFlowType = cached?.flowType || (verification.metadata?.flowType as PaymentFlowType | undefined);
@@ -11504,18 +12164,24 @@ Extract:
         normalizedPlanId
       ) {
         const paidKes = Number(verification.amountKes || cached?.amountKes || 0);
-        if (cached?.amountKes && paidKes > 0 && Math.round(paidKes) < Math.round(cached.amountKes)) {
+        if (
+          (verification.currency && verification.currency !== 'KES') ||
+          (cached?.amountKes && paidKes > 0 && Math.round(paidKes) < Math.round(cached.amountKes))
+        ) {
           return res.status(400).json({
             verified: false,
             reference: clientReference,
             status: 'failed',
-            error: `Verified amount (KES ${paidKes.toLocaleString()}) is less than the expected checkout amount (KES ${cached.amountKes.toLocaleString()}).`,
+            error: `Verified payment (${verification.currency || 'KES'} ${paidKes.toLocaleString()}) did not match the expected checkout amount (KES ${cached?.amountKes?.toLocaleString() || paidKes.toLocaleString()}).`,
           });
         }
 
         const durationDays =
           Number(cached?.durationDays || verification.metadata?.durationDays) ||
           (billingCycle === 'annual' ? 365 : 30);
+
+        const resolvedVerifyChannel: PaymentRecordChannel =
+          cached?.channel === 'card' || verification.channel === 'card' ? 'card' : 'mpesa_stk';
 
         activatedSubscription = await activateSubscriptionFromPayment({
           reference: clientReference,
@@ -11525,7 +12191,7 @@ Extract:
           billingCycle,
           durationDays,
           amountKes: paidKes,
-          channel: cached?.channel || (verification.channel === 'card' ? 'card' : 'mpesa_stk'),
+          channel: resolvedVerifyChannel,
           paidAt: verification.paidAt,
           mpesaReceiptNumber: verification.mpesaReceiptNumber || cached?.mpesaReceiptNumber,
           preferredBearerToken: bearerToken,
@@ -11538,8 +12204,9 @@ Extract:
           {
             reference: clientReference,
             provider: verification.provider || verifyAdapter.providerName,
+            channel: resolvedVerifyChannel,
             status: 'success',
-            resolvedBy: cached?.resolvedBy || 'daraja_stk_query',
+            resolvedBy: cached?.resolvedBy || resolvedByTag,
             ...(verification.mpesaReceiptNumber || cached?.mpesaReceiptNumber
               ? { mpesaReceiptNumber: verification.mpesaReceiptNumber || cached?.mpesaReceiptNumber }
               : {}),
@@ -11556,7 +12223,7 @@ Extract:
           reference: clientReference,
           provider: verification.provider || verifyAdapter.providerName,
           status: 'success',
-          resolvedBy: 'daraja_stk_query',
+          resolvedBy: resolvedByTag,
           gatewayResponse: verification.gatewayResponse || 'Approved',
           paidAt: verification.paidAt || new Date().toISOString(),
           updatedAt: new Date().toISOString(),
@@ -11580,6 +12247,7 @@ Extract:
 
       if (cached) {
         cached.status = verification.status;
+        if (verification.channel === 'card') cached.channel = 'card';
         cached.gatewayResponse = verification.gatewayResponse;
         cached.paidAt = verification.paidAt;
         cached.updatedAt = new Date().toISOString();
@@ -11587,7 +12255,7 @@ Extract:
         if (normalizedPlanId) cached.planId = normalizedPlanId;
         if (activatedSubscription) cached.activatedSubscription = activatedSubscription;
         if (verification.verified && verification.status === 'success' && !cached.resolvedBy) {
-          cached.resolvedBy = 'daraja_stk_query';
+          cached.resolvedBy = resolvedByTag;
         }
         paymentIntents.set(clientReference, cached);
         await syncIntentToSubscriptionVault(cached);
@@ -11603,7 +12271,7 @@ Extract:
             phone: cached.phone,
             status: verification.status,
             mpesaReceiptNumber: cached.mpesaReceiptNumber,
-            resolvedBy: verification.verified ? 'daraja_stk_query' : cached.resolvedBy,
+            resolvedBy: verification.verified ? resolvedByTag : cached.resolvedBy,
             gatewayResponse: verification.gatewayResponse,
             paidAt: verification.paidAt,
             createdAt: cached.createdAt,
@@ -11741,6 +12409,7 @@ Extract:
           billingCycle: rec.billingCycle === 'annual' ? 'annual' : 'monthly',
           durationDays: rec.durationDays,
           checkoutRequestId: rec.checkoutRequestId,
+          authorizationUrl: rec.authorizationUrl,
           mpesaReceiptNumber: rec.mpesaReceiptNumber,
           phone: rec.phone,
           customerEmail: rec.customerEmail || rec.ownerEmail,
@@ -11760,7 +12429,7 @@ Extract:
         mergedMap.set(ref, {
           ...(prev || {}),
           reference: ref,
-          provider: doc.provider === 'paystack' ? 'paystack' : 'daraja',
+          provider: normalizeRecordProvider(doc.provider),
           flowType: doc.flowType || prev?.flowType || 'subscription',
           channel: doc.channel === 'card' ? 'card' : 'mpesa_stk',
           amountKes: Number(doc.amountKes || prev?.amountKes || 0),
@@ -11770,6 +12439,7 @@ Extract:
           billingCycle: doc.billingCycle === 'annual' ? 'annual' : prev?.billingCycle || 'monthly',
           durationDays: doc.durationDays ? Number(doc.durationDays) : prev?.durationDays,
           checkoutRequestId: doc.checkoutRequestId ? String(doc.checkoutRequestId) : prev?.checkoutRequestId,
+          authorizationUrl: doc.authorizationUrl ? String(doc.authorizationUrl) : prev?.authorizationUrl,
           mpesaReceiptNumber: doc.mpesaReceiptNumber ? String(doc.mpesaReceiptNumber) : prev?.mpesaReceiptNumber,
           phone: doc.phone ? String(doc.phone) : prev?.phone,
           customerEmail: doc.customerEmail ? String(doc.customerEmail) : prev?.customerEmail,
@@ -11856,7 +12526,7 @@ Extract:
     fieldPaths?: string[],
     preferredBearerToken?: string
   ): Promise<boolean> {
-    if (!docId) return false;
+    if (!docId || getServerFirestoreQuotaStatus().active) return false;
     const candidates = await resolveFirestoreCandidateTokens(preferredBearerToken, true);
     if (candidates.length === 0) return false;
 
@@ -11887,18 +12557,28 @@ Extract:
 
         if ((resp.status === 401 || resp.status === 403) && source === 'adc') {
           cachedAdcToken = null;
-          gcpTokenFirestoreCooldownUntil = Date.now() + GCP_FIRESTORE_DENIED_COOLDOWN_MS;
+          gcpTokenFirestoreCooldownUntil =
+            Date.now() + (resp.status === 403 ? 60 * 60_000 : GCP_FIRESTORE_DENIED_COOLDOWN_MS);
+          markAdcFirestoreDenied(resp.status);
           continue;
+        }
+
+        const errText = await resp.text().catch(() => '');
+        if (isServerFirestoreQuotaError(resp.status, errText)) {
+          tripServerFirestoreQuotaCooldown(`PATCH ${collection}/${docId} (${resp.status}): ${errText}`);
+          return false;
         }
 
         const hasNext = i < candidates.length - 1;
         if (!hasNext) {
-          const errText = await resp.text().catch(() => '');
-          console.warn(`Firestore PATCH ${collection}/${docId} failed (${resp.status}):`, errText);
+          console.warn(
+            `Firestore PATCH ${collection}/${docId} failed (${resp.status}):`,
+            formatCloudErrorSummary(errText)
+          );
         }
-      } catch (err) {
+      } catch (err: any) {
         if (i === candidates.length - 1) {
-          console.warn(`Firestore PATCH ${collection}/${docId} notice:`, err);
+          console.warn(`Firestore PATCH ${collection}/${docId} notice:`, err?.message || err);
         }
       }
     }
@@ -11945,7 +12625,7 @@ Extract:
     docId: string,
     preferredBearerToken?: string
   ): Promise<Record<string, any> | null> {
-    if (!docId) return null;
+    if (!docId || getServerFirestoreQuotaStatus().active) return null;
     const candidates = await resolveFirestoreCandidateTokens(preferredBearerToken);
     if (candidates.length === 0) return null;
 
@@ -11963,10 +12643,17 @@ Extract:
         }
         if ((resp.status === 401 || resp.status === 403) && source === 'adc') {
           cachedAdcToken = null;
-          gcpTokenFirestoreCooldownUntil = Date.now() + GCP_FIRESTORE_DENIED_COOLDOWN_MS;
+          gcpTokenFirestoreCooldownUntil =
+            Date.now() + (resp.status === 403 ? 60 * 60_000 : GCP_FIRESTORE_DENIED_COOLDOWN_MS);
+          markAdcFirestoreDenied(resp.status);
           continue;
         }
         if (resp.status === 404) {
+          return null;
+        }
+        const errText = await resp.text().catch(() => '');
+        if (isServerFirestoreQuotaError(resp.status, errText)) {
+          tripServerFirestoreQuotaCooldown(`GET ${collection}/${docId} (${resp.status}): ${errText}`);
           return null;
         }
       } catch {
@@ -11981,6 +12668,7 @@ Extract:
     pageSize = 200,
     preferredBearerToken?: string
   ): Promise<Record<string, any>[]> {
+    if (getServerFirestoreQuotaStatus().active) return [];
     const candidates = await resolveFirestoreCandidateTokens(preferredBearerToken);
     if (candidates.length === 0) return [];
 
@@ -11996,9 +12684,16 @@ Extract:
           const docs = Array.isArray(json.documents) ? json.documents : [];
           return docs.map((d: any) => fromFirestoreDoc(d)).filter(Boolean) as Record<string, any>[];
         }
+        const errText = await resp.text().catch(() => '');
+        if (isServerFirestoreQuotaError(resp.status, errText)) {
+          tripServerFirestoreQuotaCooldown(`LIST ${collection} (${resp.status}): ${errText}`);
+          return [];
+        }
         if ((resp.status === 401 || resp.status === 403) && source === 'adc') {
           cachedAdcToken = null;
-          gcpTokenFirestoreCooldownUntil = Date.now() + GCP_FIRESTORE_DENIED_COOLDOWN_MS;
+          gcpTokenFirestoreCooldownUntil =
+            Date.now() + (resp.status === 403 ? 60 * 60_000 : GCP_FIRESTORE_DENIED_COOLDOWN_MS);
+          markAdcFirestoreDenied(resp.status);
           continue;
         }
       } catch {
@@ -12013,6 +12708,7 @@ Extract:
     maxDocs = 1500,
     preferredBearerToken?: string
   ): Promise<Record<string, any>[]> {
+    if (getServerFirestoreQuotaStatus().active) return [];
     const candidates = await resolveFirestoreCandidateTokens(preferredBearerToken);
     if (candidates.length === 0) return [];
 
@@ -12024,6 +12720,7 @@ Extract:
 
       try {
         while (collected.length < maxDocs) {
+          if (getServerFirestoreQuotaStatus().active) return collected;
           const batchSize = Math.min(500, maxDocs - collected.length);
           const qp = new URLSearchParams({ pageSize: String(batchSize) });
           if (pageToken) qp.set('pageToken', pageToken);
@@ -12032,9 +12729,16 @@ Extract:
             headers: { Authorization: `Bearer ${token}` },
           });
           if (!resp.ok) {
+            const errText = await resp.text().catch(() => '');
+            if (isServerFirestoreQuotaError(resp.status, errText)) {
+              tripServerFirestoreQuotaCooldown(`LIST ${collection} (${resp.status}): ${errText}`);
+              return collected;
+            }
             if ((resp.status === 401 || resp.status === 403) && source === 'adc') {
               cachedAdcToken = null;
-              gcpTokenFirestoreCooldownUntil = Date.now() + GCP_FIRESTORE_DENIED_COOLDOWN_MS;
+              gcpTokenFirestoreCooldownUntil =
+                Date.now() + (resp.status === 403 ? 60 * 60_000 : GCP_FIRESTORE_DENIED_COOLDOWN_MS);
+              markAdcFirestoreDenied(resp.status);
               tokenRejected = true;
             }
             break;
@@ -12067,6 +12771,7 @@ Extract:
     pageSize = 100,
     preferredBearerToken?: string
   ): Promise<Record<string, any>[]> {
+    if (getServerFirestoreQuotaStatus().active) return [];
     const candidates = await resolveFirestoreCandidateTokens(preferredBearerToken);
     if (candidates.length === 0) return [];
     const runQueryUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(firebaseProjectId)}/databases/${encodeURIComponent(firestoreDatabaseId)}/documents:runQuery`;
@@ -12101,9 +12806,16 @@ Extract:
             .map((r: any) => (r?.document ? fromFirestoreDoc(r.document) : null))
             .filter(Boolean) as Record<string, any>[];
         }
+        const errText = await resp.text().catch(() => '');
+        if (isServerFirestoreQuotaError(resp.status, errText)) {
+          tripServerFirestoreQuotaCooldown(`QUERY ${collection} (${resp.status}): ${errText}`);
+          return [];
+        }
         if ((resp.status === 401 || resp.status === 403) && source === 'adc') {
           cachedAdcToken = null;
-          gcpTokenFirestoreCooldownUntil = Date.now() + GCP_FIRESTORE_DENIED_COOLDOWN_MS;
+          gcpTokenFirestoreCooldownUntil =
+            Date.now() + (resp.status === 403 ? 60 * 60_000 : GCP_FIRESTORE_DENIED_COOLDOWN_MS);
+          markAdcFirestoreDenied(resp.status);
           continue;
         }
       } catch {
@@ -12119,6 +12831,7 @@ Extract:
     value: string | number | boolean,
     pageSize = 100
   ): Promise<Record<string, any>[]> {
+    if (getServerFirestoreQuotaStatus().active) return [];
     const admin = await getAdminFirestoreToken();
     if (!admin) return [];
     try {
@@ -12144,9 +12857,16 @@ Extract:
         }),
       });
       if (!resp.ok) {
+        const errText = await resp.text().catch(() => '');
+        if (isServerFirestoreQuotaError(resp.status, errText)) {
+          tripServerFirestoreQuotaCooldown(`QUERY ${collection} (${resp.status}): ${errText}`);
+          return [];
+        }
         if ((resp.status === 401 || resp.status === 403) && admin.source === 'adc') {
           cachedAdcToken = null;
-          gcpTokenFirestoreCooldownUntil = Date.now() + GCP_FIRESTORE_DENIED_COOLDOWN_MS;
+          gcpTokenFirestoreCooldownUntil =
+            Date.now() + (resp.status === 403 ? 60 * 60_000 : GCP_FIRESTORE_DENIED_COOLDOWN_MS);
+          markAdcFirestoreDenied(resp.status);
         }
         return [];
       }

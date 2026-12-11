@@ -24,6 +24,8 @@ export interface CloudDocMeta {
 export interface CloudCommitResult {
   ok: boolean;
   conflict: boolean;
+  quotaExhausted?: boolean;
+  retryAfterSeconds?: number;
   error?: string;
 }
 
@@ -39,6 +41,8 @@ export interface CloudStructuredQueryResult {
   ok: boolean;
   docs: Array<{ data: Record<string, any>; updateTime?: string; name?: string }>;
   indexMissing?: boolean;
+  quotaExhausted?: boolean;
+  retryAfterSeconds?: number;
   error?: string;
 }
 
@@ -49,11 +53,153 @@ export interface ResolvedSharedSecretKey {
   source: 'env' | 'r2' | 'firestore' | 'migrated_local' | 'generated_cloud' | 'ephemeral_fallback';
 }
 
+const SERVER_FIRESTORE_QUOTA_COOLDOWN_MS = 5 * 60 * 1000;
+let serverQuotaCooldownUntilMs = 0;
+let serverQuotaTriggerCount = 0;
+let serverQuotaLastError = '';
+let lastServerQuotaLogAtMs = 0;
+
+export function isServerFirestoreQuotaError(status: number, errText?: string): boolean {
+  if (status === 429) return true;
+  const text = String(errText || '');
+  return /RESOURCE_EXHAUSTED|Quota exceeded|Quota limit exceeded|Free daily read units|quota/i.test(
+    text
+  ) && status >= 400;
+}
+
+export function isServerFirestoreQuotaCooldownActive(): boolean {
+  return Date.now() < serverQuotaCooldownUntilMs;
+}
+
+export function getServerFirestoreQuotaStatus(): {
+  active: boolean;
+  untilMs: number;
+  retryAfterSeconds: number;
+  triggeredCount: number;
+  lastError: string;
+} {
+  const now = Date.now();
+  const active = now < serverQuotaCooldownUntilMs;
+  const retryAfterSeconds = active
+    ? Math.max(1, Math.ceil((serverQuotaCooldownUntilMs - now) / 1000))
+    : 0;
+  return {
+    active,
+    untilMs: serverQuotaCooldownUntilMs,
+    retryAfterSeconds,
+    triggeredCount: serverQuotaTriggerCount,
+    lastError: serverQuotaLastError,
+  };
+}
+
+export function tripServerFirestoreQuotaCooldown(
+  reason?: string,
+  retryAfterSecondsHint?: number
+): number {
+  const durationMs =
+    typeof retryAfterSecondsHint === 'number' &&
+    Number.isFinite(retryAfterSecondsHint) &&
+    retryAfterSecondsHint > 0
+      ? Math.min(15 * 60_000, Math.max(30_000, Math.round(retryAfterSecondsHint * 1000)))
+      : SERVER_FIRESTORE_QUOTA_COOLDOWN_MS;
+  const nextUntil = Date.now() + durationMs;
+  if (nextUntil > serverQuotaCooldownUntilMs) {
+    serverQuotaCooldownUntilMs = nextUntil;
+  }
+  serverQuotaTriggerCount += 1;
+  if (reason) {
+    serverQuotaLastError = formatCloudErrorSummary(String(reason)).slice(0, 240);
+  }
+  const now = Date.now();
+  if (now - lastServerQuotaLogAtMs > 60_000) {
+    lastServerQuotaLogAtMs = now;
+    console.warn(
+      `[CloudStore CircuitBreaker] Firestore 429 RESOURCE_EXHAUSTED detected — tripping ${Math.round(
+        durationMs / 1000
+      )}s server cooldown. (${serverQuotaLastError || 'Quota exhausted'})`
+    );
+  }
+  return Math.max(1, Math.ceil((serverQuotaCooldownUntilMs - now) / 1000));
+}
+
+function parseRetryAfterSecondsHeader(resp: Response): number | undefined {
+  const raw = resp.headers.get('retry-after');
+  if (!raw) return undefined;
+  const num = Number(raw);
+  if (Number.isFinite(num) && num > 0) return num;
+  const parsedDate = Date.parse(raw);
+  if (!Number.isNaN(parsedDate)) {
+    const diffSec = Math.ceil((parsedDate - Date.now()) / 1000);
+    if (diffSec > 0) return diffSec;
+  }
+  return undefined;
+}
+
+export function formatCloudErrorSummary(rawText?: string): string {
+  const clean = String(rawText || '').trim();
+  if (!clean) return 'Unknown error';
+  const braceIdx = clean.indexOf('{');
+  if (braceIdx !== -1) {
+    const prefix = clean.slice(0, braceIdx).replace(/\s+/g, ' ').trim();
+    const jsonCandidate = clean.slice(braceIdx);
+    try {
+      const parsed = JSON.parse(jsonCandidate);
+      const err = parsed?.error && typeof parsed.error === 'object' ? parsed.error : parsed;
+      const code = err?.code != null ? String(err.code) : '';
+      const status = typeof err?.status === 'string' ? err.status : '';
+      const msg =
+        typeof err?.message === 'string'
+          ? err.message
+          : typeof parsed?.error_description === 'string'
+          ? parsed.error_description
+          : '';
+      const head = [code, status].filter(Boolean).join(' ');
+      if (head || msg) {
+        const body = `${head}${head && msg ? ': ' : ''}${msg}`.replace(/\s+/g, ' ').trim();
+        return `${prefix ? `${prefix} ` : ''}${body}`.trim().slice(0, 220);
+      }
+    } catch {
+      // Partial or truncated JSON: extract code/status/message fields cleanly without leaking raw JSON braces
+      const codeMatch = jsonCandidate.match(/"code"\s*:\s*(\d+)/);
+      const statusMatch = jsonCandidate.match(/"status"\s*:\s*"([^"]+)"/);
+      const msgMatch = jsonCandidate.match(/"message"\s*:\s*"([^"]+)"/);
+      const head = [codeMatch?.[1], statusMatch?.[1]].filter(Boolean).join(' ');
+      const msg = msgMatch?.[1] || '';
+      if (head || msg) {
+        const body = `${head}${head && msg ? ': ' : ''}${msg}`.replace(/\s+/g, ' ').trim();
+        return `${prefix ? `${prefix} ` : ''}${body}`.trim().slice(0, 220);
+      }
+    }
+  }
+  return clean.replace(/\s+/g, ' ').trim().slice(0, 220);
+}
+
 let cachedFirebaseTarget: FirebaseTargetConfig | null = null;
 let cachedServiceAccountToken: { token: string; expiresAt: number } | null = null;
 let cachedAdcToken: { token: string; expiresAt: number } | null = null;
+let adcInFlight: Promise<string | null> | null = null;
 let serviceAccountDenied = false;
 let adcDeniedUntil = 0;
+let hasLoggedAdcDenialNotice = false;
+
+export function isAdcFirestoreDenied(): boolean {
+  return Date.now() < adcDeniedUntil;
+}
+
+export function markAdcFirestoreDenied(status: number): void {
+  cachedAdcToken = null;
+  const cooldownMs = status === 403 ? 60 * 60_000 : 5 * 60_000;
+  const nextUntil = Date.now() + cooldownMs;
+  if (nextUntil > adcDeniedUntil) {
+    adcDeniedUntil = nextUntil;
+  }
+  if (!hasLoggedAdcDenialNotice) {
+    hasLoggedAdcDenialNotice = true;
+    console.info(
+      `[CloudStore] Runtime ADC token returned HTTP ${status} for Firestore; using R2 mirror & user-scoped tokens instead.`
+    );
+  }
+}
 
 const sharedKeyCache = new Map<string, ResolvedSharedSecretKey>();
 const sharedKeyInFlight = new Map<string, Promise<ResolvedSharedSecretKey>>();
@@ -193,33 +339,43 @@ async function getAdcAccessToken(): Promise<string | null> {
   if (cachedAdcToken && Date.now() < cachedAdcToken.expiresAt - 60_000) {
     return cachedAdcToken.token;
   }
-  try {
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 1500);
-    const resp = await fetch(
-      'http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token',
-      {
-        headers: { 'Metadata-Flavor': 'Google' },
-        signal: controller.signal,
+  if (adcInFlight) return adcInFlight;
+
+  adcInFlight = (async () => {
+    try {
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 1500);
+      const resp = await fetch(
+        'http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token',
+        {
+          headers: { 'Metadata-Flavor': 'Google' },
+          signal: controller.signal,
+        }
+      );
+      clearTimeout(timeout);
+      if (!resp.ok) {
+        adcDeniedUntil = Date.now() + 5 * 60_000;
+        return null;
       }
-    );
-    clearTimeout(timeout);
-    if (!resp.ok) {
+      const data: any = await resp.json().catch(() => null);
+      if (data?.access_token) {
+        cachedAdcToken = {
+          token: String(data.access_token),
+          expiresAt: Date.now() + (Number(data.expires_in) || 3600) * 1000,
+        };
+        return cachedAdcToken.token;
+      }
+    } catch {
       adcDeniedUntil = Date.now() + 5 * 60_000;
-      return null;
     }
-    const data: any = await resp.json().catch(() => null);
-    if (data?.access_token) {
-      cachedAdcToken = {
-        token: String(data.access_token),
-        expiresAt: Date.now() + (Number(data.expires_in) || 3600) * 1000,
-      };
-      return cachedAdcToken.token;
-    }
-  } catch {
-    adcDeniedUntil = Date.now() + 5 * 60_000;
+    return null;
+  })();
+
+  try {
+    return await adcInFlight;
+  } finally {
+    adcInFlight = null;
   }
-  return null;
 }
 
 export async function getCloudFirestoreAdminToken(): Promise<{
@@ -339,6 +495,8 @@ export async function getCloudDocWithMeta(
   fallbackBearerToken?: string
 ): Promise<CloudDocMeta | null> {
   if (!docId) return { exists: false, data: null };
+  if (isServerFirestoreQuotaCooldownActive()) return null;
+
   const authHeader = await resolveFirestoreAuthHeader(fallbackBearerToken);
   if (!authHeader) return null;
 
@@ -351,9 +509,16 @@ export async function getCloudDocWithMeta(
       return { exists: false, data: null };
     }
     if (!resp.ok) {
+      const errText = await resp.text().catch(() => '');
+      if (isServerFirestoreQuotaError(resp.status, errText)) {
+        tripServerFirestoreQuotaCooldown(
+          `GET ${collection}/${docId} (${resp.status}): ${errText}`,
+          parseRetryAfterSecondsHeader(resp)
+        );
+        return null;
+      }
       if ((resp.status === 401 || resp.status === 403) && authHeader.source === 'adc') {
-        cachedAdcToken = null;
-        adcDeniedUntil = Date.now() + 5 * 60_000;
+        markAdcFirestoreDenied(resp.status);
       }
       return null;
     }
@@ -384,7 +549,7 @@ export async function patchCloudDoc(
   data: Record<string, any>,
   fieldPaths?: string[]
 ): Promise<boolean> {
-  if (!docId) return false;
+  if (!docId || isServerFirestoreQuotaCooldownActive()) return false;
   const admin = await getCloudFirestoreAdminToken();
   if (!admin) return false;
 
@@ -405,15 +570,25 @@ export async function patchCloudDoc(
       body: JSON.stringify({ fields }),
     });
     if (resp.ok) return true;
-    if ((resp.status === 401 || resp.status === 403) && admin.source === 'adc') {
-      cachedAdcToken = null;
-      adcDeniedUntil = Date.now() + 5 * 60_000;
-    }
     const errText = await resp.text().catch(() => '');
-    console.warn(`[CloudStore] PATCH ${collection}/${docId} failed (${resp.status}):`, errText.slice(0, 200));
+    if (isServerFirestoreQuotaError(resp.status, errText)) {
+      tripServerFirestoreQuotaCooldown(
+        `PATCH ${collection}/${docId} (${resp.status}): ${errText}`,
+        parseRetryAfterSecondsHeader(resp)
+      );
+      return false;
+    }
+    if ((resp.status === 401 || resp.status === 403) && admin.source === 'adc') {
+      markAdcFirestoreDenied(resp.status);
+      return false;
+    }
+    console.warn(
+      `[CloudStore] PATCH ${collection}/${docId} failed (${resp.status}):`,
+      formatCloudErrorSummary(errText)
+    );
     return false;
-  } catch (err) {
-    console.warn(`[CloudStore] PATCH ${collection}/${docId} error:`, err);
+  } catch (err: any) {
+    console.warn(`[CloudStore] PATCH ${collection}/${docId} notice:`, err?.message || err);
     return false;
   }
 }
@@ -423,7 +598,7 @@ export async function setCloudDoc(
   docId: string,
   data: Record<string, any>
 ): Promise<boolean> {
-  if (!docId) return false;
+  if (!docId || isServerFirestoreQuotaCooldownActive()) return false;
   const admin = await getCloudFirestoreAdminToken();
   if (!admin) return false;
 
@@ -440,21 +615,31 @@ export async function setCloudDoc(
       body: JSON.stringify({ fields }),
     });
     if (resp.ok) return true;
-    if ((resp.status === 401 || resp.status === 403) && admin.source === 'adc') {
-      cachedAdcToken = null;
-      adcDeniedUntil = Date.now() + 5 * 60_000;
-    }
     const errText = await resp.text().catch(() => '');
-    console.warn(`[CloudStore] SET ${collection}/${docId} failed (${resp.status}):`, errText.slice(0, 200));
+    if (isServerFirestoreQuotaError(resp.status, errText)) {
+      tripServerFirestoreQuotaCooldown(
+        `SET ${collection}/${docId} (${resp.status}): ${errText}`,
+        parseRetryAfterSecondsHeader(resp)
+      );
+      return false;
+    }
+    if ((resp.status === 401 || resp.status === 403) && admin.source === 'adc') {
+      markAdcFirestoreDenied(resp.status);
+      return false;
+    }
+    console.warn(
+      `[CloudStore] SET ${collection}/${docId} failed (${resp.status}):`,
+      formatCloudErrorSummary(errText)
+    );
     return false;
-  } catch (err) {
-    console.warn(`[CloudStore] SET ${collection}/${docId} error:`, err);
+  } catch (err: any) {
+    console.warn(`[CloudStore] SET ${collection}/${docId} notice:`, err?.message || err);
     return false;
   }
 }
 
 export async function deleteCloudDoc(collection: string, docId: string): Promise<boolean> {
-  if (!docId) return false;
+  if (!docId || isServerFirestoreQuotaCooldownActive()) return false;
   const admin = await getCloudFirestoreAdminToken();
   if (!admin) return false;
 
@@ -464,6 +649,19 @@ export async function deleteCloudDoc(collection: string, docId: string): Promise
       method: 'DELETE',
       headers: { Authorization: `Bearer ${admin.token}` },
     });
+    if (!resp.ok && resp.status !== 404) {
+      const errText = await resp.text().catch(() => '');
+      if (isServerFirestoreQuotaError(resp.status, errText)) {
+        tripServerFirestoreQuotaCooldown(
+          `DELETE ${collection}/${docId} (${resp.status}): ${errText}`,
+          parseRetryAfterSecondsHeader(resp)
+        );
+      }
+      if ((resp.status === 401 || resp.status === 403) && admin.source === 'adc') {
+        markAdcFirestoreDenied(resp.status);
+        return false;
+      }
+    }
     return resp.ok || resp.status === 404;
   } catch {
     return false;
@@ -476,6 +674,16 @@ export async function commitCloudBatch(
 ): Promise<CloudCommitResult> {
   if (!Array.isArray(writesInput) || writesInput.length === 0) {
     return { ok: true, conflict: false };
+  }
+  const quotaStatus = getServerFirestoreQuotaStatus();
+  if (quotaStatus.active) {
+    return {
+      ok: false,
+      conflict: false,
+      quotaExhausted: true,
+      retryAfterSeconds: quotaStatus.retryAfterSeconds,
+      error: 'Firestore server quota circuit breaker is active.',
+    };
   }
   const authHeader = await resolveFirestoreAuthHeader(fallbackBearerToken);
   if (!authHeader) {
@@ -512,21 +720,33 @@ export async function commitCloudBatch(
       return { ok: true, conflict: false };
     }
     const errText = await resp.text().catch(() => '');
+    if (isServerFirestoreQuotaError(resp.status, errText)) {
+      const retryAfterSeconds = tripServerFirestoreQuotaCooldown(
+        `COMMIT (${resp.status}): ${errText}`,
+        parseRetryAfterSecondsHeader(resp)
+      );
+      return {
+        ok: false,
+        conflict: false,
+        quotaExhausted: true,
+        retryAfterSeconds,
+        error: `HTTP ${resp.status}: RESOURCE_EXHAUSTED`,
+      };
+    }
     const isPreconditionFailure =
       resp.status === 409 ||
       (resp.status === 400 &&
         /FAILED_PRECONDITION|ALREADY_EXISTS|ABORTED|does not match|currentDocument/i.test(errText));
     if (isPreconditionFailure) {
-      return { ok: false, conflict: true, error: errText.slice(0, 240) };
+      return { ok: false, conflict: true, error: formatCloudErrorSummary(errText) };
     }
     if ((resp.status === 401 || resp.status === 403) && authHeader.source === 'adc') {
-      cachedAdcToken = null;
-      adcDeniedUntil = Date.now() + 5 * 60_000;
+      markAdcFirestoreDenied(resp.status);
     }
     return {
       ok: false,
       conflict: false,
-      error: `HTTP ${resp.status}: ${errText.slice(0, 240)}`,
+      error: `HTTP ${resp.status}: ${formatCloudErrorSummary(errText)}`,
     };
   } catch (err: any) {
     return { ok: false, conflict: false, error: err?.message || 'Commit network error' };
@@ -549,6 +769,16 @@ export async function runCloudStructuredQuery(
   structuredQuery: Record<string, any>,
   fallbackBearerToken?: string
 ): Promise<CloudStructuredQueryResult> {
+  const quotaStatus = getServerFirestoreQuotaStatus();
+  if (quotaStatus.active) {
+    return {
+      ok: false,
+      docs: [],
+      quotaExhausted: true,
+      retryAfterSeconds: quotaStatus.retryAfterSeconds,
+      error: 'Firestore server quota circuit breaker is active.',
+    };
+  }
   const authHeader = await resolveFirestoreAuthHeader(fallbackBearerToken);
   if (!authHeader) {
     return { ok: false, docs: [], error: 'Firestore credentials unavailable.' };
@@ -566,9 +796,21 @@ export async function runCloudStructuredQuery(
     });
     if (!resp.ok) {
       const errText = await resp.text().catch(() => '');
+      if (isServerFirestoreQuotaError(resp.status, errText)) {
+        const retryAfterSeconds = tripServerFirestoreQuotaCooldown(
+          `QUERY (${resp.status}): ${errText}`,
+          parseRetryAfterSecondsHeader(resp)
+        );
+        return {
+          ok: false,
+          docs: [],
+          quotaExhausted: true,
+          retryAfterSeconds,
+          error: `HTTP ${resp.status}: RESOURCE_EXHAUSTED`,
+        };
+      }
       if ((resp.status === 401 || resp.status === 403) && authHeader.source === 'adc') {
-        cachedAdcToken = null;
-        adcDeniedUntil = Date.now() + 5 * 60_000;
+        markAdcFirestoreDenied(resp.status);
       }
       const indexMissing =
         resp.status === 400 && /FAILED_PRECONDITION|requires an index|index/i.test(errText);
@@ -576,7 +818,7 @@ export async function runCloudStructuredQuery(
         ok: false,
         docs: [],
         indexMissing,
-        error: `HTTP ${resp.status}: ${errText.slice(0, 240)}`,
+        error: `HTTP ${resp.status}: ${formatCloudErrorSummary(errText)}`,
       };
     }
     const rows: any = await resp.json().catch(() => []);
@@ -606,6 +848,7 @@ export async function queryCloudDocs(
   value: string | number | boolean,
   pageSize = 100
 ): Promise<Record<string, any>[]> {
+  if (isServerFirestoreQuotaCooldownActive()) return [];
   const admin = await getCloudFirestoreAdminToken();
   if (!admin) return [];
 
@@ -632,9 +875,16 @@ export async function queryCloudDocs(
       }),
     });
     if (!resp.ok) {
+      const errText = await resp.text().catch(() => '');
+      if (isServerFirestoreQuotaError(resp.status, errText)) {
+        tripServerFirestoreQuotaCooldown(
+          `QUERY_DOCS ${collection} (${resp.status}): ${errText}`,
+          parseRetryAfterSecondsHeader(resp)
+        );
+        return [];
+      }
       if ((resp.status === 401 || resp.status === 403) && admin.source === 'adc') {
-        cachedAdcToken = null;
-        adcDeniedUntil = Date.now() + 5 * 60_000;
+        markAdcFirestoreDenied(resp.status);
       }
       return [];
     }
@@ -652,6 +902,7 @@ export async function listCloudDocs(
   collection: string,
   maxDocs = 500
 ): Promise<Record<string, any>[]> {
+  if (isServerFirestoreQuotaCooldownActive()) return [];
   const admin = await getCloudFirestoreAdminToken();
   if (!admin) return [];
 
@@ -660,6 +911,7 @@ export async function listCloudDocs(
 
   try {
     while (collected.length < maxDocs) {
+      if (isServerFirestoreQuotaCooldownActive()) break;
       const batchSize = Math.min(300, maxDocs - collected.length);
       const qp = new URLSearchParams({ pageSize: String(batchSize) });
       if (pageToken) qp.set('pageToken', pageToken);
@@ -668,9 +920,16 @@ export async function listCloudDocs(
         headers: { Authorization: `Bearer ${admin.token}` },
       });
       if (!resp.ok) {
+        const errText = await resp.text().catch(() => '');
+        if (isServerFirestoreQuotaError(resp.status, errText)) {
+          tripServerFirestoreQuotaCooldown(
+            `LIST ${collection} (${resp.status}): ${errText}`,
+            parseRetryAfterSecondsHeader(resp)
+          );
+          break;
+        }
         if ((resp.status === 401 || resp.status === 403) && admin.source === 'adc') {
-          cachedAdcToken = null;
-          adcDeniedUntil = Date.now() + 5 * 60_000;
+          markAdcFirestoreDenied(resp.status);
         }
         break;
       }

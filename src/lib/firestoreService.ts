@@ -154,13 +154,28 @@ export interface FirestoreErrorInfo {
 const QUOTA_COOLDOWN_MS = 5 * 60 * 1000; // 5-minute cooldown when Firestore daily quota is exhausted
 let firestoreQuotaCooldownUntil = 0;
 let hasLoggedQuotaWarning = false;
+const quotaStateListeners = new Set<(untilMs: number) => void>();
+
+function notifyQuotaStateListeners(): void {
+  quotaStateListeners.forEach((fn) => {
+    try {
+      fn(firestoreQuotaCooldownUntil);
+    } catch {
+      // ignore listener error
+    }
+  });
+}
 
 export function isFirestoreQuotaError(error: unknown): boolean {
   if (!error) return false;
-  const code = (error as any)?.code || '';
+  const code = String((error as any)?.code || '');
+  const status = Number((error as any)?.status || 0);
   const msg = error instanceof Error ? error.message : String(error);
   return (
+    status === 429 ||
     code === 'resource-exhausted' ||
+    code === 'FIRESTORE_QUOTA_EXCEEDED' ||
+    msg.includes('RESOURCE_EXHAUSTED') ||
     msg.includes('Quota limit exceeded') ||
     msg.includes('Quota exceeded') ||
     msg.includes('Free daily read units per project')
@@ -171,14 +186,43 @@ export function isFirestoreQuotaCooldownActive(): boolean {
   return Date.now() < firestoreQuotaCooldownUntil;
 }
 
-export function markFirestoreQuotaExceeded(): void {
-  firestoreQuotaCooldownUntil = Date.now() + QUOTA_COOLDOWN_MS;
+export function getFirestoreQuotaCooldownUntilMs(): number {
+  return Date.now() < firestoreQuotaCooldownUntil ? firestoreQuotaCooldownUntil : 0;
+}
+
+export function getFirestoreQuotaCooldownRemainingMs(): number {
+  return Math.max(0, firestoreQuotaCooldownUntil - Date.now());
+}
+
+export function markFirestoreQuotaExceeded(durationMs?: number): void {
+  const safeDuration =
+    typeof durationMs === 'number' && Number.isFinite(durationMs) && durationMs > 0
+      ? Math.min(15 * 60 * 1000, Math.max(30 * 1000, Math.round(durationMs)))
+      : QUOTA_COOLDOWN_MS;
+  const targetUntil = Date.now() + safeDuration;
+  if (targetUntil > firestoreQuotaCooldownUntil) {
+    firestoreQuotaCooldownUntil = targetUntil;
+  }
+  notifyQuotaStateListeners();
   if (!hasLoggedQuotaWarning) {
     hasLoggedQuotaWarning = true;
     console.warn(
-      '[SokoPoS Offline-First] Firestore daily read quota reached. Continuing seamlessly with local cached storage.'
+      '[SokoPoS Offline-First] Firestore daily quota reached. Serving R2/local cache & pausing queued outbox writes.'
     );
   }
+}
+
+export function clearFirestoreQuotaCooldown(): void {
+  firestoreQuotaCooldownUntil = 0;
+  hasLoggedQuotaWarning = false;
+  notifyQuotaStateListeners();
+}
+
+export function subscribeFirestoreQuotaState(listener: (untilMs: number) => void): () => void {
+  quotaStateListeners.add(listener);
+  return () => {
+    quotaStateListeners.delete(listener);
+  };
 }
 
 function buildFirestoreErrorInfo(
@@ -2930,7 +2974,7 @@ export async function getTenantSuppliersFromFirestore(businessId: string): Promi
 
 export interface PaymentRecordSnapshot {
   reference: string;
-  provider: 'paystack' | 'daraja';
+  provider: 'paystack' | 'daraja' | 'intasend';
   flowType: 'subscription' | 'pos_sale';
   channel: 'mpesa_stk' | 'card';
   amountKes: number;
@@ -2989,7 +3033,12 @@ export function subscribeToPaymentRecord(
       const data = snap.data() as Record<string, any>;
       onUpdate({
         reference: String(data.reference || snap.id),
-        provider: data.provider === 'paystack' ? 'paystack' : 'daraja',
+        provider:
+          data.provider === 'paystack'
+            ? 'paystack'
+            : data.provider === 'intasend'
+            ? 'intasend'
+            : 'daraja',
         flowType: data.flowType === 'pos_sale' ? 'pos_sale' : 'subscription',
         channel: data.channel === 'card' ? 'card' : 'mpesa_stk',
         amountKes: Number(data.amountKes || 0),

@@ -9,10 +9,15 @@ import {
 import {
   cloudDocResourceName,
   commitCloudBatch,
+  getServerFirestoreQuotaStatus,
   queryCloudDocs,
   runCloudStructuredQuery,
   toCloudFirestoreValue,
 } from './cloudStateStore';
+import {
+  patchR2InventoryMirrorProducts,
+  searchR2InventoryMirror,
+} from './r2InventoryMirror';
 
 export interface ServerProductSearchParams {
   businessId: string;
@@ -32,13 +37,18 @@ export interface ServerProductSearchResult {
   nextCursor: string | null;
   hasMore: boolean;
   backfilledCount: number;
-  mode: 'exact_code' | 'tokenized_index' | 'browse_index' | 'fallback_scan';
+  mode: 'exact_code' | 'tokenized_index' | 'browse_index' | 'fallback_scan' | 'r2_mirror';
+  source?: 'firestore' | 'r2_mirror';
+  quotaExhausted?: boolean;
+  retryAfterSeconds?: number;
+  mirrorUpdatedAt?: string | null;
   error?: string;
 }
 
 type SearchCursorPayload =
   | { mode: 'indexed'; nameLower: string; docId: string }
-  | { mode: 'fallback'; offset: number };
+  | { mode: 'fallback'; offset: number }
+  | { mode: 'r2_mirror'; offset: number };
 
 // Per-container cooldown so legacy catalog backfill checks run at most once per 10 min per tenant
 const tenantBackfillCheckedAt = new Map<string, number>();
@@ -64,10 +74,73 @@ function decodeSearchCursor(raw?: string | null): SearchCursorPayload | null {
     if (parsed?.mode === 'fallback' && typeof parsed.offset === 'number' && parsed.offset >= 0) {
       return { mode: 'fallback', offset: Math.floor(parsed.offset) };
     }
+    if (parsed?.mode === 'r2_mirror' && typeof parsed.offset === 'number' && parsed.offset >= 0) {
+      return { mode: 'r2_mirror', offset: Math.floor(parsed.offset) };
+    }
   } catch {
     // ignore malformed cursor
   }
   return null;
+}
+
+async function runR2MirrorFallbackSearch(params: {
+  businessId: string;
+  query: string;
+  category: string;
+  locationId: string;
+  inStockOnly: boolean;
+  codeOnly: boolean;
+  pageSize: number;
+  offset: number;
+  backfilledCount: number;
+  errorReason?: string;
+}): Promise<ServerProductSearchResult> {
+  const quotaStatus = getServerFirestoreQuotaStatus();
+  const r2Res = await searchR2InventoryMirror({
+    businessId: params.businessId,
+    query: params.query,
+    category: params.category,
+    locationId: params.locationId,
+    inStockOnly: params.inStockOnly,
+    codeOnly: params.codeOnly,
+    pageSize: params.pageSize,
+    offset: params.offset,
+  });
+
+  if (r2Res.found) {
+    return {
+      ok: true,
+      products: r2Res.products,
+      nextCursor:
+        r2Res.hasMore && r2Res.nextOffset !== null
+          ? encodeSearchCursor({ mode: 'r2_mirror', offset: r2Res.nextOffset })
+          : null,
+      hasMore: r2Res.hasMore,
+      backfilledCount: params.backfilledCount,
+      mode: 'r2_mirror',
+      source: 'r2_mirror',
+      quotaExhausted: quotaStatus.active,
+      retryAfterSeconds: quotaStatus.active ? quotaStatus.retryAfterSeconds : undefined,
+      mirrorUpdatedAt: r2Res.updatedAt,
+    };
+  }
+
+  return {
+    ok: false,
+    products: [],
+    nextCursor: null,
+    hasMore: false,
+    backfilledCount: params.backfilledCount,
+    mode: 'r2_mirror',
+    source: 'r2_mirror',
+    quotaExhausted: quotaStatus.active,
+    retryAfterSeconds: quotaStatus.active ? quotaStatus.retryAfterSeconds : undefined,
+    error:
+      params.errorReason ||
+      (quotaStatus.active
+        ? 'Firestore quota exhausted and R2 inventory mirror is not populated yet.'
+        : 'Firestore search unavailable and no R2 inventory mirror found.'),
+  };
 }
 
 function cleanProductForClient(raw: Record<string, any>): Record<string, any> {
@@ -370,11 +443,43 @@ export async function searchTenantProductsServer(
 
   let backfilledCount = 0;
 
+  // 0. If Firestore server quota circuit breaker is active (or continuing an R2 mirror cursor), serve straight from R2 Mirror
+  const preQuotaStatus = getServerFirestoreQuotaStatus();
+  if (preQuotaStatus.active || cursor?.mode === 'r2_mirror') {
+    return runR2MirrorFallbackSearch({
+      businessId,
+      query: rawQuery,
+      category,
+      locationId,
+      inStockOnly,
+      codeOnly,
+      pageSize,
+      offset: cursor?.mode === 'r2_mirror' ? cursor.offset : 0,
+      backfilledCount,
+    });
+  }
+
   // 1. Exact Barcode / SKU Scan Mode (POS scanner or Enter-key lookup)
   if (codeOnly && rawQuery) {
     const exactMatches = (await runExactCodeLookup(businessId, rawQuery, bearer)).filter((p) =>
       matchesLocationAndCategory(p, category, locationId, inStockOnly)
     );
+    if (getServerFirestoreQuotaStatus().active && exactMatches.length === 0) {
+      return runR2MirrorFallbackSearch({
+        businessId,
+        query: rawQuery,
+        category,
+        locationId,
+        inStockOnly,
+        codeOnly: true,
+        pageSize,
+        offset: 0,
+        backfilledCount,
+      });
+    }
+    if (exactMatches.length > 0) {
+      void patchR2InventoryMirrorProducts(businessId, exactMatches, 'server_firestore_warm').catch(() => {});
+    }
     return {
       ok: true,
       products: exactMatches.slice(0, pageSize),
@@ -382,6 +487,7 @@ export async function searchTenantProductsServer(
       hasMore: false,
       backfilledCount,
       mode: 'exact_code',
+      source: 'firestore',
     };
   }
 
@@ -522,6 +628,10 @@ export async function searchTenantProductsServer(
             })
           : null;
 
+      if (combined.length > 0) {
+        void patchR2InventoryMirrorProducts(businessId, combined, 'server_firestore_warm').catch(() => {});
+      }
+
       return {
         ok: true,
         products: combined,
@@ -529,7 +639,23 @@ export async function searchTenantProductsServer(
         hasMore,
         backfilledCount,
         mode: exactFiltered.length > 0 && combined.length === exactFiltered.length ? 'exact_code' : 'tokenized_index',
+        source: 'firestore',
       };
+    }
+
+    if (indexedRes.quotaExhausted || getServerFirestoreQuotaStatus().active) {
+      return runR2MirrorFallbackSearch({
+        businessId,
+        query: rawQuery,
+        category,
+        locationId,
+        inStockOnly,
+        codeOnly: false,
+        pageSize,
+        offset: 0,
+        backfilledCount,
+        errorReason: indexedRes.error,
+      });
     }
 
     // Fallback if composite index is still building in Firebase
@@ -646,6 +772,10 @@ export async function searchTenantProductsServer(
           })
         : null;
 
+    if (collected.length > 0) {
+      void patchR2InventoryMirrorProducts(businessId, collected, 'server_firestore_warm').catch(() => {});
+    }
+
     return {
       ok: true,
       products: collected,
@@ -653,7 +783,23 @@ export async function searchTenantProductsServer(
       hasMore,
       backfilledCount,
       mode: 'browse_index',
+      source: 'firestore',
     };
+  }
+
+  if (browseRes.quotaExhausted || getServerFirestoreQuotaStatus().active) {
+    return runR2MirrorFallbackSearch({
+      businessId,
+      query: '',
+      category,
+      locationId,
+      inStockOnly,
+      codeOnly: false,
+      pageSize,
+      offset: 0,
+      backfilledCount,
+      errorReason: browseRes.error,
+    });
   }
 
   return runFallbackScanSearch({
@@ -700,8 +846,58 @@ async function runFallbackScanSearch(params: {
   let docs: Record<string, any>[] = [];
   if (queryRes.ok) {
     docs = queryRes.docs.map((d) => d.data);
+  } else if (queryRes.quotaExhausted || getServerFirestoreQuotaStatus().active) {
+    return runR2MirrorFallbackSearch({
+      businessId: params.businessId,
+      query: params.rawQuery,
+      category: params.category,
+      locationId: params.locationId,
+      inStockOnly: params.inStockOnly,
+      codeOnly: false,
+      pageSize: params.pageSize,
+      offset: params.offset,
+      backfilledCount: params.backfilledCount,
+      errorReason: queryRes.error,
+    });
   } else {
     docs = await queryCloudDocs('products', 'businessId', params.businessId, 500).catch(() => []);
+    if (docs.length === 0 && getServerFirestoreQuotaStatus().active) {
+      return runR2MirrorFallbackSearch({
+        businessId: params.businessId,
+        query: params.rawQuery,
+        category: params.category,
+        locationId: params.locationId,
+        inStockOnly: params.inStockOnly,
+        codeOnly: false,
+        pageSize: params.pageSize,
+        offset: params.offset,
+        backfilledCount: params.backfilledCount,
+      });
+    }
+    if (!queryRes.ok && docs.length === 0) {
+      const r2Attempt = await runR2MirrorFallbackSearch({
+        businessId: params.businessId,
+        query: params.rawQuery,
+        category: params.category,
+        locationId: params.locationId,
+        inStockOnly: params.inStockOnly,
+        codeOnly: false,
+        pageSize: params.pageSize,
+        offset: params.offset,
+        backfilledCount: params.backfilledCount,
+        errorReason: queryRes.error,
+      });
+      if (r2Attempt.ok) return r2Attempt;
+      return {
+        ok: false,
+        products: [],
+        nextCursor: null,
+        hasMore: false,
+        backfilledCount: params.backfilledCount,
+        mode: 'fallback_scan',
+        error: queryRes.error || 'Firestore product search unavailable.',
+      };
+    }
   }
 
   const filtered = docs
@@ -719,6 +915,10 @@ async function runFallbackScanSearch(params: {
   const nextOffset = params.offset + slice.length;
   const hasMore = nextOffset < filtered.length;
 
+  if (filtered.length > 0) {
+    void patchR2InventoryMirrorProducts(params.businessId, filtered.slice(0, 200), 'server_firestore_warm').catch(() => {});
+  }
+
   return {
     ok: true,
     products: slice,
@@ -726,5 +926,6 @@ async function runFallbackScanSearch(params: {
     hasMore,
     backfilledCount: params.backfilledCount,
     mode: 'fallback_scan',
+    source: 'firestore',
   };
 }

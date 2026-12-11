@@ -5,6 +5,9 @@ import { releaseCloudLease, tryAcquireOrRenewCloudLease } from './cloudStateStor
 export interface PendingDarajaSubscriptionTask {
   reference: string;
   checkoutRequestId: string;
+  provider?: 'daraja' | 'intasend';
+  channel?: 'mpesa_stk' | 'card';
+  checkoutSignature?: string;
   businessId?: string;
   planId?: string;
   billingCycle?: 'monthly' | 'annual';
@@ -29,6 +32,8 @@ export interface DarajaPollerCallbacks {
     | undefined
     | Promise<'pending' | 'pay_offline' | 'success' | 'failed' | 'abandoned' | undefined>;
   fetchPendingFromStore: () => Promise<PendingDarajaSubscriptionTask[]>;
+  isAnyGatewayConfigured?: () => boolean;
+  verifyTaskTransaction?: (task: PendingDarajaSubscriptionTask) => Promise<PaymentVerificationResult>;
   onResolvedSuccess: (
     task: PendingDarajaSubscriptionTask,
     verification: PaymentVerificationResult
@@ -194,7 +199,10 @@ export class DarajaSubscriptionPoller {
     if (this.isTickRunning) {
       return { checked: 0, swept: false };
     }
-    if (!this.adapter.isConfigured()) {
+    const anyConfigured = this.callbacks.isAnyGatewayConfigured
+      ? this.callbacks.isAnyGatewayConfigured()
+      : this.adapter.isConfigured();
+    if (!anyConfigured) {
       return { checked: 0, swept: false };
     }
 
@@ -263,7 +271,9 @@ export class DarajaSubscriptionPoller {
           this.inFlightRefs.add(task.reference);
           try {
             const timeoutReason =
-              'M-Pesa STK Push verification timed out awaiting PIN authorization.';
+              task.channel === 'card'
+                ? 'Hosted checkout verification timed out awaiting payment completion.'
+                : 'M-Pesa STK Push verification timed out awaiting PIN authorization.';
             await this.callbacks.onResolvedFailed(task, 'failed', timeoutReason);
             this.totalResolvedFailed += 1;
             this.markResolved(task.reference);
@@ -289,7 +299,9 @@ export class DarajaSubscriptionPoller {
           this.totalPollsExecuted += 1;
           checked += 1;
 
-          const verification = await this.adapter.verifyTransaction(task.checkoutRequestId);
+          const verification = this.callbacks.verifyTaskTransaction
+            ? await this.callbacks.verifyTaskTransaction(task)
+            : await this.adapter.verifyTransaction(task.checkoutRequestId);
 
           if (verification.verified && verification.status === 'success') {
             await this.callbacks.onResolvedSuccess(task, verification);
@@ -302,8 +314,8 @@ export class DarajaSubscriptionPoller {
               verification.error ||
               verification.gatewayResponse ||
               (terminalStatus === 'abandoned'
-                ? 'M-Pesa prompt was cancelled by the user.'
-                : 'M-Pesa STK Push transaction failed.');
+                ? 'Subscription payment was cancelled.'
+                : 'Subscription payment verification failed.');
             await this.callbacks.onResolvedFailed(task, terminalStatus, reason, verification);
             this.totalResolvedFailed += 1;
             this.markResolved(task.reference);

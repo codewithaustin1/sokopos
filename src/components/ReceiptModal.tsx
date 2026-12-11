@@ -58,6 +58,8 @@ export const ReceiptModal: React.FC = () => {
     retryTransactionEtims,
     autoPrintReceipt,
     toggleAutoPrintReceipt,
+    oneShotPrintReceiptId,
+    clearOneShotPrintReceiptId,
     receiptFormat,
     printerType,
     isSellingMode,
@@ -201,12 +203,18 @@ export const ReceiptModal: React.FC = () => {
     };
   }, [activeReceipt]);
 
-  // Auto-Print on Checkout: Automatically invoke filtered print dialog once transaction completes
+  // Auto-Print on Checkout or One-Shot Print from Compact Preview
   useEffect(() => {
-    if (activeReceipt && autoPrintReceipt) {
+    const shouldPrint =
+      Boolean(activeReceipt) &&
+      (autoPrintReceipt || oneShotPrintReceiptId === activeReceipt?.id);
+    if (activeReceipt && shouldPrint) {
       if (hasAutoPrintedRef.current !== activeReceipt.id) {
         hasAutoPrintedRef.current = activeReceipt.id;
         setIsAutoPrinting(true);
+        if (oneShotPrintReceiptId === activeReceipt.id) {
+          clearOneShotPrintReceiptId();
+        }
 
         const timer = setTimeout(() => {
           try {
@@ -221,7 +229,7 @@ export const ReceiptModal: React.FC = () => {
         return () => clearTimeout(timer);
       }
     }
-  }, [activeReceipt, autoPrintReceipt]);
+  }, [activeReceipt, autoPrintReceipt, oneShotPrintReceiptId, clearOneShotPrintReceiptId]);
 
   // Keyboard shortcut listener for receipt modal: Ctrl+P / Cmd+P to print, Esc or Enter to dismiss/next sale
   useEffect(() => {

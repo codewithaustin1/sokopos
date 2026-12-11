@@ -53,6 +53,19 @@ function formatExpiryDate(iso?: string): string {
   });
 }
 
+function formatGatewayChannelLabel(provider?: string, channel?: string): string {
+  if (provider === 'intasend') {
+    return channel === 'card' ? 'IntaSend · Card / Checkout' : 'IntaSend · M-Pesa STK';
+  }
+  if (provider === 'daraja') {
+    return 'Daraja · M-Pesa';
+  }
+  if (provider === 'paystack') {
+    return channel === 'card' ? 'Paystack · Card' : 'Paystack · M-Pesa';
+  }
+  return channel === 'card' ? 'Card' : 'M-Pesa';
+}
+
 export const BillingHistoryPanel: React.FC = () => {
   const {
     currentBusiness,
@@ -265,7 +278,7 @@ export const BillingHistoryPanel: React.FC = () => {
       <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 p-6 space-y-4">
         <SettingsSectionHeader
           title="Payment Ledger & Receipts"
-          description="Re-verify pending M-Pesa prompts, check late Daraja receipts, or print tax-ready confirmation slips."
+          description="Re-verify pending M-Pesa or IntaSend checkouts, check late receipts, or print tax-ready confirmation slips."
           meta={<span>{records.length} transactions</span>}
           actions={
             <button
@@ -356,7 +369,7 @@ export const BillingHistoryPanel: React.FC = () => {
               </p>
               <p className="text-xs text-slate-500 dark:text-slate-400">
                 {records.length === 0
-                  ? 'Completed Safaricom M-Pesa Express subscription payments will appear here with verification codes.'
+                  ? 'Completed Safaricom Daraja M-Pesa and IntaSend subscription payments will appear here with verification codes.'
                   : 'Try switching status tabs or clearing your search query.'}
               </p>
             </div>
@@ -418,7 +431,7 @@ export const BillingHistoryPanel: React.FC = () => {
                             <Phone className="w-3.5 h-3.5 text-slate-400 shrink-0" />
                           )}
                           <span>
-                            {rec.channel === 'card' ? 'Card' : 'M-Pesa'}
+                            {formatGatewayChannelLabel(rec.provider, rec.channel)}
                           </span>
                           {(rec.phone || rec.customerEmail) && (
                             <>

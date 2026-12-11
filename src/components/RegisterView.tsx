@@ -36,7 +36,7 @@ import {
   Inbox,
 } from 'lucide-react';
 import { usePos } from '../context/PosContext';
-import { CartItem, DarajaC2BReceipt, PaymentMethod } from '../types';
+import { CartItem, DarajaC2BReceipt, PaymentMethod, Transaction } from '../types';
 import { matchesProductSearchTokens, tokenizeSearchQuery } from '../utils/productSearchIndex';
 import { ItemDiscountModal } from './ItemDiscountModal';
 import { VoidModal } from './VoidModal';
@@ -44,8 +44,10 @@ import { CustomerSelectModal } from './CustomerSelectModal';
 import { CartLineItem } from './CartLineItem';
 import { ShiftInitializationCard } from './shift/ShiftInitializationCard';
 import { SetupChecklistCard } from './common/SetupChecklistCard';
+import { ResilienceSyncBanner } from './common/ResilienceSyncBanner';
 import { LiveC2BBanner } from './pos/LiveC2BBanner';
 import { SharedC2BInboxDrawer } from './pos/SharedC2BInboxDrawer';
+import { C2BSettlementOverlay } from './pos/MpesaCheckoutTransition';
 import { AnimatePresence, motion } from 'framer-motion';
 import { Haptics } from '../utils/haptics';
 import { roundCashHalfUp, hasCents } from '../utils/cashRounding';
@@ -128,6 +130,8 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
     refreshC2BInbox,
     settleCartWithC2BReceipt,
     setPendingCheckoutC2BReceipt,
+    setActiveReceipt,
+    openReceiptAndPrint,
     showToast,
     t,
   } = usePos();
@@ -178,6 +182,75 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
     () => c2bReceipts.filter((r) => r.status === 'available').length,
     [c2bReceipts]
   );
+
+  const [c2bSettlementState, setC2bSettlementState] = useState<{
+    isOpen: boolean;
+    receipt: DarajaC2BReceipt | null;
+    phase: 'committing' | 'confirmed' | 'error';
+    stageText: string;
+    progress: number;
+    errorMessage: string | null;
+    confirmedTx: Transaction | null;
+  }>({
+    isOpen: false,
+    receipt: null,
+    phase: 'committing',
+    stageText: 'Claiming M-Pesa Payment...',
+    progress: 0.25,
+    errorMessage: null,
+    confirmedTx: null,
+  });
+
+  const handleAnimatedC2BSettle = async (receipt: DarajaC2BReceipt): Promise<boolean> => {
+    if (!activeShift || activeShift.status !== 'open' || cart.length === 0 || hasZeroStockInCart) {
+      return settleCartWithC2BReceipt(receipt);
+    }
+
+    setC2bSettlementState({
+      isOpen: true,
+      receipt,
+      phase: 'committing',
+      stageText: 'Locking C2B Receipt...',
+      progress: 0.35,
+      errorMessage: null,
+      confirmedTx: null,
+    });
+
+    let committedTx: Transaction | null = null;
+    const ok = await settleCartWithC2BReceipt(receipt, {
+      deferReceiptModal: true,
+      onStageChange: (stage) => {
+        setC2bSettlementState((prev) => ({
+          ...prev,
+          stageText: stage === 'claiming' ? 'Locking C2B Receipt...' : 'Committing Live Stock...',
+          progress: stage === 'claiming' ? 0.42 : 0.78,
+        }));
+      },
+      onCommitted: (tx) => {
+        committedTx = tx;
+      },
+    });
+
+    if (ok && committedTx) {
+      setIsC2BInboxOpen(false);
+      setC2bSettlementState((prev) => ({
+        ...prev,
+        phase: 'confirmed',
+        stageText: `M-Pesa Settled · ${receipt.transId}`,
+        progress: 1,
+        confirmedTx: committedTx,
+      }));
+      return true;
+    }
+
+    setC2bSettlementState((prev) => ({
+      ...prev,
+      phase: 'error',
+      progress: 1,
+      errorMessage: 'Unable to settle this M-Pesa receipt against the current cart or stock.',
+    }));
+    return false;
+  };
 
   const handleApplyC2BToCheckout = (receipt: DarajaC2BReceipt) => {
     setPendingCheckoutC2BReceipt(receipt);
@@ -709,6 +782,7 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
         }`}
       >
         <SetupChecklistCard onNavigateTab={onNavigateTab} className="shrink-0" />
+        <ResilienceSyncBanner variant="strip" />
 
         {!isDemoSession && (
           <LiveC2BBanner
@@ -718,7 +792,7 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
             cartTotal={cartTotal}
             cartItemCount={cart.length}
             hasZeroStock={hasZeroStockInCart}
-            onSettleExact={settleCartWithC2BReceipt}
+            onSettleExact={handleAnimatedC2BSettle}
             onApplyToCheckout={handleApplyC2BToCheckout}
             onOpenInbox={() => setIsC2BInboxOpen(true)}
             onDismiss={dismissBannerC2BReceipt}
@@ -2063,7 +2137,7 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
         isC2BRegistered={isC2BRegistered}
         canConfigureSettings={canConfigureC2B}
         onRefresh={refreshC2BInbox}
-        onSettleExact={settleCartWithC2BReceipt}
+        onSettleExact={handleAnimatedC2BSettle}
         onApplyToCheckout={handleApplyC2BToCheckout}
         onOpenSettings={() => openBusinessSettings('settlement')}
       />
@@ -2140,6 +2214,36 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
           </motion.aside>
         )}
       </AnimatePresence>
+
+      <C2BSettlementOverlay
+        isOpen={c2bSettlementState.isOpen}
+        phase={c2bSettlementState.phase}
+        stageText={c2bSettlementState.stageText}
+        progress={c2bSettlementState.progress}
+        amount={c2bSettlementState.receipt?.transAmount ?? 0}
+        currency={currentLocation.currency}
+        transId={c2bSettlementState.receipt?.transId ?? ''}
+        payerLabel={
+          c2bSettlementState.receipt?.payerDisplayName ||
+          c2bSettlementState.receipt?.payerPhoneMasked ||
+          undefined
+        }
+        errorMessage={c2bSettlementState.errorMessage}
+        confirmedTransaction={c2bSettlementState.confirmedTx}
+        onOpenFullReceipt={() => {
+          const tx = c2bSettlementState.confirmedTx;
+          setC2bSettlementState((prev) => ({ ...prev, isOpen: false, confirmedTx: null }));
+          if (tx) setActiveReceipt(tx);
+        }}
+        onPrintReceipt={() => {
+          const tx = c2bSettlementState.confirmedTx;
+          setC2bSettlementState((prev) => ({ ...prev, isOpen: false, confirmedTx: null }));
+          if (tx) openReceiptAndPrint(tx);
+        }}
+        onDone={() => {
+          setC2bSettlementState((prev) => ({ ...prev, isOpen: false, confirmedTx: null }));
+        }}
+      />
     </div>
   );
 };

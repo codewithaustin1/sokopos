@@ -27,8 +27,9 @@ import {
   Radio,
 } from 'lucide-react';
 import { safeConfetti } from '../utils/confetti';
+import { AnimatePresence } from 'framer-motion';
 import QRCode from 'qrcode';
-import { DarajaC2BReceipt, PaymentMethod, SplitPaymentTender } from '../types';
+import { DarajaC2BReceipt, PaymentMethod, SplitPaymentTender, Transaction } from '../types';
 import { SaleStockConflictError, usePos } from '../context/PosContext';
 import type { SaleStockConflict } from '../lib/posServerApi';
 import { maskPhoneNumber } from '../utils/privacyAndKraSecurity';
@@ -41,6 +42,11 @@ import { HardenedKenyanPhoneInput } from './common/HardenedKenyanPhoneInput';
 import { ModalOverlay } from './common/MotionPrimitives';
 import { MpesaStickerLightboxModal } from './common/MpesaStickerLightboxModal';
 import { useCachedBrandingAsset } from '../hooks/useCachedBrandingAsset';
+import {
+  CompactReceiptPreviewSheet,
+  MpesaCheckoutPhase,
+  MpesaProgressMorphRing,
+} from './pos/MpesaCheckoutTransition';
 
 interface PaymentModalProps {
   isOpen: boolean;
@@ -87,6 +93,8 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
     attachSaleToC2BReceipt,
     releaseClaimedC2BReceipt,
     resolvedManualMpesa,
+    setActiveReceipt,
+    openReceiptAndPrint,
   } = usePos();
 
   const canUseStoreCredit = isSuperAdmin || entitlements.capabilities.loyaltyAndStoreCredit;
@@ -358,6 +366,7 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
   ]);
 
   const handleSelectMethod = (method: PaymentMethod) => {
+    if (stkConfirmedTx) return;
     if (method === 'store_credit' && !requireCapability('loyaltyAndStoreCredit')) {
       return;
     }
@@ -471,13 +480,17 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
   const [cardNetwork, setCardNetwork] = useState('Visa');
   const [cardAuthCode, setCardAuthCode] = useState('');
 
-  // Live M-Pesa STK Gateway state
+  // Live M-Pesa STK Gateway & Countdown Ring state (30 poll attempts x 3s = 90s)
+  const STK_POLL_WINDOW_MS = 90_000;
   const [gatewayStkRef, setGatewayStkRef] = useState<string | null>(null);
   const [gatewayStkProvider, setGatewayStkProvider] = useState<'daraja' | null>(null);
   const [gatewayStkReceipt, setGatewayStkReceipt] = useState<string | null>(null);
   const [gatewayStkStatus, setGatewayStkStatus] = useState<'idle' | 'pending' | 'verified' | 'failed'>('idle');
   const [gatewayStkError, setGatewayStkError] = useState<string | null>(null);
   const [isVerifyingStk, setIsVerifyingStk] = useState(false);
+  const [stkStartedAtMs, setStkStartedAtMs] = useState<number | null>(null);
+  const [stkElapsedMs, setStkElapsedMs] = useState<number>(0);
+  const [stkConfirmedTx, setStkConfirmedTx] = useState<Transaction | null>(null);
   const stkFinalizedRef = useRef(false);
 
   useEffect(() => {
@@ -491,11 +504,28 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
       setGatewayStkStatus('idle');
       setGatewayStkError(null);
       setMpesaPromptSent(false);
+      setStkStartedAtMs(null);
+      setStkElapsedMs(0);
+      setStkConfirmedTx(null);
       setManualMpesaCode('');
       setCardLast4('');
       setCardAuthCode('');
     }
   }, [isOpen]);
+
+  // Smoothly update STK countdown ring across the 90-second Daraja polling window
+  useEffect(() => {
+    if (!isOpen || !mpesaPromptSent || !stkStartedAtMs) return;
+    if (gatewayStkStatus === 'verified' || gatewayStkStatus === 'failed' || stkConfirmedTx) return;
+
+    const updateTimer = () => {
+      const elapsed = Math.min(STK_POLL_WINDOW_MS, Date.now() - stkStartedAtMs);
+      setStkElapsedMs(elapsed);
+    };
+    updateTimer();
+    const intervalId = window.setInterval(updateTimer, 100);
+    return () => window.clearInterval(intervalId);
+  }, [isOpen, mpesaPromptSent, stkStartedAtMs, gatewayStkStatus, stkConfirmedTx]);
 
   const [isProcessing, setIsProcessing] = useState(false);
   const [stockConflictState, setStockConflictState] = useState<{
@@ -556,7 +586,7 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
 
       if (!hasZeroStock && activeShift?.status === 'open' && cart.length > 0) {
         try {
-          await processPayment('mpesa', {
+          const committedTx = await processPayment('mpesa', {
             mpesaPhone: mpesaSubMode === 'stk' ? `+254 ${mpesaPhone}` : 'Customer QR Scan',
             mpesaCode: mpesaReceipt || confirmedRef,
             mpesaMode: 'stk',
@@ -568,16 +598,18 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
             paymentProvider: provider || gatewayStkProvider || 'daraja',
             paymentReference: confirmedRef,
             roundingDifference: 0,
+            deferReceiptModal: true,
           });
 
+          setStkConfirmedTx(committedTx);
           safeConfetti({
             particleCount: 50,
             spread: 60,
             origin: { y: 0.7 },
           });
-          onClose();
         } catch (err: any) {
           stkFinalizedRef.current = false;
+          setGatewayStkStatus('failed');
           if (err instanceof SaleStockConflictError) {
             setStockConflictState({
               message: err.message,
@@ -647,10 +679,15 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
     setGatewayStkError(null);
     stkFinalizedRef.current = false;
     setGatewayStkReceipt(null);
+    setStkConfirmedTx(null);
     if (isDemoMode) {
       setIsSendingMpesaPrompt(true);
-      await new Promise((res) => setTimeout(res, 900));
+      setGatewayStkStatus('pending');
+      await new Promise((res) => setTimeout(res, 650));
       setIsSendingMpesaPrompt(false);
+      setGatewayStkRef(`SIM-${Date.now().toString().slice(-6)}`);
+      setStkStartedAtMs(Date.now());
+      setStkElapsedMs(0);
       setMpesaPromptSent(true);
       showToast('Sandbox M-Pesa Simulator: Test prompt dispatched. No actual Safaricom billing occurred.', 'info');
       return;
@@ -695,6 +732,8 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
 
       setGatewayStkRef(res.reference);
       if (res.provider === 'daraja') setGatewayStkProvider('daraja');
+      setStkStartedAtMs(Date.now());
+      setStkElapsedMs(0);
       setMpesaPromptSent(true);
 
       if (res.status === 'success') {
@@ -711,7 +750,7 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
     }
   };
 
-  // Automatic verification polling every 3s for active M-Pesa STK Push
+  // Automatic verification polling every 3s for active M-Pesa STK Push (30 attempts = 90s)
   useEffect(() => {
     if (!isOpen || isDemoMode || !gatewayStkRef || gatewayStkStatus !== 'pending') return;
     let attempts = 0;
@@ -721,6 +760,10 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
       attempts += 1;
       if (attempts > 30) {
         window.clearInterval(timer);
+        if (!stkFinalizedRef.current) {
+          setGatewayStkStatus('failed');
+          setGatewayStkError('90-second STK Push window timed out. Tap Resend STK Prompt or verify manually.');
+        }
         return;
       }
       inFlight = true;
@@ -734,7 +777,18 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
   }, [isOpen, isDemoMode, gatewayStkRef, gatewayStkStatus, handleVerifyStkStatus]);
 
   const handleCompletePayment = useCallback(async () => {
-    if (isProcessing) return;
+    if (isProcessing || stkConfirmedTx) return;
+    if (
+      isDemoMode &&
+      selectedMethod === 'mpesa' &&
+      mpesaSubMode === 'stk' &&
+      mpesaPromptSent &&
+      !stkFinalizedRef.current
+    ) {
+      const simCode = `UA${Math.floor(10 + Math.random() * 89)}SIM${Math.floor(100 + Math.random() * 899)}K`;
+      await finalizeConfirmedStkTransaction(gatewayStkRef || `SIM-${Date.now().toString().slice(-6)}`, simCode, 'daraja');
+      return;
+    }
     if (hasZeroStock) return;
     if (!activeShift || activeShift.status !== 'open') {
       soundFx?.playError?.();
@@ -1117,6 +1171,7 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
 
         const canComplete =
           !isProcessing &&
+          !stkConfirmedTx &&
           !hasZeroStock &&
           !!activeShift &&
           activeShift.status === 'open' &&
@@ -1134,7 +1189,7 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
 
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [isOpen, onClose, isProcessing, hasZeroStock, selectedMethod, tenderedAmount, currentGuardrail.payableAmount, handleCompletePayment, cashPayable, selectedCustomer, isSplitValid, activeShift, loyaltySettings.enabled, canRedeemLoyalty, hasEnoughLoyaltyPoints]);
+  }, [isOpen, onClose, isProcessing, stkConfirmedTx, hasZeroStock, selectedMethod, tenderedAmount, currentGuardrail.payableAmount, handleCompletePayment, cashPayable, selectedCustomer, isSplitValid, activeShift, loyaltySettings.enabled, canRedeemLoyalty, hasEnoughLoyaltyPoints]);
 
   return (
     <>
@@ -1168,9 +1223,9 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
             </span>
             <div className="flex items-baseline justify-end gap-1.5">
               <span className="text-base sm:text-lg font-bold font-mono tabular-nums text-blue-600 dark:text-blue-400">
-                {currentLocation.currency} {currentGuardrail.payableAmount.toFixed(2)}
+                {currentLocation.currency} {(stkConfirmedTx ? stkConfirmedTx.total : currentGuardrail.payableAmount).toFixed(2)}
               </span>
-              {currentGuardrail.isCash && currentGuardrail.roundingDifference !== 0 && (
+              {!stkConfirmedTx && currentGuardrail.isCash && currentGuardrail.roundingDifference !== 0 && (
                 <span className="text-[11px] font-mono tabular-nums text-slate-400 dark:text-slate-500 line-through">
                   {currentLocation.currency} {cartTotal.toFixed(2)}
                 </span>
@@ -1381,8 +1436,11 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
                     <div className="flex bg-slate-200/80 dark:bg-slate-800 p-1 rounded-lg">
                       <button
                         type="button"
-                        onClick={() => setMpesaSubMode('qr')}
-                        className={`min-h-[40px] px-3 py-1.5 rounded-md text-xs font-semibold transition flex items-center gap-1.5 cursor-pointer whitespace-nowrap ${
+                        disabled={Boolean(stkConfirmedTx)}
+                        onClick={() => {
+                          if (!stkConfirmedTx) setMpesaSubMode('qr');
+                        }}
+                        className={`min-h-[40px] px-3 py-1.5 rounded-md text-xs font-semibold transition flex items-center gap-1.5 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed whitespace-nowrap ${
                           mpesaSubMode === 'qr'
                             ? 'bg-emerald-600 text-white'
                             : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
@@ -1877,7 +1935,13 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
                           onChange={(formatted) => {
                             const localDisplay = formatted.replace(/^\+254\s*/, '');
                             setMpesaPhone(localDisplay);
-                            setMpesaPromptSent(false);
+                            if (!stkConfirmedTx) {
+                              setMpesaPromptSent(false);
+                              setGatewayStkStatus('idle');
+                              setGatewayStkError(null);
+                              setStkStartedAtMs(null);
+                              setStkElapsedMs(0);
+                            }
                           }}
                           showValidationBanner={true}
                         />
@@ -1931,79 +1995,197 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
                         </div>
                       )}
 
-                      {!mpesaPromptSent ? (
-                        <button
-                          type="button"
-                          onClick={handleMpesaStkPush}
-                          disabled={isSendingMpesaPrompt || (!isDemoMode && !isDarajaVerified)}
-                          className="w-full min-h-[44px] bg-emerald-600 hover:bg-emerald-700 text-white font-semibold py-2.5 rounded-lg text-xs transition flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
-                        >
-                          {isSendingMpesaPrompt ? (
-                            <>
-                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                              <span>{isDemoMode ? 'Simulating Safaricom Sandbox...' : 'Sending STK Push via Safaricom Daraja...'}</span>
-                            </>
-                          ) : (
-                            <>
+                      {/* Animated STK Dispatch -> 90s Countdown Ring -> Morph Check -> Slide-Up Receipt Preview */}
+                      {(() => {
+                        const showStkTransition =
+                          isSendingMpesaPrompt ||
+                          mpesaPromptSent ||
+                          Boolean(stkConfirmedTx) ||
+                          gatewayStkStatus === 'failed';
+
+                        if (!showStkTransition) {
+                          return (
+                            <button
+                              type="button"
+                              onClick={handleMpesaStkPush}
+                              disabled={isSendingMpesaPrompt || (!isDemoMode && !isDarajaVerified)}
+                              className="w-full min-h-[44px] bg-emerald-600 hover:bg-emerald-700 text-white font-semibold py-2.5 rounded-lg text-xs transition flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+                            >
                               <Zap className="w-3.5 h-3.5" />
                               <span>
                                 {isDemoMode ? 'Trigger Sandbox STK Push' : 'Trigger STK Push Prompt'} ({currentLocation.currency} {cartTotal.toFixed(2)})
                               </span>
-                            </>
-                          )}
-                        </button>
-                      ) : (
-                        <div className="p-3 bg-emerald-100/70 border border-emerald-300 rounded-lg space-y-2 text-xs text-emerald-900 animate-in fade-in">
-                          <div className="flex items-center justify-between gap-2">
-                            <div className="flex items-center gap-2">
-                              <CheckCircle className="w-4 h-4 text-emerald-600 shrink-0" />
-                              <div>
-                                <div className="font-bold">
-                                  {isDemoMode
-                                    ? 'Sandbox STK Prompt Dispatched'
-                                    : gatewayStkStatus === 'verified'
-                                    ? `M-Pesa Confirmed (${gatewayStkReceipt || gatewayStkRef})`
-                                    : `STK Prompt Sent to +254 ${mpesaPhone}`}
-                                </div>
-                                <div className="text-[11px] text-emerald-700">
-                                  {isDemoMode
-                                    ? 'Simulated PIN approval ready. Finalize payment below to complete.'
-                                    : gatewayStkStatus === 'verified'
-                                    ? 'Payment verified via Daraja STK Query. Transaction completed.'
-                                    : `Ref: ${gatewayStkRef || 'Pending'} · Auto-verifying every 3s via Daraja STK Query while customer enters PIN.`}
-                                </div>
-                              </div>
-                            </div>
-                            {!isDemoMode && gatewayStkRef && gatewayStkStatus !== 'verified' && (
-                              <button
-                                type="button"
-                                onClick={() => handleVerifyStkStatus()}
-                                disabled={isVerifyingStk}
-                                className="px-2.5 py-1.5 rounded-md bg-emerald-700 hover:bg-emerald-800 text-white font-bold text-[11px] flex items-center gap-1 shrink-0 cursor-pointer disabled:opacity-60"
-                              >
-                                <RefreshCw className={`w-3 h-3 ${isVerifyingStk ? 'animate-spin' : ''}`} />
-                                <span>{isVerifyingStk ? 'Checking...' : 'Verify'}</span>
-                              </button>
-                            )}
+                            </button>
+                          );
+                        }
+
+                        const remainingSeconds = Math.max(
+                          0,
+                          Math.ceil((STK_POLL_WINDOW_MS - stkElapsedMs) / 1000)
+                        );
+                        const countdownProgress = Math.max(
+                          0,
+                          Math.min(1, 1 - stkElapsedMs / STK_POLL_WINDOW_MS)
+                        );
+
+                        const ringPhase: MpesaCheckoutPhase = stkConfirmedTx
+                          ? 'confirmed'
+                          : isSendingMpesaPrompt
+                          ? 'dispatching'
+                          : gatewayStkStatus === 'failed'
+                          ? 'error'
+                          : gatewayStkStatus === 'verified'
+                          ? 'committing'
+                          : 'awaiting_pin';
+
+                        const displayAmount = stkConfirmedTx ? stkConfirmedTx.total : cartTotal;
+                        const confirmedCode =
+                          stkConfirmedTx?.paymentDetails?.mpesaCode ||
+                          gatewayStkReceipt ||
+                          gatewayStkRef ||
+                          undefined;
+
+                        return (
+                          <div className="space-y-3">
+                            <MpesaProgressMorphRing
+                              phase={ringPhase}
+                              progress={
+                                ringPhase === 'confirmed'
+                                  ? 1
+                                  : ringPhase === 'awaiting_pin'
+                                  ? countdownProgress
+                                  : 0.65
+                              }
+                              remainingSeconds={ringPhase === 'awaiting_pin' ? remainingSeconds : undefined}
+                              title={
+                                ringPhase === 'confirmed'
+                                  ? `M-Pesa Confirmed${confirmedCode ? ` · ${confirmedCode}` : ''}`
+                                  : ringPhase === 'dispatching'
+                                  ? isDemoMode
+                                    ? 'Dispatching Sandbox STK Prompt...'
+                                    : 'Sending STK Push via Safaricom Daraja...'
+                                  : ringPhase === 'committing'
+                                  ? 'Payment Verified · Committing Sale...'
+                                  : ringPhase === 'error'
+                                  ? 'STK Push Not Completed'
+                                  : isDemoMode
+                                  ? `Sandbox STK Prompt Active (+254 ${mpesaPhone})`
+                                  : `Awaiting Customer M-Pesa PIN (+254 ${mpesaPhone})`
+                              }
+                              subtitle={
+                                ringPhase === 'confirmed'
+                                  ? 'Payment verified and inventory updated atomically.'
+                                  : ringPhase === 'dispatching'
+                                  ? `Sending prompt for ${currentLocation.currency} ${cartTotal.toFixed(2)} to +254 ${mpesaPhone}`
+                                  : ringPhase === 'error'
+                                  ? gatewayStkError || 'The customer declined, cancelled, or the 90s prompt window elapsed.'
+                                  : isDemoMode
+                                  ? 'Tap Simulate PIN Confirmed or Complete Sale below to preview the confirmation receipt.'
+                                  : 'Auto-checking Daraja STK Query every 3s while customer enters their PIN.'
+                              }
+                              amountLabel={`${currentLocation.currency} ${displayAmount.toFixed(2)}`}
+                              receiptCode={ringPhase === 'confirmed' ? confirmedCode : undefined}
+                              referenceLabel={
+                                ringPhase === 'confirmed'
+                                  ? `+254 ${mpesaPhone}`
+                                  : gatewayStkRef
+                                  ? `Ref ${gatewayStkRef}`
+                                  : undefined
+                              }
+                              primaryAction={
+                                ringPhase === 'awaiting_pin'
+                                  ? isDemoMode
+                                    ? {
+                                        label: 'Simulate PIN Confirmed',
+                                        onClick: () => {
+                                          const simCode = `UA${Math.floor(10 + Math.random() * 89)}SIM${Math.floor(100 + Math.random() * 899)}K`;
+                                          void finalizeConfirmedStkTransaction(
+                                            gatewayStkRef || `SIM-${Date.now().toString().slice(-6)}`,
+                                            simCode,
+                                            'daraja'
+                                          );
+                                        },
+                                      }
+                                    : gatewayStkRef
+                                    ? {
+                                        label: isVerifyingStk ? 'Checking...' : 'Verify Now',
+                                        onClick: () => {
+                                          void handleVerifyStkStatus();
+                                        },
+                                        disabled: isVerifyingStk,
+                                        loading: isVerifyingStk,
+                                      }
+                                    : undefined
+                                  : ringPhase === 'error'
+                                  ? {
+                                      label: 'Resend STK Prompt',
+                                      onClick: () => {
+                                        void handleMpesaStkPush();
+                                      },
+                                      disabled: !isDemoMode && !isDarajaVerified,
+                                    }
+                                  : undefined
+                              }
+                              secondaryAction={
+                                ringPhase === 'error' && !isDemoMode && gatewayStkRef
+                                  ? {
+                                      label: isVerifyingStk ? 'Checking...' : 'Check Status',
+                                      onClick: () => {
+                                        void handleVerifyStkStatus();
+                                      },
+                                      disabled: isVerifyingStk,
+                                    }
+                                  : ringPhase === 'awaiting_pin'
+                                  ? {
+                                      label: 'Reset',
+                                      onClick: () => {
+                                        setMpesaPromptSent(false);
+                                        setGatewayStkStatus('idle');
+                                        setGatewayStkError(null);
+                                        setStkStartedAtMs(null);
+                                        setStkElapsedMs(0);
+                                      },
+                                    }
+                                  : undefined
+                              }
+                            />
+
+                            <AnimatePresence>
+                              {ringPhase === 'confirmed' && stkConfirmedTx && (
+                                <CompactReceiptPreviewSheet
+                                  key={stkConfirmedTx.id}
+                                  transaction={stkConfirmedTx}
+                                  currency={currentLocation.currency}
+                                  mpesaCode={confirmedCode}
+                                  payerLabel={`+254 ${mpesaPhone}`}
+                                  onOpenFullReceipt={() => {
+                                    const tx = stkConfirmedTx;
+                                    onClose();
+                                    setActiveReceipt(tx);
+                                  }}
+                                  onPrintReceipt={() => {
+                                    const tx = stkConfirmedTx;
+                                    onClose();
+                                    openReceiptAndPrint(tx);
+                                  }}
+                                  onDone={onClose}
+                                />
+                              )}
+                            </AnimatePresence>
                           </div>
+                        );
+                      })()}
+
+                      {!stkConfirmedTx && (
+                        <div className="p-2.5 bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900/70 rounded-lg flex items-start gap-2 text-[11px] text-amber-800 dark:text-amber-300">
+                          <AlertCircle className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+                          <span>
+                            {isDemoMode
+                              ? 'Sandbox Mode Active: No actual M-Pesa deduction will occur on Safaricom lines.'
+                              : 'The customer will enter their 4-digit secret M-Pesa PIN on their phone.'}
+                          </span>
                         </div>
                       )}
-
-                      {gatewayStkError && (
-                        <div className="p-2.5 bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900 rounded-lg flex items-start gap-2 text-[11px] text-red-700 dark:text-red-300">
-                          <AlertCircle className="w-3.5 h-3.5 text-red-600 dark:text-red-400 shrink-0 mt-0.5" />
-                          <span>{gatewayStkError}</span>
-                        </div>
-                      )}
-
-                      <div className="p-2.5 bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900/70 rounded-lg flex items-start gap-2 text-[11px] text-amber-800 dark:text-amber-300">
-                        <AlertCircle className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
-                        <span>
-                          {isDemoMode
-                            ? 'Sandbox Mode Active: No actual M-Pesa deduction will occur on Safaricom lines.'
-                            : 'The customer will enter their 4-digit secret M-Pesa PIN on their phone.'}
-                        </span>
-                      </div>
                     </div>
                   )}
                 </div>
@@ -3018,33 +3200,33 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
               <div className="py-3 space-y-2.5 text-xs">
                 <div className="flex justify-between text-slate-500">
                   <span>Items count</span>
-                  <span className="font-semibold font-mono tabular-nums text-slate-800">
-                    {cart.reduce((a, b) => a + b.quantity, 0)} items ({cart.length} distinct)
+                  <span className="font-semibold font-mono tabular-nums text-slate-800 dark:text-slate-200">
+                    {(stkConfirmedTx ? stkConfirmedTx.items : cart).reduce((a, b) => a + b.quantity, 0)} items ({(stkConfirmedTx ? stkConfirmedTx.items : cart).length} distinct)
                   </span>
                 </div>
                 <div className="flex justify-between text-slate-500">
                   <span>Subtotal (Net)</span>
-                  <span className="font-semibold font-mono tabular-nums text-slate-800">
-                    {currentLocation.currency} {cartSubtotal.toFixed(2)}
+                  <span className="font-semibold font-mono tabular-nums text-slate-800 dark:text-slate-200">
+                    {currentLocation.currency} {(stkConfirmedTx ? stkConfirmedTx.subtotal : cartSubtotal).toFixed(2)}
                   </span>
                 </div>
 
                 {/* Hairline Tax Section (No Nested Card Borders) */}
-                <div className="space-y-1.5 py-2.5 border-y border-slate-200">
-                  <div className="flex justify-between items-center text-slate-700">
+                <div className="space-y-1.5 py-2.5 border-y border-slate-200 dark:border-slate-800">
+                  <div className="flex justify-between items-center text-slate-700 dark:text-slate-200">
                     <span className="font-semibold">
                       {currentBusiness?.taxSettings?.taxLabel || 'VAT'}{' '}
                       <span className="text-[11px] font-normal text-slate-500">
                         · {currentBusiness?.taxSettings?.pricingType === 'exclusive' ? 'Exclusive' : 'Inclusive'}
                       </span>
                     </span>
-                    <span className="font-bold text-slate-900 font-mono tabular-nums">
-                      {currentLocation.currency} {cartTax.toFixed(2)}
+                    <span className="font-bold text-slate-900 dark:text-slate-100 font-mono tabular-nums">
+                      {currentLocation.currency} {(stkConfirmedTx ? stkConfirmedTx.taxAmount : cartTax).toFixed(2)}
                     </span>
                   </div>
 
                   {/* Dynamic Category & Regional Tax Breakdown */}
-                  {cartTaxBreakdown && cartTaxBreakdown.length > 0 && (
+                  {!stkConfirmedTx && cartTaxBreakdown && cartTaxBreakdown.length > 0 && (
                     <div className="space-y-1 pt-1">
                       {cartTaxBreakdown.map((tb) => (
                         <div key={`${tb.code}-${tb.rate}`} className="flex justify-between items-center text-[11px]">
@@ -3063,16 +3245,16 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
                   )}
 
                   <div className="text-[11px] text-slate-400 flex justify-between items-center pt-0.5">
-                    <span>Tax PIN: <strong className="text-slate-600 font-mono tabular-nums">{currentBusiness?.taxSettings?.taxNumber || currentBusiness?.taxNumber || currentLocation.taxId}</strong></span>
-                    <span className="text-emerald-700 font-medium">eTIMS Ready</span>
+                    <span>Tax PIN: <strong className="text-slate-600 dark:text-slate-300 font-mono tabular-nums">{currentBusiness?.taxSettings?.taxNumber || currentBusiness?.taxNumber || currentLocation.taxId}</strong></span>
+                    <span className="text-emerald-700 dark:text-emerald-400 font-medium">eTIMS Ready</span>
                   </div>
                 </div>
 
-                {cartDiscount > 0 && (
+                {(stkConfirmedTx ? stkConfirmedTx.discountAmount : cartDiscount) > 0 && (
                   <div className="flex justify-between text-slate-500">
                     <span>Discounts</span>
                     <span className="font-semibold font-mono tabular-nums text-emerald-600">
-                      - {currentLocation.currency} {cartDiscount.toFixed(2)}
+                      - {currentLocation.currency} {(stkConfirmedTx ? stkConfirmedTx.discountAmount : cartDiscount).toFixed(2)}
                     </span>
                   </div>
                 )}
@@ -3080,12 +3262,12 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
                 <div className="pt-1 space-y-1.5">
                   <div className="flex justify-between items-baseline">
                     <span className="text-xs text-slate-500 font-semibold">Exact Total</span>
-                    <span className="text-xs font-mono tabular-nums font-bold text-slate-700">
-                      {currentLocation.currency} {cartTotal.toFixed(2)}
+                    <span className="text-xs font-mono tabular-nums font-bold text-slate-700 dark:text-slate-200">
+                      {currentLocation.currency} {(stkConfirmedTx ? stkConfirmedTx.total : cartTotal).toFixed(2)}
                     </span>
                   </div>
 
-                  {currentGuardrail.isCash && currentGuardrail.roundingDifference !== 0 && (
+                  {!stkConfirmedTx && currentGuardrail.isCash && currentGuardrail.roundingDifference !== 0 && (
                     <div className="flex justify-between items-baseline text-xs text-blue-700">
                       <span className="font-semibold">Cash Rounding (Half-up):</span>
                       <span className="font-mono tabular-nums font-bold">
@@ -3095,12 +3277,12 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
                     </div>
                   )}
 
-                  <div className="flex justify-between items-baseline pt-2 border-t border-slate-200">
-                    <span className="font-display text-sm font-bold text-slate-900">
-                      {currentGuardrail.isCash ? 'Cash Payable' : 'Amount Due (Exact)'}
+                  <div className="flex justify-between items-baseline pt-2 border-t border-slate-200 dark:border-slate-800">
+                    <span className="font-display text-sm font-bold text-slate-900 dark:text-slate-100">
+                      {stkConfirmedTx ? 'Paid via M-Pesa' : currentGuardrail.isCash ? 'Cash Payable' : 'Amount Due (Exact)'}
                     </span>
-                    <span className="text-xl font-bold font-mono tabular-nums text-blue-600">
-                      {currentLocation.currency} {currentGuardrail.payableAmount.toFixed(2)}
+                    <span className="text-xl font-bold font-mono tabular-nums text-blue-600 dark:text-blue-400">
+                      {currentLocation.currency} {(stkConfirmedTx ? stkConfirmedTx.total : currentGuardrail.payableAmount).toFixed(2)}
                     </span>
                   </div>
 
@@ -3301,8 +3483,9 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
               </div>
             )}
 
-            {/* Complete Sale Action Button */}
-            <div className="pt-2 sm:pt-3 border-t border-slate-200">
+            {/* Complete Sale Action Button (hidden once STK transaction is confirmed and previewed) */}
+            {!stkConfirmedTx && (
+            <div className="pt-2 sm:pt-3 border-t border-slate-200 dark:border-slate-800">
               <button
                 type="button"
                 onClick={handleCompletePayment}
@@ -3422,6 +3605,7 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
                 </p>
               ) : null}
             </div>
+            )}
           </div>
         </div>
       </div>

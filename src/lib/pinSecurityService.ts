@@ -474,7 +474,7 @@ export async function syncStaffOutboxViaServer(
     scopedFields?: Record<string, any>;
   }>,
   staffToken?: string | null
-): Promise<StaffOutboxRelayResponse> {
+): Promise<StaffOutboxRelayResponse & { quotaExhausted?: boolean; retryAfterSeconds?: number }> {
   const token = staffToken || getStaffTerminalToken();
   if (!token) {
     return { success: false, ackedIds: [], failed: [], unavailable: true, error: 'Missing Staff Terminal token.' };
@@ -492,13 +492,26 @@ export async function syncStaffOutboxViaServer(
       body: JSON.stringify({ mutations }),
     });
     const data = await response.json().catch(() => ({}));
-    if (response.status === 503 || data?.code === 'ADMIN_FIRESTORE_UNAVAILABLE') {
+    const isQuotaExhausted =
+      response.status === 429 || data?.code === 'FIRESTORE_QUOTA_EXCEEDED';
+    const retryAfterSeconds =
+      typeof data?.retryAfterSeconds === 'number' && data.retryAfterSeconds > 0
+        ? data.retryAfterSeconds
+        : undefined;
+
+    if (
+      response.status === 503 ||
+      isQuotaExhausted ||
+      data?.code === 'ADMIN_FIRESTORE_UNAVAILABLE'
+    ) {
       return {
         success: false,
-        code: data?.code || 'ADMIN_FIRESTORE_UNAVAILABLE',
-        ackedIds: [],
+        code: data?.code || (isQuotaExhausted ? 'FIRESTORE_QUOTA_EXCEEDED' : 'ADMIN_FIRESTORE_UNAVAILABLE'),
+        ackedIds: Array.isArray(data?.ackedIds) ? data.ackedIds : [],
         failed: [],
         unavailable: true,
+        quotaExhausted: isQuotaExhausted,
+        retryAfterSeconds,
         error: data?.error || 'Server Firestore relay unavailable.',
       };
     }

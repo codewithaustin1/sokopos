@@ -726,7 +726,7 @@
       "type": "object",
       "properties": {
         "reference": { "type": "string", "maxLength": 128 },
-        "provider": { "type": "string", "enum": ["paystack", "daraja"] },
+        "provider": { "type": "string", "enum": ["paystack", "daraja", "intasend"] },
         "flowType": { "type": "string", "enum": ["subscription", "pos_sale"] },
         "channel": { "type": "string", "enum": ["mpesa_stk", "card"] },
         "amountKes": { "type": "number" },
@@ -749,7 +749,7 @@
         "adminNote": { "type": "string", "maxLength": 300 },
         "reconciledByEmail": { "type": "string", "maxLength": 160 },
         "gatewayResponse": { "type": "string", "maxLength": 256 },
-        "authorizationUrl": { "type": "string", "maxLength": 512 },
+        "authorizationUrl": { "type": "string", "maxLength": 1024 },
         "paidAt": { "type": "string", "maxLength": 64 },
         "createdAt": { "type": "string", "maxLength": 64 },
         "updatedAt": { "type": "string", "maxLength": 64 }

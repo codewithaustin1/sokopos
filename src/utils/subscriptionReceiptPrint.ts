@@ -7,13 +7,26 @@ export interface PrintableSubscriptionReceipt {
   durationLabel?: string;
   amountKes: number;
   channel: 'mpesa_stk' | 'card' | string;
-  provider?: 'daraja' | 'paystack' | string;
+  provider?: 'daraja' | 'intasend' | 'paystack' | string;
   reference: string;
   mpesaReceiptNumber?: string;
   phoneOrEmail?: string;
   paidAt?: string;
   expiresAt?: string;
   status?: string;
+}
+
+function formatPrintablePaymentMethod(provider?: string, channel?: string): string {
+  if (provider === 'intasend') {
+    return channel === 'card' ? 'IntaSend · Card / Hosted Checkout' : 'IntaSend · M-Pesa STK';
+  }
+  if (provider === 'daraja') {
+    return 'Safaricom Daraja · M-Pesa Express';
+  }
+  if (provider === 'paystack') {
+    return channel === 'card' ? 'Paystack · Card Checkout (Legacy)' : 'Paystack · M-Pesa (Legacy)';
+  }
+  return channel === 'card' ? 'Card Checkout' : 'M-Pesa STK Push';
 }
 
 function formatPrintableDate(iso?: string): string {
@@ -141,11 +154,7 @@ export function printSubscriptionReceipt(receipt: PrintableSubscriptionReceipt):
   appendDetailRow(
     rows,
     'Payment Method',
-    receipt.channel === 'card'
-      ? 'Paystack Card Checkout'
-      : receipt.provider === 'daraja'
-      ? 'Safaricom M-Pesa Express'
-      : 'M-Pesa STK Push'
+    formatPrintablePaymentMethod(receipt.provider, receipt.channel)
   );
   if (receipt.phoneOrEmail) {
     appendDetailRow(rows, 'Payer Contact', receipt.phoneOrEmail, true);

@@ -206,6 +206,9 @@ import {
   getTenantAnalyticsSavedViewsFromFirestore,
   flushOutboxMutationToFirestore,
   isFirestoreQuotaCooldownActive,
+  getFirestoreQuotaCooldownUntilMs,
+  clearFirestoreQuotaCooldown,
+  subscribeFirestoreQuotaState,
   OutboxDispatchResult,
   registerTenantPermissionSelfHeal,
   getPurchaseOrdersFromFirestore,
@@ -292,10 +295,12 @@ import {
 import {
   AtomicSaleCommitRequest,
   commitAtomicSaleOnServer,
+  fetchR2InventoryMirrorFromServer,
   SaleStockConflict,
   searchProductsOnServer,
   ServerProductSearchRequest,
   ServerProductSearchResponse,
+  syncR2InventoryMirrorOnServer,
 } from '../lib/posServerApi';
 import {
   createOpfsBinarySnapshot,
@@ -778,6 +783,8 @@ interface PosContextType {
   fetchFreshInventoryFromServer: (businessIdOverride?: string, showFeedback?: boolean) => Promise<Product[]>;
   isInventoryLoading: boolean;
   inventoryLastFetchedAt: string | null;
+  inventorySource: 'firestore' | 'r2_mirror' | 'local_cache';
+  r2MirrorLastSyncedAt: string | null;
   hasMoreCloudProducts: boolean;
   isLoadingMoreProducts: boolean;
   isSearchingCloudProducts: boolean;
@@ -787,6 +794,7 @@ interface PosContextType {
   searchCatalogPageOnServer: (
     params: Omit<ServerProductSearchRequest, 'businessId'>
   ) => Promise<ServerProductSearchResponse>;
+  syncR2InventoryMirrorNow: (source?: 'catalog_mutation' | 'csv_import' | 'periodic_sync') => Promise<boolean>;
 
   // Cart
   cart: CartItem[];
@@ -929,6 +937,9 @@ interface PosContextType {
 
   activeReceipt: Transaction | null;
   setActiveReceipt: (tx: Transaction | null) => void;
+  oneShotPrintReceiptId: string | null;
+  clearOneShotPrintReceiptId: () => void;
+  openReceiptAndPrint: (tx: Transaction) => void;
   activeRefundReceipt: { refund: RefundRecord; originalTx: Transaction } | null;
   setActiveRefundReceipt: (data: { refund: RefundRecord; originalTx: Transaction } | null) => void;
   processPayment: (
@@ -948,10 +959,11 @@ interface PosContextType {
       mpesaMode?: string;
       mpesaType?: string;
       mpesaTarget?: string;
-      paymentProvider?: 'paystack' | 'daraja';
+      paymentProvider?: 'paystack' | 'daraja' | 'intasend';
       paymentReference?: string;
       splitBreakdown?: SplitPaymentTender[];
       c2bTransId?: string;
+      deferReceiptModal?: boolean;
     }
   ) => Promise<Transaction>;
   settleExactCash: () => Promise<boolean>;
@@ -967,7 +979,14 @@ interface PosContextType {
   ) => Promise<{ success: boolean; conflict?: boolean; receipt?: DarajaC2BReceipt; error?: string }>;
   attachSaleToC2BReceipt: (transId: string, tx: Transaction) => Promise<boolean>;
   releaseClaimedC2BReceipt: (transId: string) => Promise<boolean>;
-  settleCartWithC2BReceipt: (receipt: DarajaC2BReceipt) => Promise<boolean>;
+  settleCartWithC2BReceipt: (
+    receipt: DarajaC2BReceipt,
+    options?: {
+      deferReceiptModal?: boolean;
+      onStageChange?: (stage: 'claiming' | 'committing') => void;
+      onCommitted?: (tx: Transaction) => void;
+    }
+  ) => Promise<boolean>;
   processRefund: (params: {
     transactionId: string;
     refundMethod: 'original' | 'cash' | 'mpesa' | 'card' | 'store_credit';
@@ -1041,6 +1060,10 @@ interface PosContextType {
   outboxItems: OutboxMutationEntry[];
   pendingOutboxCount: number;
   deadLetterCount: number;
+  isFirestoreQuotaPaused: boolean;
+  firestoreQuotaCooldownUntilMs: number;
+  pausedAtomicSalesCount: number;
+  retryPausedSyncNow: () => Promise<void>;
   storageTelemetry: StorageQuotaTelemetry;
   opfsSnapshots: OpfsSnapshotManifest[];
   retryOutboxItem: (entryId: string) => Promise<void>;
@@ -5005,13 +5028,42 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     return true;
   };
 
-  // Direct Firestore Server Inventory & Cursor Pagination States
+  // Direct Firestore Server Inventory & Cursor Pagination States + R2 Mirror Fallback State
   const PRODUCT_PAGE_SIZE = 25;
   const [isInventoryLoading, setIsInventoryLoading] = useState<boolean>(false);
   const [inventoryLastFetchedAt, setInventoryLastFetchedAt] = useState<string | null>(null);
+  const [inventorySource, setInventorySource] = useState<'firestore' | 'r2_mirror' | 'local_cache'>('firestore');
+  const [r2MirrorLastSyncedAt, setR2MirrorLastSyncedAt] = useState<string | null>(null);
+  const [firestoreQuotaCooldownUntilMs, setFirestoreQuotaCooldownUntilMs] = useState<number>(() =>
+    getFirestoreQuotaCooldownUntilMs()
+  );
   const [hasMoreCloudProductsByBiz, setHasMoreCloudProductsByBiz] = useState<Record<string, boolean>>({});
   const [isLoadingMoreProducts, setIsLoadingMoreProducts] = useState<boolean>(false);
   const [isSearchingCloudProducts, setIsSearchingCloudProducts] = useState<boolean>(false);
+
+  useEffect(() => {
+    const syncQuotaState = (untilMs: number) => {
+      setFirestoreQuotaCooldownUntilMs(untilMs > Date.now() ? untilMs : 0);
+    };
+    const unsub = subscribeFirestoreQuotaState(syncQuotaState);
+    return unsub;
+  }, []);
+
+  useEffect(() => {
+    if (!firestoreQuotaCooldownUntilMs) return;
+    const msLeft = Math.max(0, firestoreQuotaCooldownUntilMs - Date.now());
+    const timer = setTimeout(() => {
+      setFirestoreQuotaCooldownUntilMs(getFirestoreQuotaCooldownUntilMs());
+    }, msLeft + 250);
+    return () => clearTimeout(timer);
+  }, [firestoreQuotaCooldownUntilMs]);
+
+  const isFirestoreQuotaPaused = firestoreQuotaCooldownUntilMs > Date.now();
+  const r2MirrorDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const r2PendingPatchProductsRef = useRef<Map<string, Product>>(new Map());
+  const r2PendingDeletedIdsRef = useRef<Set<string>>(new Set());
+  const lastR2PeriodicSyncRef = useRef<Record<string, number>>({});
+
   const productsPageCursorRef = useRef<
     Record<
       string,
@@ -5061,11 +5113,145 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     []
   );
 
+  const flushR2MirrorSync = useCallback(
+    async (
+      targetBizId: string,
+      options: {
+        products?: Product[];
+        deletedIds?: string[];
+        replaceCatalog?: boolean;
+        source?: 'catalog_mutation' | 'csv_import' | 'periodic_sync';
+      } = {}
+    ): Promise<boolean> => {
+      const hasSession = Boolean(auth.currentUser || getStaffTerminalToken());
+      if (!targetBizId || isDemoBusinessId(targetBizId) || !hasSession || !isOnlineRef.current) {
+        return false;
+      }
+      const tenantProducts =
+        options.products ??
+        allProducts.filter((p) => p.businessId === targetBizId && !p.isDeleted);
+      const tenantCategories = allCategories.filter((c) => c.businessId === targetBizId);
+      const tenantLocations = allLocations.filter((l) => l.businessId === targetBizId);
+
+      const res = await syncR2InventoryMirrorOnServer({
+        businessId: targetBizId,
+        products: tenantProducts,
+        deletedIds: options.deletedIds,
+        categories: tenantCategories,
+        locations: tenantLocations,
+        replaceCatalog: Boolean(options.replaceCatalog),
+        source: options.source || 'periodic_sync',
+      });
+      if (res.ok && res.updatedAt) {
+        setR2MirrorLastSyncedAt(res.updatedAt);
+        lastR2PeriodicSyncRef.current[targetBizId] = Date.now();
+        return true;
+      }
+      return false;
+    },
+    [allProducts, allCategories, allLocations]
+  );
+
+  const scheduleR2MirrorPatch = useCallback(
+    (
+      targetBizId: string,
+      options: {
+        upserts?: Product[];
+        deletedIds?: string[];
+        source?: 'catalog_mutation' | 'csv_import' | 'periodic_sync';
+        immediate?: boolean;
+      }
+    ) => {
+      const hasSession = Boolean(auth.currentUser || getStaffTerminalToken());
+      if (!targetBizId || isDemoBusinessId(targetBizId) || !hasSession || !isOnlineRef.current) {
+        return;
+      }
+      options.upserts?.forEach((p) => {
+        if (p?.id) {
+          r2PendingDeletedIdsRef.current.delete(p.id);
+          r2PendingPatchProductsRef.current.set(p.id, p);
+        }
+      });
+      options.deletedIds?.forEach((id) => {
+        if (id) {
+          r2PendingPatchProductsRef.current.delete(id);
+          r2PendingDeletedIdsRef.current.add(id);
+        }
+      });
+
+      const runFlush = () => {
+        const upserts = Array.from(r2PendingPatchProductsRef.current.values()).filter(
+          (p) => !p.businessId || p.businessId === targetBizId
+        );
+        const delIds = Array.from(r2PendingDeletedIdsRef.current.values());
+        r2PendingPatchProductsRef.current.clear();
+        r2PendingDeletedIdsRef.current.clear();
+        if (upserts.length === 0 && delIds.length === 0) return;
+        void flushR2MirrorSync(targetBizId, {
+          products: upserts,
+          deletedIds: delIds,
+          source: options.source || 'catalog_mutation',
+        });
+      };
+
+      if (r2MirrorDebounceRef.current) {
+        clearTimeout(r2MirrorDebounceRef.current);
+        r2MirrorDebounceRef.current = null;
+      }
+      if (options.immediate) {
+        runFlush();
+      } else {
+        r2MirrorDebounceRef.current = setTimeout(runFlush, 1400);
+      }
+    },
+    [flushR2MirrorSync]
+  );
+
+  const syncR2InventoryMirrorNow = useCallback(
+    async (source: 'catalog_mutation' | 'csv_import' | 'periodic_sync' = 'periodic_sync') => {
+      return flushR2MirrorSync(activeBusinessId, {
+        replaceCatalog: false,
+        source,
+      });
+    },
+    [activeBusinessId, flushR2MirrorSync]
+  );
+
+  const hydrateFromR2MirrorFallback = useCallback(
+    async (targetBizId: string): Promise<Product[]> => {
+      const mirror = await fetchR2InventoryMirrorFromServer(targetBizId);
+      if (!mirror.ok || !mirror.found) return [];
+      if (mirror.updatedAt) setR2MirrorLastSyncedAt(mirror.updatedAt);
+      setInventorySource('r2_mirror');
+      if (mirror.products.length > 0) {
+        mergeCloudProductsIntoTenantCache(targetBizId, mirror.products);
+        setInventoryLastFetchedAt(mirror.updatedAt || new Date().toISOString());
+      }
+      if (mirror.categories && mirror.categories.length > 0) {
+        setAllCategories((prev) => {
+          const hasTenantCats = prev.some((c) => c.businessId === targetBizId);
+          if (hasTenantCats) return prev;
+          return [...mirror.categories, ...prev];
+        });
+      }
+      if (mirror.locations && mirror.locations.length > 0) {
+        setAllLocations((prev) => {
+          const hasTenantLocs = prev.some((l) => l.businessId === targetBizId);
+          if (hasTenantLocs) return prev;
+          return [...mirror.locations, ...prev];
+        });
+      }
+      return mirror.products;
+    },
+    [mergeCloudProductsIntoTenantCache]
+  );
+
   const searchCatalogPageOnServer = useCallback(
     async (params: Omit<ServerProductSearchRequest, 'businessId'>): Promise<ServerProductSearchResponse> => {
       const targetBizId = activeBusinessId;
       const hasSession = Boolean(auth.currentUser || getStaffTerminalToken());
       if (!targetBizId || isDemoBusinessId(targetBizId) || !hasSession || !isOnlineRef.current) {
+        setInventorySource('local_cache');
         return {
           ok: false,
           products: [],
@@ -5086,8 +5272,12 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
           businessId: targetBizId,
           locationId: params.locationId ?? currentLocation.id,
         });
-        if (res.ok && res.products.length > 0) {
-          mergeCloudProductsIntoTenantCache(targetBizId, res.products);
+        if (res.ok) {
+          setInventorySource(res.source === 'r2_mirror' || res.mode === 'r2_mirror' ? 'r2_mirror' : 'firestore');
+          if (res.mirrorUpdatedAt) setR2MirrorLastSyncedAt(res.mirrorUpdatedAt);
+          if (res.products.length > 0) {
+            mergeCloudProductsIntoTenantCache(targetBizId, res.products);
+          }
         }
         if (res.ok && isGlobalBrowse && !params.inStockOnly) {
           serverProductsCursorRef.current[targetBizId] = {
@@ -5135,6 +5325,8 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       });
 
       if (serverRes.ok) {
+        setInventorySource(serverRes.source === 'r2_mirror' || serverRes.mode === 'r2_mirror' ? 'r2_mirror' : 'firestore');
+        if (serverRes.mirrorUpdatedAt) setR2MirrorLastSyncedAt(serverRes.mirrorUpdatedAt);
         serverProductsCursorRef.current[targetBizId] = {
           cursor: serverRes.nextCursor,
           hasMore: serverRes.hasMore,
@@ -5151,7 +5343,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         return serverRes.products.length;
       }
 
-      if (auth.currentUser) {
+      if (auth.currentUser && !isFirestoreQuotaCooldownActive()) {
         const pageRes = await getTenantProductsPageFromFirestore(targetBizId, {
           pageSize: PRODUCT_PAGE_SIZE,
           cursorDoc: firestoreMeta?.lastDoc || null,
@@ -5166,20 +5358,22 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
           [targetBizId]: pageRes.hasMore,
         }));
         if (pageRes.products.length > 0) {
+          setInventorySource('firestore');
           mergeCloudProductsIntoTenantCache(targetBizId, pageRes.products);
           setInventoryLastFetchedAt(new Date().toISOString());
         }
         return pageRes.products.length;
       }
 
-      return 0;
+      const r2Products = await hydrateFromR2MirrorFallback(targetBizId);
+      return r2Products.length;
     } catch (err) {
       console.warn('Failed to load next products page from server:', err);
       return 0;
     } finally {
       setIsLoadingMoreProducts(false);
     }
-  }, [activeBusinessId, mergeCloudProductsIntoTenantCache]);
+  }, [activeBusinessId, hydrateFromR2MirrorFallback, mergeCloudProductsIntoTenantCache]);
 
   const searchProductsInCloud = useCallback(
     async (term: string): Promise<Product[]> => {
@@ -5212,6 +5406,8 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         });
 
         if (serverRes.ok) {
+          setInventorySource(serverRes.source === 'r2_mirror' || serverRes.mode === 'r2_mirror' ? 'r2_mirror' : 'firestore');
+          if (serverRes.mirrorUpdatedAt) setR2MirrorLastSyncedAt(serverRes.mirrorUpdatedAt);
           searchedCloudTermsRef.current[cacheKey] = Date.now();
           if (serverRes.products.length > 0) {
             mergeCloudProductsIntoTenantCache(targetBizId, serverRes.products);
@@ -5219,7 +5415,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
           return serverRes.products;
         }
 
-        if (auth.currentUser) {
+        if (auth.currentUser && !isFirestoreQuotaCooldownActive()) {
           const matches = await searchTenantProductsFromFirestore(
             targetBizId,
             term,
@@ -5227,6 +5423,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
           );
           searchedCloudTermsRef.current[cacheKey] = Date.now();
           if (matches.length > 0) {
+            setInventorySource('firestore');
             mergeCloudProductsIntoTenantCache(targetBizId, matches);
           }
           return matches;
@@ -5262,15 +5459,20 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
           codeOnly: true,
           pageSize: 5,
         });
+        if (serverRes.ok) {
+          setInventorySource(serverRes.source === 'r2_mirror' || serverRes.mode === 'r2_mirror' ? 'r2_mirror' : 'firestore');
+          if (serverRes.mirrorUpdatedAt) setR2MirrorLastSyncedAt(serverRes.mirrorUpdatedAt);
+        }
         if (serverRes.ok && serverRes.products.length > 0) {
           const found = serverRes.products[0];
           mergeCloudProductsIntoTenantCache(targetBizId, serverRes.products);
           return found;
         }
 
-        if (auth.currentUser && !serverRes.ok) {
+        if (auth.currentUser && !serverRes.ok && !isFirestoreQuotaCooldownActive()) {
           const found = await lookupTenantProductByCodeFromFirestore(targetBizId, code);
           if (found) {
+            setInventorySource('firestore');
             mergeCloudProductsIntoTenantCache(targetBizId, [found]);
           }
           return found;
@@ -5286,7 +5488,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
 
   /**
    * Fetches the first page (25 items) of the current tenant's inventory directly from the
-   * server / Firestore, resetting pagination cursors without pulling the entire catalog.
+   * server / Firestore (with automatic Cloudflare R2 mirror fallback), resetting pagination cursors.
    */
   const fetchFreshInventoryFromServer = useCallback(
     async (businessIdOverride?: string, showFeedback = false): Promise<Product[]> => {
@@ -5295,6 +5497,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
 
       const hasSession = Boolean(auth.currentUser || getStaffTerminalToken());
       if (!hasSession || isDemoBusinessId(targetBizId) || !isOnlineRef.current) {
+        setInventorySource('local_cache');
         return allProducts.filter((p) => p.businessId === targetBizId);
       }
 
@@ -5307,6 +5510,9 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         });
 
         if (serverRes.ok) {
+          const isFromMirror = serverRes.source === 'r2_mirror' || serverRes.mode === 'r2_mirror';
+          setInventorySource(isFromMirror ? 'r2_mirror' : 'firestore');
+          if (serverRes.mirrorUpdatedAt) setR2MirrorLastSyncedAt(serverRes.mirrorUpdatedAt);
           serverProductsCursorRef.current[targetBizId] = {
             cursor: serverRes.nextCursor,
             hasMore: serverRes.hasMore,
@@ -5332,14 +5538,25 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
             const nowIso = new Date().toISOString();
             setInventoryLastFetchedAt(nowIso);
             void setTerminalMeta(`productDeltaCursor:${targetBizId}`, nowIso);
+            if (!isFromMirror) {
+              void flushR2MirrorSync(targetBizId, {
+                products: serverRes.products,
+                source: 'periodic_sync',
+              });
+            }
             if (showFeedback) {
-              showToast('Inventory catalog updated live from server index.', 'success');
+              showToast(
+                isFromMirror
+                  ? 'Loaded inventory from Cloudflare R2 backup mirror while Firestore sync recovers.'
+                  : 'Inventory catalog updated live from server index.',
+                isFromMirror ? 'info' : 'success'
+              );
             }
             return serverRes.products;
           }
         }
 
-        if (auth.currentUser) {
+        if (auth.currentUser && !isFirestoreQuotaCooldownActive()) {
           const pageRes = await getTenantProductsPageFromFirestore(targetBizId, {
             pageSize: PRODUCT_PAGE_SIZE,
             cursorDoc: null,
@@ -5358,6 +5575,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
 
           const freshDocs = pageRes.products;
           if (freshDocs.length > 0) {
+            setInventorySource('firestore');
             setAllProducts((prev) => {
               const pendingOffline = prev.filter(
                 (p) => p.businessId === targetBizId && p.isPendingCloudSync
@@ -5371,6 +5589,10 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
             const nowIso = new Date().toISOString();
             setInventoryLastFetchedAt(nowIso);
             void setTerminalMeta(`productDeltaCursor:${targetBizId}`, nowIso);
+            void flushR2MirrorSync(targetBizId, {
+              products: freshDocs,
+              source: 'periodic_sync',
+            });
             if (showFeedback) {
               showToast('Inventory catalog updated live from Firestore server.', 'success');
             }
@@ -5383,6 +5605,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
               }
               const reFresh = await getFreshTenantProductsFromFirestore(targetBizId, PRODUCT_PAGE_SIZE);
               if (reFresh && reFresh.length > 0) {
+                setInventorySource('firestore');
                 setAllProducts((prev) => {
                   const otherTenants = prev.filter((p) => p.businessId !== targetBizId);
                   return [...reFresh.map((p) => ({ ...p, isPendingCloudSync: false })), ...otherTenants];
@@ -5393,14 +5616,24 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
             }
           }
         }
+
+        const r2FallbackProducts = await hydrateFromR2MirrorFallback(targetBizId);
+        if (r2FallbackProducts.length > 0) {
+          if (showFeedback) {
+            showToast('Loaded catalog from Cloudflare R2 backup mirror.', 'info');
+          }
+          return r2FallbackProducts;
+        }
       } catch (err) {
         console.warn('Direct server inventory fetch failed:', err);
+        const r2FallbackProducts = await hydrateFromR2MirrorFallback(targetBizId).catch(() => []);
+        if (r2FallbackProducts.length > 0) return r2FallbackProducts;
       } finally {
         setIsInventoryLoading(false);
       }
       return [];
     },
-    [activeBusinessId, allProducts, showToast]
+    [activeBusinessId, allProducts, flushR2MirrorSync, hydrateFromR2MirrorFallback, showToast]
   );
 
   // Manual server inventory refresh & cursor pagination (live delta stream handles subsequent updates)
@@ -5539,6 +5772,10 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
           });
       }
 
+      void scheduleR2MirrorPatch(activeBusinessId, {
+        upserts: [newProduct],
+        source: 'catalog_mutation',
+      });
       showToast(`Product "${newProduct.name}" added`, 'success');
     };
 
@@ -5664,6 +5901,10 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       operation: 'upsert',
       payload: updated,
       label: `Product ${updated.name}`,
+    });
+    void scheduleR2MirrorPatch(oldProduct.businessId || activeBusinessId, {
+      upserts: [updated],
+      source: 'catalog_mutation',
     });
 
     if (
@@ -5792,6 +6033,11 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
           payload: { id, businessId: targetBizId },
           label: `Delete product ${target.name}`,
         });
+        void scheduleR2MirrorPatch(targetBizId, {
+          deletedIds: [id],
+          source: 'catalog_mutation',
+          immediate: true,
+        });
         if (isSuperAdmin) {
           logSuperAdminAction(
             target.businessId,
@@ -5886,6 +6132,10 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         description: `Imported ${createdProducts.length} catalog products via CSV`,
         recordType: 'product',
         recordId: activeBusinessId,
+      });
+      void flushR2MirrorSync(activeBusinessId, {
+        products: createdProducts,
+        source: 'csv_import',
       });
       showToast(
         `Imported ${createdProducts.length} product${createdProducts.length === 1 ? '' : 's'}`,
@@ -6186,6 +6436,11 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       recordType: 'product',
       recordId: activeBusinessId,
     });
+    void scheduleR2MirrorPatch(activeBusinessId, {
+      upserts: resolvedTargets.map((t) => t.nextProduct),
+      source: options?.auditCategory === 'catalog' ? 'csv_import' : 'catalog_mutation',
+      immediate: resolvedTargets.length >= 10,
+    });
     showToast(
       summaryLabel || `Updated ${resolvedTargets.length} product${resolvedTargets.length === 1 ? '' : 's'}`,
       'success'
@@ -6270,6 +6525,11 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
           description: `Bulk deleted ${targets.length} products from catalog`,
           recordType: 'product',
           recordId: activeBusinessId,
+        });
+        void scheduleR2MirrorPatch(activeBusinessId, {
+          deletedIds: cleanIds,
+          source: 'catalog_mutation',
+          immediate: true,
         });
         showToast(`Deleted ${targets.length} product${targets.length === 1 ? '' : 's'}`, 'info');
         onSuccess?.();
@@ -8076,6 +8336,14 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     setCartHistory({ present: nextCart, past: [], future: [] });
   }, []);
   const [activeReceipt, setActiveReceipt] = useState<Transaction | null>(null);
+  const [oneShotPrintReceiptId, setOneShotPrintReceiptId] = useState<string | null>(null);
+  const clearOneShotPrintReceiptId = useCallback(() => {
+    setOneShotPrintReceiptId(null);
+  }, []);
+  const openReceiptAndPrint = useCallback((tx: Transaction) => {
+    setOneShotPrintReceiptId(tx.id);
+    setActiveReceipt(tx);
+  }, []);
   const [activeRefundReceipt, setActiveRefundReceipt] = useState<{
     refund: RefundRecord;
     originalTx: Transaction;
@@ -11001,10 +11269,11 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       mpesaMode?: string;
       mpesaType?: string;
       mpesaTarget?: string;
-      paymentProvider?: 'paystack' | 'daraja';
+      paymentProvider?: 'paystack' | 'daraja' | 'intasend';
       paymentReference?: string;
       splitBreakdown?: SplitPaymentTender[];
       c2bTransId?: string;
+      deferReceiptModal?: boolean;
     }
   ): Promise<Transaction> => {
     // Strict Guardrail: No transaction may be tendered or completed without an open shift session
@@ -11257,9 +11526,10 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       },
     };
 
-    if (shouldAttemptServerAtomic) {
+    if (shouldAttemptServerAtomic && !isFirestoreQuotaCooldownActive()) {
       const commitRes = await commitAtomicSaleOnServer(atomicPayload);
       if (commitRes.ok) {
+        setInventorySource('firestore');
         const committedTx = commitRes.transaction;
         if (commitRes.updatedProducts.length > 0) {
           setAllProducts((prev) => {
@@ -11363,7 +11633,9 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         ]);
 
         resetCartWith([]);
-        setActiveReceipt(committedTx);
+        if (!details.deferReceiptModal) {
+          setActiveReceipt(committedTx);
+        }
         soundFx.playSuccess();
         const roundingNote =
           guardrail.roundingDifference !== 0
@@ -11472,7 +11744,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
 
     // Enqueue single atomic_sales outbox job + persist local receipt in one IndexedDB transaction
     if (!isDemoBusinessId(activeBusinessId)) {
-      const atomicOutboxEntry = buildOutboxEntry({
+      const baseEntry = buildOutboxEntry({
         businessId: activeBusinessId,
         collectionName: 'atomic_sales',
         docId: newTx.id,
@@ -11480,6 +11752,18 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         payload: atomicPayload,
         label: `Sale ${newTx.receiptNumber}`,
       });
+      const quotaActiveNow = isFirestoreQuotaCooldownActive();
+      const atomicOutboxEntry: OutboxMutationEntry = quotaActiveNow
+        ? {
+            ...baseEntry,
+            status: 'retry_scheduled',
+            nextRetryAt:
+              getFirestoreQuotaCooldownUntilMs() || Date.now() + 5 * 60 * 1000,
+            errorCode: 'FIRESTORE_QUOTA_EXCEEDED',
+            lastError:
+              'Paused during Firestore quota cooldown (sale preserved safely; auto-resumes)',
+          }
+        : baseEntry;
       setOutboxItems((prev) => [atomicOutboxEntry, ...prev.filter((o) => o.id !== atomicOutboxEntry.id)]);
       putEntityAndEnqueueOutbox('transactions', newTx, atomicOutboxEntry).catch((err) =>
         console.warn('Atomic IndexedDB offline sale + outbox persist notice:', err)
@@ -11572,7 +11856,9 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     setAllSyncLogs((prev) => [logEvent, ...prev]);
 
     resetCartWith([]);
-    setActiveReceipt(newTx);
+    if (!details.deferReceiptModal) {
+      setActiveReceipt(newTx);
+    }
     soundFx.playSuccess();
     const roundingNote =
       guardrail.roundingDifference !== 0
@@ -11948,7 +12234,14 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
   );
 
   const settleCartWithC2BReceipt = useCallback(
-    async (receipt: DarajaC2BReceipt): Promise<boolean> => {
+    async (
+      receipt: DarajaC2BReceipt,
+      options?: {
+        deferReceiptModal?: boolean;
+        onStageChange?: (stage: 'claiming' | 'committing') => void;
+        onCommitted?: (tx: Transaction) => void;
+      }
+    ): Promise<boolean> => {
       if (!activeShift || activeShift.status !== 'open') {
         soundFx.playError();
         showToast(
@@ -11995,6 +12288,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         return false;
       }
 
+      options?.onStageChange?.('claiming');
       const claimRes = await claimC2BReceiptForCheckout(receipt);
       if (!claimRes.success) {
         soundFx.playError();
@@ -12006,6 +12300,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       }
 
       try {
+        options?.onStageChange?.('committing');
         const tx = await processPayment('mpesa', {
           mpesaPhone: receipt.payerPhoneMasked || receipt.payerDisplayName || 'M-Pesa C2B',
           mpesaCode: receipt.transId,
@@ -12016,9 +12311,11 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
           paymentReference: receipt.id,
           roundingDifference: 0,
           c2bTransId: receipt.transId,
+          deferReceiptModal: options?.deferReceiptModal,
         });
         void attachSaleToC2BReceipt(receipt.transId, tx);
         setPendingCheckoutC2BReceipt((prev) => (prev?.transId === receipt.transId ? null : prev));
+        options?.onCommitted?.(tx);
         safeConfetti({
           particleCount: 50,
           spread: 60,
@@ -13378,6 +13675,17 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     [tenantOutboxItems]
   );
 
+  const pausedAtomicSalesCount = useMemo(
+    () =>
+      tenantOutboxItems.filter(
+        (item) =>
+          item.collectionName === 'atomic_sales' &&
+          item.status !== 'dead_letter' &&
+          (isFirestoreQuotaPaused || item.errorCode === 'FIRESTORE_QUOTA_EXCEEDED')
+      ).length,
+    [tenantOutboxItems, isFirestoreQuotaPaused]
+  );
+
   const pendingOfflineCount = useMemo(() => {
     const unsyncedTxCount = transactions.filter((t) => !t.syncedToCloud).length;
     return Math.max(pendingOutboxCount, unsyncedTxCount);
@@ -13695,6 +14003,24 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     await triggerCloudSync(false);
   }, [outboxItems, activeBusinessId, showToast, triggerCloudSync]);
 
+  const retryPausedSyncNow = useCallback(async () => {
+    clearFirestoreQuotaCooldown();
+    setFirestoreQuotaCooldownUntilMs(0);
+    const pausedIds = outboxItems
+      .filter(
+        (e) =>
+          e.businessId === activeBusinessId &&
+          e.status === 'retry_scheduled' &&
+          (e.collectionName === 'atomic_sales' || e.errorCode === 'FIRESTORE_QUOTA_EXCEEDED')
+      )
+      .map((e) => e.id);
+    if (pausedIds.length > 0) {
+      const updated = await resetOutboxEntriesForImmediateRetry(pausedIds);
+      setOutboxItems(updated);
+    }
+    await triggerCloudSync(false);
+  }, [outboxItems, activeBusinessId, triggerCloudSync]);
+
   const discardOutboxItem = useCallback(
     async (entryId: string) => {
       await removeOutboxEntries([entryId]);
@@ -13856,20 +14182,31 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
           Boolean(getStaffTerminalToken())))
   );
 
-  // Automated outbox retry loop: checks every 10 seconds for pending or due exponential-backoff mutations
+  // Automated outbox retry loop: checks every 10 seconds for pending or due exponential-backoff mutations,
+  // and periodically refreshes the Cloudflare R2 inventory fallback mirror every 3 minutes when healthy.
   useEffect(() => {
     if (!canRunBackgroundOutboxLoop) {
       return;
     }
 
+    const maybePeriodicR2Mirror = () => {
+      if (isFirestoreQuotaCooldownActive()) return;
+      const lastSyncAt = lastR2PeriodicSyncRef.current[activeBusinessId] || 0;
+      if (Date.now() - lastSyncAt >= 3 * 60 * 1000) {
+        void syncR2InventoryMirrorNow('periodic_sync');
+      }
+    };
+
+    maybePeriodicR2Mirror();
     const intervalId = setInterval(() => {
       triggerCloudSync(true).catch((err) =>
         console.warn('Background outbox flush tick:', err)
       );
+      maybePeriodicR2Mirror();
     }, 10000);
 
     return () => clearInterval(intervalId);
-  }, [canRunBackgroundOutboxLoop, triggerCloudSync]);
+  }, [canRunBackgroundOutboxLoop, triggerCloudSync, activeBusinessId, syncR2InventoryMirrorNow]);
 
   // Delta pull loop for Staff PIN relay sessions when Firebase custom tokens are unavailable
   useEffect(() => {
@@ -14596,24 +14933,35 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
 
       // Load only the initial page (25 items) from Firestore if this session has not initialized paging yet
       if (!productsPageCursorRef.current[activeBusinessId]?.initialized) {
-        void getTenantProductsPageFromFirestore(activeBusinessId, { pageSize: PRODUCT_PAGE_SIZE })
-          .then((pageRes) => {
-            if (isDisposed || !auth.currentUser) return;
-            productsPageCursorRef.current[activeBusinessId] = {
-              lastDoc: pageRes.lastDoc,
-              hasMore: pageRes.hasMore,
-              initialized: true,
-            };
-            setHasMoreCloudProductsByBiz((prev) => ({
-              ...prev,
-              [activeBusinessId]: pageRes.hasMore,
-            }));
-            if (pageRes.products.length > 0) {
-              mergeCloudProductsIntoTenantCache(activeBusinessId, pageRes.products);
-              setInventoryLastFetchedAt(new Date().toISOString());
-            }
-          })
-          .catch(() => {});
+        if (isFirestoreQuotaCooldownActive()) {
+          void hydrateFromR2MirrorFallback(activeBusinessId);
+        } else {
+          void getTenantProductsPageFromFirestore(activeBusinessId, { pageSize: PRODUCT_PAGE_SIZE })
+            .then((pageRes) => {
+              if (isDisposed || !auth.currentUser) return;
+              productsPageCursorRef.current[activeBusinessId] = {
+                lastDoc: pageRes.lastDoc,
+                hasMore: pageRes.hasMore,
+                initialized: true,
+              };
+              setHasMoreCloudProductsByBiz((prev) => ({
+                ...prev,
+                [activeBusinessId]: pageRes.hasMore,
+              }));
+              if (pageRes.products.length > 0) {
+                setInventorySource('firestore');
+                mergeCloudProductsIntoTenantCache(activeBusinessId, pageRes.products);
+                setInventoryLastFetchedAt(new Date().toISOString());
+              } else {
+                void hydrateFromR2MirrorFallback(activeBusinessId);
+              }
+            })
+            .catch(() => {
+              if (!isDisposed) {
+                void hydrateFromR2MirrorFallback(activeBusinessId);
+              }
+            });
+        }
       }
 
       void getTerminalMeta<string>(cursorKey)
@@ -14629,6 +14977,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
             (delta) => {
               if (isDisposed || !auth.currentUser) return;
               if (!delta.isFromCache) {
+                setInventorySource('firestore');
                 setInventoryLastFetchedAt(new Date().toISOString());
               }
               if (delta.maxUpdatedAt) {
@@ -18915,6 +19264,8 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         fetchFreshInventoryFromServer,
         isInventoryLoading,
         inventoryLastFetchedAt,
+        inventorySource,
+        r2MirrorLastSyncedAt,
         hasMoreCloudProducts,
         isLoadingMoreProducts,
         isSearchingCloudProducts,
@@ -18922,6 +19273,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         searchProductsInCloud,
         lookupProductByCodeInCloud,
         searchCatalogPageOnServer,
+        syncR2InventoryMirrorNow,
 
         cart,
         canUndoCart,
@@ -18997,6 +19349,9 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         canResetStore,
         activeReceipt,
         setActiveReceipt,
+        oneShotPrintReceiptId,
+        clearOneShotPrintReceiptId,
+        openReceiptAndPrint,
         activeRefundReceipt,
         setActiveRefundReceipt,
         processPayment,
@@ -19049,6 +19404,10 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         outboxItems: tenantOutboxItems,
         pendingOutboxCount,
         deadLetterCount,
+        isFirestoreQuotaPaused,
+        firestoreQuotaCooldownUntilMs,
+        pausedAtomicSalesCount,
+        retryPausedSyncNow,
         storageTelemetry,
         opfsSnapshots,
         retryOutboxItem,

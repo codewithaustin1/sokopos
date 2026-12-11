@@ -2,8 +2,10 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { FlipList, FlipItem, ModalOverlay } from '../common/MotionPrimitives';
 import {
   AlertTriangle,
+  Check,
   CheckCircle2,
   Clock,
+  Copy,
   CreditCard,
   Loader2,
   Play,
@@ -31,7 +33,20 @@ import {
 import { SettingsSectionHeader } from '../common/SettingsSectionHeader';
 
 type StatusFilter = 'all' | 'pending' | 'success' | 'failed';
-type ProviderFilter = 'all' | 'daraja' | 'paystack';
+type ProviderFilter = 'all' | 'daraja' | 'intasend' | 'paystack';
+
+function formatProviderBadgeLabel(provider: AdminPaymentRecord['provider'], channel: AdminPaymentRecord['channel']): string {
+  if (provider === 'intasend') {
+    return channel === 'card' ? 'IntaSend · Card / Checkout' : 'IntaSend · M-Pesa STK';
+  }
+  if (provider === 'daraja') {
+    return 'Safaricom Daraja · M-Pesa';
+  }
+  if (provider === 'paystack') {
+    return channel === 'card' ? 'Paystack · Card (Legacy)' : 'Paystack · M-Pesa (Legacy)';
+  }
+  return channel === 'card' ? 'Card' : 'M-Pesa';
+}
 
 async function getFreshSuperAdminToken(): Promise<string> {
   if (typeof (auth as any).authStateReady === 'function') {
@@ -77,6 +92,7 @@ export const SuperAdminReconciliationTab: React.FC = () => {
   const [activateSubOnSettle, setActivateSubOnSettle] = useState(true);
   const [isSubmittingReconcile, setIsSubmittingReconcile] = useState(false);
   const [reconcileError, setReconcileError] = useState<string | null>(null);
+  const [copiedWebhook, setCopiedWebhook] = useState(false);
   const lastReconcileRef = useRef<AdminPaymentRecord | null>(reconcileTarget);
   if (reconcileTarget) {
     lastReconcileRef.current = reconcileTarget;
@@ -157,7 +173,13 @@ export const SuperAdminReconciliationTab: React.FC = () => {
   }, [enrichedRecords, providerFilter, statusFilter, searchQuery]);
 
   const computedSummary = useMemo(() => {
-    if (summary) return summary;
+    const intasendCountFallback = enrichedRecords.filter((r) => r.provider === 'intasend').length;
+    if (summary) {
+      return {
+        ...summary,
+        intasendCount: summary.intasendCount ?? intasendCountFallback,
+      };
+    }
     return {
       total: enrichedRecords.length,
       pendingCount: enrichedRecords.filter(
@@ -168,12 +190,29 @@ export const SuperAdminReconciliationTab: React.FC = () => {
         (r) => r.status === 'failed' || r.status === 'abandoned'
       ).length,
       darajaCount: enrichedRecords.filter((r) => r.provider === 'daraja').length,
+      intasendCount: intasendCountFallback,
       paystackCount: enrichedRecords.filter((r) => r.provider === 'paystack').length,
       settledSubscriptionKes: enrichedRecords
         .filter((r) => r.status === 'success' && r.flowType === 'subscription')
         .reduce((sum, r) => sum + (Number(r.amountKes) || 0), 0),
     };
   }, [summary, enrichedRecords]);
+
+  const intasendWebhookUrl = useMemo(() => {
+    const path = gatewayConfig?.intasendWebhookPath || '/api/payments/intasend/webhook';
+    if (typeof window === 'undefined') return path;
+    return `${window.location.origin}${path}`;
+  }, [gatewayConfig?.intasendWebhookPath]);
+
+  const handleCopyWebhookUrl = async () => {
+    try {
+      await navigator.clipboard.writeText(intasendWebhookUrl);
+      setCopiedWebhook(true);
+      setTimeout(() => setCopiedWebhook(false), 2000);
+    } catch {
+      showToast('Copy unavailable in this browser context.', 'error');
+    }
+  };
 
   const handleRunPollerSweep = async () => {
     if (isSweeping) return;
@@ -184,7 +223,7 @@ export const SuperAdminReconciliationTab: React.FC = () => {
       const idToken = await getFreshSuperAdminToken();
       const res = await triggerDarajaPollerSweep(idToken);
       if (!res.success) {
-        throw new Error(res.error || 'Daraja poller sweep failed.');
+        throw new Error(res.error || 'Gateway poller sweep failed.');
       }
       if (res.status) setPollerStatus(res.status);
       const checked = res.checked ?? 0;
@@ -192,7 +231,7 @@ export const SuperAdminReconciliationTab: React.FC = () => {
       const failed = res.failed ?? 0;
       const stillPending = res.stillPending ?? 0;
       setSweepBanner(
-        `Daraja STK sweep completed: checked ${checked}, settled ${settled}, failed ${failed}, still pending ${stillPending}.`
+        `Gateway sweep completed: checked ${checked}, settled ${settled}, failed ${failed}, still pending ${stillPending}.`
       );
       if (settled > 0) {
         refreshAllBusinessesForSuperAdmin(true).catch(() => {});
@@ -200,12 +239,12 @@ export const SuperAdminReconciliationTab: React.FC = () => {
       await loadReconciliationState(true);
       showToast(
         settled > 0
-          ? `Daraja sweep settled ${settled} payment${settled === 1 ? '' : 's'}.`
-          : `Daraja sweep checked ${checked} pending transaction${checked === 1 ? '' : 's'}.`,
+          ? `Gateway sweep settled ${settled} payment${settled === 1 ? '' : 's'}.`
+          : `Gateway sweep checked ${checked} pending transaction${checked === 1 ? '' : 's'}.`,
         settled > 0 ? 'success' : 'info'
       );
     } catch (err: any) {
-      setError(err?.message || 'Unable to execute Daraja poller sweep.');
+      setError(err?.message || 'Unable to execute gateway poller sweep.');
     } finally {
       setIsSweeping(false);
     }
@@ -388,8 +427,8 @@ export const SuperAdminReconciliationTab: React.FC = () => {
   return (
     <div className="space-y-6">
       <SettingsSectionHeader
-        title="Daraja M-Pesa Payment Reconciliation"
-        description="Inspect cross-tenant M-Pesa STK Push transactions (and archived historical Paystack records), run manual Daraja STK Query sweeps, and settle verified orphan payments with full audit notes."
+        title="Subscription & M-Pesa Payment Reconciliation"
+        description="Inspect cross-tenant Safaricom Daraja M-Pesa STK and IntaSend subscription checkouts (plus archived Paystack records), run verification sweeps, and reconcile orphan payments with audit notes."
         meta={
           <span className="font-mono tabular-nums">
             {pollerStatus?.lastSweepAt
@@ -420,7 +459,7 @@ export const SuperAdminReconciliationTab: React.FC = () => {
               ) : (
                 <Play className="w-3.5 h-3.5" />
               )}
-              <span>{isSweeping ? 'Sweeping Daraja...' : 'Run Daraja Poller Sweep'}</span>
+              <span>{isSweeping ? 'Sweeping Gateways...' : 'Run Gateway Poller Sweep'}</span>
             </button>
           </div>
         }
@@ -463,16 +502,16 @@ export const SuperAdminReconciliationTab: React.FC = () => {
       <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden grid grid-cols-2 lg:grid-cols-4 divide-y lg:divide-y-0 sm:divide-x divide-slate-200 dark:divide-slate-800">
         <div className="p-4">
           <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
-            <span className="font-medium">Gateway Posture</span>
+            <span className="font-medium">Active Gateways</span>
             <ShieldCheck className="w-4 h-4 text-slate-400 dark:text-slate-500" />
           </div>
-          <div className="text-base font-semibold text-slate-900 dark:text-slate-100 mt-1.5 flex items-center gap-1.5">
-            <span>
-              Daraja {gatewayConfig?.darajaConfigured ? (gatewayConfig.darajaEnv || 'sandbox').toUpperCase() : 'Off'}
-            </span>
+          <div className="text-sm font-semibold text-slate-900 dark:text-slate-100 mt-1.5 font-mono tabular-nums">
+            Daraja {gatewayConfig?.darajaConfigured ? (gatewayConfig.darajaEnv || 'sandbox').toUpperCase() : 'OFF'}
+            {' · '}
+            IntaSend {gatewayConfig?.intasendConfigured ? (gatewayConfig.intasendEnv || 'sandbox').toUpperCase() : 'OFF'}
           </div>
-          <span className="text-[11px] text-slate-500 dark:text-slate-400 font-mono">
-            Legacy Paystack: ARCHIVED (Read-only)
+          <span className="text-[11px] text-slate-500 dark:text-slate-400 font-mono tabular-nums">
+            Daraja: {computedSummary.darajaCount} · IntaSend: {computedSummary.intasendCount} · Paystack: {computedSummary.paystackCount}
           </span>
         </div>
 
@@ -504,7 +543,7 @@ export const SuperAdminReconciliationTab: React.FC = () => {
 
         <div className="p-4">
           <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
-            <span className="font-medium">Daraja Poller Queue</span>
+            <span className="font-medium">Gateway Poller Queue</span>
             <Smartphone className="w-4 h-4 text-blue-600 dark:text-blue-400" />
           </div>
           <div className="text-xl font-semibold font-mono tabular-nums text-slate-900 dark:text-slate-100 mt-1.5">
@@ -515,6 +554,62 @@ export const SuperAdminReconciliationTab: React.FC = () => {
               ? `${pollerStatus.totalSweeps} sweeps · ${pollerStatus.totalResolvedSuccess} auto-settled`
               : 'Loading poller telemetry...'}
           </span>
+        </div>
+      </div>
+
+      {/* Read-Only Subscription Gateway & Webhook Posture */}
+      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden grid grid-cols-1 lg:grid-cols-3 divide-y lg:divide-y-0 lg:divide-x divide-slate-200 dark:divide-slate-800">
+        <div className="p-4 space-y-1.5">
+          <div className="text-[11px] font-medium uppercase tracking-wider text-slate-500 dark:text-slate-400">
+            Safaricom Daraja Subscription Status
+          </div>
+          <div className="text-xs font-semibold text-slate-900 dark:text-slate-100 font-mono">
+            {gatewayConfig?.darajaConfigured
+              ? `Configured (${(gatewayConfig.darajaEnv || 'sandbox').toUpperCase()})`
+              : 'Not Configured'}
+          </div>
+          <div className="text-[11px] text-slate-500 dark:text-slate-400 font-mono">
+            M-Pesa STK: {gatewayConfig?.darajaConfigured ? 'Ready' : 'Disabled'} · Callback:{' '}
+            {gatewayConfig?.callbackReady ? 'Configured' : 'Pending'}
+          </div>
+        </div>
+
+        <div className="p-4 space-y-1.5">
+          <div className="text-[11px] font-medium uppercase tracking-wider text-slate-500 dark:text-slate-400">
+            IntaSend Subscription Status (Env Secrets)
+          </div>
+          <div className="text-xs font-semibold text-slate-900 dark:text-slate-100 font-mono">
+            {gatewayConfig?.intasendConfigured
+              ? `Configured (${(gatewayConfig.intasendEnv || 'sandbox').toUpperCase()})`
+              : 'Not Configured (Set INTASEND_SECRET_KEY)'}
+          </div>
+          <div className="text-[11px] text-slate-500 dark:text-slate-400 font-mono">
+            M-Pesa STK: {gatewayConfig?.intasendConfigured ? 'Ready' : 'Off'} · Card Checkout:{' '}
+            {gatewayConfig?.intasendCheckoutConfigured ? 'Ready' : 'Needs INTASEND_PUBLIC_KEY'} · Webhook Challenge:{' '}
+            {gatewayConfig?.intasendWebhookReady ? 'Set' : 'Missing'}
+          </div>
+        </div>
+
+        <div className="p-4 space-y-1.5">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[11px] font-medium uppercase tracking-wider text-slate-500 dark:text-slate-400">
+              IntaSend Webhook Callback URL
+            </span>
+            <button
+              type="button"
+              onClick={handleCopyWebhookUrl}
+              className="inline-flex items-center gap-1 text-[11px] font-medium text-blue-600 dark:text-blue-400 hover:underline cursor-pointer"
+            >
+              {copiedWebhook ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+              <span>{copiedWebhook ? 'Copied' : 'Copy'}</span>
+            </button>
+          </div>
+          <div
+            className="text-[11px] font-mono text-slate-700 dark:text-slate-300 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-md px-2.5 py-1.5 truncate select-all"
+            title={intasendWebhookUrl}
+          >
+            {intasendWebhookUrl}
+          </div>
         </div>
       </div>
 
@@ -585,8 +680,9 @@ export const SuperAdminReconciliationTab: React.FC = () => {
             className="bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-blue-500 cursor-pointer"
           >
             <option value="all">All Gateways ({computedSummary.total})</option>
-            <option value="daraja">Daraja M-Pesa STK ({computedSummary.darajaCount})</option>
-            <option value="paystack">Paystack (Archived) ({computedSummary.paystackCount})</option>
+            <option value="daraja">Safaricom Daraja ({computedSummary.darajaCount})</option>
+            <option value="intasend">IntaSend ({computedSummary.intasendCount})</option>
+            <option value="paystack">Paystack Legacy ({computedSummary.paystackCount})</option>
           </select>
         </div>
       </div>
@@ -595,7 +691,7 @@ export const SuperAdminReconciliationTab: React.FC = () => {
       {isLoading ? (
         <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl py-14 text-center text-xs text-slate-500 dark:text-slate-400">
           <Loader2 className="w-6 h-6 animate-spin text-blue-600 mx-auto mb-2" />
-          <span>Loading cross-tenant Daraja M-Pesa payment ledger...</span>
+          <span>Loading cross-tenant subscription &amp; M-Pesa payment ledger...</span>
         </div>
       ) : filteredRecords.length === 0 ? (
         <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl py-12 text-center">
@@ -605,7 +701,7 @@ export const SuperAdminReconciliationTab: React.FC = () => {
           </h4>
           <p className="text-xs text-slate-500 dark:text-slate-400 mt-1 max-w-md mx-auto">
             {enrichedRecords.length === 0
-              ? 'No Daraja STK Push payment intents have been recorded yet.'
+              ? 'No Daraja or IntaSend payment intents have been recorded yet.'
               : 'Adjust the gateway, status filter, or search query to locate a transaction.'}
           </p>
         </div>
@@ -632,11 +728,12 @@ export const SuperAdminReconciliationTab: React.FC = () => {
                         className={`px-2 py-0.5 rounded-md text-[11px] font-medium border ${
                           rec.provider === 'daraja'
                             ? 'bg-emerald-50/70 dark:bg-emerald-950/30 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800/70'
+                            : rec.provider === 'intasend'
+                            ? 'bg-indigo-50/70 dark:bg-indigo-950/30 text-indigo-700 dark:text-indigo-300 border-indigo-200 dark:border-indigo-800/70'
                             : 'bg-blue-50/70 dark:bg-blue-950/30 text-blue-700 dark:text-blue-300 border-blue-200 dark:border-blue-800/70'
                         }`}
                       >
-                        {rec.provider === 'daraja' ? 'Daraja STK' : 'Paystack'} ·{' '}
-                        {rec.channel === 'card' ? 'Card' : 'M-Pesa'}
+                        {formatProviderBadgeLabel(rec.provider, rec.channel)}
                       </span>
                       <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
                         {rec.flowType === 'subscription' ? 'Subscription' : 'POS Sale'}
@@ -667,9 +764,10 @@ export const SuperAdminReconciliationTab: React.FC = () => {
                     <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-slate-500 dark:text-slate-400 font-mono tabular-nums">
                       <span>Initiated: {createdLabel}</span>
                       {rec.phone && <span>MSISDN: {rec.phone}</span>}
+                      {rec.customerEmail && <span>Email: {rec.customerEmail}</span>}
                       {rec.mpesaReceiptNumber && (
                         <span className="font-semibold text-emerald-700 dark:text-emerald-400">
-                          M-Pesa Receipt: {rec.mpesaReceiptNumber}
+                          Receipt: {rec.mpesaReceiptNumber}
                         </span>
                       )}
                       {rec.checkoutRequestId && (

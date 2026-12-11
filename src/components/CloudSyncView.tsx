@@ -22,6 +22,7 @@ import {
 import { usePos } from '../context/PosContext';
 import { OutboxMutationEntry } from '../types/storage';
 import { OutboxPayloadDrawer } from './cloud-sync/OutboxPayloadDrawer';
+import { ResilienceSyncBanner } from './common/ResilienceSyncBanner';
 import { isSuperAdminEmail } from '../data/initialData';
 
 type OutboxFilterTab = 'all' | 'pending' | 'etims' | 'dead_letter';
@@ -253,6 +254,8 @@ export const CloudSyncView: React.FC = () => {
 
       {/* Main Content */}
       <div className="p-4 sm:p-6 space-y-6 pb-24 md:pb-8 max-w-7xl w-full mx-auto">
+        <ResilienceSyncBanner variant="card" showMirrorUtility />
+
         {/* 4-Column Storage & Outbox Telemetry Strip */}
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
           {/* Card 1: Browser Storage Quota */}

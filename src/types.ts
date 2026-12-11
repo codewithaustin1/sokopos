@@ -645,7 +645,7 @@ export interface Transaction {
     notes?: string;
     storeCreditUsed?: number;
     loyaltyPointsRedeemed?: number;
-    paymentProvider?: 'paystack' | 'daraja';
+    paymentProvider?: 'paystack' | 'daraja' | 'intasend';
     paymentReference?: string;
     splitBreakdown?: SplitPaymentTender[];
   };

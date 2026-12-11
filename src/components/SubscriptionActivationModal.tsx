@@ -14,6 +14,8 @@ import {
   Copy,
   Printer,
   Receipt,
+  CreditCard,
+  ExternalLink,
 } from 'lucide-react';
 import { usePos } from '../context/PosContext';
 import { DEFAULT_PRICING_TIERS } from '../types/pricing';
@@ -93,6 +95,17 @@ export const SubscriptionActivationModal: React.FC<SubscriptionActivationModalPr
   const pollAbortControllerRef = useRef<AbortController | null>(null);
   const forceNewNextAttemptRef = useRef<boolean>(false);
 
+  const [selectedProvider, setSelectedProvider] = useState<'daraja' | 'intasend'>('daraja');
+  const [selectedChannel, setSelectedChannel] = useState<'mpesa_stk' | 'card'>('mpesa_stk');
+  const [billingEmail, setBillingEmail] = useState(
+    () => currentUser?.email || currentBusiness?.ownerEmail || ''
+  );
+  const [pendingAuthorizationUrl, setPendingAuthorizationUrl] = useState<string>('');
+  const [confirmedProvider, setConfirmedProvider] = useState<'daraja' | 'intasend' | 'paystack'>(
+    'daraja'
+  );
+  const [confirmedChannel, setConfirmedChannel] = useState<'mpesa_stk' | 'card'>('mpesa_stk');
+
   const [phoneNumber, setPhoneNumber] = useState(() => currentLocation?.phone || '');
   const [phoneTouched, setPhoneTouched] = useState(false);
   const [isProcessingPayment, setIsProcessingPayment] = useState(false);
@@ -110,6 +123,13 @@ export const SubscriptionActivationModal: React.FC<SubscriptionActivationModalPr
   const [copiedReceipt, setCopiedReceipt] = useState(false);
 
   const phoneValidation = validateKenyanMpesaPhone(phoneNumber);
+  const cleanBillingEmail = billingEmail.trim();
+  const billingEmailValid = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanBillingEmail);
+
+  const darajaAvailable = Boolean(gatewayConfig?.darajaConfigured);
+  const intasendAvailable = Boolean(gatewayConfig?.intasendConfigured);
+  const bothProvidersConfigured = darajaAvailable && intasendAvailable;
+  const intasendCardAvailable = Boolean(gatewayConfig?.intasendCheckoutConfigured);
 
   const activeTierList = pricingTiers && pricingTiers.length > 0 ? pricingTiers : DEFAULT_PRICING_TIERS;
   const selectedTier =
@@ -140,6 +160,8 @@ export const SubscriptionActivationModal: React.FC<SubscriptionActivationModalPr
         expiresAtOverride?: string;
         paidAtOverride?: string;
         amountOverride?: number;
+        providerOverride?: 'daraja' | 'intasend' | 'paystack';
+        channelOverride?: 'mpesa_stk' | 'card';
         preVerified?: VerifyPaymentResponse;
       }
     ) => {
@@ -174,13 +196,31 @@ export const SubscriptionActivationModal: React.FC<SubscriptionActivationModalPr
         await updateBusinessPlan(currentBusiness?.id || 'biz-default', resolvedPlan as any);
       }
 
+      const resolvedProvider =
+        options?.providerOverride ||
+        options?.preVerified?.provider ||
+        selectedProvider;
+      const resolvedChannel: 'mpesa_stk' | 'card' =
+        options?.channelOverride ||
+        (options?.preVerified?.channel === 'card' ? 'card' : selectedChannel);
+      setConfirmedProvider(resolvedProvider);
+      setConfirmedChannel(resolvedChannel);
+
       setPaymentRef(verifiedRef);
+      setPendingAuthorizationUrl('');
       setIsProcessingPayment(false);
       setPaymentError(null);
       setResumeNotice(null);
       setPaymentStep('success');
     },
-    [activateBusinessSubscription, updateBusinessPlan, currentBusiness?.id, selectedPlanId]
+    [
+      activateBusinessSubscription,
+      updateBusinessPlan,
+      currentBusiness?.id,
+      selectedPlanId,
+      selectedProvider,
+      selectedChannel,
+    ]
   );
 
   const pollUntilVerified = useCallback(
@@ -219,10 +259,12 @@ export const SubscriptionActivationModal: React.FC<SubscriptionActivationModalPr
         return;
       }
       setStatusMessage(
-        'Still awaiting M-Pesa PIN confirmation. Click "Verify Payment Status" once you have entered your PIN.'
+        selectedChannel === 'card'
+          ? 'Still awaiting IntaSend checkout completion. Click "Verify Payment Status" once payment finishes.'
+          : 'Still awaiting M-Pesa PIN confirmation. Click "Verify Payment Status" once you have entered your PIN.'
       );
     },
-    [completeActivation, clearPendingSubscription, selectedPlanId]
+    [completeActivation, clearPendingSubscription, selectedPlanId, selectedChannel]
   );
 
   // Initialize modal state on open, restoring any active pending/confirmed checkout for this store
@@ -236,7 +278,30 @@ export const SubscriptionActivationModal: React.FC<SubscriptionActivationModalPr
       if (currentLocation?.phone) {
         setPhoneNumber((prev) => prev || currentLocation.phone || '');
       }
-      getPaymentGatewayConfig().then(setGatewayConfig).catch(() => {});
+      if (currentUser?.email || currentBusiness?.ownerEmail) {
+        setBillingEmail((prev) => prev || currentUser?.email || currentBusiness?.ownerEmail || '');
+      }
+      const matchingPending =
+        pendingSubscriptionCheckout &&
+        (!currentBusiness?.id || pendingSubscriptionCheckout.businessId === currentBusiness.id)
+          ? pendingSubscriptionCheckout
+          : null;
+
+      getPaymentGatewayConfig()
+        .then((cfg) => {
+          setGatewayConfig(cfg);
+          if (!matchingPending) {
+            const hasDaraja = Boolean(cfg.darajaConfigured);
+            const hasIntasend = Boolean(cfg.intasendConfigured);
+            if (!hasDaraja && hasIntasend) {
+              setSelectedProvider('intasend');
+            } else if (hasDaraja && !hasIntasend) {
+              setSelectedProvider('daraja');
+              setSelectedChannel('mpesa_stk');
+            }
+          }
+        })
+        .catch(() => {});
       trackPlatformEvent('subscription_modal_open', {
         businessId: currentBusiness?.id,
         businessName: currentBusiness?.name,
@@ -245,18 +310,22 @@ export const SubscriptionActivationModal: React.FC<SubscriptionActivationModalPr
         dedupeTtlMs: 30_000,
       });
 
-      const matchingPending =
-        pendingSubscriptionCheckout &&
-        (!currentBusiness?.id || pendingSubscriptionCheckout.businessId === currentBusiness.id)
-          ? pendingSubscriptionCheckout
-          : null;
-
       if (matchingPending) {
         const restoredPlan = normalizePlanTier(matchingPending.planId) as 'free' | 'starter' | 'business' | 'premium';
         const restoredBilling = matchingPending.billingCycle === 'annual' ? 'annual' : 'monthly';
+        const restoredProvider: 'daraja' | 'intasend' =
+          matchingPending.provider === 'intasend' ? 'intasend' : 'daraja';
+        const restoredChannel: 'mpesa_stk' | 'card' =
+          matchingPending.channel === 'card' ? 'card' : 'mpesa_stk';
         setSelectedPlanId(restoredPlan);
         setBillingCycle(restoredBilling);
+        setSelectedProvider(restoredProvider);
+        setSelectedChannel(restoredChannel);
+        setConfirmedProvider(restoredProvider);
+        setConfirmedChannel(restoredChannel);
         if (matchingPending.phone) setPhoneNumber(matchingPending.phone);
+        if (matchingPending.payerEmail) setBillingEmail(matchingPending.payerEmail);
+        setPendingAuthorizationUrl(matchingPending.authorizationUrl || '');
         setPaymentRef(matchingPending.reference);
         setPaidAmountKes(matchingPending.amountKes);
 
@@ -301,9 +370,11 @@ export const SubscriptionActivationModal: React.FC<SubscriptionActivationModalPr
             `Resumed pending checkout (${matchingPending.reference}) from your active session.`
           );
           setStatusMessage(
-            `M-Pesa prompt was sent${
-              matchingPending.phone ? ` to ${matchingPending.phone}` : ''
-            }. Enter your M-Pesa PIN or verify status below.`
+            restoredChannel === 'card'
+              ? 'Complete payment on IntaSend Hosted Checkout or click "Verify Payment Status" once finished.'
+              : `M-Pesa prompt was sent${
+                  matchingPending.phone ? ` to ${matchingPending.phone}` : ''
+                }. Enter your M-Pesa PIN or verify status below.`
           );
           setPaymentStep('pending');
           setIsProcessingPayment(true);
@@ -312,6 +383,8 @@ export const SubscriptionActivationModal: React.FC<SubscriptionActivationModalPr
       } else {
         setSelectedPlanId(selectedCheckoutPlan || 'business');
         setBillingCycle(selectedCheckoutBilling || 'monthly');
+        setSelectedChannel('mpesa_stk');
+        setPendingAuthorizationUrl('');
         setPaymentStep('select');
         setPaymentRef('');
         setMpesaReceiptNumber('');
@@ -440,7 +513,9 @@ export const SubscriptionActivationModal: React.FC<SubscriptionActivationModalPr
         setPaymentStep('select');
       } else {
         setStatusMessage(
-          'Payment is still pending PIN authorization on your phone. Please complete it and retry.'
+          selectedChannel === 'card'
+            ? 'Payment is still awaiting completion on IntaSend Hosted Checkout.'
+            : 'Payment is still pending PIN authorization on your phone. Please complete it and retry.'
         );
       }
     } finally {
@@ -455,19 +530,36 @@ export const SubscriptionActivationModal: React.FC<SubscriptionActivationModalPr
     setResumeNotice(null);
     setAuthRecoveryCode(null);
     setMpesaReceiptNumber('');
+    setPendingAuthorizationUrl('');
 
-    setPhoneTouched(true);
-    if (!phoneValidation.valid) {
-      setPaymentError(
-        phoneValidation.error ||
-          'Enter a valid Kenyan M-Pesa number (07XXXXXXXX, 01XXXXXXXX, or +2547XXXXXXXX).'
-      );
+    const effectiveProvider: 'daraja' | 'intasend' =
+      selectedProvider === 'intasend' && (intasendAvailable || !gatewayConfig)
+        ? 'intasend'
+        : 'daraja';
+    const effectiveChannel: 'mpesa_stk' | 'card' =
+      effectiveProvider === 'intasend' && selectedChannel === 'card' ? 'card' : 'mpesa_stk';
+
+    if (effectiveChannel === 'mpesa_stk') {
+      setPhoneTouched(true);
+      if (!phoneValidation.valid) {
+        setPaymentError(
+          phoneValidation.error ||
+            'Enter a valid Kenyan M-Pesa number (07XXXXXXXX, 01XXXXXXXX, or +2547XXXXXXXX).'
+        );
+        return;
+      }
+    } else if (!billingEmailValid) {
+      setPaymentError('Enter a valid billing email address for IntaSend card checkout.');
       return;
     }
 
-    const normalizedMpesaPhone = phoneValidation.msisdn;
-    const displayMpesaPhone = phoneValidation.formattedDisplay;
-    const receiptEmail = currentUser?.email || currentBusiness?.ownerEmail || 'billing@sokopos.co.ke';
+    const normalizedMpesaPhone = phoneValidation.valid ? phoneValidation.msisdn : '';
+    const displayMpesaPhone = phoneValidation.valid ? phoneValidation.formattedDisplay : phoneNumber;
+    const receiptEmail =
+      cleanBillingEmail ||
+      currentUser?.email ||
+      currentBusiness?.ownerEmail ||
+      'billing@sokopos.co.ke';
 
     pollAbortControllerRef.current?.abort();
     setIsProcessingPayment(true);
@@ -485,14 +577,18 @@ export const SubscriptionActivationModal: React.FC<SubscriptionActivationModalPr
 
       setPaymentStep('pending');
       setStatusMessage(
-        `Sending Safaricom M-Pesa Express STK prompt to ${displayMpesaPhone}...`
+        effectiveChannel === 'card'
+          ? 'Creating secure IntaSend Hosted Checkout session...'
+          : `Sending ${
+              effectiveProvider === 'intasend' ? 'IntaSend' : 'Safaricom'
+            } M-Pesa Express STK prompt to ${displayMpesaPhone}...`
       );
 
       trackPlatformEvent('subscription_checkout_start', {
         businessId: currentBusiness?.id,
         businessName: currentBusiness?.name,
         planId: selectedPlanId,
-        channel: 'mpesa_stk',
+        channel: effectiveChannel,
         amountKes: payableAmount,
         dedupeKey: `sub-checkout-${currentBusiness?.id || 'anon'}-${selectedPlanId}`,
         dedupeTtlMs: 10_000,
@@ -502,9 +598,10 @@ export const SubscriptionActivationModal: React.FC<SubscriptionActivationModalPr
       const initRes = await initiateServerPayment(
         {
           flowType: 'subscription',
-          channel: 'mpesa_stk',
+          provider: effectiveProvider,
+          channel: effectiveChannel,
           amountKes: payableAmount,
-          phone: normalizedMpesaPhone,
+          ...(normalizedMpesaPhone ? { phone: normalizedMpesaPhone } : {}),
           email: receiptEmail,
           businessId: currentBusiness?.id,
           planId: selectedPlanId,
@@ -523,6 +620,8 @@ export const SubscriptionActivationModal: React.FC<SubscriptionActivationModalPr
         if (initRes.code === 'DUPLICATE_PENDING_PAYMENT' && initRes.existingIntent?.reference) {
           forceNewNextAttemptRef.current = false;
           const existing = initRes.existingIntent;
+          const existingProvider = existing.provider || effectiveProvider;
+          const existingChannel = existing.channel === 'card' ? 'card' : 'mpesa_stk';
           const resumedCheckout: PendingSubscriptionCheckout = {
             reference: existing.reference,
             businessId: currentBusiness?.id || 'biz-default',
@@ -530,12 +629,18 @@ export const SubscriptionActivationModal: React.FC<SubscriptionActivationModalPr
             planId: normalizePlanTier(existing.planId || selectedPlanId) as any,
             billingCycle: existing.billingCycle === 'annual' ? 'annual' : 'monthly',
             amountKes: existing.amountKes || payableAmount,
-            provider: existing.provider || 'daraja',
-            channel: 'mpesa_stk',
-            phone: existing.phone || displayMpesaPhone,
+            provider: existingProvider,
+            channel: existingChannel,
+            phone: existing.phone || displayMpesaPhone || undefined,
             payerEmail: receiptEmail,
+            authorizationUrl: existing.authorizationUrl,
             initiatedAt: existing.createdAt || new Date().toISOString(),
           };
+          if (existingProvider === 'intasend' || existingProvider === 'daraja') {
+            setSelectedProvider(existingProvider);
+          }
+          setSelectedChannel(existingChannel);
+          setPendingAuthorizationUrl(existing.authorizationUrl || '');
           trackPendingSubscription(resumedCheckout);
           setPaymentRef(existing.reference);
           setPaidAmountKes(existing.amountKes || payableAmount);
@@ -543,9 +648,11 @@ export const SubscriptionActivationModal: React.FC<SubscriptionActivationModalPr
             `Active payment (${existing.reference}) already awaiting confirmation. Resumed live tracking to prevent duplicate payment.`
           );
           setStatusMessage(
-            `Awaiting M-Pesa PIN authorization${
-              existing.phone ? ` on ${existing.phone}` : ''
-            }. Enter your M-Pesa PIN or click Verify Payment Status.`
+            existingChannel === 'card'
+              ? 'Continue to IntaSend Hosted Checkout or click Verify Payment Status once done.'
+              : `Awaiting M-Pesa PIN authorization${
+                  existing.phone ? ` on ${existing.phone}` : ''
+                }. Enter your M-Pesa PIN or click Verify Payment Status.`
           );
           pollUntilVerified(existing.reference);
           return;
@@ -555,7 +662,7 @@ export const SubscriptionActivationModal: React.FC<SubscriptionActivationModalPr
           await refreshPricingTiers(true).catch(() => {});
           setPaymentError(
             initRes.expectedAmountKes
-              ? `Package pricing was updated to KES ${initRes.expectedAmountKes.toLocaleString()}. The latest rate is now loaded—click Pay below to send the M-Pesa prompt.`
+              ? `Package pricing was updated to KES ${initRes.expectedAmountKes.toLocaleString()}. The latest rate is now loaded—click Pay below to continue.`
               : initRes.error || 'Package pricing changed on the server. The latest tariff has been loaded—please try again.'
           );
           setIsProcessingPayment(false);
@@ -564,7 +671,7 @@ export const SubscriptionActivationModal: React.FC<SubscriptionActivationModalPr
         }
 
         setPaymentError(
-          initRes.error || 'Could not send Safaricom M-Pesa STK prompt.'
+          initRes.error || 'Could not initialize subscription payment.'
         );
         if (
           initRes.code === 'TENANT_ACCESS_DENIED' ||
@@ -579,6 +686,7 @@ export const SubscriptionActivationModal: React.FC<SubscriptionActivationModalPr
       }
 
       forceNewNextAttemptRef.current = false;
+      const activeProvider = initRes.provider || effectiveProvider;
       const pendingPayload: PendingSubscriptionCheckout = {
         reference: initRes.reference,
         businessId: currentBusiness?.id || 'biz-default',
@@ -586,10 +694,11 @@ export const SubscriptionActivationModal: React.FC<SubscriptionActivationModalPr
         planId: selectedPlanId,
         billingCycle,
         amountKes: payableAmount,
-        provider: initRes.provider || 'daraja',
-        channel: 'mpesa_stk',
-        phone: normalizedMpesaPhone || phoneNumber,
+        provider: activeProvider,
+        channel: effectiveChannel,
+        phone: normalizedMpesaPhone || phoneNumber || undefined,
         payerEmail: receiptEmail,
+        authorizationUrl: initRes.authorizationUrl,
         initiatedAt: new Date().toISOString(),
       };
       trackPendingSubscription(pendingPayload);
@@ -597,7 +706,23 @@ export const SubscriptionActivationModal: React.FC<SubscriptionActivationModalPr
       setPaidAmountKes(payableAmount);
 
       if (initRes.status === 'success') {
-        await completeActivation(initRes.reference);
+        await completeActivation(initRes.reference, undefined, {
+          providerOverride: activeProvider,
+          channelOverride: effectiveChannel,
+        });
+        return;
+      }
+
+      if (initRes.mode === 'redirect' && initRes.authorizationUrl) {
+        setPendingAuthorizationUrl(initRes.authorizationUrl);
+        setStatusMessage(
+          initRes.displayText ||
+            'Redirecting to IntaSend Hosted Checkout for Card or M-Pesa payment...'
+        );
+        pollUntilVerified(initRes.reference);
+        if (typeof window !== 'undefined') {
+          window.location.assign(initRes.authorizationUrl);
+        }
         return;
       }
 
@@ -635,11 +760,14 @@ export const SubscriptionActivationModal: React.FC<SubscriptionActivationModalPr
       billingCycle,
       durationLabel,
       amountKes: paidAmountKes ?? payableAmount,
-      channel: 'mpesa_stk',
-      provider: 'daraja',
+      channel: confirmedChannel,
+      provider: confirmedProvider,
       reference: paymentRef,
       mpesaReceiptNumber: mpesaReceiptNumber || undefined,
-      phoneOrEmail: phoneNumber || currentBusiness?.ownerEmail || currentUser?.email,
+      phoneOrEmail:
+        (confirmedChannel === 'card' ? cleanBillingEmail : phoneNumber) ||
+        currentBusiness?.ownerEmail ||
+        currentUser?.email,
       paidAt: paidAtIso || new Date().toISOString(),
       expiresAt: expiresAtIso || currentBusiness?.subscription?.expiresAt,
       status: 'Paid & Verified',
@@ -710,7 +838,11 @@ export const SubscriptionActivationModal: React.FC<SubscriptionActivationModalPr
             <div className="py-8 px-4 text-center space-y-4">
               <div className="relative inline-flex items-center justify-center">
                 <div className="w-16 h-16 rounded-full bg-emerald-500/10 border-2 border-emerald-500 flex items-center justify-center">
-                  <Phone className="w-8 h-8 text-emerald-600" />
+                  {selectedChannel === 'card' ? (
+                    <CreditCard className="w-8 h-8 text-emerald-600" />
+                  ) : (
+                    <Phone className="w-8 h-8 text-emerald-600" />
+                  )}
                 </div>
                 <div className="absolute -top-1 -right-1">
                   <Loader2 className="w-6 h-6 text-blue-600 animate-spin" />
@@ -719,7 +851,9 @@ export const SubscriptionActivationModal: React.FC<SubscriptionActivationModalPr
 
               <div className="space-y-1.5">
                 <h3 className="text-base font-black text-slate-900">
-                  Awaiting M-Pesa PIN Authorization
+                  {selectedChannel === 'card'
+                    ? 'Awaiting IntaSend Hosted Checkout'
+                    : 'Awaiting M-Pesa PIN Authorization'}
                 </h3>
                 <p className="text-xs text-slate-600 max-w-md mx-auto leading-relaxed">
                   {statusMessage}
@@ -727,6 +861,8 @@ export const SubscriptionActivationModal: React.FC<SubscriptionActivationModalPr
                 {paymentRef && (
                   <p className="text-[11px] font-mono tabular-nums text-slate-500">
                     Reference: <span className="font-bold text-slate-800">{paymentRef}</span>
+                    <span className="mx-1.5 text-slate-300">·</span>
+                    <span>{selectedProvider === 'intasend' ? 'IntaSend' : 'Safaricom Daraja'}</span>
                   </p>
                 )}
               </div>
@@ -744,6 +880,16 @@ export const SubscriptionActivationModal: React.FC<SubscriptionActivationModalPr
               )}
 
               <div className="flex flex-wrap items-center justify-center gap-2.5 pt-2">
+                {selectedChannel === 'card' && pendingAuthorizationUrl && (
+                  <a
+                    href={pendingAuthorizationUrl}
+                    id="btn-modal-open-intasend-checkout"
+                    className="px-4 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white font-bold text-xs inline-flex items-center gap-1.5"
+                  >
+                    <span>Open IntaSend Checkout</span>
+                    <ExternalLink className="w-3.5 h-3.5" />
+                  </a>
+                )}
                 <button
                   type="button"
                   id="btn-modal-manual-verify"
@@ -761,6 +907,7 @@ export const SubscriptionActivationModal: React.FC<SubscriptionActivationModalPr
                     pollAbortControllerRef.current?.abort();
                     forceNewNextAttemptRef.current = true;
                     clearPendingSubscription();
+                    setPendingAuthorizationUrl('');
                     setIsProcessingPayment(false);
                     setPaymentStep('select');
                     setResumeNotice(null);
@@ -806,7 +953,18 @@ export const SubscriptionActivationModal: React.FC<SubscriptionActivationModalPr
                 </div>
 
                 <div className="px-4 py-2.5 flex items-center justify-between gap-3">
-                  <span className="text-slate-500">M-Pesa Receipt Code</span>
+                  <span className="text-slate-500">Payment Gateway</span>
+                  <span className="font-semibold text-slate-900">
+                    {confirmedProvider === 'intasend'
+                      ? `IntaSend · ${confirmedChannel === 'card' ? 'Card / Checkout' : 'M-Pesa STK'}`
+                      : 'Safaricom Daraja · M-Pesa Express'}
+                  </span>
+                </div>
+
+                <div className="px-4 py-2.5 flex items-center justify-between gap-3">
+                  <span className="text-slate-500">
+                    {confirmedChannel === 'card' ? 'Gateway Reference Code' : 'M-Pesa Receipt Code'}
+                  </span>
                   {mpesaReceiptNumber ? (
                     <div className="flex items-center gap-2">
                       <span className="font-mono tabular-nums font-bold text-emerald-700">
@@ -833,7 +991,11 @@ export const SubscriptionActivationModal: React.FC<SubscriptionActivationModalPr
                   ) : (
                     <span className="text-slate-500 inline-flex items-center gap-1.5">
                       <Loader2 className="w-3 h-3 animate-spin text-slate-400" />
-                      <span>Syncing M-Pesa receipt code...</span>
+                      <span>
+                        {confirmedChannel === 'card'
+                          ? 'Confirmed via IntaSend checkout'
+                          : 'Syncing M-Pesa receipt code...'}
+                      </span>
                     </span>
                   )}
                 </div>
@@ -846,11 +1008,13 @@ export const SubscriptionActivationModal: React.FC<SubscriptionActivationModalPr
                   </span>
                 </div>
 
-                {phoneNumber && (
+                {(confirmedChannel === 'card' ? cleanBillingEmail : phoneNumber) && (
                   <div className="px-4 py-2.5 flex items-center justify-between gap-3">
-                    <span className="text-slate-500">M-Pesa Number</span>
+                    <span className="text-slate-500">
+                      {confirmedChannel === 'card' ? 'Billing Email' : 'M-Pesa Number'}
+                    </span>
                     <span className="font-mono tabular-nums text-slate-800">
-                      {phoneNumber}
+                      {confirmedChannel === 'card' ? cleanBillingEmail : phoneNumber}
                     </span>
                   </div>
                 )}
@@ -935,50 +1099,185 @@ export const SubscriptionActivationModal: React.FC<SubscriptionActivationModalPr
                 </button>
               </div>
 
-              {/* Safaricom M-Pesa STK Push Checkout */}
-              <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200 space-y-3">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="inline-flex items-center gap-1.5 text-xs font-bold text-emerald-700">
-                    <Phone className="w-3.5 h-3.5" />
-                    <span>M-Pesa Express STK Push</span>
-                  </div>
-
-                  <span className="text-[11px] font-semibold text-slate-500">
-                    {`Safaricom Daraja${
-                      gatewayConfig?.darajaEnv === 'sandbox' ? ' (Sandbox)' : ''
-                    }`}
-                  </span>
-                </div>
-
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 items-center">
-                  <div>
-                    <label
-                      htmlFor="sub-mpesa-phone-input"
-                      className="block text-[10px] font-bold text-slate-600 uppercase mb-1"
+              {/* Gateway & Channel Checkout Section */}
+              <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200 space-y-3.5">
+                {bothProvidersConfigured ? (
+                  <div className="space-y-1.5">
+                    <span className="block text-[10px] font-bold text-slate-600 uppercase tracking-wider">
+                      Payment Gateway
+                    </span>
+                    <div
+                      role="radiogroup"
+                      aria-label="Subscription payment gateway"
+                      className="grid grid-cols-2 gap-1.5 p-1 rounded-xl bg-slate-200/75 border border-slate-200"
                     >
-                      M-Pesa Phone Number
-                    </label>
-                    <HardenedKenyanPhoneInput
-                      id="sub-mpesa-phone-input"
-                      value={phoneNumber}
-                      onChange={(formatted) => {
-                        setPhoneNumber(formatted);
-                        if (paymentError) setPaymentError(null);
-                      }}
-                      showValidationBanner={true}
-                    />
-                  </div>
+                      <button
+                        type="button"
+                        id="btn-gateway-daraja"
+                        onClick={() => {
+                          setSelectedProvider('daraja');
+                          setSelectedChannel('mpesa_stk');
+                          setPaymentError(null);
+                        }}
+                        className={`px-3 py-2 rounded-lg text-left transition cursor-pointer ${
+                          selectedProvider === 'daraja'
+                            ? 'bg-white text-slate-900 shadow-xs border border-slate-200'
+                            : 'text-slate-600 hover:text-slate-900'
+                        }`}
+                      >
+                        <div className="text-xs font-bold leading-tight">Safaricom Daraja</div>
+                        <div className="text-[10px] text-slate-500 mt-0.5">
+                          M-Pesa STK{gatewayConfig?.darajaEnv === 'sandbox' ? ' · Sandbox' : ''}
+                        </div>
+                      </button>
 
-                  <div className="bg-white p-2.5 rounded-xl border border-slate-200 flex flex-col justify-center">
-                    <div className="text-[10px] text-slate-500 font-medium">Activation Amount:</div>
-                    <div className="text-base font-black text-slate-900 tabular-nums">
-                      Ksh {payableAmount.toLocaleString()}
-                      <span className="text-[11px] font-semibold text-slate-500 ml-1">
-                        ({durationLabel})
-                      </span>
+                      <button
+                        type="button"
+                        id="btn-gateway-intasend"
+                        onClick={() => {
+                          setSelectedProvider('intasend');
+                          setPaymentError(null);
+                        }}
+                        className={`px-3 py-2 rounded-lg text-left transition cursor-pointer ${
+                          selectedProvider === 'intasend'
+                            ? 'bg-white text-slate-900 shadow-xs border border-slate-200'
+                            : 'text-slate-600 hover:text-slate-900'
+                        }`}
+                      >
+                        <div className="text-xs font-bold leading-tight">IntaSend</div>
+                        <div className="text-[10px] text-slate-500 mt-0.5">
+                          M-Pesa STK &amp; Card{gatewayConfig?.intasendEnv === 'sandbox' ? ' · Sandbox' : ''}
+                        </div>
+                      </button>
                     </div>
                   </div>
-                </div>
+                ) : (
+                  <div className="flex flex-wrap items-center justify-between gap-2 pb-1 border-b border-slate-200/80">
+                    <div className="inline-flex items-center gap-1.5 text-xs font-bold text-slate-800">
+                      {selectedChannel === 'card' ? (
+                        <CreditCard className="w-3.5 h-3.5 text-emerald-700" />
+                      ) : (
+                        <Phone className="w-3.5 h-3.5 text-emerald-700" />
+                      )}
+                      <span>
+                        {selectedProvider === 'intasend'
+                          ? 'IntaSend Gateway'
+                          : 'M-Pesa Express STK Push'}
+                      </span>
+                    </div>
+                    <span className="text-[11px] font-semibold text-slate-500">
+                      {selectedProvider === 'intasend'
+                        ? `IntaSend${gatewayConfig?.intasendEnv === 'sandbox' ? ' (Sandbox)' : ''}`
+                        : `Safaricom Daraja${gatewayConfig?.darajaEnv === 'sandbox' ? ' (Sandbox)' : ''}`}
+                    </span>
+                  </div>
+                )}
+
+                {selectedProvider === 'intasend' && intasendCardAvailable && (
+                  <div className="grid grid-cols-2 gap-1.5 p-1 rounded-xl bg-white border border-slate-200">
+                    <button
+                      type="button"
+                      id="btn-intasend-channel-stk"
+                      onClick={() => {
+                        setSelectedChannel('mpesa_stk');
+                        setPaymentError(null);
+                      }}
+                      className={`px-3 py-2 rounded-lg text-xs font-bold inline-flex items-center justify-center gap-1.5 transition cursor-pointer ${
+                        selectedChannel === 'mpesa_stk'
+                          ? 'bg-emerald-600 text-white'
+                          : 'text-slate-600 hover:text-slate-900 hover:bg-slate-50'
+                      }`}
+                    >
+                      <Phone className="w-3.5 h-3.5" />
+                      <span>M-Pesa STK Push</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      id="btn-intasend-channel-card"
+                      onClick={() => {
+                        setSelectedChannel('card');
+                        setPaymentError(null);
+                      }}
+                      className={`px-3 py-2 rounded-lg text-xs font-bold inline-flex items-center justify-center gap-1.5 transition cursor-pointer ${
+                        selectedChannel === 'card'
+                          ? 'bg-slate-900 text-white'
+                          : 'text-slate-600 hover:text-slate-900 hover:bg-slate-50'
+                      }`}
+                    >
+                      <CreditCard className="w-3.5 h-3.5" />
+                      <span>Card / Hosted Checkout</span>
+                    </button>
+                  </div>
+                )}
+
+                {selectedProvider === 'intasend' && selectedChannel === 'card' ? (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 items-start">
+                    <div>
+                      <label
+                        htmlFor="sub-billing-email-input"
+                        className="block text-[10px] font-bold text-slate-600 uppercase mb-1"
+                      >
+                        Billing Receipt Email
+                      </label>
+                      <input
+                        id="sub-billing-email-input"
+                        type="email"
+                        required
+                        value={billingEmail}
+                        onChange={(e) => {
+                          setBillingEmail(e.target.value);
+                          if (paymentError) setPaymentError(null);
+                        }}
+                        placeholder="owner@business.co.ke"
+                        className="w-full px-3 py-2 rounded-xl border border-slate-300 bg-white text-slate-900 text-xs focus:outline-none focus:ring-2 focus:ring-slate-900/15 focus:border-slate-500"
+                      />
+                      <p className="text-[10px] text-slate-500 mt-1">
+                        Accepts Visa, Mastercard, and M-Pesa via IntaSend secure checkout.
+                      </p>
+                    </div>
+
+                    <div className="bg-white p-2.5 rounded-xl border border-slate-200 flex flex-col justify-center">
+                      <div className="text-[10px] text-slate-500 font-medium">Activation Amount:</div>
+                      <div className="text-base font-black text-slate-900 tabular-nums">
+                        Ksh {payableAmount.toLocaleString()}
+                        <span className="text-[11px] font-semibold text-slate-500 ml-1">
+                          ({durationLabel})
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 items-center">
+                    <div>
+                      <label
+                        htmlFor="sub-mpesa-phone-input"
+                        className="block text-[10px] font-bold text-slate-600 uppercase mb-1"
+                      >
+                        M-Pesa Phone Number
+                      </label>
+                      <HardenedKenyanPhoneInput
+                        id="sub-mpesa-phone-input"
+                        value={phoneNumber}
+                        onChange={(formatted) => {
+                          setPhoneNumber(formatted);
+                          if (paymentError) setPaymentError(null);
+                        }}
+                        showValidationBanner={true}
+                      />
+                    </div>
+
+                    <div className="bg-white p-2.5 rounded-xl border border-slate-200 flex flex-col justify-center">
+                      <div className="text-[10px] text-slate-500 font-medium">Activation Amount:</div>
+                      <div className="text-base font-black text-slate-900 tabular-nums">
+                        Ksh {payableAmount.toLocaleString()}
+                        <span className="text-[11px] font-semibold text-slate-500 ml-1">
+                          ({durationLabel})
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+                )}
 
                 {paymentError && (
                   <div className="p-2.5 rounded-xl bg-red-50 border border-red-200 text-red-700 text-[11px] flex flex-col gap-2">
@@ -1015,7 +1314,7 @@ export const SubscriptionActivationModal: React.FC<SubscriptionActivationModalPr
                   <div className="p-2.5 rounded-xl bg-amber-50 border border-amber-200 text-amber-800 text-[11px] flex items-start gap-2">
                     <AlertCircle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
                     <span>
-                      Safaricom M-Pesa checkout credentials are not configured on the billing server yet. Please contact Platform Support.
+                      Subscription payment gateway credentials are not configured on the billing server yet. Please contact Platform Support.
                     </span>
                   </div>
                 )}
@@ -1027,7 +1326,9 @@ export const SubscriptionActivationModal: React.FC<SubscriptionActivationModalPr
                 >
                   <Lock className="w-4 h-4" />
                   <span>
-                    Pay Ksh {payableAmount.toLocaleString()} &amp; Activate Store ({durationDays} Days)
+                    {selectedProvider === 'intasend' && selectedChannel === 'card'
+                      ? `Continue to IntaSend · Ksh ${payableAmount.toLocaleString()} (${durationDays} Days)`
+                      : `Pay Ksh ${payableAmount.toLocaleString()} & Activate Store (${durationDays} Days)`}
                   </span>
                   <ArrowRight className="w-4 h-4" />
                 </button>

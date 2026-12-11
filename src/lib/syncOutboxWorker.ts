@@ -1,8 +1,10 @@
 import { auth } from './firebase';
 import {
   flushOutboxMutationToFirestore,
+  getFirestoreQuotaCooldownUntilMs,
   isDemoBusinessId,
   isFirestoreQuotaCooldownActive,
+  markFirestoreQuotaExceeded,
   OutboxDispatchResult,
 } from './firestoreService';
 import {
@@ -65,6 +67,8 @@ export interface OutboxFlushReport {
   retriedCount: number;
   deadLetteredCount: number;
   conflictCount: number;
+  pausedAtomicSalesCount: number;
+  quotaCooldownUntilMs: number;
   skippedQuotaOrOffline: boolean;
   remainingQueue: OutboxMutationEntry[];
   reconciledSales: AtomicSaleReconciledEvent[];
@@ -75,6 +79,9 @@ export interface OutboxFlushReport {
  * Processes due `pending` and `retry_scheduled` entries from IndexedDB `sync_outbox`
  * for the active tenant. Orders `atomic_sales` and Firestore mutations first, followed by
  * `etims_sales`, and finally `etims_credit_notes` so KRA Credit Notes always link to fiscalized sales.
+ *
+ * When Firestore quota is exhausted (cooldown active or 429/503 FIRESTORE_QUOTA_EXCEEDED),
+ * queued `atomic_sales` are paused in `retry_scheduled` WITHOUT incrementing `attempts` toward `dead_letter`.
  */
 export async function flushSyncOutbox(params: {
   businessId: string;
@@ -98,6 +105,8 @@ export async function flushSyncOutbox(params: {
       retriedCount: 0,
       deadLetteredCount: 0,
       conflictCount: 0,
+      pausedAtomicSalesCount: 0,
+      quotaCooldownUntilMs: getFirestoreQuotaCooldownUntilMs(),
       skippedQuotaOrOffline: true,
       remainingQueue: allEntries,
       reconciledSales: [],
@@ -136,6 +145,8 @@ export async function flushSyncOutbox(params: {
       retriedCount: 0,
       deadLetteredCount: 0,
       conflictCount: 0,
+      pausedAtomicSalesCount: 0,
+      quotaCooldownUntilMs: getFirestoreQuotaCooldownUntilMs(),
       skippedQuotaOrOffline: false,
       remainingQueue: allEntries,
       reconciledSales: [],
@@ -150,7 +161,24 @@ export async function flushSyncOutbox(params: {
   let retriedCount = 0;
   let deadLetteredCount = 0;
   let conflictCount = 0;
+  let pausedAtomicSalesCount = 0;
   let firestoreQuotaHit = isFirestoreQuotaCooldownActive();
+
+  const scheduleQuotaPause = (entry: OutboxMutationEntry, reason?: string) => {
+    const resumeAt = Math.max(Date.now() + 60_000, getFirestoreQuotaCooldownUntilMs() || Date.now() + 5 * 60_000);
+    if (entry.collectionName === 'atomic_sales') {
+      pausedAtomicSalesCount += 1;
+    }
+    // Preserve exact attempt count so quota pauses NEVER push valid sales into dead_letter
+    updatedEntries.push({
+      ...entry,
+      status: 'retry_scheduled',
+      nextRetryAt: resumeAt,
+      updatedAt: new Date().toISOString(),
+      lastError: reason || 'Paused during Firestore quota cooldown (auto-resumes)',
+      errorCode: 'FIRESTORE_QUOTA_EXCEEDED',
+    });
+  };
 
   const handleEntryFailure = (
     entry: OutboxMutationEntry,
@@ -192,6 +220,15 @@ export async function flushSyncOutbox(params: {
   const otherEntries = remoteDueEntries.filter((e) => e.collectionName !== 'atomic_sales');
 
   for (const entry of atomicSaleEntries) {
+    if (firestoreQuotaHit || isFirestoreQuotaCooldownActive()) {
+      firestoreQuotaHit = true;
+      scheduleQuotaPause(
+        entry,
+        'Paused during Firestore quota cooldown (sale preserved safely; auto-resumes)'
+      );
+      continue;
+    }
+
     const reqPayload = {
       ...(entry.payload as AtomicSaleCommitRequest),
       isOfflineReplay: true,
@@ -206,6 +243,16 @@ export async function flushSyncOutbox(params: {
         updatedCustomer: commitRes.updatedCustomer,
         updatedRollup: commitRes.updatedRollup,
       });
+    } else if (
+      commitRes.quotaExhausted ||
+      commitRes.code === 'FIRESTORE_QUOTA_EXCEEDED' ||
+      commitRes.status === 429
+    ) {
+      markFirestoreQuotaExceeded(
+        commitRes.retryAfterSeconds ? commitRes.retryAfterSeconds * 1000 : undefined
+      );
+      firestoreQuotaHit = true;
+      scheduleQuotaPause(entry, commitRes.error);
     } else {
       const isBusinessConflict =
         commitRes.status === 409 &&
@@ -242,6 +289,11 @@ export async function flushSyncOutbox(params: {
     if (dataEntries.length > 0) {
       for (let i = 0; i < dataEntries.length; i += 40) {
         const batch = dataEntries.slice(i, i + 40);
+        if (firestoreQuotaHit || isFirestoreQuotaCooldownActive()) {
+          firestoreQuotaHit = true;
+          batch.forEach((entry) => scheduleQuotaPause(entry));
+          continue;
+        }
         const relayRes = await syncStaffOutboxViaServer(
           batch.map((e) => ({
             id: e.id,
@@ -253,14 +305,18 @@ export async function flushSyncOutbox(params: {
           })),
           staffToken
         );
-        if (relayRes.unavailable) {
-          firestoreQuotaHit = true;
-          break;
-        }
         const ackSet = new Set(relayRes.ackedIds);
         for (const entry of batch) {
           if (ackSet.has(entry.id)) {
             ackedIds.push(entry.id);
+          } else if (relayRes.quotaExhausted || relayRes.unavailable) {
+            if (relayRes.quotaExhausted) {
+              markFirestoreQuotaExceeded(
+                relayRes.retryAfterSeconds ? relayRes.retryAfterSeconds * 1000 : undefined
+              );
+            }
+            firestoreQuotaHit = true;
+            scheduleQuotaPause(entry, relayRes.error);
           } else {
             const failInfo = relayRes.failed.find((f) => f.id === entry.id);
             handleEntryFailure(
@@ -278,14 +334,7 @@ export async function flushSyncOutbox(params: {
       const isEtims = isEtimsOutboxCollection(entry.collectionName);
 
       if (!isEtims && (firestoreQuotaHit || isFirestoreQuotaCooldownActive())) {
-        updatedEntries.push({
-          ...entry,
-          status: 'retry_scheduled',
-          nextRetryAt: Date.now() + 5 * 60 * 1000,
-          updatedAt: new Date().toISOString(),
-          lastError: 'Paused during Firestore daily quota cooldown (auto-resumes)',
-          errorCode: 'resource-exhausted',
-        });
+        scheduleQuotaPause(entry);
         firestoreQuotaHit = true;
         continue;
       }
@@ -299,15 +348,17 @@ export async function flushSyncOutbox(params: {
       } else if (res.status === 'skipped_offline_or_quota') {
         if (!isEtims) {
           firestoreQuotaHit = true;
+          scheduleQuotaPause(entry, res.reason);
+        } else {
+          updatedEntries.push({
+            ...entry,
+            status: 'retry_scheduled',
+            nextRetryAt: Date.now() + 60_000,
+            updatedAt: new Date().toISOString(),
+            lastError: res.reason,
+            errorCode: 'etims-deferred',
+          });
         }
-        updatedEntries.push({
-          ...entry,
-          status: 'retry_scheduled',
-          nextRetryAt: Date.now() + (isEtims ? 60_000 : 5 * 60 * 1000),
-          updatedAt: new Date().toISOString(),
-          lastError: res.reason,
-          errorCode: isEtims ? 'etims-deferred' : 'quota-cooldown',
-        });
       } else {
         handleEntryFailure(entry, res.error, res.errorCode, res.retryable);
       }
@@ -327,6 +378,8 @@ export async function flushSyncOutbox(params: {
     retriedCount,
     deadLetteredCount,
     conflictCount,
+    pausedAtomicSalesCount,
+    quotaCooldownUntilMs: getFirestoreQuotaCooldownUntilMs(),
     skippedQuotaOrOffline: firestoreQuotaHit,
     remainingQueue,
     reconciledSales,

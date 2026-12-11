@@ -334,8 +334,9 @@ function PosAppContent() {
           planId: (targetPlanId as any) || 'business',
           billingCycle: result.billingCycle || pendingMeta?.billingCycle || 'monthly',
           amountKes: Number(result.amountKes || pendingMeta?.amountKes || 0),
-          provider: result.provider || 'daraja',
-          channel: result.channel === 'card' ? 'card' : 'mpesa_stk',
+          provider: result.provider || pendingMeta?.provider || 'daraja',
+          channel: result.channel === 'card' ? 'card' : pendingMeta?.channel || 'mpesa_stk',
+          authorizationUrl: pendingMeta?.authorizationUrl,
           initiatedAt: pendingMeta?.initiatedAt || new Date().toISOString(),
         });
 
@@ -362,6 +363,19 @@ function PosAppContent() {
         clearPendingSubscriptionCheckout();
         showToast(result.error || result.gatewayResponse || 'Subscription payment was not completed.', 'error');
       } else {
+        if (!pendingMeta && result.businessId) {
+          trackPendingSubscription({
+            reference: paymentRef,
+            businessId: result.businessId,
+            businessName: currentBusiness?.name,
+            planId: (result.planId as any) || 'business',
+            billingCycle: result.billingCycle || 'monthly',
+            amountKes: Number(result.amountKes || 0),
+            provider: result.provider || 'intasend',
+            channel: result.channel === 'card' ? 'card' : 'mpesa_stk',
+            initiatedAt: new Date().toISOString(),
+          });
+        }
         showToast('Payment is still confirming. Use the banner above to resume status anytime.', 'info');
       }
     };
