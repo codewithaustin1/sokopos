@@ -24,7 +24,8 @@ export const ALLOWED_PLATFORM_BRANDING_SLOTS: readonly BrandingSlotId[] = [
   'industry_pharmacies',
 ] as const;
 
-export const MAX_R2_IMAGE_BYTES = 5 * 1024 * 1024; // 5 MB hard server limit
+export const MAX_R2_IMAGE_BYTES = 5 * 1024 * 1024; // 5 MB hard server limit for images
+export const MAX_R2_HERO_VIDEO_BYTES = 25 * 1024 * 1024; // 25 MB limit for hero showcase videos
 
 export type R2StorageScope = 'tenant' | 'platform' | 'product';
 
@@ -178,7 +179,7 @@ export function isObjectKeyOwnedByScope(
 
 interface DetectedImageFormat {
   contentType: string;
-  ext: 'png' | 'jpg' | 'webp' | 'ico' | 'svg';
+  ext: 'png' | 'jpg' | 'webp' | 'ico' | 'svg' | 'mp4' | 'webm' | 'mov';
 }
 
 function isPngMagic(buf: Buffer): boolean {
@@ -217,6 +218,26 @@ function isIcoMagic(buf: Buffer): boolean {
   );
 }
 
+function detectIsoBmffVideo(buf: Buffer): { contentType: string; ext: 'mp4' | 'mov' } | null {
+  if (buf.length < 12) return null;
+  if (buf.subarray(4, 8).toString('ascii') !== 'ftyp') return null;
+  const majorBrand = buf.subarray(8, 12).toString('ascii').toLowerCase();
+  if (majorBrand === 'qt  ') {
+    return { contentType: 'video/quicktime', ext: 'mov' };
+  }
+  return { contentType: 'video/mp4', ext: 'mp4' };
+}
+
+function isWebmMagic(buf: Buffer, declaredMime?: string, originalName?: string): boolean {
+  if (buf.length < 16) return false;
+  const isEbml = buf[0] === 0x1a && buf[1] === 0x45 && buf[2] === 0xdf && buf[3] === 0xa3;
+  if (!isEbml) return false;
+  const headerAscii = buf.subarray(0, Math.min(buf.length, 64)).toString('ascii').toLowerCase();
+  const lowerName = String(originalName || '').toLowerCase();
+  const lowerMime = String(declaredMime || '').toLowerCase();
+  return headerAscii.includes('webm') || lowerMime.includes('webm') || lowerName.endsWith('.webm');
+}
+
 function validateSafeSvgText(buf: Buffer): boolean {
   const sample = buf.toString('utf8');
   const trimmed = sample.trimStart();
@@ -238,17 +259,35 @@ function validateSafeSvgText(buf: Buffer): boolean {
 export function validateImageUploadPayload(
   buffer: Buffer,
   declaredMime?: string,
-  originalName?: string
+  originalName?: string,
+  options?: { allowVideo?: boolean }
 ): DetectedImageFormat {
   if (!Buffer.isBuffer(buffer) || buffer.length === 0) {
-    throw new Error('Uploaded image file is empty.');
-  }
-  if (buffer.length > MAX_R2_IMAGE_BYTES) {
-    throw new Error('Uploaded image exceeds the 5 MB server limit.');
+    throw new Error('Uploaded file is empty.');
   }
 
   const normalizedMime = String(declaredMime || '').trim().toLowerCase();
   const lowerName = String(originalName || '').trim().toLowerCase();
+
+  if (options?.allowVideo) {
+    const isoVideo = detectIsoBmffVideo(buffer);
+    if (isoVideo) {
+      if (buffer.length > MAX_R2_HERO_VIDEO_BYTES) {
+        throw new Error('Uploaded hero video exceeds the 25 MB server limit.');
+      }
+      return isoVideo;
+    }
+    if (isWebmMagic(buffer, normalizedMime, lowerName)) {
+      if (buffer.length > MAX_R2_HERO_VIDEO_BYTES) {
+        throw new Error('Uploaded hero video exceeds the 25 MB server limit.');
+      }
+      return { contentType: 'video/webm', ext: 'webm' };
+    }
+  }
+
+  if (buffer.length > MAX_R2_IMAGE_BYTES) {
+    throw new Error('Uploaded image exceeds the 5 MB server limit.');
+  }
 
   if (isPngMagic(buffer)) {
     return { contentType: 'image/png', ext: 'png' };
@@ -276,7 +315,9 @@ export function validateImageUploadPayload(
   }
 
   throw new Error(
-    'Unsupported or corrupted image format. Allowed formats: PNG, JPEG, WebP, ICO, or sanitized SVG.'
+    options?.allowVideo
+      ? 'Unsupported or corrupted media format. Allowed formats: PNG, JPEG, WebP, sanitized SVG, MP4, WebM, or MOV.'
+      : 'Unsupported or corrupted image format. Allowed formats: PNG, JPEG, WebP, ICO, or sanitized SVG.'
   );
 }
 
@@ -346,10 +387,12 @@ export async function uploadImageToR2(params: {
   bytes: number;
 }> {
   const cfg = getResolvedR2Config();
+  const allowVideo = params.scope === 'platform' && params.slotId === 'hero';
   const detected = validateImageUploadPayload(
     params.buffer,
     params.declaredMime,
-    params.originalName
+    params.originalName,
+    { allowVideo }
   );
   const objectKey = buildR2ObjectKey({
     scope: params.scope,

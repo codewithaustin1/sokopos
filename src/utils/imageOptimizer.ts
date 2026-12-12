@@ -18,6 +18,8 @@ export interface BrandingSlotSpec {
   outputFormat: 'auto' | 'image/png' | 'image/jpeg' | 'image/webp';
   maxFileBytes: number;
   allowIco: boolean;
+  allowVideo?: boolean;
+  maxVideoBytes?: number;
   accept: string;
   formatsLabel: string;
 }
@@ -58,18 +60,20 @@ export const BRANDING_SLOT_SPECS: Record<BrandingSlotId, BrandingSlotSpec> = {
   hero: {
     slotId: 'hero',
     docId: 'branding_hero',
-    label: 'hero showcase visual',
-    recommendedDimensions: '1920 × 1080 px',
-    aspectRatioLabel: '16:9',
-    recommendedHint: 'Recommended: 1920 × 1080 px (16:9 widescreen) or 1600 × 1200 px (4:3)',
+    label: 'hero showcase media',
+    recommendedDimensions: 'Transparent PNG/SVG, 16:9 image, or MP4/WebM',
+    aspectRatioLabel: 'Flexible',
+    recommendedHint: 'Transparent PNG/SVG/WebP cutout, landscape image (1920 × 1080 px), or looping MP4/WebM video',
     maxWidth: 1920,
     maxHeight: 1080,
     quality: 0.85,
     outputFormat: 'auto',
     maxFileBytes: 5 * 1024 * 1024,
     allowIco: false,
-    accept: 'image/png,image/jpeg,image/webp,image/svg+xml',
-    formatsLabel: 'PNG, JPG, WebP, SVG · Max 5 MB',
+    allowVideo: true,
+    maxVideoBytes: 25 * 1024 * 1024,
+    accept: 'image/png,image/jpeg,image/webp,image/svg+xml,video/mp4,video/webm,video/quicktime,.mp4,.webm,.mov',
+    formatsLabel: 'PNG (transparent), WebP, SVG, JPG · 5 MB | MP4, WebM · 25 MB',
   },
   industry_retail: {
     slotId: 'industry_retail',
@@ -139,7 +143,9 @@ export const BRANDING_SLOT_SPECS: Record<BrandingSlotId, BrandingSlotSpec> = {
 
 export interface BrandingFileValidationOptions {
   allowIco?: boolean;
+  allowVideo?: boolean;
   maxBytes?: number;
+  maxVideoBytes?: number;
   label?: string;
 }
 
@@ -148,6 +154,7 @@ export interface BrandingFileValidationResult {
   error?: string;
   extension?: string;
   formatLabel?: string;
+  mediaKind?: 'image' | 'video';
 }
 
 export interface InspectedImageAsset {
@@ -156,6 +163,7 @@ export interface InspectedImageAsset {
   height: number;
   aspectRatio: number;
   format?: string;
+  mediaKind?: 'image' | 'video';
   error?: string;
 }
 
@@ -167,6 +175,12 @@ const ALLOWED_IMAGE_MIME_TYPES = new Set([
   'image/svg+xml',
 ]);
 
+const ALLOWED_VIDEO_MIME_TYPES = new Set([
+  'video/mp4',
+  'video/webm',
+  'video/quicktime',
+]);
+
 const ALLOWED_ICO_MIME_TYPES = new Set([
   'image/x-icon',
   'image/vnd.microsoft.icon',
@@ -174,16 +188,45 @@ const ALLOWED_ICO_MIME_TYPES = new Set([
   'application/octet-stream',
 ]);
 
+export function detectBrandingMediaKind(
+  src?: string | null,
+  fallbackName?: string | null,
+  declaredFormat?: string | null
+): 'image' | 'video' {
+  const hint = (declaredFormat || '').trim().toLowerCase();
+  if (/^(mp4|webm|mov|m4v|ogv|ogg|quicktime|video\/)/.test(hint)) return 'video';
+  const lower = (src || '').trim().toLowerCase();
+  const lowerName = (fallbackName || '').trim().toLowerCase();
+  if (
+    lower.startsWith('data:video/') ||
+    /\.(mp4|webm|mov|m4v|ogv|ogg)(\?|#|$)/i.test(lower) ||
+    /\.(mp4|webm|mov|m4v|ogv|ogg)$/i.test(lowerName)
+  ) {
+    return 'video';
+  }
+  return 'image';
+}
+
 export function detectImageFormatLabel(src: string, fallbackName?: string | null): string {
   const lower = (src || '').toLowerCase();
-  if (lower.startsWith('data:image/svg+xml') || (fallbackName || '').toLowerCase().endsWith('.svg')) return 'SVG';
-  if (lower.startsWith('data:image/png') || (fallbackName || '').toLowerCase().endsWith('.png')) return 'PNG';
-  if (lower.startsWith('data:image/webp') || (fallbackName || '').toLowerCase().endsWith('.webp')) return 'WebP';
+  const lowerName = (fallbackName || '').toLowerCase();
+  if (lower.startsWith('data:video/mp4') || /\.mp4(\?|#|$)/i.test(lower) || lowerName.endsWith('.mp4')) {
+    return 'MP4';
+  }
+  if (lower.startsWith('data:video/webm') || /\.webm(\?|#|$)/i.test(lower) || lowerName.endsWith('.webm')) {
+    return 'WebM';
+  }
+  if (lower.startsWith('data:video/quicktime') || /\.mov(\?|#|$)/i.test(lower) || lowerName.endsWith('.mov')) {
+    return 'MOV';
+  }
+  if (lower.startsWith('data:image/svg+xml') || lowerName.endsWith('.svg')) return 'SVG';
+  if (lower.startsWith('data:image/png') || lowerName.endsWith('.png')) return 'PNG';
+  if (lower.startsWith('data:image/webp') || lowerName.endsWith('.webp')) return 'WebP';
   if (
     lower.startsWith('data:image/jpeg') ||
     lower.startsWith('data:image/jpg') ||
     /\.(jpe?g)(\?|$)/i.test(lower) ||
-    /\.(jpe?g)$/i.test(fallbackName || '')
+    /\.(jpe?g)$/i.test(lowerName)
   ) {
     return 'JPG';
   }
@@ -191,7 +234,7 @@ export function detectImageFormatLabel(src: string, fallbackName?: string | null
     lower.startsWith('data:image/x-icon') ||
     lower.startsWith('data:image/vnd.microsoft.icon') ||
     lower.endsWith('.ico') ||
-    (fallbackName || '').toLowerCase().endsWith('.ico')
+    lowerName.endsWith('.ico')
   ) {
     return 'ICO';
   }
@@ -203,14 +246,19 @@ export function detectImageFormatLabel(src: string, fallbackName?: string | null
 
 export function validateBrandingAssetUrl(
   rawUrl: string,
-  options: { allowDataUri?: boolean } = {}
+  options: { allowDataUri?: boolean; allowVideo?: boolean } = {}
 ): { valid: boolean; error?: string } {
   const trimmed = rawUrl.trim();
   if (!trimmed) {
-    return { valid: false, error: 'Enter an https:// image URL to verify and apply.' };
+    return {
+      valid: false,
+      error: options.allowVideo
+        ? 'Enter an https:// image or video URL to verify and apply.'
+        : 'Enter an https:// image URL to verify and apply.',
+    };
   }
   if (trimmed.length > 2048) {
-    return { valid: false, error: 'Image URL exceeds the 2,048-character limit.' };
+    return { valid: false, error: 'Asset URL exceeds the 2,048-character limit.' };
   }
   if (trimmed.startsWith('data:image/')) {
     if (!options.allowDataUri) {
@@ -231,7 +279,12 @@ export function validateBrandingAssetUrl(
     }
     return { valid: true };
   } catch {
-    return { valid: false, error: 'Enter a valid https:// image URL.' };
+    return {
+      valid: false,
+      error: options.allowVideo
+        ? 'Enter a valid https:// image or video URL.'
+        : 'Enter a valid https:// image URL.',
+    };
   }
 }
 
@@ -239,10 +292,43 @@ export function validateBrandingAssetFile(
   file: File,
   options: BrandingFileValidationOptions = {}
 ): BrandingFileValidationResult {
-  const { allowIco = false, maxBytes = 2 * 1024 * 1024, label = 'asset' } = options;
+  const {
+    allowIco = false,
+    allowVideo = false,
+    maxBytes = 2 * 1024 * 1024,
+    maxVideoBytes = 25 * 1024 * 1024,
+    label = 'asset',
+  } = options;
   const nameLower = (file.name || '').toLowerCase();
   const ext = nameLower.includes('.') ? nameLower.split('.').pop() || '' : '';
   const mime = (file.type || '').toLowerCase();
+
+  const videoExtensions = ['mp4', 'webm', 'mov'];
+  const isVideoFile =
+    allowVideo &&
+    (ALLOWED_VIDEO_MIME_TYPES.has(mime) || videoExtensions.includes(ext));
+
+  if (isVideoFile) {
+    if (file.size === 0) {
+      return {
+        valid: false,
+        error: `The selected ${label} video appears to be empty.`,
+      };
+    }
+    if (file.size > maxVideoBytes) {
+      const maxMb = (maxVideoBytes / (1024 * 1024)).toFixed(0);
+      return {
+        valid: false,
+        error: `Video is too large (${(file.size / (1024 * 1024)).toFixed(2)} MB). Maximum allowed size is ${maxMb} MB.`,
+      };
+    }
+    return {
+      valid: true,
+      extension: ext || (mime.includes('webm') ? 'webm' : mime.includes('quicktime') ? 'mov' : 'mp4'),
+      formatLabel: ext ? ext.toUpperCase() : 'MP4',
+      mediaKind: 'video',
+    };
+  }
 
   const validExtensions = allowIco
     ? ['png', 'jpg', 'jpeg', 'webp', 'svg', 'ico']
@@ -260,7 +346,11 @@ export function validateBrandingAssetFile(
     (!mime && validExtensions.includes(ext));
 
   if (!isAllowedMime || (ext && !validExtensions.includes(ext))) {
-    const allowedText = allowIco ? 'PNG, ICO, SVG, WebP, or JPG' : 'PNG, SVG, WebP, or JPG';
+    const allowedText = allowVideo
+      ? 'PNG, SVG, WebP, JPG, MP4, WebM, or MOV'
+      : allowIco
+      ? 'PNG, ICO, SVG, WebP, or JPG'
+      : 'PNG, SVG, WebP, or JPG';
     return {
       valid: false,
       error: `Unsupported file format for ${label}. Please upload a ${allowedText} file.`,
@@ -286,6 +376,7 @@ export function validateBrandingAssetFile(
     valid: true,
     extension: ext,
     formatLabel: ext ? ext.toUpperCase() : undefined,
+    mediaKind: 'image',
   };
 }
 
@@ -392,6 +483,7 @@ export function inspectImageAsset(src: string, timeoutMs = 8000): Promise<Inspec
         height: h,
         aspectRatio: w / h,
         format,
+        mediaKind: 'image',
       });
     };
 
@@ -405,12 +497,103 @@ export function inspectImageAsset(src: string, timeoutMs = 8000): Promise<Inspec
         height: 0,
         aspectRatio: 0,
         format,
+        mediaKind: 'image',
         error: 'Unable to load image. Verify the URL points directly to a valid image file.',
       });
     };
 
     img.src = src;
   });
+}
+
+export function inspectVideoAsset(
+  src: string,
+  fallbackName?: string | null,
+  timeoutMs = 10000
+): Promise<InspectedImageAsset> {
+  return new Promise((resolve) => {
+    if (!src || typeof src !== 'string') {
+      resolve({ valid: false, width: 0, height: 0, aspectRatio: 0, mediaKind: 'video', error: 'Empty video source.' });
+      return;
+    }
+
+    const video = document.createElement('video');
+    video.preload = 'metadata';
+    video.muted = true;
+    video.playsInline = true;
+    let settled = false;
+    const format = detectImageFormatLabel(src, fallbackName);
+
+    const cleanup = () => {
+      video.removeAttribute('src');
+      try {
+        video.load();
+      } catch {
+        // ignore cleanup error
+      }
+    };
+
+    const timer = window.setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve({
+        valid: false,
+        width: 0,
+        height: 0,
+        aspectRatio: 0,
+        format,
+        mediaKind: 'video',
+        error: 'Timed out while loading video metadata. Verify the MP4/WebM URL and CORS headers.',
+      });
+    }, timeoutMs);
+
+    video.onloadedmetadata = () => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timer);
+      const w = video.videoWidth || 1280;
+      const h = video.videoHeight || 720;
+      cleanup();
+      resolve({
+        valid: true,
+        width: w,
+        height: h,
+        aspectRatio: h > 0 ? w / h : 16 / 9,
+        format: format === 'Image' ? 'MP4' : format,
+        mediaKind: 'video',
+      });
+    };
+
+    video.onerror = () => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timer);
+      cleanup();
+      resolve({
+        valid: false,
+        width: 0,
+        height: 0,
+        aspectRatio: 0,
+        format,
+        mediaKind: 'video',
+        error: 'Unable to decode video. Ensure the URL points directly to an MP4, WebM, or MOV video file.',
+      });
+    };
+
+    video.src = src;
+  });
+}
+
+export function inspectMediaAsset(
+  src: string,
+  fallbackName?: string | null,
+  timeoutMs = 9000
+): Promise<InspectedImageAsset> {
+  if (detectBrandingMediaKind(src, fallbackName) === 'video') {
+    return inspectVideoAsset(src, fallbackName, timeoutMs);
+  }
+  return inspectImageAsset(src, timeoutMs);
 }
 
 export function estimateAssetSizeKb(src: string): number {
@@ -636,15 +819,49 @@ export async function optimizeBrandingSlotToBlob(
   const spec = BRANDING_SLOT_SPECS[slotId];
   const validation = validateBrandingAssetFile(file, {
     allowIco: spec.allowIco,
+    allowVideo: spec.allowVideo,
     maxBytes: spec.maxFileBytes,
+    maxVideoBytes: spec.maxVideoBytes,
     label: spec.label,
   });
 
   if (!validation.valid) {
-    throw new Error(validation.error || 'Invalid image file.');
+    throw new Error(validation.error || 'Invalid media file.');
   }
 
   const lowerName = (file.name || '').toLowerCase();
+
+  // 0. Video path (hero slot MP4, WebM, MOV)
+  if (spec.allowVideo && validation.mediaKind === 'video') {
+    const ext = validation.extension || (lowerName.endsWith('.webm') ? 'webm' : lowerName.endsWith('.mov') ? 'mov' : 'mp4');
+    const contentType =
+      file.type && file.type.startsWith('video/')
+        ? file.type
+        : ext === 'webm'
+        ? 'video/webm'
+        : ext === 'mov'
+        ? 'video/quicktime'
+        : 'video/mp4';
+    const objUrl = URL.createObjectURL(file);
+    try {
+      const check = await inspectVideoAsset(objUrl, file.name);
+      if (!check.valid) {
+        throw new Error(check.error || 'Selected video could not be decoded by the browser.');
+      }
+      return {
+        blob: file,
+        contentType,
+        extension: ext,
+        metrics: {
+          ...check,
+          format: ext.toUpperCase(),
+          mediaKind: 'video',
+        },
+      };
+    } finally {
+      URL.revokeObjectURL(objUrl);
+    }
+  }
 
   // 1. SVG vector path
   if (file.type === 'image/svg+xml' || lowerName.endsWith('.svg')) {
@@ -754,6 +971,7 @@ export async function optimizeBrandingSlotToBlob(
       throw new Error('Canvas 2D context is not available in this browser.');
     }
 
+    ctx.clearRect(0, 0, width, height);
     ctx.imageSmoothingEnabled = true;
     ctx.imageSmoothingQuality = 'high';
     ctx.drawImage(img, 0, 0, width, height);

@@ -20,6 +20,7 @@ import {
   headR2Object,
   isObjectKeyOwnedByScope,
   isValidPlatformSlotId,
+  MAX_R2_HERO_VIDEO_BYTES,
   MAX_R2_IMAGE_BYTES,
   PLATFORM_PRICING_TIERS_KEY,
   PLATFORM_PUBLIC_MANIFEST_KEY,
@@ -15434,7 +15435,7 @@ Extract:
   const r2UploadMiddleware = multer({
     storage: multer.memoryStorage(),
     limits: {
-      fileSize: MAX_R2_IMAGE_BYTES,
+      fileSize: MAX_R2_HERO_VIDEO_BYTES,
       files: 1,
       fields: 10,
     },
@@ -15447,9 +15448,11 @@ Extract:
       r2UploadMiddleware.single('file')(req as any, res as any, (err: any) => {
         if (!err) return next();
         if (err instanceof multer.MulterError && err.code === 'LIMIT_FILE_SIZE') {
-          return res.status(413).json({ error: 'Uploaded image exceeds the 5 MB size limit.' });
+          return res.status(413).json({
+            error: 'Uploaded file exceeds the server media size limit (5 MB images / 25 MB Hero video).',
+          });
         }
-        return res.status(400).json({ error: err?.message || 'Invalid multipart image upload.' });
+        return res.status(400).json({ error: err?.message || 'Invalid multipart media upload.' });
       });
     },
     async (req, res) => {

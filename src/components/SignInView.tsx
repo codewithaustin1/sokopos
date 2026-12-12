@@ -65,7 +65,7 @@ import {
 import { auth } from '../lib/firebase';
 import { trackPlatformEvent } from '../lib/telemetryService';
 import { SolutionsGallery } from './landing/SolutionsGallery';
-import { HeroCounterPreview } from './landing/KenyanCounterSimulators';
+import { HeroMediaField } from './landing/HeroMediaField';
 import { LifecycleShowcase } from './landing/LifecycleShowcase';
 import { ZeroSetupTcoComparison } from './landing/ZeroSetupTcoComparison';
 
@@ -145,6 +145,8 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
     isAuthTransitioning,
     lastStaffLoginError,
     activateTerminalSession,
+    loginBgGraphic,
+    loginBgGraphicName,
   } = usePos();
 
   const [activeTab, setActiveTab] = useState<'owner' | 'partner' | 'staff' | 'register'>('owner');
@@ -2337,13 +2339,17 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
                   </p>
                 </div>
 
-                {/* Right Column: Interactive Counter Terminal Preview (hidden on mobile for faster above-the-fold sign-in) */}
+                {/* Right Column: Adaptive Hero Media Field (supports transparent PNG/SVG, photos, and looping video) */}
                 <div
-                  className="hidden lg:block lg:col-span-6 relative sp-hero-enter"
+                  className="hidden sm:flex lg:col-span-6 items-center justify-center relative sp-hero-enter"
                   style={{ '--hero-delay': 1 } as React.CSSProperties}
                 >
-                  <div className="relative z-10 lg:mr-[-1rem]">
-                    <HeroCounterPreview onLaunchDemo={handleLaunchDemoSandbox} />
+                  <div className="relative z-10 w-full flex items-center justify-center">
+                    <HeroMediaField
+                      mediaUrl={loginBgGraphic}
+                      mediaName={loginBgGraphicName}
+                      alt="SokoPoS checkout showcase"
+                    />
                   </div>
                 </div>
               </div>

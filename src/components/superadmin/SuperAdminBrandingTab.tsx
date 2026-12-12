@@ -29,10 +29,13 @@ import { BrandingSlotId, IndustrySolutionId } from '../../types';
 import { AppLogo } from '../common/AppLogo';
 import { SettingsSectionHeader } from '../common/SettingsSectionHeader';
 import { RETAIL_INDUSTRIES } from '../landing/SolutionsGallery';
+import { HeroMediaField } from '../landing/HeroMediaField';
 import {
   BRANDING_SLOT_SPECS,
+  detectBrandingMediaKind,
   detectImageFormatLabel,
   inspectImageAsset,
+  inspectMediaAsset,
   InspectedImageAsset,
   optimizeBrandingSlotToBlob,
   presetAssetUrlToBlob,
@@ -165,11 +168,14 @@ function getFormatAdvisory(
   }
 
   if (tab === 'login-bg') {
-    if (width < 960 || height < 540) {
-      return `Low background resolution (${width} × ${height} px). Recommend 1920 × 1080 px (16:9) for sharp full-bleed terminal sign-in screens.`;
+    if (metrics.mediaKind === 'video') {
+      if (width < 640 || height < 360) {
+        return `Low video resolution (${width} × ${height} px). Aim for at least 1280 × 720 px so hero video playback stays crisp.`;
+      }
+      return null;
     }
-    if (aspectRatio < 1.1) {
-      return `Portrait orientation (${width} × ${height} px). Landscape 16:9 images avoid heavy cropping on desktop and tablet POS displays.`;
+    if (width < 480 || height < 320) {
+      return `Low hero media resolution (${width} × ${height} px). Recommend at least 1200 px wide (or vector SVG) so visuals stay sharp on retina screens.`;
     }
   }
 
@@ -196,6 +202,7 @@ function getAssetReadinessChecks(
     ];
   }
 
+  const isVideo = metrics?.mediaKind === 'video' || detectBrandingMediaKind(assetUrl) === 'video';
   const format = metrics?.format || detectImageFormatLabel(assetUrl);
   const renderOk = Boolean(!previewLoadError && metrics?.valid);
 
@@ -208,15 +215,20 @@ function getAssetReadinessChecks(
     } else if (tab === 'favicon') {
       ratioOk = Math.abs(metrics.aspectRatio - 1) <= 0.25 && metrics.width >= 32;
       ratioDetail = ratioOk ? `${metrics.width} × ${metrics.height} px (Square)` : `Non-square or small (${metrics.width} × ${metrics.height} px)`;
+    } else if (isVideo) {
+      ratioOk = metrics.width >= 640 && metrics.height >= 360;
+      ratioDetail = ratioOk ? `${metrics.width} × ${metrics.height} px (Video fit)` : `Low-res video (${metrics.width} × ${metrics.height} px)`;
     } else {
-      ratioOk = metrics.aspectRatio >= 1.1 && metrics.width >= 960;
-      ratioDetail = ratioOk ? `${metrics.width} × ${metrics.height} px (16:9 fit)` : `Low-res or portrait (${metrics.width} × ${metrics.height} px)`;
+      ratioOk = metrics.width >= 480 && metrics.height >= 320;
+      ratioDetail = ratioOk ? `${metrics.width} × ${metrics.height} px (Hero fit)` : `Low-res (${metrics.width} × ${metrics.height} px)`;
     }
   }
 
   const isHttps = isCdnHttpsUrl(assetUrl);
   const cdnDetail = !isHttps
     ? 'Invalid non-HTTPS asset'
+    : isVideo
+    ? 'CDN URL · Streaming video'
     : cachedOffline
     ? 'CDN URL · Offline cached'
     : 'CDN URL · Firestore slim record';
@@ -342,7 +354,7 @@ export const SuperAdminBrandingTab: React.FC = () => {
       if (!cancelled) setActiveCachedOffline(cached);
     });
 
-    inspectImageAsset(currentAssetUrl).then((res) => {
+    inspectMediaAsset(currentAssetUrl, currentAssetName).then((res) => {
       if (cancelled) return;
       if (res.valid) {
         setActiveMetrics(res);
@@ -356,7 +368,7 @@ export const SuperAdminBrandingTab: React.FC = () => {
     return () => {
       cancelled = true;
     };
-  }, [currentAssetUrl]);
+  }, [currentAssetUrl, currentAssetName]);
 
   // Inspect natural dimensions for any custom industry images
   useEffect(() => {
@@ -562,19 +574,22 @@ export const SuperAdminBrandingTab: React.FC = () => {
   const handleApplyUrl = async (e: React.FormEvent) => {
     e.preventDefault();
     const raw = urlInput.trim();
-    const urlCheck = validateBrandingAssetUrl(raw);
+    const allowVideo = subTab === 'login-bg';
+    const urlCheck = validateBrandingAssetUrl(raw, { allowVideo });
     if (!urlCheck.valid) {
-      setAssetError(urlCheck.error || 'Enter a valid image URL.');
+      setAssetError(urlCheck.error || 'Enter a valid media URL.');
       return;
     }
 
     setAssetError(null);
     setIsApplyingUrl(true);
     try {
-      const check = await inspectImageAsset(raw);
+      const check = allowVideo
+        ? await inspectMediaAsset(raw)
+        : await inspectImageAsset(raw);
       if (!check.valid) {
         setAssetError(
-          check.error || 'URL did not resolve to a loadable image. Verify the link and CORS headers.'
+          check.error || 'URL did not resolve to a loadable media file. Verify the link and CORS headers.'
         );
         return;
       }
@@ -584,6 +599,8 @@ export const SuperAdminBrandingTab: React.FC = () => {
           ? 'External Brand Logo'
           : subTab === 'favicon'
           ? 'External Favicon Asset'
+          : check.mediaKind === 'video'
+          ? 'External Hero Video'
           : 'External Hero Visual';
       await applyAssetForTab(raw, fallbackLabel, {
         width: check.width,
@@ -592,7 +609,7 @@ export const SuperAdminBrandingTab: React.FC = () => {
       });
       setUrlInput('');
     } catch {
-      setAssetError('Could not validate or apply this image URL.');
+      setAssetError('Could not validate or apply this media URL.');
     } finally {
       setIsApplyingUrl(false);
     }
@@ -616,7 +633,9 @@ export const SuperAdminBrandingTab: React.FC = () => {
     activeCachedOffline
   );
 
-  const inlineUrlValidation = urlInput.trim() ? validateBrandingAssetUrl(urlInput) : null;
+  const inlineUrlValidation = urlInput.trim()
+    ? validateBrandingAssetUrl(urlInput, { allowVideo: subTab === 'login-bg' })
+    : null;
 
   const coreTabKey = subTab === 'industries' ? 'login-bg' : subTab;
   const tabMeta = {
@@ -647,17 +666,17 @@ export const SuperAdminBrandingTab: React.FC = () => {
       selectButtonLabel: 'Choose Favicon File',
     },
     'login-bg': {
-      title: 'Landing Hero Showcase Image',
-      subtitle: 'Primary visual featured in the landing page Hero Showcase frame. Overrides the default curated Kenyan POS photograph.',
+      title: 'Landing Hero Showcase Media',
+      subtitle: 'Featured in the landing Hero area. Accommodates transparent-background PNG/SVG cutouts, photos, or looping MP4/WebM videos.',
       accept: BRANDING_SLOT_SPECS.hero.accept,
       formatsLabel: BRANDING_SLOT_SPECS.hero.formatsLabel,
       dimensionsHint: BRANDING_SLOT_SPECS.hero.recommendedHint,
       recommendedBadge: BRANDING_SLOT_SPECS.hero.recommendedDimensions,
       inputId: 'login-bg-file-input',
       dropzoneId: 'login-bg-dropzone',
-      urlPlaceholder: 'https://cdn.example.com/hero-showcase.jpg',
+      urlPlaceholder: 'https://cdn.example.com/hero-cutout.png or hero-demo.mp4',
       buttonLabel: 'Verify & Apply',
-      selectButtonLabel: 'Select Image File',
+      selectButtonLabel: 'Select Image or Video',
     },
   }[coreTabKey];
 
@@ -1325,7 +1344,9 @@ export const SuperAdminBrandingTab: React.FC = () => {
                   <UploadCloud className="w-6 h-6 text-blue-600 dark:text-blue-400" />
                   <div className="space-y-1.5">
                     <p className="text-xs font-semibold text-slate-800 dark:text-slate-200">
-                      Drag &amp; drop an image file here, or click to upload from your computer
+                      {subTab === 'login-bg'
+                        ? 'Drag & drop a transparent PNG/SVG, image, or MP4/WebM video here'
+                        : 'Drag & drop an image file here, or click to upload from your computer'}
                     </p>
                     <p className="inline-block font-mono tabular-nums text-[11px] font-semibold px-2.5 py-0.5 rounded-md bg-blue-50 dark:bg-blue-950/50 border border-blue-200 dark:border-blue-800/70 text-blue-700 dark:text-blue-300">
                       {tabMeta.dimensionsHint}
@@ -1345,7 +1366,9 @@ export const SuperAdminBrandingTab: React.FC = () => {
                 htmlFor={`branding-url-input-${subTab}`}
                 className="block text-xs font-medium text-slate-700 dark:text-slate-300"
               >
-                Or apply a verified image URL
+                {subTab === 'login-bg'
+                  ? 'Or apply a verified image or video URL'
+                  : 'Or apply a verified image URL'}
               </label>
               <form onSubmit={handleApplyUrl} className="flex flex-col sm:flex-row gap-2">
                 <div className="relative flex-1">
@@ -1411,6 +1434,18 @@ export const SuperAdminBrandingTab: React.FC = () => {
                   <div className="w-16 h-11 rounded-lg overflow-hidden border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 shrink-0 p-1 flex items-center justify-center">
                     {previewLoadError ? (
                       <AlertCircle className="w-4 h-4 text-rose-500" />
+                    ) : subTab === 'login-bg' &&
+                      currentAssetUrl &&
+                      detectBrandingMediaKind(currentAssetUrl, currentAssetName, activeMetrics?.format) === 'video' ? (
+                      <video
+                        src={currentAssetUrl}
+                        muted
+                        playsInline
+                        loop
+                        autoPlay
+                        onError={() => setPreviewLoadError(true)}
+                        className="w-full h-full object-cover rounded-sm"
+                      />
                     ) : (
                       <img
                         src={
@@ -1425,7 +1460,7 @@ export const SuperAdminBrandingTab: React.FC = () => {
                         onError={() => setPreviewLoadError(true)}
                         className={
                           subTab === 'login-bg'
-                            ? 'w-full h-full object-cover rounded-sm'
+                            ? 'w-full h-full object-contain rounded-sm'
                             : 'max-h-full max-w-full object-contain'
                         }
                       />
@@ -1981,85 +2016,67 @@ export const SuperAdminBrandingTab: React.FC = () => {
               {subTab === 'login-bg' && (
                 <div className="space-y-2">
                   <div className="flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400 gap-2">
-                    <span className="font-medium">Landing Hero Showcase Simulation</span>
+                    <span className="font-medium">Landing Hero Media Field Preview</span>
                     <span className="font-mono text-[10px] font-semibold px-2 py-0.5 rounded bg-blue-50 dark:bg-blue-950/50 border border-blue-200 dark:border-blue-800/70 text-blue-700 dark:text-blue-300 tabular-nums">
                       {activeMetrics?.valid
-                        ? `${activeMetrics.width} × ${activeMetrics.height} px`
-                        : '1920 × 1080 px (16:9)'}
+                        ? `${activeMetrics.width} × ${activeMetrics.height} px · ${assetFormat}`
+                        : 'Transparent PNG / Image / Video'}
                     </span>
                   </div>
 
-                  <div className="rounded-xl overflow-hidden border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-md">
-                    {/* Top Device Header Strip */}
-                    <div className="px-3 py-2 bg-slate-50 dark:bg-slate-950 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between text-[10px]">
-                      <div className="flex items-center gap-1.5 font-semibold text-slate-900 dark:text-slate-100">
-                        <span>SokoPoS Terminal</span>
-                        <span className="font-mono text-slate-400">v2.4</span>
-                      </div>
-                    </div>
-
-                    {/* Clickable & Drag-Drop Hero Showcase Image Viewport */}
+                  {/* Clickable & Drag-Drop Hero Gradient Mesh Viewport */}
+                  <div
+                    role="button"
+                    tabIndex={0}
+                    aria-label="Upload Hero Showcase image or video from computer"
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        fileInputRef.current?.click();
+                      }
+                    }}
+                    onDrop={(e) => {
+                      e.preventDefault();
+                      setIsPreviewDragging(false);
+                      if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+                        handleProcessFile(e.dataTransfer.files[0]);
+                      }
+                    }}
+                    onDragOver={(e) => {
+                      e.preventDefault();
+                      setIsPreviewDragging(true);
+                    }}
+                    onDragLeave={(e) => {
+                      e.preventDefault();
+                      setIsPreviewDragging(false);
+                    }}
+                    onClick={() => fileInputRef.current?.click()}
+                    className={`group relative rounded-2xl border border-emerald-200/75 bg-gradient-to-br from-emerald-100/90 via-sky-100/80 to-amber-100/85 p-5 min-h-[240px] flex items-center justify-center overflow-hidden cursor-pointer focus-visible:outline-2 focus-visible:outline-blue-600 ${
+                      isPreviewDragging ? 'ring-2 ring-inset ring-blue-500' : ''
+                    }`}
+                  >
+                    <HeroMediaField
+                      mediaUrl={loginBgGraphic}
+                      mediaName={loginBgGraphicName}
+                      mediaFormat={activeMetrics?.format}
+                      maxHeightClass="max-h-[240px]"
+                      showVideoControls={true}
+                      onMediaError={() => setPreviewLoadError(true)}
+                    />
                     <div
-                      role="button"
-                      tabIndex={0}
-                      aria-label="Upload Hero Showcase image from computer (Recommended 1920 by 1080 px)"
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter' || e.key === ' ') {
-                          e.preventDefault();
-                          fileInputRef.current?.click();
-                        }
-                      }}
-                      onDrop={(e) => {
-                        e.preventDefault();
-                        setIsPreviewDragging(false);
-                        if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
-                          handleProcessFile(e.dataTransfer.files[0]);
-                        }
-                      }}
-                      onDragOver={(e) => {
-                        e.preventDefault();
-                        setIsPreviewDragging(true);
-                      }}
-                      onDragLeave={(e) => {
-                        e.preventDefault();
-                        setIsPreviewDragging(false);
-                      }}
-                      onClick={() => fileInputRef.current?.click()}
-                      className={`group relative aspect-[16/10] bg-slate-950 overflow-hidden cursor-pointer focus-visible:outline-2 focus-visible:outline-blue-600 ${
-                        isPreviewDragging ? 'ring-2 ring-inset ring-blue-500' : ''
+                      className={`absolute inset-0 flex flex-col items-center justify-center p-4 text-center transition-opacity pointer-events-none ${
+                        isPreviewDragging
+                          ? 'bg-slate-950/70 opacity-100'
+                          : 'bg-slate-950/50 opacity-0 group-hover:opacity-100 group-focus-visible:opacity-100'
                       }`}
                     >
-                      <img
-                        src={resolvedHeroPreview.src}
-                        alt="Landing Hero Showcase Simulation"
-                        referrerPolicy="no-referrer"
-                        onError={() => {
-                          resolvedHeroPreview.handleImageError();
-                          setPreviewLoadError(true);
-                        }}
-                        className="w-full h-full object-cover transition-transform duration-300 group-hover:scale-[1.02]"
-                      />
-                      <div
-                        className={`absolute inset-0 flex flex-col items-center justify-center p-4 text-center transition-opacity ${
-                          isPreviewDragging
-                            ? 'bg-slate-950/70 opacity-100'
-                            : 'bg-slate-950/55 opacity-0 group-hover:opacity-100 group-focus-visible:opacity-100'
-                        }`}
-                      >
-                        <UploadCloud className="w-6 h-6 text-white mb-1.5" />
-                        <span className="text-xs font-semibold text-white">
-                          Click or drop image from computer
-                        </span>
-                        <span className="text-[11px] font-mono tabular-nums text-blue-200 mt-0.5">
-                          Recommended: 1920 × 1080 px (16:9)
-                        </span>
-                      </div>
-                    </div>
-
-                    {/* Frame Bottom Feature Strip */}
-                    <div className="p-2.5 bg-slate-50/70 dark:bg-slate-950/50 border-t border-slate-200 dark:border-slate-800 flex items-center justify-between text-[10px] text-slate-600 dark:text-slate-400">
-                      <span className="font-medium">M-Pesa STK Instant Sync</span>
-                      <span className="font-medium">eTIMS Auto-Filing</span>
+                      <UploadCloud className="w-6 h-6 text-white mb-1.5" />
+                      <span className="text-xs font-semibold text-white">
+                        Click or drop transparent PNG, image, or video
+                      </span>
+                      <span className="text-[11px] font-mono tabular-nums text-blue-200 mt-0.5">
+                        PNG, SVG, WebP, JPG · MP4, WebM, MOV
+                      </span>
                     </div>
                   </div>
                 </div>

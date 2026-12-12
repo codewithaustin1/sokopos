@@ -262,13 +262,16 @@ export function industryIdToSlotId(industryId: IndustrySolutionId): BrandingSlot
 
 function getExtensionFromContentType(contentType: string, fallbackName?: string): string {
   const ct = (contentType || '').toLowerCase();
+  if (ct.includes('mp4')) return 'mp4';
+  if (ct.includes('webm')) return 'webm';
+  if (ct.includes('quicktime') || ct.includes('mov')) return 'mov';
   if (ct.includes('svg')) return 'svg';
   if (ct.includes('webp')) return 'webp';
   if (ct.includes('png')) return 'png';
   if (ct.includes('jpeg') || ct.includes('jpg')) return 'jpg';
   if (ct.includes('icon') || ct.includes('ico')) return 'ico';
   const extMatch = (fallbackName || '').toLowerCase().match(/\.([a-z0-9]+)$/);
-  if (extMatch && ['svg', 'webp', 'png', 'jpg', 'jpeg', 'ico'].includes(extMatch[1])) {
+  if (extMatch && ['svg', 'webp', 'png', 'jpg', 'jpeg', 'ico', 'mp4', 'webm', 'mov'].includes(extMatch[1])) {
     return extMatch[1] === 'jpeg' ? 'jpg' : extMatch[1];
   }
   return 'png';
@@ -676,7 +679,7 @@ async function uploadBlobToR2Api(params: {
           : xhr.status === 503
           ? 'Cloudflare R2 storage is not configured on the server yet.'
           : xhr.status === 413
-          ? 'Uploaded image exceeds the 5 MB server limit.'
+          ? 'Uploaded file exceeds the size limit (5 MB images / 25 MB Hero video).'
           : `R2 upload failed (HTTP ${xhr.status}).`);
       reject(new Error(errMsg));
     };
@@ -988,6 +991,14 @@ export async function warmBrandingAssetCache(
   preloadedBlob?: Blob
 ): Promise<boolean> {
   if (typeof window === 'undefined' || !isCdnHttpsUrl(cdnUrl) || isExpiredSignedUrl(cdnUrl)) {
+    return false;
+  }
+
+  // Video assets stream directly via HTTP Range requests and should not be pre-buffered as whole Blobs
+  if (
+    /\.(mp4|webm|mov|m4v|ogv|ogg)(\?|#|$)/i.test(cdnUrl) ||
+    (preloadedBlob?.type && preloadedBlob.type.toLowerCase().startsWith('video/'))
+  ) {
     return false;
   }
 
