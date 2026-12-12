@@ -61,6 +61,7 @@ import { MerchantDarajaSettingsPanel } from './common/MerchantDarajaSettingsPane
 import { ManualMpesaSettingsPanel } from './common/ManualMpesaSettingsPanel';
 import { BillingHistoryPanel } from './BillingHistoryPanel';
 import { SettingsSectionHeader } from './common/SettingsSectionHeader';
+import { SectionResizer, useResizablePaneSize } from './common/SectionResizer';
 import { StaffAndRolesTab } from './settings/StaffAndRolesTab';
 import { ThermalReceiptCustomizer } from './settings/ThermalReceiptCustomizer';
 import { ShiftSummarySettingsForm } from './shifts/ShiftSummarySettingsModal';
@@ -294,6 +295,13 @@ export const BusinessProfileSettingsModal: React.FC<BusinessProfileSettingsViewP
       prevRequestedTabRef.current = requestedTab;
     }
   }, [requestedTab]);
+
+  const [sidebarWidth, setSidebarWidth, resetSidebarWidth] = useResizablePaneSize({
+    storageKey: 'sokopos_settings_sidebar_width_px',
+    defaultValue: 256,
+    min: 200,
+    max: 420,
+  });
 
   // Profile Form State
   const [profileName, setProfileName] = useState(currentBusiness?.name || '');
@@ -936,7 +944,8 @@ export const BusinessProfileSettingsModal: React.FC<BusinessProfileSettingsViewP
         {/* Desktop Grouped Left Sidebar */}
         <aside
           aria-label="Store settings sections"
-          className="hidden lg:flex lg:flex-col w-64 shrink-0 bg-white dark:bg-slate-900 border-r border-slate-200 dark:border-slate-800 overflow-y-auto modal-scrollbar p-4 space-y-5"
+          style={{ '--pane-w': `${sidebarWidth}px` } as React.CSSProperties}
+          className="hidden lg:flex lg:flex-col lg:w-[var(--pane-w)] shrink-0 bg-white dark:bg-slate-900 overflow-y-auto modal-scrollbar p-4 space-y-5"
         >
           {NAV_GROUPS.map((group) => (
             <div key={group.label} className="space-y-1">
@@ -985,6 +994,17 @@ export const BusinessProfileSettingsModal: React.FC<BusinessProfileSettingsViewP
             </div>
           ))}
         </aside>
+
+        <SectionResizer
+          value={sidebarWidth}
+          min={200}
+          max={420}
+          defaultValue={256}
+          onChange={setSidebarWidth}
+          onReset={resetSidebarWidth}
+          label="Resize store settings sidebar"
+          className="hidden lg:block"
+        />
 
         {/* Mobile / Tablet Compact Switcher */}
         <div className="lg:hidden bg-white dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 px-3 py-2.5 shrink-0 space-y-2">

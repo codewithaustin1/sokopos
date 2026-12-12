@@ -9151,6 +9151,7 @@ Extract:
           loginBgGraphicName: '',
           loginBgGraphicR2Key: null,
           industryImages: {},
+          sectionMedia: {},
           ...(Array.isArray(existingManifest.tiers) ? { tiers: existingManifest.tiers } : {}),
           updatedAt: nowIso,
           updatedBy: actor,
@@ -9166,10 +9167,27 @@ Extract:
               }
             : existingManifest.industryImages || {};
 
+        const mergedSectionMedia: Record<string, any> = {
+          ...(existingManifest.sectionMedia && typeof existingManifest.sectionMedia === 'object'
+            ? existingManifest.sectionMedia
+            : {}),
+        };
+        if (incomingSettings.sectionMedia && typeof incomingSettings.sectionMedia === 'object') {
+          for (const [secKey, secVal] of Object.entries(incomingSettings.sectionMedia)) {
+            if (!/^section_[a-z0-9_]{2,48}$/.test(secKey)) continue;
+            if (secVal === null) {
+              delete mergedSectionMedia[secKey];
+            } else if (typeof secVal === 'object') {
+              mergedSectionMedia[secKey] = secVal;
+            }
+          }
+        }
+
         nextManifest = {
           ...existingManifest,
           ...incomingSettings,
           industryImages: mergedIndustry,
+          sectionMedia: mergedSectionMedia,
           version: Number(existingManifest.version || 0) + 1,
           updatedAt: incomingSettings.updatedAt || nowIso,
           updatedBy: incomingSettings.updatedBy || actor,

@@ -8,6 +8,7 @@ import {
   S3Client,
 } from '@aws-sdk/client-s3';
 import type { BrandingSlotId } from '../types';
+import { isValidSectionSlotId } from '../config/landingSectionRegistry';
 
 export const PLATFORM_PUBLIC_MANIFEST_KEY = 'platform/config/public-manifest.json';
 export const PLATFORM_PRICING_TIERS_KEY = 'platform/config/pricing-tiers.json';
@@ -25,13 +26,13 @@ export const ALLOWED_PLATFORM_BRANDING_SLOTS: readonly BrandingSlotId[] = [
 ] as const;
 
 export const MAX_R2_IMAGE_BYTES = 5 * 1024 * 1024; // 5 MB hard server limit for images
-export const MAX_R2_HERO_VIDEO_BYTES = 25 * 1024 * 1024; // 25 MB limit for hero showcase videos
+export const MAX_R2_HERO_VIDEO_BYTES = 25 * 1024 * 1024; // 25 MB limit for hero/section showcase videos
 
 export type R2StorageScope = 'tenant' | 'platform' | 'product';
 
 const SAFE_BUSINESS_ID_REGEX = /^[a-zA-Z0-9_-]{1,128}$/;
 const PLATFORM_KEY_REGEX =
-  /^platform\/(logo|favicon|hero|industry_retail|industry_bars|industry_supermarkets|industry_pharmacies)\/[a-zA-Z0-9_.-]{1,220}$/;
+  /^platform\/(logo|favicon|hero|industry_retail|industry_bars|industry_supermarkets|industry_pharmacies|section_[a-z0-9_]{2,48})\/[a-zA-Z0-9_.-]{1,220}$/;
 const TENANT_KEY_REGEX = /^[a-zA-Z0-9_-]{1,128}\/branding\/[a-zA-Z0-9_.-]{1,220}$/;
 const PRODUCT_KEY_REGEX = /^[a-zA-Z0-9_-]{1,128}\/products\/[a-zA-Z0-9_.-]{1,220}$/;
 
@@ -133,7 +134,8 @@ function getR2S3Client(cfg: R2ResolvedConfig): S3Client {
 export function isValidPlatformSlotId(value: unknown): value is BrandingSlotId {
   return (
     typeof value === 'string' &&
-    (ALLOWED_PLATFORM_BRANDING_SLOTS as readonly string[]).includes(value)
+    ((ALLOWED_PLATFORM_BRANDING_SLOTS as readonly string[]).includes(value) ||
+      isValidSectionSlotId(value))
   );
 }
 
@@ -273,13 +275,13 @@ export function validateImageUploadPayload(
     const isoVideo = detectIsoBmffVideo(buffer);
     if (isoVideo) {
       if (buffer.length > MAX_R2_HERO_VIDEO_BYTES) {
-        throw new Error('Uploaded hero video exceeds the 25 MB server limit.');
+        throw new Error('Uploaded showcase video exceeds the 25 MB server limit.');
       }
       return isoVideo;
     }
     if (isWebmMagic(buffer, normalizedMime, lowerName)) {
       if (buffer.length > MAX_R2_HERO_VIDEO_BYTES) {
-        throw new Error('Uploaded hero video exceeds the 25 MB server limit.');
+        throw new Error('Uploaded showcase video exceeds the 25 MB server limit.');
       }
       return { contentType: 'video/webm', ext: 'webm' };
     }
@@ -387,7 +389,9 @@ export async function uploadImageToR2(params: {
   bytes: number;
 }> {
   const cfg = getResolvedR2Config();
-  const allowVideo = params.scope === 'platform' && params.slotId === 'hero';
+  const allowVideo =
+    params.scope === 'platform' &&
+    (params.slotId === 'hero' || isValidSectionSlotId(params.slotId));
   const detected = validateImageUploadPayload(
     params.buffer,
     params.declaredMime,

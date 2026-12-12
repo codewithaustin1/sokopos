@@ -137,7 +137,7 @@ service cloud.firestore {
                val is string &&
                val.size() <= 512 &&
                !val.matches('.*\\.\\..*') &&
-               val.matches('^platform/(logo|favicon|hero|industry_retail|industry_bars|industry_supermarkets|industry_pharmacies)/[a-zA-Z0-9_.\\-]+$')
+               val.matches('^platform/(logo|favicon|hero|industry_retail|industry_bars|industry_supermarkets|industry_pharmacies|section_[a-z0-9_]{2,48})/[a-zA-Z0-9_.\\-]+$')
              );
     }
 
@@ -204,6 +204,7 @@ service cloud.firestore {
                  data.keys().hasOnly([
                    'id',
                    'slotId',
+                   'slotLabel',
                    'assetUrl',
                    'r2ObjectKey',
                    'assetName',
@@ -220,11 +221,13 @@ service cloud.firestore {
                    'platformFaviconName',
                    'platformFaviconR2Key',
                    'industryImages',
+                   'sectionMedia',
                    'updatedAt',
                    'updatedBy'
                  ]) &&
                  (!('id' in data) || data.id == null || (data.id is string && data.id.size() <= 128)) &&
-                 (!('slotId' in data) || data.slotId in ['logo', 'favicon', 'hero', 'industry_retail', 'industry_bars', 'industry_supermarkets', 'industry_pharmacies']) &&
+                 (!('slotId' in data) || (data.slotId is string && (data.slotId in ['logo', 'favicon', 'hero', 'industry_retail', 'industry_bars', 'industry_supermarkets', 'industry_pharmacies'] || data.slotId.matches('^section_[a-z0-9_]{2,48}$')))) &&
+                 (!('slotLabel' in data) || data.slotLabel == null || (data.slotLabel is string && data.slotLabel.size() <= 120)) &&
                  (!('assetUrl' in data) || isValidBrandingUrlOrEmpty(data.assetUrl)) &&
                  (!('r2ObjectKey' in data) || isValidPlatformR2KeyOrEmpty(data.r2ObjectKey)) &&
                  (!('assetName' in data) || data.assetName == null || (data.assetName is string && data.assetName.size() <= 160)) &&
@@ -240,7 +243,8 @@ service cloud.firestore {
                  (!('platformFavicon' in data) || isValidBrandingUrlOrEmpty(data.platformFavicon)) &&
                  (!('platformFaviconName' in data) || data.platformFaviconName == null || (data.platformFaviconName is string && data.platformFaviconName.size() <= 160)) &&
                  (!('platformFaviconR2Key' in data) || isValidPlatformR2KeyOrEmpty(data.platformFaviconR2Key)) &&
-                 (!('industryImages' in data) || data.industryImages == null || data.industryImages is map)
+                 (!('industryImages' in data) || data.industryImages == null || data.industryImages is map) &&
+                 (!('sectionMedia' in data) || data.sectionMedia == null || (data.sectionMedia is map && data.sectionMedia.size() <= 40))
                )
              );
     }

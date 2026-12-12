@@ -28,19 +28,21 @@ export const BUNDLED_STATIC_LOGO_PATH = '/sokopos-logo.svg';
 export const BUNDLED_STATIC_FAVICON_PATH = '/icon.svg';
 
 const PLATFORM_R2_KEY_REGEX =
-  /^platform\/(logo|favicon|hero|industry_retail|industry_bars|industry_supermarkets|industry_pharmacies)\/[a-zA-Z0-9_.-]+$/;
+  /^platform\/(logo|favicon|hero|industry_retail|industry_bars|industry_supermarkets|industry_pharmacies|section_[a-z0-9_]{2,48})\/[a-zA-Z0-9_.-]+$/;
 const TENANT_R2_KEY_REGEX = /^[a-zA-Z0-9_-]{1,128}\/branding\/[a-zA-Z0-9_.-]+$/;
 const PRODUCT_R2_KEY_REGEX = /^[a-zA-Z0-9_-]{1,128}\/products\/[a-zA-Z0-9_.-]+$/;
 
 export interface CachedBrandingSlotRecord {
-  url: string;
+  url: string | null;
   name?: string;
+  label?: string;
+  format?: string;
   r2ObjectKey?: string | null;
   updatedAt?: string;
   cachedAt: number;
 }
 
-export type CachedBrandingUrlMap = Partial<Record<BrandingSlotId, CachedBrandingSlotRecord>>;
+export type CachedBrandingUrlMap = Partial<Record<string, CachedBrandingSlotRecord>>;
 
 export interface CachedTenantLogoRecord {
   url: string;
@@ -289,7 +291,21 @@ export function readCachedBrandingUrlMap(): CachedBrandingUrlMap {
     let mutated = false;
     (Object.keys(parsed) as BrandingSlotId[]).forEach((slotId) => {
       const entry = parsed[slotId];
-      if (entry && isCdnHttpsUrl(entry.url) && !isExpiredSignedUrl(entry.url)) {
+      const isSectionLabelStub =
+        /^section_[a-z0-9_]{2,48}$/.test(slotId) &&
+        entry &&
+        !entry.url &&
+        typeof entry.label === 'string' &&
+        entry.label.trim().length > 0;
+      if (isSectionLabelStub) {
+        clean[slotId] = {
+          url: null,
+          label: entry.label.trim(),
+          r2ObjectKey: null,
+          updatedAt: typeof entry.updatedAt === 'string' ? entry.updatedAt : undefined,
+          cachedAt: typeof entry.cachedAt === 'number' ? entry.cachedAt : Date.now(),
+        };
+      } else if (entry && isCdnHttpsUrl(entry.url) && !isExpiredSignedUrl(entry.url)) {
         const keyCandidate =
           typeof entry.r2ObjectKey === 'string' && isValidPlatformR2Key(entry.r2ObjectKey)
             ? entry.r2ObjectKey
@@ -297,6 +313,8 @@ export function readCachedBrandingUrlMap(): CachedBrandingUrlMap {
         clean[slotId] = {
           url: entry.url,
           name: typeof entry.name === 'string' ? entry.name : undefined,
+          label: typeof entry.label === 'string' ? entry.label : undefined,
+          format: typeof entry.format === 'string' ? entry.format : undefined,
           r2ObjectKey: keyCandidate,
           updatedAt: typeof entry.updatedAt === 'string' ? entry.updatedAt : undefined,
           cachedAt: typeof entry.cachedAt === 'number' ? entry.cachedAt : Date.now(),
@@ -322,10 +340,26 @@ export function writeCachedBrandingSlot(
   if (typeof window === 'undefined' || !window.localStorage) return;
   try {
     const current = readCachedBrandingUrlMap();
-    if (entry && isCdnHttpsUrl(entry.url) && !isExpiredSignedUrl(entry.url)) {
+    const isSectionLabelStub =
+      /^section_[a-z0-9_]{2,48}$/.test(slotId) &&
+      entry &&
+      !entry.url &&
+      typeof entry.label === 'string' &&
+      entry.label.trim().length > 0;
+    if (isSectionLabelStub) {
+      current[slotId] = {
+        url: null,
+        label: entry.label!.trim(),
+        r2ObjectKey: null,
+        updatedAt: entry.updatedAt,
+        cachedAt: Date.now(),
+      };
+    } else if (entry && entry.url && isCdnHttpsUrl(entry.url) && !isExpiredSignedUrl(entry.url)) {
       current[slotId] = {
         url: entry.url,
         name: entry.name,
+        ...(entry.label ? { label: entry.label } : {}),
+        ...(entry.format ? { format: entry.format } : {}),
         r2ObjectKey: entry.r2ObjectKey ?? extractR2KeyFromUrl(entry.url),
         updatedAt: entry.updatedAt,
         cachedAt: Date.now(),
@@ -604,6 +638,32 @@ export function syncCachedBrandingFromPlatformSettings(settings: PlatformSetting
           : null
       );
       if (url) void warmBrandingAssetCache(url);
+    });
+  }
+
+  if (settings.sectionMedia) {
+    Object.entries(settings.sectionMedia).forEach(([slotId, entry]) => {
+      if (!/^section_[a-z0-9_]{2,48}$/.test(slotId)) return;
+      const url = sanitizeBrandingUrlForRead(entry?.url);
+      writeCachedBrandingSlot(
+        slotId as BrandingSlotId,
+        url || entry?.label
+          ? {
+              url: url || null,
+              name: url ? entry?.name : undefined,
+              label: entry?.label,
+              format: url ? entry?.format : undefined,
+              r2ObjectKey: url ? (entry?.r2ObjectKey ?? extractR2KeyFromUrl(url)) : null,
+              updatedAt: entry?.updatedAt || settings.updatedAt,
+            }
+          : null
+      );
+      const isVid = Boolean(
+        url &&
+          (/\.(mp4|webm|mov|m4v|ogv|ogg)(\?|#|$)/i.test(url) ||
+            /^(mp4|webm|mov)/i.test(entry?.format || ''))
+      );
+      if (url && !isVid) void warmBrandingAssetCache(url);
     });
   }
 }
@@ -1248,43 +1308,108 @@ export async function verifyBrandingSlotHealth(params: {
     };
   }
 
+  const isVideoAsset =
+    Boolean(candidateUrl && /\.(mp4|webm|mov|m4v|ogv|ogg)(\?|#|$)/i.test(candidateUrl));
+
   if (candidateUrl) {
-    try {
-      const resp = await fetch(candidateUrl, { method: 'GET', mode: 'cors' });
-      if (resp.ok) {
-        const blob = await resp.clone().blob();
-        if (blob && blob.size > 0) {
-          await warmBrandingAssetCache(candidateUrl, blob);
-          const repairedMeta = Boolean((extractedKey && !params.r2ObjectKey) || (!cleanUrl && canonicalUrlFromR2));
+    if (isVideoAsset) {
+      try {
+        const headResp = await fetch(candidateUrl, { method: 'HEAD', mode: 'cors' });
+        if (headResp.ok) {
+          const repairedMeta = Boolean(
+            (extractedKey && !params.r2ObjectKey) || (!cleanUrl && canonicalUrlFromR2)
+          );
           return {
             slotId,
             status: repairedMeta ? 'repaired' : 'healthy',
             url: candidateUrl,
             r2ObjectKey: extractedKey,
             repaired: repairedMeta,
-            cachedOffline: true,
-            detail: repairedMeta
-              ? 'Healthy R2 CDN asset; repaired missing link metadata in Firestore.'
-              : 'Healthy Cloudflare R2 CDN URL and cached offline in Cache API.',
+            cachedOffline: false,
+            detail: 'Healthy streaming video URL verified on CDN.',
+          };
+        }
+      } catch {
+        // Check metadata via <video> fallback below
+      }
+      if (typeof document !== 'undefined') {
+        const videoOk = await new Promise<boolean>((resolve) => {
+          const el = document.createElement('video');
+          el.preload = 'metadata';
+          el.muted = true;
+          let done = false;
+          const t = window.setTimeout(() => {
+            if (!done) {
+              done = true;
+              resolve(false);
+            }
+          }, 6000);
+          el.onloadedmetadata = () => {
+            if (!done) {
+              done = true;
+              window.clearTimeout(t);
+              resolve(true);
+            }
+          };
+          el.onerror = () => {
+            if (!done) {
+              done = true;
+              window.clearTimeout(t);
+              resolve(false);
+            }
+          };
+          el.src = candidateUrl;
+        });
+        if (videoOk) {
+          return {
+            slotId,
+            status: 'healthy',
+            url: candidateUrl,
+            r2ObjectKey: extractedKey,
+            repaired: false,
+            cachedOffline: false,
+            detail: 'Video stream verified.',
           };
         }
       }
-    } catch {
-      // Fall through to <img> probe
-    }
+    } else {
+      try {
+        const resp = await fetch(candidateUrl, { method: 'GET', mode: 'cors' });
+        if (resp.ok) {
+          const blob = await resp.clone().blob();
+          if (blob && blob.size > 0) {
+            await warmBrandingAssetCache(candidateUrl, blob);
+            const repairedMeta = Boolean((extractedKey && !params.r2ObjectKey) || (!cleanUrl && canonicalUrlFromR2));
+            return {
+              slotId,
+              status: repairedMeta ? 'repaired' : 'healthy',
+              url: candidateUrl,
+              r2ObjectKey: extractedKey,
+              repaired: repairedMeta,
+              cachedOffline: true,
+              detail: repairedMeta
+                ? 'Healthy R2 CDN asset; repaired missing link metadata in Firestore.'
+                : 'Healthy Cloudflare R2 CDN URL and cached offline in Cache API.',
+            };
+          }
+        }
+      } catch {
+        // Fall through to <img> probe
+      }
 
-    const imgLoads = await probeImageElementLoad(candidateUrl, 5000);
-    if (imgLoads) {
-      return {
-        slotId,
-        status: 'cors_missing',
-        url: candidateUrl,
-        r2ObjectKey: extractedKey,
-        repaired: false,
-        cachedOffline: await isBrandingUrlCachedOffline(candidateUrl),
-        detail:
-          'Image loads in <img>, but the R2 public domain lacks CORS headers required for offline Cache API mirroring.',
-      };
+      const imgLoads = await probeImageElementLoad(candidateUrl, 5000);
+      if (imgLoads) {
+        return {
+          slotId,
+          status: 'cors_missing',
+          url: candidateUrl,
+          r2ObjectKey: extractedKey,
+          repaired: false,
+          cachedOffline: await isBrandingUrlCachedOffline(candidateUrl),
+          detail:
+            'Image loads in <img>, but the R2 public domain lacks CORS headers required for offline Cache API mirroring.',
+        };
+      }
     }
   }
 

@@ -18,6 +18,7 @@ import {
 } from 'lucide-react';
 import { AnalyticsIcon } from './icons/AnalyticsIcon';
 import { usePos } from '../context/PosContext';
+import { SectionResizer, useResizablePaneSize } from './common/SectionResizer';
 
 interface SidebarNavProps {
   currentTab: 'register' | 'inventory' | 'suppliers' | 'analytics' | 'reports' | 'cloud-sync' | 'staff' | 'shifts' | 'customers' | 'settings' | 'super-admin';
@@ -47,6 +48,13 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({
   } = usePos();
 
   const [isCollapsed, setIsCollapsed] = useState(false);
+  const [isResizingWidth, setIsResizingWidth] = useState(false);
+  const [sidebarWidth, setSidebarWidth, resetSidebarWidth] = useResizablePaneSize({
+    storageKey: 'sokopos_main_sidebar_width_px',
+    defaultValue: 232,
+    min: 184,
+    max: 360,
+  });
   const [isBackOfficeExpanded, setIsBackOfficeExpanded] = useState<boolean>(() => {
     try {
       const saved = localStorage.getItem(BACK_OFFICE_STORAGE_KEY);
@@ -189,11 +197,19 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({
   const hasBackOfficeActive = BACK_OFFICE_TABS.has(currentTab);
 
   return (
+    <>
     <aside
       id="left-vertical-sidebar-nav"
-      className={`hidden lg:flex flex-col h-full bg-white border-r border-slate-200 transition-all duration-200 ease-in-out select-none shrink-0 z-20 ${
-        isCollapsed ? 'w-16' : 'w-56 xl:w-60'
-      }`}
+      style={
+        isCollapsed
+          ? undefined
+          : ({ '--sidebar-w': `${sidebarWidth}px` } as React.CSSProperties)
+      }
+      className={`hidden lg:flex flex-col h-full bg-white ${
+        isCollapsed ? 'border-r border-slate-200 w-16' : 'lg:w-[var(--sidebar-w)]'
+      } ${
+        isResizingWidth ? 'transition-none' : 'transition-[width] duration-200 ease-in-out'
+      } select-none shrink-0 z-20`}
       aria-label="Vertical Navigation"
     >
       {/* Navigation Items Area */}
@@ -390,5 +406,19 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({
         </button>
       </div>
     </aside>
+    {!isCollapsed && (
+      <SectionResizer
+        value={sidebarWidth}
+        min={184}
+        max={360}
+        defaultValue={232}
+        onChange={setSidebarWidth}
+        onReset={resetSidebarWidth}
+        onDraggingChange={setIsResizingWidth}
+        label="Resize main navigation sidebar"
+        className="hidden lg:block"
+      />
+    )}
+    </>
   );
 };

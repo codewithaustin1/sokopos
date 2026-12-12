@@ -4,16 +4,19 @@ import {
   AlertTriangle,
   Check,
   CheckCircle2,
+  Copy,
   Crop,
   Eye,
   Globe,
   Image as ImageIcon,
+  Layers,
   LayoutTemplate,
   Link as LinkIcon,
   Loader2,
   Lock,
   Menu,
   Moon,
+  Plus,
   RefreshCw,
   RotateCcw,
   ShieldCheck,
@@ -25,15 +28,24 @@ import {
   Store,
 } from 'lucide-react';
 import { usePos } from '../../context/PosContext';
-import { BrandingSlotId, IndustrySolutionId } from '../../types';
+import { BrandingSlotId, IndustrySolutionId, SectionMediaSlotId } from '../../types';
+import {
+  BUILTIN_LANDING_SECTION_SLOTS,
+  BUILTIN_SECTION_SLOT_IDS,
+  LandingSectionSlotDefinition,
+  isValidSectionSlotId,
+  normalizeCustomSectionSlug,
+} from '../../config/landingSectionRegistry';
 import { AppLogo } from '../common/AppLogo';
 import { SettingsSectionHeader } from '../common/SettingsSectionHeader';
+import { SectionResizer, useResizablePaneSize } from '../common/SectionResizer';
 import { RETAIL_INDUSTRIES } from '../landing/SolutionsGallery';
-import { HeroMediaField } from '../landing/HeroMediaField';
+import { AdaptiveMediaField, HeroMediaField } from '../landing/HeroMediaField';
 import {
   BRANDING_SLOT_SPECS,
   detectBrandingMediaKind,
   detectImageFormatLabel,
+  getBrandingSlotSpec,
   inspectImageAsset,
   inspectMediaAsset,
   InspectedImageAsset,
@@ -56,7 +68,7 @@ import bgMinimalBoutique from '../../assets/images/bg_minimal_boutique_179474503
 import bgDarkTechPos from '../../assets/images/bg_dark_tech_pos_1794745035491.jpg';
 import heroKenyanPos from '../../assets/images/hero_kenyan_pos_1794857444336.jpg';
 
-type BrandingAssetTab = 'logo' | 'favicon' | 'login-bg' | 'industries';
+type BrandingAssetTab = 'logo' | 'favicon' | 'login-bg' | 'industries' | 'sections';
 
 const DEFAULT_FAVICON_SVG =
   'data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="8" fill="%232563eb"/><text x="16" y="23" font-size="20" font-family="sans-serif" font-weight="900" fill="white" text-anchor="middle">S</text></svg>';
@@ -269,6 +281,11 @@ export const SuperAdminBrandingTab: React.FC = () => {
     industryImages,
     setIndustryImage,
     removeIndustryImage,
+    sectionMedia,
+    setSectionMedia,
+    removeSectionMedia,
+    registerCustomSectionSlot,
+    deleteCustomSectionSlot,
     brandingUploadProgress,
     uploadBrandingSlotFile,
     refreshPlatformSettings,
@@ -313,6 +330,26 @@ export const SuperAdminBrandingTab: React.FC = () => {
   const [industryUrlValues, setIndustryUrlValues] = useState<Partial<Record<IndustrySolutionId, string>>>({});
   const [industryErrors, setIndustryErrors] = useState<Partial<Record<IndustrySolutionId, string | null>>>({});
   const [industryMetrics, setIndustryMetrics] = useState<Partial<Record<IndustrySolutionId, InspectedImageAsset>>>({});
+
+  // Landing section slot upload, drag-drop, URL, creation & media metrics state
+  const sectionFileInputRefs = useRef<Record<string, HTMLInputElement | null>>({});
+  const [sectionDraggingId, setSectionDraggingId] = useState<string | null>(null);
+  const [sectionProcessingId, setSectionProcessingId] = useState<string | null>(null);
+  const [sectionUrlOpenId, setSectionUrlOpenId] = useState<string | null>(null);
+  const [sectionUrlValues, setSectionUrlValues] = useState<Record<string, string>>({});
+  const [sectionErrors, setSectionErrors] = useState<Record<string, string | null>>({});
+  const [sectionMetrics, setSectionMetrics] = useState<Record<string, InspectedImageAsset>>({});
+  const [newSectionLabel, setNewSectionLabel] = useState('');
+  const [newSectionError, setNewSectionError] = useState<string | null>(null);
+  const [isCreatingSectionSlot, setIsCreatingSectionSlot] = useState(false);
+  const [copiedSlotId, setCopiedSlotId] = useState<string | null>(null);
+  const studioSplitRef = useRef<HTMLDivElement>(null);
+  const [studioLeftPct, setStudioLeftPct, resetStudioLeftPct] = useResizablePaneSize({
+    storageKey: 'sokopos_branding_studio_left_pct',
+    defaultValue: 58,
+    min: 38,
+    max: 72,
+  });
 
   const currentAssetUrl =
     subTab === 'logo'
@@ -397,6 +434,38 @@ export const SuperAdminBrandingTab: React.FC = () => {
     };
   }, [industryImages]);
 
+  // Inspect dimensions & media kind for configured section media slots
+  useEffect(() => {
+    let cancelled = false;
+    const activeEntries = Object.entries(sectionMedia);
+    const activeKeys = new Set<string>();
+    activeEntries.forEach(([slotId, entry]) => {
+      if (!entry?.url) return;
+      activeKeys.add(slotId);
+      inspectMediaAsset(entry.url, entry.name).then((res) => {
+        if (cancelled) return;
+        if (res.valid) {
+          setSectionMetrics((prev) => ({ ...prev, [slotId]: res }));
+        }
+      });
+    });
+    setSectionMetrics((prev) => {
+      let changed = false;
+      const next: Record<string, InspectedImageAsset> = {};
+      Object.entries(prev).forEach(([k, v]) => {
+        if (activeKeys.has(k)) {
+          next[k] = v;
+        } else {
+          changed = true;
+        }
+      });
+      return changed ? next : prev;
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [sectionMedia]);
+
   const applyAssetForTab = async (
     url: string,
     name: string,
@@ -427,6 +496,7 @@ export const SuperAdminBrandingTab: React.FC = () => {
     setIsResettingAll(true);
     setAssetError(null);
     setIndustryErrors({});
+    setSectionErrors({});
     try {
       await resetAllPlatformBranding();
       setConfirmResetAll(false);
@@ -571,6 +641,95 @@ export const SuperAdminBrandingTab: React.FC = () => {
     }
   };
 
+  const handleProcessSectionFile = async (slotId: SectionMediaSlotId, file: File) => {
+    setSectionErrors((prev) => ({ ...prev, [slotId]: null }));
+    setSectionProcessingId(slotId);
+    try {
+      const { blob, contentType, metrics } = await optimizeBrandingSlotToBlob(slotId, file);
+      await uploadBrandingSlotFile(slotId, blob, file.name, contentType, {
+        width: metrics.width,
+        height: metrics.height,
+        format: metrics.format,
+      });
+    } catch (err: any) {
+      setSectionErrors((prev) => ({
+        ...prev,
+        [slotId]: err?.message || 'Failed to upload section media to CDN.',
+      }));
+    } finally {
+      setSectionProcessingId(null);
+    }
+  };
+
+  const handleApplySectionUrl = async (e: React.FormEvent, slotId: SectionMediaSlotId) => {
+    e.preventDefault();
+    const raw = (sectionUrlValues[slotId] || '').trim();
+    const urlCheck = validateBrandingAssetUrl(raw, { allowVideo: true });
+    if (!urlCheck.valid) {
+      setSectionErrors((prev) => ({
+        ...prev,
+        [slotId]: urlCheck.error || 'Enter a valid image or video URL.',
+      }));
+      return;
+    }
+
+    setSectionErrors((prev) => ({ ...prev, [slotId]: null }));
+    setSectionProcessingId(slotId);
+    try {
+      const check = await inspectMediaAsset(raw);
+      if (!check.valid) {
+        setSectionErrors((prev) => ({
+          ...prev,
+          [slotId]:
+            check.error || 'URL did not resolve to a loadable image or video. Verify the link and CORS headers.',
+        }));
+        return;
+      }
+      const fallbackName = check.mediaKind === 'video' ? 'External Section Video' : 'External Section Visual';
+      await setSectionMedia(slotId, raw, fallbackName, {
+        width: check.width,
+        height: check.height,
+        format: check.format,
+        label: sectionMedia[slotId]?.label,
+      });
+      setSectionUrlValues((prev) => ({ ...prev, [slotId]: '' }));
+      setSectionUrlOpenId(null);
+    } catch {
+      setSectionErrors((prev) => ({
+        ...prev,
+        [slotId]: 'Could not validate or apply this media URL.',
+      }));
+    } finally {
+      setSectionProcessingId(null);
+    }
+  };
+
+  const handleCreateCustomSectionSlot = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setNewSectionError(null);
+    setIsCreatingSectionSlot(true);
+    try {
+      const res = await registerCustomSectionSlot(newSectionLabel);
+      if (!res.ok) {
+        setNewSectionError(res.error || 'Could not create custom section slot.');
+        return;
+      }
+      setNewSectionLabel('');
+    } finally {
+      setIsCreatingSectionSlot(false);
+    }
+  };
+
+  const handleCopySlotId = (slotId: string) => {
+    if (typeof navigator !== 'undefined' && navigator.clipboard) {
+      void navigator.clipboard.writeText(slotId).catch(() => {});
+    }
+    setCopiedSlotId(slotId);
+    window.setTimeout(() => {
+      setCopiedSlotId((curr) => (curr === slotId ? null : curr));
+    }, 1800);
+  };
+
   const handleApplyUrl = async (e: React.FormEvent) => {
     e.preventDefault();
     const raw = urlInput.trim();
@@ -616,12 +775,19 @@ export const SuperAdminBrandingTab: React.FC = () => {
   };
 
   const customIndustryCount = Object.values(industryImages).filter((v) => Boolean(v?.url)).length;
-  const advisoryWarning = getFormatAdvisory(subTab, activeMetrics);
-  const hasAnyCustomAsset = Boolean(
-    platformLogo || platformFavicon || loginBgGraphic || customIndustryCount > 0
+  const customSectionSlots = Object.keys(sectionMedia).filter(
+    (k): k is SectionMediaSlotId => isValidSectionSlotId(k) && !BUILTIN_SECTION_SLOT_IDS.includes(k as SectionMediaSlotId)
   );
+  const activeSectionMediaCount = Object.values(sectionMedia).filter((v) => Boolean(v?.url)).length;
+  const totalSectionSlotsCount = BUILTIN_LANDING_SECTION_SLOTS.length + customSectionSlots.length;
+  const totalBrandingSlotsCount = 7 + totalSectionSlotsCount;
+
+  const advisoryWarning = getFormatAdvisory(subTab, activeMetrics);
   const activeCount =
-    [platformLogo, platformFavicon, loginBgGraphic].filter(Boolean).length + customIndustryCount;
+    [platformLogo, platformFavicon, loginBgGraphic].filter(Boolean).length +
+    customIndustryCount +
+    activeSectionMediaCount;
+  const hasAnyCustomAsset = activeCount > 0 || customSectionSlots.length > 0;
   const assetFormat = currentAssetUrl
     ? activeMetrics?.format || detectImageFormatLabel(currentAssetUrl, currentAssetName)
     : 'SVG';
@@ -637,7 +803,7 @@ export const SuperAdminBrandingTab: React.FC = () => {
     ? validateBrandingAssetUrl(urlInput, { allowVideo: subTab === 'login-bg' })
     : null;
 
-  const coreTabKey = subTab === 'industries' ? 'login-bg' : subTab;
+  const coreTabKey = subTab === 'industries' || subTab === 'sections' ? 'login-bg' : subTab;
   const tabMeta = {
     logo: {
       title: 'Platform Brand Logo',
@@ -694,7 +860,7 @@ export const SuperAdminBrandingTab: React.FC = () => {
                   : 'text-slate-500 dark:text-slate-400'
               }
             >
-              {activeCount} of 7 custom assets active
+              {activeCount} of {totalBrandingSlotsCount} custom assets active
             </span>
             <span className="text-slate-300 dark:text-slate-700" aria-hidden="true">
               ·
@@ -801,6 +967,18 @@ export const SuperAdminBrandingTab: React.FC = () => {
               active: customIndustryCount > 0,
               countLabel: customIndustryCount > 0 ? `${customIndustryCount}/4` : undefined,
             },
+            {
+              id: 'sections' as const,
+              label: `Landing Sections (${totalSectionSlotsCount})`,
+              icon: Layers,
+              active: activeSectionMediaCount > 0 || customSectionSlots.length > 0,
+              countLabel:
+                activeSectionMediaCount > 0
+                  ? `${activeSectionMediaCount}/${totalSectionSlotsCount}`
+                  : customSectionSlots.length > 0
+                  ? `+${customSectionSlots.length}`
+                  : undefined,
+            },
           ].map((item) => {
             const Icon = item.icon;
             const isSelected = subTab === item.id;
@@ -829,7 +1007,7 @@ export const SuperAdminBrandingTab: React.FC = () => {
           })}
         </div>
 
-        {currentAssetUrl && subTab !== 'industries' && (
+        {currentAssetUrl && subTab !== 'industries' && subTab !== 'sections' && (
           <button
             id={subTab === 'login-bg' ? 'remove-login-bg-top-btn' : undefined}
             type="button"
@@ -861,7 +1039,7 @@ export const SuperAdminBrandingTab: React.FC = () => {
       )}
 
       {/* Format / Resolution Advisory */}
-      {subTab !== 'industries' && !assetError && advisoryWarning && (
+      {subTab !== 'industries' && subTab !== 'sections' && !assetError && advisoryWarning && (
         <div className="bg-amber-50/80 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/60 rounded-xl p-3.5 flex items-start gap-2.5 text-xs text-amber-900 dark:text-amber-200">
           <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
           <div className="flex-1 leading-relaxed">{advisoryWarning}</div>
@@ -939,6 +1117,12 @@ export const SuperAdminBrandingTab: React.FC = () => {
                   ['industry_bars', 'Bars Card'],
                   ['industry_supermarkets', 'Supermarkets'],
                   ['industry_pharmacies', 'Pharmacies'],
+                  ...BUILTIN_LANDING_SECTION_SLOTS.map(
+                    (s): [BrandingSlotId, string] => [s.slotId, s.title.replace(/^[^·]+·\s*/, '')]
+                  ),
+                  ...customSectionSlots.map(
+                    (id): [BrandingSlotId, string] => [id, sectionMedia[id]?.label || id]
+                  ),
                 ] as Array<[BrandingSlotId, string]>
               ).map(([slotId, label]) => {
                 const diag = brandingDiagnostics[slotId];
@@ -994,8 +1178,427 @@ export const SuperAdminBrandingTab: React.FC = () => {
         </div>
       )}
 
-      {/* Industry Solutions 4-Card Upload Studio */}
-      {subTab === 'industries' ? (
+      {/* Landing Sections Adaptive Media Studio */}
+      {subTab === 'sections' ? (
+        <div className="space-y-6">
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 sm:p-5 space-y-4">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div>
+                <h4 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                  Landing Page Section Media Slots
+                </h4>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 max-w-2xl leading-relaxed">
+                  Upload transparent PNG/SVG cutouts, photos, or looping MP4/WebM videos (or paste a verified https:// URL) for any landing showcase or decision card. Leaving a slot unset keeps its built-in interactive visual active.
+                </p>
+              </div>
+              <span className="font-mono tabular-nums text-[11px] font-semibold px-2.5 py-1 rounded-md bg-blue-50 dark:bg-blue-950/50 border border-blue-200 dark:border-blue-800/70 text-blue-700 dark:text-blue-300 whitespace-nowrap shrink-0">
+                PNG / SVG / WebP / JPG · MP4 / WebM / MOV
+              </span>
+            </div>
+
+            {/* Register Custom / Future Section Slot */}
+            <form
+              onSubmit={handleCreateCustomSectionSlot}
+              className="pt-3 border-t border-slate-100 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center gap-2.5"
+            >
+              <div className="flex-1 min-w-0">
+                <label htmlFor="new-section-slot-input" className="sr-only">
+                  Add custom landing section slot
+                </label>
+                <div className="flex items-center gap-2">
+                  <input
+                    id="new-section-slot-input"
+                    type="text"
+                    value={newSectionLabel}
+                    onChange={(e) => {
+                      setNewSectionLabel(e.target.value);
+                      if (newSectionError) setNewSectionError(null);
+                    }}
+                    placeholder="Add future section slot (e.g., Merchant Case Study or Hardware Spotlight)"
+                    className="w-full px-3 py-2 text-xs border border-slate-300 dark:border-slate-700 rounded-lg bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-500"
+                  />
+                  {newSectionLabel.trim() && normalizeCustomSectionSlug(newSectionLabel) && (
+                    <span className="hidden md:inline-block font-mono text-[11px] text-slate-500 dark:text-slate-400 whitespace-nowrap shrink-0">
+                      ID: {normalizeCustomSectionSlug(newSectionLabel)}
+                    </span>
+                  )}
+                </div>
+                {newSectionError && (
+                  <p className="text-[11px] text-rose-600 dark:text-rose-400 font-medium mt-1">
+                    {newSectionError}
+                  </p>
+                )}
+              </div>
+              <button
+                type="submit"
+                disabled={isCreatingSectionSlot || !newSectionLabel.trim()}
+                className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-lg bg-slate-900 dark:bg-blue-600 hover:bg-slate-800 dark:hover:bg-blue-700 disabled:opacity-50 text-white text-xs font-medium transition cursor-pointer whitespace-nowrap shrink-0"
+              >
+                {isCreatingSectionSlot ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Plus className="w-3.5 h-3.5" />
+                )}
+                <span>Add Section Slot</span>
+              </button>
+            </form>
+          </div>
+
+          {(() => {
+            const renderSectionSlotCard = (
+              def: LandingSectionSlotDefinition,
+              isCustomSlot: boolean
+            ) => {
+              const slotId = def.slotId;
+              const spec = getBrandingSlotSpec(slotId);
+              const entry = sectionMedia[slotId];
+              const activeUrl = entry?.url || null;
+              const hasMedia = Boolean(activeUrl);
+              const isCardDragging = sectionDraggingId === slotId;
+              const isCardProcessing = sectionProcessingId === slotId;
+              const cardError = sectionErrors[slotId];
+              const cardMetrics = sectionMetrics[slotId];
+              const urlVal = sectionUrlValues[slotId] || '';
+              const inlineSecUrlCheck = urlVal.trim()
+                ? validateBrandingAssetUrl(urlVal, { allowVideo: true })
+                : null;
+              const mediaFormatHint =
+                cardMetrics?.format ||
+                entry?.format ||
+                (activeUrl ? detectImageFormatLabel(activeUrl, entry?.name) : undefined);
+
+              return (
+                <div
+                  key={slotId}
+                  className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 overflow-hidden flex flex-col"
+                >
+                  {/* Top Spec Bar */}
+                  <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 flex items-start justify-between gap-2 bg-slate-50/70 dark:bg-slate-950/40">
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-center gap-2 text-xs font-semibold text-slate-900 dark:text-slate-100">
+                        <span className="truncate">{def.title}</span>
+                        <span className="text-slate-300 dark:text-slate-700" aria-hidden="true">
+                          ·
+                        </span>
+                        <span
+                          className={
+                            hasMedia
+                              ? 'text-emerald-600 dark:text-emerald-400 font-medium'
+                              : 'text-slate-500 dark:text-slate-400 font-normal'
+                          }
+                        >
+                          {hasMedia
+                            ? detectBrandingMediaKind(activeUrl, entry?.name, mediaFormatHint) === 'video'
+                              ? 'Custom video'
+                              : 'Custom image'
+                            : 'Built-in visual active'}
+                        </span>
+                      </div>
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 line-clamp-2">
+                        {def.description}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => handleCopySlotId(slotId)}
+                      title="Copy slot ID for landing page integration"
+                      className="inline-flex items-center gap-1 font-mono text-[10px] font-medium px-2 py-1 rounded-md bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:border-blue-400 cursor-pointer whitespace-nowrap shrink-0"
+                    >
+                      {copiedSlotId === slotId ? (
+                        <Check className="w-3 h-3 text-emerald-600 dark:text-emerald-400" />
+                      ) : (
+                        <Copy className="w-3 h-3" />
+                      )}
+                      <span>{slotId}</span>
+                    </button>
+                  </div>
+
+                  {/* Hidden Per-Slot File Input */}
+                  <input
+                    id={`section-file-input-${slotId}`}
+                    ref={(el) => {
+                      sectionFileInputRefs.current[slotId] = el;
+                    }}
+                    type="file"
+                    accept={spec.accept}
+                    onChange={(e) => {
+                      if (e.target.files && e.target.files.length > 0) {
+                        handleProcessSectionFile(slotId, e.target.files[0]);
+                        e.target.value = '';
+                      }
+                    }}
+                    className="hidden"
+                  />
+
+                  {/* Adaptive Drop & Live Media Preview Target */}
+                  <div
+                    role="button"
+                    tabIndex={0}
+                    aria-label={`Upload image or video for ${def.title}`}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        sectionFileInputRefs.current[slotId]?.click();
+                      }
+                    }}
+                    onDrop={(e) => {
+                      e.preventDefault();
+                      setSectionDraggingId(null);
+                      if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+                        handleProcessSectionFile(slotId, e.dataTransfer.files[0]);
+                      }
+                    }}
+                    onDragOver={(e) => {
+                      e.preventDefault();
+                      setSectionDraggingId(slotId);
+                    }}
+                    onDragLeave={(e) => {
+                      e.preventDefault();
+                      setSectionDraggingId(null);
+                    }}
+                    onClick={() => sectionFileInputRefs.current[slotId]?.click()}
+                    className={`group relative min-h-[190px] w-full p-4 flex items-center justify-center overflow-hidden cursor-pointer border-b transition focus-visible:outline-2 focus-visible:outline-blue-600 bg-gradient-to-br from-emerald-50/80 via-sky-50/70 to-amber-50/80 dark:from-slate-950 dark:via-slate-900 dark:to-slate-950 ${
+                      isCardDragging
+                        ? 'border-blue-500 ring-2 ring-inset ring-blue-500/40'
+                        : 'border-slate-200 dark:border-slate-800'
+                    }`}
+                  >
+                    <AdaptiveMediaField
+                      mediaUrl={activeUrl}
+                      mediaName={entry?.name}
+                      mediaFormat={mediaFormatHint}
+                      alt={def.defaultAlt}
+                      maxHeightClass="max-h-[165px]"
+                      showVideoControls={true}
+                      controlsSize="sm"
+                      fallbackNode={
+                        <div className="flex flex-col items-center justify-center text-center px-4 py-5 gap-2">
+                          <UploadCloud className="w-6 h-6 text-slate-400 dark:text-slate-500" />
+                          <div className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                            {isCustomSlot
+                              ? 'No custom media uploaded yet'
+                              : 'Using built-in interactive landing visual'}
+                          </div>
+                          <div className="text-[11px] text-slate-500 dark:text-slate-400 max-w-xs">
+                            {def.recommendedHint}
+                          </div>
+                        </div>
+                      }
+                    />
+
+                    {(isCardProcessing || isCardDragging || hasMedia) && (
+                      <div
+                        className={`absolute inset-0 flex flex-col items-center justify-center p-4 text-center transition-opacity pointer-events-none ${
+                          isCardProcessing || isCardDragging
+                            ? 'bg-slate-950/70 opacity-100'
+                            : 'bg-slate-950/50 opacity-0 group-hover:opacity-100 group-focus-visible:opacity-100'
+                        }`}
+                      >
+                        {isCardProcessing ? (
+                          <>
+                            <Loader2 className="w-6 h-6 text-white animate-spin mb-1.5" />
+                            <span className="text-xs font-semibold text-white">
+                              {brandingUploadProgress?.slotId === slotId
+                                ? `${brandingUploadProgress.stage} ${brandingUploadProgress.percent}%`
+                                : 'Uploading media to Cloudflare R2...'}
+                            </span>
+                          </>
+                        ) : (
+                          <>
+                            <UploadCloud className="w-6 h-6 text-white mb-1.5" />
+                            <span className="text-xs font-semibold text-white">
+                              {isCardDragging
+                                ? 'Drop image or video to upload'
+                                : 'Click or drop transparent PNG, photo, or video'}
+                            </span>
+                            <span className="text-[11px] font-mono tabular-nums text-blue-200 mt-0.5">
+                              {spec.formatsLabel}
+                            </span>
+                          </>
+                        )}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Card Footer: Metadata, URL Form & Controls */}
+                  <div className="p-4 space-y-3 flex-1 flex flex-col justify-between">
+                    <div className="space-y-2">
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                        <span className="truncate font-sans font-medium text-slate-700 dark:text-slate-300">
+                          {hasMedia ? entry?.name || 'Custom Asset' : 'Slot ready for image or video'}
+                        </span>
+                        {hasMedia && (
+                          <span>
+                            {cardMetrics?.valid
+                              ? `${cardMetrics.width} × ${cardMetrics.height} px · ${mediaFormatHint || 'CDN'}`
+                              : mediaFormatHint || 'CDN URL'}
+                          </span>
+                        )}
+                      </div>
+
+                      {cardError && (
+                        <div className="text-[11px] text-rose-700 dark:text-rose-300 bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800/60 rounded-lg px-2.5 py-2 flex items-start gap-2">
+                          <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                          <span className="flex-1">{cardError}</span>
+                        </div>
+                      )}
+
+                      {sectionUrlOpenId === slotId && (
+                        <form
+                          onSubmit={(e) => handleApplySectionUrl(e, slotId)}
+                          className="flex items-center gap-1.5 pt-1"
+                        >
+                          <input
+                            type="url"
+                            value={urlVal}
+                            onChange={(e) =>
+                              setSectionUrlValues((prev) => ({
+                                ...prev,
+                                [slotId]: e.target.value,
+                              }))
+                            }
+                            placeholder="https://cdn.example.com/cutout.png or demo.mp4"
+                            className="flex-1 min-w-0 px-2.5 py-1.5 text-xs border border-slate-300 dark:border-slate-700 rounded-lg bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-500"
+                          />
+                          <button
+                            type="submit"
+                            disabled={
+                              isCardProcessing ||
+                              !urlVal.trim() ||
+                              Boolean(inlineSecUrlCheck && !inlineSecUrlCheck.valid)
+                            }
+                            className="px-3 py-1.5 rounded-lg bg-slate-900 dark:bg-blue-600 hover:bg-slate-800 dark:hover:bg-blue-700 disabled:opacity-50 text-white text-xs font-medium whitespace-nowrap cursor-pointer"
+                          >
+                            Apply
+                          </button>
+                        </form>
+                      )}
+                      {sectionUrlOpenId === slotId && inlineSecUrlCheck && !inlineSecUrlCheck.valid && (
+                        <p className="text-[11px] text-rose-600 dark:text-rose-400 font-medium">
+                          {inlineSecUrlCheck.error}
+                        </p>
+                      )}
+                    </div>
+
+                    <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => sectionFileInputRefs.current[slotId]?.click()}
+                          disabled={isCardProcessing}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white text-xs font-medium transition cursor-pointer whitespace-nowrap"
+                        >
+                          <UploadCloud className="w-3.5 h-3.5" />
+                          <span>Upload Media</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setSectionUrlOpenId((prev) => (prev === slotId ? null : slotId))
+                          }
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-300 text-xs font-medium transition cursor-pointer whitespace-nowrap"
+                        >
+                          <LinkIcon className="w-3 h-3" />
+                          <span>{sectionUrlOpenId === slotId ? 'Hide URL' : 'URL'}</span>
+                        </button>
+                      </div>
+
+                      <div className="flex items-center gap-2">
+                        {hasMedia && (
+                          <button
+                            type="button"
+                            onClick={() => removeSectionMedia(slotId)}
+                            disabled={isCardProcessing}
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium text-rose-700 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 border border-rose-200 dark:border-rose-800/60 transition cursor-pointer whitespace-nowrap"
+                          >
+                            <RotateCcw className="w-3.5 h-3.5" />
+                            <span>Revert</span>
+                          </button>
+                        )}
+                        {isCustomSlot && (
+                          <button
+                            type="button"
+                            onClick={() => void deleteCustomSectionSlot(slotId)}
+                            disabled={isCardProcessing}
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium text-rose-700 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 border border-rose-200 dark:border-rose-800/60 transition cursor-pointer whitespace-nowrap"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                            <span>Delete Slot</span>
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              );
+            };
+
+            const lifecycleDefs = BUILTIN_LANDING_SECTION_SLOTS.filter(
+              (s) => s.group === 'Lifecycle Showcase'
+            );
+            const decisionDefs = BUILTIN_LANDING_SECTION_SLOTS.filter(
+              (s) => s.group === 'Dual-Path Decision Cards'
+            );
+            const customDefs: LandingSectionSlotDefinition[] = customSectionSlots.map((slotId) => ({
+              slotId,
+              title: sectionMedia[slotId]?.label || slotId,
+              group: 'Custom Sections',
+              description: 'Custom landing slot ready for image, transparent cutout, or looping video.',
+              recommendedHint: 'Transparent PNG/SVG cutout, photo, or looping MP4/WebM',
+              defaultAlt: sectionMedia[slotId]?.label || 'SokoPoS section visual',
+            }));
+
+            return (
+              <>
+                <div className="space-y-3">
+                  <div className="flex items-center justify-between">
+                    <h5 className="text-xs font-semibold text-slate-700 dark:text-slate-300">
+                      Dual-Path Decision Cards (2 Slots)
+                    </h5>
+                    <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                      Expands a responsive side/top media box next to card copy
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
+                    {decisionDefs.map((def) => renderSectionSlotCard(def, false))}
+                  </div>
+                </div>
+
+                <div className="space-y-3">
+                  <div className="flex items-center justify-between">
+                    <h5 className="text-xs font-semibold text-slate-700 dark:text-slate-300">
+                      Lifecycle Showcase Cards (3 Slots)
+                    </h5>
+                    <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                      Replaces the interactive simulator stage when active
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-1 lg:grid-cols-3 gap-5">
+                    {lifecycleDefs.map((def) => renderSectionSlotCard(def, false))}
+                  </div>
+                </div>
+
+                {customDefs.length > 0 && (
+                  <div className="space-y-3">
+                    <div className="flex items-center justify-between">
+                      <h5 className="text-xs font-semibold text-slate-700 dark:text-slate-300">
+                        Custom &amp; Future Sections ({customDefs.length})
+                      </h5>
+                      <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                        Pass the slot ID into AdaptiveMediaField in any new section
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
+                      {customDefs.map((def) => renderSectionSlotCard(def, true))}
+                    </div>
+                  </div>
+                )}
+              </>
+            );
+          })()}
+        </div>
+      ) : /* Industry Solutions 4-Card Upload Studio */
+      subTab === 'industries' ? (
         <div className="space-y-4">
           <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 flex flex-wrap items-center justify-between gap-3">
             <div>
@@ -1255,9 +1858,15 @@ export const SuperAdminBrandingTab: React.FC = () => {
         </div>
       ) : (
         /* Two-Column Studio Workspace for Logo, Favicon & Hero Visual */
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+        <div
+          ref={studioSplitRef}
+          className="flex flex-col lg:flex-row lg:items-stretch gap-6 lg:gap-0"
+        >
         {/* Left Column: Upload, URL Validation, Active Asset & Presets */}
-        <div className="lg:col-span-7 space-y-5">
+        <div
+          style={{ '--studio-left-w': `${studioLeftPct}%` } as React.CSSProperties}
+          className="w-full lg:w-[var(--studio-left-w)] lg:shrink-0 lg:pr-5 space-y-5 min-w-0"
+        >
           {/* Card 1: Upload & External URL */}
           <div className="bg-white dark:bg-slate-900 rounded-xl p-5 border border-slate-200 dark:border-slate-800 space-y-4">
             <div className="flex flex-wrap items-start justify-between gap-2">
@@ -1672,8 +2281,22 @@ export const SuperAdminBrandingTab: React.FC = () => {
           </div>
         </div>
 
+        <SectionResizer
+          value={studioLeftPct}
+          min={38}
+          max={72}
+          defaultValue={58}
+          unit="%"
+          containerRef={studioSplitRef}
+          onChange={setStudioLeftPct}
+          onReset={resetStudioLeftPct}
+          label="Resize branding editor and preview canvas"
+          className="hidden lg:block"
+          stickyHandle
+        />
+
         {/* Right Column: Real-Time Interactive Preview Canvas */}
-        <div className="lg:col-span-5 lg:sticky lg:top-6">
+        <div className="w-full lg:flex-1 lg:pl-5 lg:self-start lg:sticky lg:top-6 min-w-0">
           <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 overflow-hidden">
             {/* Canvas Toolbar */}
             <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2 bg-slate-50/70 dark:bg-slate-950/50">

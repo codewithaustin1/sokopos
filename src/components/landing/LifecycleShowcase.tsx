@@ -1,5 +1,8 @@
 import React, { useState } from 'react';
 import { Zap } from 'lucide-react';
+import { SectionMediaEntry } from '../../types';
+import { getBuiltinSectionDefinition } from '../../config/landingSectionRegistry';
+import { AdaptiveMediaField } from './HeroMediaField';
 import {
   EtimsReceiptSimulator,
   MpesaMatcherSimulator,
@@ -134,9 +137,13 @@ const GeometricDotMark: React.FC<{ color: string; variant: 'offline' | 'mpesa' |
 
 interface LifecycleShowcaseProps {
   onLaunchDemo?: () => void;
+  sectionMedia?: Record<string, SectionMediaEntry>;
 }
 
-export const LifecycleShowcase: React.FC<LifecycleShowcaseProps> = ({ onLaunchDemo }) => {
+export const LifecycleShowcase: React.FC<LifecycleShowcaseProps> = ({
+  onLaunchDemo,
+  sectionMedia,
+}) => {
   const [activeSteps, setActiveSteps] = useState<Record<LifecycleRowConfig['id'], number>>({
     offline: 0,
     mpesa: 0,
@@ -228,12 +235,31 @@ export const LifecycleShowcase: React.FC<LifecycleShowcaseProps> = ({ onLaunchDe
                 </div>
               );
 
-              const simulatorColumn = (
+              const slotId = `section_lifecycle_${row.id}` as const;
+              const customEntry = sectionMedia?.[slotId];
+              const builtinDef = getBuiltinSectionDefinition(slotId);
+
+              const builtInSimulator = (
                 <div>
                   {row.id === 'offline' && <OfflineQueueSimulator activeStep={activeIdx} />}
                   {row.id === 'mpesa' && <MpesaMatcherSimulator activeStep={activeIdx} />}
                   {row.id === 'etims' && <EtimsReceiptSimulator activeStep={activeIdx} />}
                 </div>
+              );
+
+              const simulatorColumn = customEntry?.url ? (
+                <div className="w-full flex items-center justify-center">
+                  <AdaptiveMediaField
+                    mediaUrl={customEntry.url}
+                    mediaName={customEntry.name}
+                    mediaFormat={customEntry.format}
+                    alt={builtinDef?.defaultAlt || row.title}
+                    maxHeightClass="max-h-[400px]"
+                    fallbackNode={builtInSimulator}
+                  />
+                </div>
+              ) : (
+                builtInSimulator
               );
 
               return (

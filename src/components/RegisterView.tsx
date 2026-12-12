@@ -45,6 +45,7 @@ import { CartLineItem } from './CartLineItem';
 import { ShiftInitializationCard } from './shift/ShiftInitializationCard';
 import { SetupChecklistCard } from './common/SetupChecklistCard';
 import { ResilienceSyncBanner } from './common/ResilienceSyncBanner';
+import { SectionResizer, useResizablePaneSize } from './common/SectionResizer';
 import { LiveC2BBanner } from './pos/LiveC2BBanner';
 import { SharedC2BInboxDrawer } from './pos/SharedC2BInboxDrawer';
 import { C2BSettlementOverlay } from './pos/MpesaCheckoutTransition';
@@ -154,6 +155,13 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
   const [isHeldOrdersOpen, setIsHeldOrdersOpen] = useState<boolean>(false);
   const [isBreakdownOpen, setIsBreakdownOpen] = useState<boolean>(false);
   const [isPaceBannerDismissed, setIsPaceBannerDismissed] = useState<boolean>(false);
+  const workspaceRef = useRef<HTMLDivElement>(null);
+  const [catalogWidthPct, setCatalogWidthPct, resetCatalogWidthPct] = useResizablePaneSize({
+    storageKey: 'sokopos_register_catalog_width_pct',
+    defaultValue: 62,
+    min: 44,
+    max: 76,
+  });
 
   const hasZeroStockInCart = useMemo(
     () =>
@@ -740,7 +748,11 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
   const summarySubtotalAmount = isTaxExclusive ? cartSubtotal : cartTotal + cartDiscount;
 
   return (
-    <div id="register-pos-workspace" className="flex-1 flex flex-col md:flex-row overflow-hidden bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 relative min-h-0 h-full w-full">
+    <div
+      ref={workspaceRef}
+      id="register-pos-workspace"
+      className="flex-1 flex flex-col md:flex-row overflow-hidden bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 relative min-h-0 h-full w-full"
+    >
       {/* Mobile Top Segmented View Switcher */}
       <div className="md:hidden bg-white dark:bg-slate-900 border-b border-slate-300 dark:border-slate-800 px-3 py-2 flex items-center gap-2 shrink-0 z-20">
         <button
@@ -775,9 +787,10 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
         </button>
       </div>
 
-      {/* Products Workspace (Left / 62% on desktop, full screen on mobile catalog view) */}
+      {/* Products Workspace (Left / resizable on desktop, full screen on mobile catalog view) */}
       <div
-        className={`flex-1 md:w-[62%] p-3 sm:p-4 flex flex-col gap-2.5 sm:gap-3 border-r border-slate-300 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 overflow-hidden relative min-h-0 ${
+        style={{ '--catalog-w': `${catalogWidthPct}%` } as React.CSSProperties}
+        className={`flex-1 md:flex-none md:w-[var(--catalog-w)] p-3 sm:p-4 flex flex-col gap-2.5 sm:gap-3 bg-slate-50 dark:bg-slate-950 overflow-hidden relative min-h-0 min-w-0 ${
           mobileActiveView === 'catalog' ? 'flex' : 'hidden md:flex'
         }`}
       >
@@ -1587,9 +1600,23 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
         )}
       </div>
 
-      {/* Order Summary & Checkout Rail (Right / 38% on desktop, full screen on mobile cart view) */}
+      <SectionResizer
+        value={catalogWidthPct}
+        min={44}
+        max={76}
+        defaultValue={62}
+        unit="%"
+        containerRef={workspaceRef}
+        onChange={setCatalogWidthPct}
+        onReset={resetCatalogWidthPct}
+        label="Resize catalog and order summary panes"
+        className="hidden md:block"
+        lineClassName="bg-slate-300 dark:bg-slate-800"
+      />
+
+      {/* Order Summary & Checkout Rail (Right / resizable on desktop, full screen on mobile cart view) */}
       <div
-        className={`md:w-[38%] bg-white dark:bg-slate-900 flex flex-col justify-between border-t md:border-t-0 md:border-l border-slate-300 dark:border-slate-800 h-full min-h-0 overflow-hidden relative ${
+        className={`md:flex-1 bg-white dark:bg-slate-900 flex flex-col justify-between border-t md:border-t-0 border-slate-300 dark:border-slate-800 h-full min-h-0 min-w-0 overflow-hidden relative ${
           mobileActiveView === 'cart' ? 'flex flex-1' : 'hidden md:flex'
         }`}
       >

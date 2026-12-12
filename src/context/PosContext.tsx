@@ -56,6 +56,8 @@ import {
   DEFAULT_ROLE_PERMISSIONS,
   IndustrySolutionId,
   BrandingSlotId,
+  SectionMediaSlotId,
+  SectionMediaEntry,
   DarajaC2BReceipt,
   BusinessShiftSummarySettings,
   PurchaseOrder,
@@ -109,6 +111,11 @@ import {
   validateKraPinStrict,
 } from '../utils/privacyAndKraSecurity';
 import { normalizePathname, resolveLegacyHashToPath } from '../utils/seoConfig';
+import {
+  BUILTIN_SECTION_SLOT_IDS,
+  isValidSectionSlotId,
+  normalizeCustomSectionSlug,
+} from '../config/landingSectionRegistry';
 import {
   INITIAL_BUSINESSES,
   INITIAL_DEMO_BUSINESS,
@@ -191,6 +198,7 @@ import {
   getPlatformSettingsFromFirestore,
   saveBrandingSlotToFirestore,
   clearAllBrandingSlotsInFirestore,
+  deleteSectionSlotInCloud,
   getPricingTiersFromFirestore,
   savePricingTiersToFirestore,
   getTenantCustomersFromFirestore,
@@ -635,6 +643,24 @@ interface PosContextType {
     meta?: { width?: number; height?: number; format?: string; r2ObjectKey?: string | null }
   ) => Promise<void>;
   removeIndustryImage: (industryId: IndustrySolutionId) => Promise<void>;
+  sectionMedia: Record<string, SectionMediaEntry>;
+  setSectionMedia: (
+    slotId: SectionMediaSlotId,
+    url: string | null,
+    name?: string,
+    meta?: {
+      width?: number;
+      height?: number;
+      format?: string;
+      r2ObjectKey?: string | null;
+      label?: string;
+    }
+  ) => Promise<void>;
+  removeSectionMedia: (slotId: SectionMediaSlotId, preserveSlotLabel?: string) => Promise<void>;
+  registerCustomSectionSlot: (
+    labelOrSlug: string
+  ) => Promise<{ ok: boolean; slotId?: SectionMediaSlotId; error?: string }>;
+  deleteCustomSectionSlot: (slotId: SectionMediaSlotId) => Promise<void>;
   brandingUploadProgress: { slotId: BrandingSlotId; percent: number; stage: string } | null;
   uploadBrandingSlotFile: (
     slotId: BrandingSlotId,
@@ -2976,15 +3002,43 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     return next;
   });
 
-  const brandingR2KeysRef = useRef<Partial<Record<BrandingSlotId, string | null>>>({
-    logo: initialCachedBranding.logo?.r2ObjectKey ?? null,
-    favicon: initialCachedBranding.favicon?.r2ObjectKey ?? null,
-    hero: initialCachedBranding.hero?.r2ObjectKey ?? null,
-    industry_retail: initialCachedBranding.industry_retail?.r2ObjectKey ?? null,
-    industry_bars: initialCachedBranding.industry_bars?.r2ObjectKey ?? null,
-    industry_supermarkets: initialCachedBranding.industry_supermarkets?.r2ObjectKey ?? null,
-    industry_pharmacies: initialCachedBranding.industry_pharmacies?.r2ObjectKey ?? null,
+  const [sectionMedia, setSectionMediaState] = useState<Record<string, SectionMediaEntry>>(() => {
+    const next: Record<string, SectionMediaEntry> = {};
+    Object.entries(initialCachedBranding).forEach(([slotId, entry]) => {
+      if (!isValidSectionSlotId(slotId) || !entry) return;
+      if (entry.url || entry.label) {
+        next[slotId] = {
+          url: entry.url || null,
+          name: entry.url ? entry.name : undefined,
+          label: entry.label,
+          format: entry.format,
+          r2ObjectKey: entry.url ? (entry.r2ObjectKey ?? null) : null,
+          updatedAt: entry.updatedAt,
+        };
+      }
+    });
+    return next;
   });
+
+  const brandingR2KeysRef = useRef<Partial<Record<string, string | null>>>(
+    (() => {
+      const keys: Partial<Record<string, string | null>> = {
+        logo: initialCachedBranding.logo?.r2ObjectKey ?? null,
+        favicon: initialCachedBranding.favicon?.r2ObjectKey ?? null,
+        hero: initialCachedBranding.hero?.r2ObjectKey ?? null,
+        industry_retail: initialCachedBranding.industry_retail?.r2ObjectKey ?? null,
+        industry_bars: initialCachedBranding.industry_bars?.r2ObjectKey ?? null,
+        industry_supermarkets: initialCachedBranding.industry_supermarkets?.r2ObjectKey ?? null,
+        industry_pharmacies: initialCachedBranding.industry_pharmacies?.r2ObjectKey ?? null,
+      };
+      Object.entries(initialCachedBranding).forEach(([slotId, entry]) => {
+        if (isValidSectionSlotId(slotId) && entry?.r2ObjectKey) {
+          keys[slotId] = entry.r2ObjectKey;
+        }
+      });
+      return keys;
+    })()
+  );
 
   const [brandingUploadProgress, setBrandingUploadProgress] = useState<{
     slotId: BrandingSlotId;
@@ -2997,13 +3051,22 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
   >({});
   const [isCheckingBrandingHealth, setIsCheckingBrandingHealth] = useState(false);
 
-  // Warm Cache API in the background for any pre-cached CDN branding URLs on boot
+  // Warm Cache API in the background for any pre-cached CDN image branding URLs on boot
   useEffect(() => {
+    const isVideoLikeUrl = (u?: string | null, fmt?: string) =>
+      Boolean(
+        u &&
+          (/\.(mp4|webm|mov|m4v|ogv|ogg)(\?|#|$)/i.test(u) ||
+            /^(mp4|webm|mov)/i.test(fmt || ''))
+      );
     const urls = [
       platformLogo,
       platformFavicon,
-      loginBgGraphic,
+      isVideoLikeUrl(loginBgGraphic) ? null : loginBgGraphic,
       ...Object.values(industryImages).map((v) => v?.url),
+      ...Object.values(sectionMedia).map((v) =>
+        isVideoLikeUrl(v?.url, v?.format) ? null : v?.url
+      ),
     ].filter((u): u is string => isCdnHttpsUrl(u));
     urls.forEach((url) => {
       void warmBrandingAssetCache(url);
@@ -3109,6 +3172,49 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
           }
           return next;
         });
+      }
+
+      if (settings.sectionMedia && typeof settings.sectionMedia === 'object') {
+        const nextSections: Record<string, SectionMediaEntry> = {};
+        Object.entries(settings.sectionMedia).forEach(([slotId, entry]) => {
+          if (!isValidSectionSlotId(slotId) || !entry || typeof entry !== 'object') return;
+          const cleanUrl = sanitizeBrandingUrlForRead(entry.url);
+          const cleanLabel = typeof entry.label === 'string' && entry.label.trim() ? entry.label.trim() : undefined;
+          if (!cleanUrl && !cleanLabel) {
+            brandingR2KeysRef.current[slotId] = null;
+            writeCachedBrandingSlot(slotId as BrandingSlotId, null);
+            saveLargeKvAsset(`section_media_${slotId}`, null).catch(() => {});
+            return;
+          }
+          const r2ObjectKey = cleanUrl ? (entry.r2ObjectKey ?? extractR2KeyFromUrl(cleanUrl)) : null;
+          brandingR2KeysRef.current[slotId] = r2ObjectKey;
+          nextSections[slotId] = {
+            url: cleanUrl || null,
+            name: cleanUrl ? entry.name : undefined,
+            label: cleanLabel,
+            r2ObjectKey,
+            width: cleanUrl && typeof entry.width === 'number' ? entry.width : undefined,
+            height: cleanUrl && typeof entry.height === 'number' ? entry.height : undefined,
+            format: cleanUrl && typeof entry.format === 'string' ? entry.format : undefined,
+            updatedAt: entry.updatedAt || settings.updatedAt,
+          };
+          writeCachedBrandingSlot(slotId as BrandingSlotId, {
+            url: cleanUrl || null,
+            name: cleanUrl ? entry.name : undefined,
+            label: cleanLabel,
+            format: cleanUrl ? entry.format : undefined,
+            r2ObjectKey,
+            updatedAt: entry.updatedAt || settings.updatedAt,
+          });
+          saveLargeKvAsset(`section_media_${slotId}`, cleanUrl, cleanUrl ? entry.name || null : null).catch(() => {});
+          const isVid = Boolean(
+            cleanUrl &&
+              (/\.(mp4|webm|mov|m4v|ogv|ogg)(\?|#|$)/i.test(cleanUrl) ||
+                /^(mp4|webm|mov)/i.test(entry.format || ''))
+          );
+          if (cleanUrl && !isVid) void warmBrandingAssetCache(cleanUrl);
+        });
+        setSectionMediaState(nextSections);
       }
     },
     []
@@ -3473,6 +3579,250 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     [setIndustryImage]
   );
 
+  const setSectionMedia = useCallback(
+    async (
+      slotId: SectionMediaSlotId,
+      url: string | null,
+      name?: string,
+      meta?: {
+        width?: number;
+        height?: number;
+        format?: string;
+        r2ObjectKey?: string | null;
+        label?: string;
+      }
+    ) => {
+      if (!isValidSectionSlotId(slotId)) {
+        showToast('Invalid landing section slot identifier.', 'warning');
+        return;
+      }
+      if (url && isLegacyDataUri(url)) {
+        showToast('Base64 data URLs cannot be synced. Upload the media file to Cloudflare R2 CDN instead.', 'warning');
+        return;
+      }
+
+      const cleanUrl = sanitizeBrandingUrlForRead(url);
+      const prevEntry = sectionMedia[slotId];
+      const prevUrl = prevEntry?.url || null;
+      const prevR2Key = brandingR2KeysRef.current[slotId];
+      const nextR2Key = cleanUrl ? (meta?.r2ObjectKey ?? extractR2KeyFromUrl(cleanUrl)) : null;
+      const resolvedLabel =
+        (typeof meta?.label === 'string' && meta.label.trim()) ||
+        prevEntry?.label ||
+        undefined;
+      const nowIso = new Date().toISOString();
+
+      setSectionMediaState((prev) => {
+        const next = { ...prev };
+        if (cleanUrl || resolvedLabel) {
+          next[slotId] = {
+            url: cleanUrl || null,
+            name: cleanUrl ? name : undefined,
+            label: resolvedLabel,
+            r2ObjectKey: nextR2Key,
+            width: cleanUrl ? meta?.width : undefined,
+            height: cleanUrl ? meta?.height : undefined,
+            format: cleanUrl ? meta?.format : undefined,
+            updatedAt: nowIso,
+          };
+        } else {
+          delete next[slotId];
+        }
+        return next;
+      });
+      brandingR2KeysRef.current[slotId] = nextR2Key;
+
+      writeCachedBrandingSlot(
+        slotId,
+        cleanUrl || resolvedLabel
+          ? {
+              url: cleanUrl || null,
+              name: cleanUrl ? name : undefined,
+              label: resolvedLabel,
+              format: cleanUrl ? meta?.format : undefined,
+              r2ObjectKey: nextR2Key,
+              updatedAt: nowIso,
+            }
+          : null
+      );
+
+      const isVid = Boolean(
+        cleanUrl &&
+          (/\.(mp4|webm|mov|m4v|ogv|ogg)(\?|#|$)/i.test(cleanUrl) ||
+            /^(mp4|webm|mov)/i.test(meta?.format || ''))
+      );
+      if (cleanUrl && !isVid) void warmBrandingAssetCache(cleanUrl);
+
+      await saveLargeKvAsset(`section_media_${slotId}`, cleanUrl, cleanUrl ? name || null : null).catch((err) =>
+        console.warn(`IndexedDB section media save (${slotId}) notice:`, err)
+      );
+
+      const cloudResult = await saveBrandingSlotToFirestore({
+        slotId,
+        slotLabel: resolvedLabel,
+        assetUrl: cleanUrl,
+        r2ObjectKey: nextR2Key,
+        assetName: cleanUrl ? name || '' : '',
+        width: cleanUrl ? meta?.width : undefined,
+        height: cleanUrl ? meta?.height : undefined,
+        format: cleanUrl ? meta?.format : undefined,
+        updatedAt: nowIso,
+        updatedBy: currentUser?.email || (isSuperAdmin ? SUPER_ADMIN_EMAIL : 'super_admin'),
+      });
+
+      logSuperAdminAction(
+        'platform',
+        'business',
+        `platform-branding-${slotId}`,
+        'update',
+        cleanUrl
+          ? `Configured custom landing media for ${resolvedLabel || slotId} (${name || 'custom'})`
+          : `Reverted landing section media for ${resolvedLabel || slotId} to built-in default`,
+        { [slotId]: prevUrl || null },
+        { [slotId]: cleanUrl || null, name }
+      );
+
+      if (!cloudResult.ok) {
+        showToast(
+          `Applied locally, but cloud sync could not complete: ${cloudResult.error || 'Verify Platform Support Google sign-in.'}`,
+          'warning'
+        );
+        return;
+      }
+
+      if (prevR2Key && prevR2Key !== nextR2Key) {
+        void deleteR2Object({ scope: 'platform', objectKey: prevR2Key });
+      }
+      if (prevUrl && prevUrl !== cleanUrl) {
+        void evictBrandingAssetCache(prevUrl, [cleanUrl]);
+      }
+
+      showToast(
+        cleanUrl
+          ? 'Landing section media synced to Cloudflare R2'
+          : 'Reverted section visual to built-in default',
+        'success'
+      );
+    },
+    [currentUser?.email, isSuperAdmin, logSuperAdminAction, sectionMedia, showToast]
+  );
+
+  const removeSectionMedia = useCallback(
+    async (slotId: SectionMediaSlotId, preserveSlotLabel?: string) => {
+      const resolvedLabel =
+        preserveSlotLabel ??
+        (!BUILTIN_SECTION_SLOT_IDS.includes(slotId) ? sectionMedia[slotId]?.label : undefined);
+      await setSectionMedia(slotId, null, undefined, resolvedLabel ? { label: resolvedLabel } : undefined);
+    },
+    [sectionMedia, setSectionMedia]
+  );
+
+  const registerCustomSectionSlot = useCallback(
+    async (
+      labelOrSlug: string
+    ): Promise<{ ok: boolean; slotId?: SectionMediaSlotId; error?: string }> => {
+      const cleanLabel = labelOrSlug.trim().slice(0, 80);
+      const slotId = normalizeCustomSectionSlug(cleanLabel);
+      if (!slotId) {
+        return {
+          ok: false,
+          error: 'Enter at least 2 letters or numbers for the section slot name.',
+        };
+      }
+      if (BUILTIN_SECTION_SLOT_IDS.includes(slotId) || sectionMedia[slotId]) {
+        return {
+          ok: false,
+          error: `Section slot "${slotId}" already exists.`,
+        };
+      }
+
+      const nowIso = new Date().toISOString();
+      setSectionMediaState((prev) => ({
+        ...prev,
+        [slotId]: { url: null, label: cleanLabel || slotId, updatedAt: nowIso },
+      }));
+      writeCachedBrandingSlot(slotId, {
+        url: null,
+        label: cleanLabel || slotId,
+        r2ObjectKey: null,
+        updatedAt: nowIso,
+      });
+
+      const cloudResult = await saveBrandingSlotToFirestore({
+        slotId,
+        slotLabel: cleanLabel || slotId,
+        assetUrl: null,
+        r2ObjectKey: null,
+        assetName: '',
+        updatedAt: nowIso,
+        updatedBy: currentUser?.email || (isSuperAdmin ? SUPER_ADMIN_EMAIL : 'super_admin'),
+      });
+
+      if (!cloudResult.ok) {
+        showToast(
+          `Created slot "${slotId}" locally, but cloud sync could not complete: ${cloudResult.error || 'Check sign-in.'}`,
+          'warning'
+        );
+      } else {
+        showToast(`Registered section slot "${slotId}"`, 'success');
+      }
+      return { ok: true, slotId };
+    },
+    [currentUser?.email, isSuperAdmin, sectionMedia, showToast]
+  );
+
+  const deleteCustomSectionSlot = useCallback(
+    async (slotId: SectionMediaSlotId) => {
+      if (!isValidSectionSlotId(slotId) || BUILTIN_SECTION_SLOT_IDS.includes(slotId)) {
+        showToast('Built-in landing section slots can only be reverted, not deleted.', 'warning');
+        return;
+      }
+
+      const prevEntry = sectionMedia[slotId];
+      const prevUrl = prevEntry?.url || null;
+      const oldR2Key = prevEntry?.r2ObjectKey ?? brandingR2KeysRef.current[slotId] ?? null;
+
+      setSectionMediaState((prev) => {
+        const next = { ...prev };
+        delete next[slotId];
+        return next;
+      });
+      delete brandingR2KeysRef.current[slotId];
+      writeCachedBrandingSlot(slotId, null);
+      await saveLargeKvAsset(`section_media_${slotId}`, null).catch(() => {});
+
+      const actor = currentUser?.email || (isSuperAdmin ? SUPER_ADMIN_EMAIL : 'super_admin');
+      const cloudResult = await deleteSectionSlotInCloud(slotId, actor);
+
+      logSuperAdminAction(
+        'platform',
+        'business',
+        `platform-branding-${slotId}`,
+        'delete',
+        `Deleted custom landing section slot ${slotId}`,
+        { [slotId]: prevUrl || null },
+        null
+      );
+
+      if (!cloudResult.ok) {
+        showToast(
+          `Removed locally, but cloud delete could not complete: ${cloudResult.error || 'Check sign-in.'}`,
+          'warning'
+        );
+        return;
+      }
+
+      if (oldR2Key) {
+        void deleteR2Object({ scope: 'platform', objectKey: oldR2Key });
+      }
+      if (prevUrl) {
+        void evictBrandingAssetCache(prevUrl, []);
+      }
+      showToast(`Deleted custom section slot ${slotId}`, 'success');
+    },
+    [currentUser?.email, isSuperAdmin, logSuperAdminAction, sectionMedia, showToast]
+  );
+
   const uploadBrandingSlotFile = useCallback(
     async (
       slotId: BrandingSlotId,
@@ -3505,6 +3855,11 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
           await setPlatformFavicon(publicUrl, fileName, assetMeta);
         } else if (slotId === 'hero') {
           await setLoginBgGraphic(publicUrl, fileName, assetMeta);
+        } else if (isValidSectionSlotId(slotId)) {
+          await setSectionMedia(slotId, publicUrl, fileName, {
+            ...assetMeta,
+            label: sectionMedia[slotId]?.label,
+          });
         } else {
           const industryMap: Partial<Record<BrandingSlotId, IndustrySolutionId>> = {
             industry_retail: 'retail',
@@ -3522,7 +3877,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         setBrandingUploadProgress(null);
       }
     },
-    [setIndustryImage, setLoginBgGraphic, setPlatformFavicon, setPlatformLogo]
+    [sectionMedia, setIndustryImage, setLoginBgGraphic, setPlatformFavicon, setPlatformLogo, setSectionMedia]
   );
 
   const refreshPlatformSettings = useCallback(async (): Promise<boolean> => {
@@ -3614,6 +3969,23 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
             brandingR2KeysRef.current.industry_pharmacies ??
             extractR2KeyFromUrl(industryImages.pharmacies?.url),
         },
+        ...Array.from(
+          new Set<SectionMediaSlotId>([
+            ...BUILTIN_SECTION_SLOT_IDS,
+            ...Object.keys(sectionMedia).filter((k): k is SectionMediaSlotId => isValidSectionSlotId(k)),
+          ])
+        ).map((secSlotId) => {
+          const entry = sectionMedia[secSlotId];
+          return {
+            slotId: secSlotId as BrandingSlotId,
+            url: entry?.url || null,
+            name: entry?.name || '',
+            r2ObjectKey:
+              entry?.r2ObjectKey ??
+              brandingR2KeysRef.current[secSlotId] ??
+              extractR2KeyFromUrl(entry?.url),
+          };
+        }),
       ];
 
       const bucketHealth = await checkR2StorageHealth({
@@ -3647,10 +4019,15 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
           const repairedName = slotMeta?.name || '';
           const repairedKey = res.r2ObjectKey ?? extractR2KeyFromUrl(res.url);
           brandingR2KeysRef.current[res.slotId] = repairedKey;
+          const existingSecEntry = isValidSectionSlotId(res.slotId)
+            ? sectionMedia[res.slotId]
+            : undefined;
 
           writeCachedBrandingSlot(res.slotId, {
             url: res.url,
             name: repairedName || undefined,
+            label: existingSecEntry?.label,
+            format: existingSecEntry?.format,
             r2ObjectKey: repairedKey,
             updatedAt: nowIso,
           });
@@ -3667,6 +4044,19 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
             setLoginBgGraphicState(res.url);
             setLoginBgGraphicName(repairedName || null);
             void saveLargeKvAsset('login_bg_graphic', res.url, repairedName || null).catch(() => {});
+          } else if (isValidSectionSlotId(res.slotId)) {
+            const secId = res.slotId;
+            setSectionMediaState((prev) => ({
+              ...prev,
+              [secId]: {
+                ...prev[secId],
+                url: res.url!,
+                name: repairedName || undefined,
+                r2ObjectKey: repairedKey,
+                updatedAt: nowIso,
+              },
+            }));
+            void saveLargeKvAsset(`section_media_${secId}`, res.url, repairedName || null).catch(() => {});
           } else {
             const indMap: Partial<Record<BrandingSlotId, IndustrySolutionId>> = {
               industry_retail: 'retail',
@@ -3686,6 +4076,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
 
           await saveBrandingSlotToFirestore({
             slotId: res.slotId,
+            slotLabel: existingSecEntry?.label,
             assetUrl: res.url,
             r2ObjectKey: repairedKey,
             assetName: repairedName,
@@ -3720,6 +4111,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     platformFaviconName,
     platformLogo,
     platformLogoName,
+    sectionMedia,
   ]);
 
   const resetAllPlatformBranding = useCallback(async () => {
@@ -3727,7 +4119,8 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       platformLogo ||
         platformFavicon ||
         loginBgGraphic ||
-        Object.keys(industryImages).length > 0
+        Object.keys(industryImages).length > 0 ||
+        Object.keys(sectionMedia).length > 0
     );
     const oldR2Keys = Object.values(brandingR2KeysRef.current).filter(
       (k): k is string => Boolean(k)
@@ -3740,6 +4133,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     setPlatformFaviconState(null);
     setPlatformFaviconName(null);
     setIndustryImagesState({});
+    setSectionMediaState({});
     brandingR2KeysRef.current = {};
 
     await Promise.all([
@@ -3757,9 +4151,15 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         'business',
         'platform-branding-reset-all',
         'update',
-        'Reset all custom platform branding assets (logo, favicon, hero visual, and industry cards) to static defaults',
+        'Reset all custom platform branding assets (logo, favicon, hero visual, industry cards, and landing sections) to static defaults',
         { hadCustomAssets: true },
-        { loginBgGraphic: null, platformLogo: null, platformFavicon: null, industryImages: {} }
+        {
+          loginBgGraphic: null,
+          platformLogo: null,
+          platformFavicon: null,
+          industryImages: {},
+          sectionMedia: {},
+        }
       );
     }
 
@@ -3784,6 +4184,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     loginBgGraphic,
     platformFavicon,
     platformLogo,
+    sectionMedia,
     showToast,
   ]);
 
@@ -13460,6 +13861,24 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
               setIndustryImagesState((prev) => ({ ...cleanedInd, ...prev }));
             }
           }
+          if (hydrated.branding.sectionMedia && Object.keys(hydrated.branding.sectionMedia).length > 0) {
+            const cleanedSec: Record<string, SectionMediaEntry> = {};
+            Object.entries(hydrated.branding.sectionMedia).forEach(([slotId, entry]) => {
+              if (!isValidSectionSlotId(slotId) || !entry) return;
+              const cleanUrl = sanitizeBrandingUrlForRead(entry.url);
+              if (cleanUrl || entry.label) {
+                cleanedSec[slotId] = {
+                  ...entry,
+                  url: cleanUrl || null,
+                  name: cleanUrl ? entry.name : undefined,
+                  r2ObjectKey: cleanUrl ? (entry.r2ObjectKey ?? null) : null,
+                };
+              }
+            });
+            if (Object.keys(cleanedSec).length > 0) {
+              setSectionMediaState((prev) => ({ ...cleanedSec, ...prev }));
+            }
+          }
           setOutboxItems(hydrated.outbox || []);
           setOpfsSnapshots(hydrated.opfsManifests || []);
           const quota = await estimateBrowserStorageQuota();
@@ -13570,6 +13989,24 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
           });
           if (Object.keys(cleanedInd).length > 0) {
             setIndustryImagesState((prev) => ({ ...cleanedInd, ...prev }));
+          }
+        }
+        if (hydrated.branding.sectionMedia && Object.keys(hydrated.branding.sectionMedia).length > 0) {
+          const cleanedSec: Record<string, SectionMediaEntry> = {};
+          Object.entries(hydrated.branding.sectionMedia).forEach(([slotId, entry]) => {
+            if (!isValidSectionSlotId(slotId) || !entry) return;
+            const cleanUrl = sanitizeBrandingUrlForRead(entry.url);
+            if (cleanUrl || entry.label) {
+              cleanedSec[slotId] = {
+                ...entry,
+                url: cleanUrl || null,
+                name: cleanUrl ? entry.name : undefined,
+                r2ObjectKey: cleanUrl ? (entry.r2ObjectKey ?? null) : null,
+              };
+            }
+          });
+          if (Object.keys(cleanedSec).length > 0) {
+            setSectionMediaState((prev) => ({ ...cleanedSec, ...prev }));
           }
         }
         if (hydrated.branding.tenantLogos) {
@@ -19194,6 +19631,11 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         industryImages,
         setIndustryImage,
         removeIndustryImage,
+        sectionMedia,
+        setSectionMedia,
+        removeSectionMedia,
+        registerCustomSectionSlot,
+        deleteCustomSectionSlot,
         brandingUploadProgress,
         uploadBrandingSlotFile,
         refreshPlatformSettings,

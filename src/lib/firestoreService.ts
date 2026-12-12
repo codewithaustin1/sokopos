@@ -39,12 +39,18 @@ import {
   BrandingSlotAsset,
   BrandingSlotId,
   IndustrySolutionId,
+  SectionMediaEntry,
   DarajaC2BReceipt,
   PurchaseOrder,
   GoodsReceivedNote,
   StocktakeAudit,
   ShiftSummaryDispatch,
 } from '../types';
+import {
+  BUILTIN_SECTION_SLOT_IDS,
+  getBrandingSlotDocId,
+  isValidSectionSlotId,
+} from '../config/landingSectionRegistry';
 import {
   AnalyticsDailyRollup,
   AnalyticsTarget,
@@ -2162,16 +2168,6 @@ const PLATFORM_SETTINGS_CACHE_KEY = 'sokopos_platform_settings_cache_v2';
 const PLATFORM_SETTINGS_TTL_MS = 24 * 60 * 60 * 1000;
 let inFlightPlatformSettingsPromise: Promise<PlatformSettings | null> | null = null;
 
-const BRANDING_SLOT_DOC_MAP: Record<BrandingSlotId, string> = {
-  logo: 'branding_logo',
-  favicon: 'branding_favicon',
-  hero: 'branding_hero',
-  industry_retail: 'branding_industry_retail',
-  industry_bars: 'branding_industry_bars',
-  industry_supermarkets: 'branding_industry_supermarkets',
-  industry_pharmacies: 'branding_industry_pharmacies',
-};
-
 const ALL_BRANDING_SLOTS: BrandingSlotId[] = [
   'logo',
   'favicon',
@@ -2180,6 +2176,7 @@ const ALL_BRANDING_SLOTS: BrandingSlotId[] = [
   'industry_bars',
   'industry_supermarkets',
   'industry_pharmacies',
+  ...BUILTIN_SECTION_SLOT_IDS,
 ];
 
 type BrandingDocReadResult<T> =
@@ -2204,7 +2201,7 @@ async function getBrandingSlotDoc(
 ): Promise<BrandingDocReadResult<BrandingSlotAsset>> {
   if (!db) return { status: 'error', error: new Error('Firestore not initialized') };
   try {
-    const snap = await getDoc(doc(db, 'platform_settings', BRANDING_SLOT_DOC_MAP[slotId]));
+    const snap = await getDoc(doc(db, 'platform_settings', getBrandingSlotDocId(slotId)));
     return snap.exists()
       ? { status: 'exists', data: snap.data() as BrandingSlotAsset }
       : { status: 'missing' };
@@ -2269,6 +2266,26 @@ export async function getPlatformSettingsFromFirestore(forceRefresh = false): Pr
             };
           });
         }
+        const cleanSectionMedia: Record<string, SectionMediaEntry> = {};
+        if (rawManifest.sectionMedia && typeof rawManifest.sectionMedia === 'object') {
+          Object.entries(rawManifest.sectionMedia).forEach(([slotId, rawEntry]) => {
+            if (!isValidSectionSlotId(slotId) || !rawEntry || typeof rawEntry !== 'object') return;
+            const entry = rawEntry as Partial<SectionMediaEntry>;
+            const cleanUrl = sanitizeBrandingUrlForRead(entry.url);
+            if (!cleanUrl && !entry.label) return;
+            cleanSectionMedia[slotId] = {
+              url: cleanUrl,
+              name: cleanUrl ? entry.name : undefined,
+              label: typeof entry.label === 'string' ? entry.label : undefined,
+              r2ObjectKey: cleanUrl ? (entry.r2ObjectKey ?? extractR2KeyFromUrl(cleanUrl)) : null,
+              width: typeof entry.width === 'number' ? entry.width : undefined,
+              height: typeof entry.height === 'number' ? entry.height : undefined,
+              format: typeof entry.format === 'string' ? entry.format : undefined,
+              updatedAt: typeof entry.updatedAt === 'string' ? entry.updatedAt : undefined,
+            };
+          });
+        }
+
         const cleanLogo = sanitizeBrandingUrlForRead(rawManifest.platformLogo);
         const cleanFavicon = sanitizeBrandingUrlForRead(rawManifest.platformFavicon);
         const cleanHero = sanitizeBrandingUrlForRead(rawManifest.loginBgGraphic);
@@ -2285,6 +2302,7 @@ export async function getPlatformSettingsFromFirestore(forceRefresh = false): Pr
           loginBgGraphicName: cleanHero ? rawManifest.loginBgGraphicName || '' : '',
           loginBgGraphicR2Key: cleanHero ? (rawManifest.loginBgGraphicR2Key ?? extractR2KeyFromUrl(cleanHero)) : null,
           industryImages: cleanIndustry,
+          sectionMedia: cleanSectionMedia,
         };
 
         syncCachedBrandingFromPlatformSettings(normalizedManifest);
@@ -2417,9 +2435,52 @@ export async function getPlatformSettingsFromFirestore(forceRefresh = false): Pr
         }
       }
 
+      const sectionMedia: Record<string, SectionMediaEntry> = {};
+      if (globalData?.sectionMedia && typeof globalData.sectionMedia === 'object') {
+        Object.entries(globalData.sectionMedia).forEach(([slotId, entry]) => {
+          if (!isValidSectionSlotId(slotId) || !entry || typeof entry !== 'object') return;
+          const cleanUrl = sanitizeBrandingUrlForRead(entry.url);
+          if (!cleanUrl && !entry.label) return;
+          sectionMedia[slotId] = {
+            url: cleanUrl,
+            name: cleanUrl ? entry.name : undefined,
+            label: typeof entry.label === 'string' ? entry.label : undefined,
+            r2ObjectKey: cleanUrl ? (entry.r2ObjectKey ?? extractR2KeyFromUrl(cleanUrl)) : null,
+            width: typeof entry.width === 'number' ? entry.width : undefined,
+            height: typeof entry.height === 'number' ? entry.height : undefined,
+            format: typeof entry.format === 'string' ? entry.format : undefined,
+            updatedAt: typeof entry.updatedAt === 'string' ? entry.updatedAt : undefined,
+          };
+        });
+      }
+
+      for (const secSlotId of BUILTIN_SECTION_SLOT_IDS) {
+        const slotRes = slotResultMap.get(secSlotId);
+        if (slotRes?.status === 'exists') {
+          const cleanUrl = sanitizeBrandingUrlForRead(slotRes.data.assetUrl);
+          if (cleanUrl || slotRes.data.slotLabel) {
+            sectionMedia[secSlotId] = {
+              url: cleanUrl,
+              name: cleanUrl ? slotRes.data.assetName || undefined : undefined,
+              label: slotRes.data.slotLabel || sectionMedia[secSlotId]?.label,
+              r2ObjectKey: cleanUrl
+                ? (slotRes.data.r2ObjectKey ?? extractR2KeyFromUrl(cleanUrl))
+                : null,
+              width: slotRes.data.width ?? undefined,
+              height: slotRes.data.height ?? undefined,
+              format: slotRes.data.format || undefined,
+              updatedAt: slotRes.data.updatedAt || undefined,
+            };
+          } else {
+            delete sectionMedia[secSlotId];
+          }
+        }
+      }
+
       const merged: PlatformSettings = {
         ...(globalData || {}),
         industryImages,
+        sectionMedia,
       };
 
       // Remove nulled legacy fields if their authoritative branding slot read errored
@@ -2513,7 +2574,7 @@ export async function saveBrandingSlotToFirestore(
     }
   }
 
-  const docId = BRANDING_SLOT_DOC_MAP[slotAsset.slotId];
+  const docId = getBrandingSlotDocId(slotAsset.slotId);
   const nowIso = slotAsset.updatedAt || new Date().toISOString();
   const normalizedUrl = rawUrl ? rawUrl.trim() : null;
   const resolvedR2Key = normalizedUrl
@@ -2521,6 +2582,7 @@ export async function saveBrandingSlotToFirestore(
     : null;
   const actor = (slotAsset.updatedBy || auth.currentUser.email || 'super_admin').slice(0, 160);
   const assetName = normalizedUrl ? (slotAsset.assetName || '').slice(0, 160) : '';
+  const cleanLabel = slotAsset.slotLabel ? slotAsset.slotLabel.trim().slice(0, 120) : '';
 
   // 1. Primary write: Publish slot change into Cloudflare R2 public manifest
   const manifestPatch: Partial<PlatformSettings> = {
@@ -2539,6 +2601,22 @@ export async function saveBrandingSlotToFirestore(
     manifestPatch.loginBgGraphic = normalizedUrl;
     manifestPatch.loginBgGraphicName = assetName;
     manifestPatch.loginBgGraphicR2Key = resolvedR2Key;
+  } else if (isValidSectionSlotId(slotAsset.slotId)) {
+    manifestPatch.sectionMedia = {
+      [slotAsset.slotId]:
+        normalizedUrl || cleanLabel
+          ? {
+              url: normalizedUrl,
+              name: assetName || undefined,
+              ...(cleanLabel ? { label: cleanLabel } : {}),
+              r2ObjectKey: resolvedR2Key,
+              ...(normalizedUrl && slotAsset.width ? { width: slotAsset.width } : {}),
+              ...(normalizedUrl && slotAsset.height ? { height: slotAsset.height } : {}),
+              ...(normalizedUrl && slotAsset.format ? { format: slotAsset.format.slice(0, 32) } : {}),
+              updatedAt: nowIso,
+            }
+          : null,
+    } as any;
   } else {
     const slotToIndustry: Partial<Record<BrandingSlotId, IndustrySolutionId>> = {
       industry_retail: 'retail',
@@ -2571,6 +2649,7 @@ export async function saveBrandingSlotToFirestore(
         doc(db, 'platform_settings', docId),
         sanitizeForFirestore({
           slotId: slotAsset.slotId,
+          ...(cleanLabel ? { slotLabel: cleanLabel } : {}),
           assetUrl: normalizedUrl,
           r2ObjectKey: resolvedR2Key,
           assetName,
@@ -2602,6 +2681,33 @@ export async function saveBrandingSlotToFirestore(
           legacyClear.loginBgGraphicR2Key = null;
         }
         await setDoc(doc(db, 'platform_settings', 'global'), sanitizeForFirestore(legacyClear), { merge: true }).catch(() => undefined);
+      } else if (isValidSectionSlotId(slotAsset.slotId)) {
+        const globalRes = await getGlobalPlatformDoc();
+        const existingMap =
+          globalRes.status === 'exists' && globalRes.data?.sectionMedia && typeof globalRes.data.sectionMedia === 'object'
+            ? { ...globalRes.data.sectionMedia }
+            : {};
+        if (normalizedUrl || cleanLabel) {
+          existingMap[slotAsset.slotId] = {
+            url: normalizedUrl,
+            ...(assetName ? { name: assetName } : {}),
+            ...(cleanLabel ? { label: cleanLabel } : {}),
+            r2ObjectKey: resolvedR2Key,
+            ...(normalizedUrl && slotAsset.format ? { format: slotAsset.format.slice(0, 32) } : {}),
+            updatedAt: nowIso,
+          };
+        } else {
+          delete existingMap[slotAsset.slotId];
+        }
+        await setDoc(
+          doc(db, 'platform_settings', 'global'),
+          sanitizeForFirestore({
+            sectionMedia: existingMap,
+            updatedAt: nowIso,
+            updatedBy: actor,
+          }),
+          { merge: true }
+        ).catch(() => undefined);
       }
       firestoreOk = true;
     } catch (error: any) {
@@ -2665,6 +2771,7 @@ export async function clearAllBrandingSlotsInFirestore(
           platformFavicon: null,
           platformFaviconName: '',
           platformFaviconR2Key: null,
+          sectionMedia: {},
           updatedAt: nowIso,
           updatedBy: actor,
         }),
@@ -2673,7 +2780,7 @@ export async function clearAllBrandingSlotsInFirestore(
 
       for (const slotId of ALL_BRANDING_SLOTS) {
         batch.set(
-          doc(db, 'platform_settings', BRANDING_SLOT_DOC_MAP[slotId]),
+          doc(db, 'platform_settings', getBrandingSlotDocId(slotId)),
           sanitizeForFirestore({
             slotId,
             assetUrl: null,
@@ -2711,6 +2818,72 @@ export async function clearAllBrandingSlotsInFirestore(
   return {
     ok: false,
     error: r2Result.error || firestoreError || 'Failed to reset platform branding in R2 or Firestore.',
+  };
+}
+
+export async function deleteSectionSlotInCloud(
+  slotId: string,
+  updatedBy?: string
+): Promise<{ ok: boolean; error?: string }> {
+  if (!auth.currentUser) {
+    return { ok: false, error: 'Sign in with a verified Platform Support Google account to delete section slots.' };
+  }
+  if (!isValidSectionSlotId(slotId)) {
+    return { ok: false, error: 'Invalid landing section slot identifier.' };
+  }
+
+  const nowIso = new Date().toISOString();
+  const actor = (updatedBy || auth.currentUser.email || 'super_admin').slice(0, 160);
+
+  const r2Result = await publishPlatformManifestToR2({
+    settings: {
+      sectionMedia: { [slotId]: null } as any,
+      updatedAt: nowIso,
+      updatedBy: actor,
+    },
+  }).catch(() => ({ ok: false, error: 'R2 manifest update unavailable.' }));
+
+  let firestoreOk = false;
+  let firestoreError: string | undefined;
+
+  if (db) {
+    try {
+      await deleteDoc(doc(db, 'platform_settings', getBrandingSlotDocId(slotId))).catch(() => undefined);
+      const globalRes = await getGlobalPlatformDoc();
+      if (globalRes.status === 'exists' && globalRes.data?.sectionMedia && typeof globalRes.data.sectionMedia === 'object') {
+        const nextMap = { ...globalRes.data.sectionMedia };
+        delete nextMap[slotId];
+        await setDoc(
+          doc(db, 'platform_settings', 'global'),
+          sanitizeForFirestore({
+            sectionMedia: nextMap,
+            updatedAt: nowIso,
+            updatedBy: actor,
+          }),
+          { merge: true }
+        );
+      }
+      firestoreOk = true;
+    } catch (error: any) {
+      logFirestoreErrorInfo(error, OperationType.DELETE, `platform_settings/${getBrandingSlotDocId(slotId)}`);
+      firestoreError = error?.message || 'Failed to delete section slot from Firestore.';
+    }
+  }
+
+  if (r2Result.ok || firestoreOk) {
+    if (typeof window !== 'undefined') {
+      try {
+        localStorage.removeItem(PLATFORM_SETTINGS_CACHE_KEY);
+      } catch {
+        // ignore storage errors
+      }
+    }
+    return { ok: true };
+  }
+
+  return {
+    ok: false,
+    error: r2Result.error || firestoreError || 'Failed to delete landing section slot.',
   };
 }
 

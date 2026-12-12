@@ -277,7 +277,8 @@ export async function clearAllLargeBrandingKv(): Promise<void> {
     k === 'login_bg_graphic' ||
     k === 'platform_logo' ||
     k === 'platform_favicon' ||
-    k.startsWith('industry_img_');
+    k.startsWith('industry_img_') ||
+    k.startsWith('section_media_');
 
   if (!isIndexedDbAvailable()) {
     for (const k of Array.from(memoryFallbackStore.keys())) {
@@ -813,7 +814,7 @@ export async function hydrateTerminalDatabase(): Promise<HydratedTerminalDataset
     }
   });
 
-  const branding: LargeBrandingAssetMap = { industryImages: {}, tenantLogos: {} };
+  const branding: LargeBrandingAssetMap = { industryImages: {}, sectionMedia: {}, tenantLogos: {} };
   const legacyKvKeysToDelete: string[] = [];
   (kvRows as Array<{ key: string; value: string; name?: string | null }>).forEach((row) => {
     if (!row?.key || typeof row.value !== 'string') return;
@@ -835,6 +836,11 @@ export async function hydrateTerminalDatabase(): Promise<HydratedTerminalDataset
       const id = row.key.replace('industry_img_', '') as IndustrySolutionId;
       if (branding.industryImages) {
         branding.industryImages[id] = { url: trimmedVal, name: row.name || undefined };
+      }
+    } else if (row.key.startsWith('section_media_')) {
+      const slotId = row.key.replace('section_media_', '');
+      if (slotId && branding.sectionMedia) {
+        branding.sectionMedia[slotId] = { url: trimmedVal, name: row.name || undefined };
       }
     } else if (row.key.startsWith('tenant_logo_')) {
       const bizId = row.key.replace('tenant_logo_', '');

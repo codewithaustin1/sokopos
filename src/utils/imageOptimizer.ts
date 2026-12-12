@@ -4,6 +4,11 @@
  */
 
 import { BrandingSlotId } from '../types';
+import {
+  getBrandingSlotDocId,
+  getBuiltinSectionDefinition,
+  isValidSectionSlotId,
+} from '../config/landingSectionRegistry';
 
 export interface BrandingSlotSpec {
   slotId: BrandingSlotId;
@@ -24,7 +29,7 @@ export interface BrandingSlotSpec {
   formatsLabel: string;
 }
 
-export const BRANDING_SLOT_SPECS: Record<BrandingSlotId, BrandingSlotSpec> = {
+export const BRANDING_SLOT_SPECS: Record<string, BrandingSlotSpec> = {
   logo: {
     slotId: 'logo',
     docId: 'branding_logo',
@@ -140,6 +145,34 @@ export const BRANDING_SLOT_SPECS: Record<BrandingSlotId, BrandingSlotSpec> = {
     formatsLabel: 'PNG, JPG, WebP · Max 5 MB',
   },
 };
+
+export function getBrandingSlotSpec(slotId: BrandingSlotId): BrandingSlotSpec {
+  if (BRANDING_SLOT_SPECS[slotId]) {
+    return BRANDING_SLOT_SPECS[slotId];
+  }
+  const sectionDef = getBuiltinSectionDefinition(slotId);
+  const label = sectionDef?.title || (isValidSectionSlotId(slotId) ? slotId.replace(/^section_/, '').replace(/_/g, ' ') : 'landing section media');
+  return {
+    slotId,
+    docId: getBrandingSlotDocId(slotId),
+    label,
+    recommendedDimensions: 'Transparent PNG/SVG, 16:10 image, or MP4/WebM',
+    aspectRatioLabel: 'Flexible',
+    recommendedHint:
+      sectionDef?.recommendedHint ||
+      'Transparent PNG/SVG/WebP cutout, landscape photo/screenshot (max 1920 × 1080 px), or looping MP4/WebM video',
+    maxWidth: 1920,
+    maxHeight: 1080,
+    quality: 0.85,
+    outputFormat: 'auto',
+    maxFileBytes: 5 * 1024 * 1024,
+    allowIco: false,
+    allowVideo: true,
+    maxVideoBytes: 25 * 1024 * 1024,
+    accept: 'image/png,image/jpeg,image/webp,image/svg+xml,video/mp4,video/webm,video/quicktime,.mp4,.webm,.mov',
+    formatsLabel: 'PNG (transparent), WebP, SVG, JPG · 5 MB | MP4, WebM · 25 MB',
+  };
+}
 
 export interface BrandingFileValidationOptions {
   allowIco?: boolean;
@@ -747,7 +780,7 @@ export async function optimizeBrandingSlotFile(
   slotId: BrandingSlotId,
   file: File
 ): Promise<{ dataUrl: string; metrics: InspectedImageAsset }> {
-  const spec = BRANDING_SLOT_SPECS[slotId];
+  const spec = getBrandingSlotSpec(slotId);
   const validation = validateBrandingAssetFile(file, {
     allowIco: spec.allowIco,
     maxBytes: spec.maxFileBytes,
@@ -816,7 +849,7 @@ export async function optimizeBrandingSlotToBlob(
   slotId: BrandingSlotId,
   file: File
 ): Promise<OptimizedStorageBlobResult> {
-  const spec = BRANDING_SLOT_SPECS[slotId];
+  const spec = getBrandingSlotSpec(slotId);
   const validation = validateBrandingAssetFile(file, {
     allowIco: spec.allowIco,
     allowVideo: spec.allowVideo,

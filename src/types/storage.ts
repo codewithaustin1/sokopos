@@ -111,6 +111,10 @@ export interface LargeBrandingAssetMap {
   industryImages?: Partial<
     Record<IndustrySolutionId, { url: string; name?: string; r2ObjectKey?: string | null }>
   >;
+  sectionMedia?: Record<
+    string,
+    { url: string | null; name?: string; label?: string; r2ObjectKey?: string | null; format?: string }
+  >;
   tenantLogos?: Record<string, { url: string; name?: string | null }>;
 }
 

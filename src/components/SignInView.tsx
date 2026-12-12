@@ -65,7 +65,7 @@ import {
 import { auth } from '../lib/firebase';
 import { trackPlatformEvent } from '../lib/telemetryService';
 import { SolutionsGallery } from './landing/SolutionsGallery';
-import { HeroMediaField } from './landing/HeroMediaField';
+import { AdaptiveMediaField, HeroMediaField } from './landing/HeroMediaField';
 import { LifecycleShowcase } from './landing/LifecycleShowcase';
 import { ZeroSetupTcoComparison } from './landing/ZeroSetupTcoComparison';
 
@@ -147,6 +147,7 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
     activateTerminalSession,
     loginBgGraphic,
     loginBgGraphicName,
+    sectionMedia,
   } = usePos();
 
   const [activeTab, setActiveTab] = useState<'owner' | 'partner' | 'staff' | 'register'>('owner');
@@ -2386,7 +2387,10 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
         </section>
 
         {/* SECTION 1: ROUNDED WHITE LIFECYCLE SHOWCASE (#payments) */}
-        <LifecycleShowcase onLaunchDemo={handleLaunchDemoSandbox} />
+        <LifecycleShowcase
+          onLaunchDemo={handleLaunchDemoSandbox}
+          sectionMedia={sectionMedia}
+        />
 
         {/* EDITORIAL PULL-QUOTE #1 (Desktop / Tablet) */}
         <section aria-label="Merchant reconciliation story" className="hidden md:block py-12 sm:py-16">
@@ -2527,69 +2531,125 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
           <div className="sp-wrap">
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 sm:gap-5">
               {/* Path 1: Single Shop / Counter */}
-              <div className="rounded-3xl bg-white border border-[#e2e8f0] p-5 sm:p-7 shadow-xs flex flex-col sm:flex-row items-start gap-5 sp-stagger-item" style={{ '--stagger-index': 0 } as React.CSSProperties}>
-                <div className="hidden sm:flex w-20 h-20 sm:w-24 sm:h-24 rounded-2xl bg-gradient-to-br from-emerald-400 via-teal-400 to-amber-300 items-center justify-center text-white shrink-0 shadow-xs">
-                  <Store className="w-9 h-9" />
-                </div>
-
-                <div className="flex-1 space-y-3">
-                  <h3 className="text-lg sm:text-xl font-extrabold tracking-tight text-[#090d16]">
-                    Already running a counter?
-                  </h3>
-                  <p className="text-sm text-[#475569] leading-relaxed">
-                    Launch Test Mode with sample Kenyan stock in 5 seconds, or create your shop account without changing your existing hardware.
-                  </p>
-                  <div className="flex flex-wrap items-center gap-2.5 pt-1">
-                    <button
-                      type="button"
-                      id="demo2"
-                      onClick={handleLaunchDemoSandbox}
-                      className="px-4 py-2 min-h-[40px] rounded-full bg-[#28a745] hover:bg-[#218838] text-white text-xs font-bold transition cursor-pointer whitespace-nowrap shrink-0"
-                    >
-                      Try in Test Mode
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => openAuthModal('owner')}
-                      className="px-4 py-2 min-h-[40px] rounded-full bg-white hover:bg-[#f8fafc] text-[#090d16] border border-[#090d16] text-xs font-bold transition cursor-pointer whitespace-nowrap shrink-0"
-                    >
-                      Create free shop account
-                    </button>
+              {(() => {
+                const counterMedia = sectionMedia?.section_decision_counter;
+                const hasCounterMedia = Boolean(counterMedia?.url);
+                const defaultCounterBadge = (
+                  <div className="hidden sm:flex w-20 h-20 sm:w-24 sm:h-24 rounded-2xl bg-gradient-to-br from-emerald-400 via-teal-400 to-amber-300 items-center justify-center text-white shrink-0 shadow-xs">
+                    <Store className="w-9 h-9" />
                   </div>
-                </div>
-              </div>
+                );
+                return (
+                  <div
+                    className={`rounded-3xl bg-white border border-[#e2e8f0] p-5 sm:p-7 shadow-xs flex flex-col sm:flex-row gap-5 sp-stagger-item ${
+                      hasCounterMedia ? 'items-center' : 'items-start'
+                    }`}
+                    style={{ '--stagger-index': 0 } as React.CSSProperties}
+                  >
+                    {hasCounterMedia ? (
+                      <div className="w-full sm:w-44 md:w-52 shrink-0 flex items-center justify-center">
+                        <AdaptiveMediaField
+                          mediaUrl={counterMedia?.url}
+                          mediaName={counterMedia?.name}
+                          mediaFormat={counterMedia?.format}
+                          alt="SokoPoS single retail counter visual"
+                          maxHeightClass="max-h-[180px]"
+                          controlsSize="sm"
+                          fallbackNode={defaultCounterBadge}
+                        />
+                      </div>
+                    ) : (
+                      defaultCounterBadge
+                    )}
+
+                    <div className="flex-1 min-w-0 space-y-3">
+                      <h3 className="text-lg sm:text-xl font-extrabold tracking-tight text-[#090d16]">
+                        Already running a counter?
+                      </h3>
+                      <p className="text-sm text-[#475569] leading-relaxed">
+                        Launch Test Mode with sample Kenyan stock in 5 seconds, or create your shop account without changing your existing hardware.
+                      </p>
+                      <div className="flex flex-wrap items-center gap-2.5 pt-1">
+                        <button
+                          type="button"
+                          id="demo2"
+                          onClick={handleLaunchDemoSandbox}
+                          className="px-4 py-2 min-h-[40px] rounded-full bg-[#28a745] hover:bg-[#218838] text-white text-xs font-bold transition cursor-pointer whitespace-nowrap shrink-0"
+                        >
+                          Try in Test Mode
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => openAuthModal('owner')}
+                          className="px-4 py-2 min-h-[40px] rounded-full bg-white hover:bg-[#f8fafc] text-[#090d16] border border-[#090d16] text-xs font-bold transition cursor-pointer whitespace-nowrap shrink-0"
+                        >
+                          Create free shop account
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })()}
 
               {/* Path 2: Multi-Branch / Team Decision */}
-              <div className="rounded-3xl bg-white border border-[#e2e8f0] p-5 sm:p-7 shadow-xs flex flex-col sm:flex-row items-start gap-5 sp-stagger-item" style={{ '--stagger-index': 1 } as React.CSSProperties}>
-                <div className="hidden sm:flex w-20 h-20 sm:w-24 sm:h-24 rounded-2xl bg-gradient-to-br from-sky-400 via-emerald-400 to-teal-300 items-center justify-center text-white shrink-0 shadow-xs">
-                  <Building2 className="w-9 h-9" />
-                </div>
-
-                <div className="flex-1 space-y-3">
-                  <h3 className="text-lg sm:text-xl font-extrabold tracking-tight text-[#090d16]">
-                    Deciding for a multi-branch team?
-                  </h3>
-                  <p className="text-sm text-[#475569] leading-relaxed">
-                    Compare branch pricing tiers, set blind cashier PIN handovers, or enroll in the SokoPoS Partner Program.
-                  </p>
-                  <div className="flex flex-wrap items-center gap-2.5 pt-1">
-                    <button
-                      type="button"
-                      onClick={navigateToPricing}
-                      className="px-4 py-2 min-h-[40px] rounded-full bg-white hover:bg-[#f8fafc] text-[#090d16] border border-[#090d16] text-xs font-bold transition cursor-pointer whitespace-nowrap shrink-0"
-                    >
-                      Compare Plans
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setIsAffiliateModalOpen(true)}
-                      className="px-4 py-2 min-h-[40px] rounded-full bg-white hover:bg-[#f8fafc] text-[#090d16] border border-[#cbd5e1] hover:border-[#090d16] text-xs font-bold transition cursor-pointer whitespace-nowrap shrink-0"
-                    >
-                      Partner Program
-                    </button>
+              {(() => {
+                const branchMedia = sectionMedia?.section_decision_multibranch;
+                const hasBranchMedia = Boolean(branchMedia?.url);
+                const defaultBranchBadge = (
+                  <div className="hidden sm:flex w-20 h-20 sm:w-24 sm:h-24 rounded-2xl bg-gradient-to-br from-sky-400 via-emerald-400 to-teal-300 items-center justify-center text-white shrink-0 shadow-xs">
+                    <Building2 className="w-9 h-9" />
                   </div>
-                </div>
-              </div>
+                );
+                return (
+                  <div
+                    className={`rounded-3xl bg-white border border-[#e2e8f0] p-5 sm:p-7 shadow-xs flex flex-col sm:flex-row gap-5 sp-stagger-item ${
+                      hasBranchMedia ? 'items-center' : 'items-start'
+                    }`}
+                    style={{ '--stagger-index': 1 } as React.CSSProperties}
+                  >
+                    {hasBranchMedia ? (
+                      <div className="w-full sm:w-44 md:w-52 shrink-0 flex items-center justify-center">
+                        <AdaptiveMediaField
+                          mediaUrl={branchMedia?.url}
+                          mediaName={branchMedia?.name}
+                          mediaFormat={branchMedia?.format}
+                          alt="SokoPoS multi-branch team showcase visual"
+                          maxHeightClass="max-h-[180px]"
+                          controlsSize="sm"
+                          fallbackNode={defaultBranchBadge}
+                        />
+                      </div>
+                    ) : (
+                      defaultBranchBadge
+                    )}
+
+                    <div className="flex-1 min-w-0 space-y-3">
+                      <h3 className="text-lg sm:text-xl font-extrabold tracking-tight text-[#090d16]">
+                        Deciding for a multi-branch team?
+                      </h3>
+                      <p className="text-sm text-[#475569] leading-relaxed">
+                        Compare branch pricing tiers, set blind cashier PIN handovers, or enroll in the SokoPoS Partner Program.
+                      </p>
+                      <div className="flex flex-wrap items-center gap-2.5 pt-1">
+                        <button
+                          type="button"
+                          onClick={navigateToPricing}
+                          className="px-4 py-2 min-h-[40px] rounded-full bg-white hover:bg-[#f8fafc] text-[#090d16] border border-[#090d16] text-xs font-bold transition cursor-pointer whitespace-nowrap shrink-0"
+                        >
+                          Compare Plans
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setIsAffiliateModalOpen(true)}
+                          className="px-4 py-2 min-h-[40px] rounded-full bg-white hover:bg-[#f8fafc] text-[#090d16] border border-[#cbd5e1] hover:border-[#090d16] text-xs font-bold transition cursor-pointer whitespace-nowrap shrink-0"
+                        >
+                          Partner Program
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })()}
             </div>
           </div>
         </section>

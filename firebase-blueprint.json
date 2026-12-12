@@ -462,7 +462,7 @@
     },
     "PlatformSettings": {
       "title": "PlatformSettings",
-      "description": "Global platform configurations including Cloudflare R2 CDN HTTPS URLs and object keys for brand logo, favicon, hero visual, and industry showcase cards",
+      "description": "Global platform configurations including Cloudflare R2 CDN HTTPS URLs and object keys for brand logo, favicon, hero visual, industry showcase cards, and extensible landing section media",
       "type": "object",
       "properties": {
         "id": { "type": "string", "maxLength": 128 },
@@ -477,14 +477,17 @@
         "platformFaviconR2Key": { "type": "string", "pattern": "^platform/favicon/[a-zA-Z0-9_.\\-]+$", "maxLength": 512 },
         "slotId": {
           "type": "string",
-          "enum": ["logo", "favicon", "hero", "industry_retail", "industry_bars", "industry_supermarkets", "industry_pharmacies"]
+          "pattern": "^(logo|favicon|hero|industry_retail|industry_bars|industry_supermarkets|industry_pharmacies|section_[a-z0-9_]{2,48})$",
+          "maxLength": 64
         },
+        "slotLabel": { "type": "string", "maxLength": 120 },
         "assetUrl": { "type": "string", "pattern": "^https://.+", "maxLength": 2048 },
-        "r2ObjectKey": { "type": "string", "pattern": "^platform/(logo|favicon|hero|industry_retail|industry_bars|industry_supermarkets|industry_pharmacies)/[a-zA-Z0-9_.\\-]+$", "maxLength": 512 },
+        "r2ObjectKey": { "type": "string", "pattern": "^platform/(logo|favicon|hero|industry_retail|industry_bars|industry_supermarkets|industry_pharmacies|section_[a-z0-9_]{2,48})/[a-zA-Z0-9_.\\-]+$", "maxLength": 512 },
         "assetName": { "type": "string", "maxLength": 160 },
         "width": { "type": "number" },
         "height": { "type": "number" },
         "format": { "type": "string", "maxLength": 32 },
+        "sectionMedia": { "type": "object" },
         "tiers": { "type": "array" },
         "updatedAt": { "type": "string", "maxLength": 64 },
         "updatedBy": { "type": "string", "maxLength": 160 }

@@ -94,6 +94,8 @@ export interface BusinessBrandingSettings {
 
 export type IndustrySolutionId = 'retail' | 'bars' | 'supermarkets' | 'pharmacies';
 
+export type SectionMediaSlotId = `section_${string}`;
+
 export type BrandingSlotId =
   | 'logo'
   | 'favicon'
@@ -101,13 +103,26 @@ export type BrandingSlotId =
   | 'industry_retail'
   | 'industry_bars'
   | 'industry_supermarkets'
-  | 'industry_pharmacies';
+  | 'industry_pharmacies'
+  | SectionMediaSlotId;
+
+export interface SectionMediaEntry {
+  url: string | null;
+  name?: string;
+  label?: string;
+  r2ObjectKey?: string | null;
+  width?: number;
+  height?: number;
+  format?: string;
+  updatedAt?: string;
+}
 
 export interface BrandingSlotAsset {
   slotId: BrandingSlotId;
   assetUrl: string | null;
   r2ObjectKey?: string | null;
   assetName?: string;
+  slotLabel?: string;
   width?: number;
   height?: number;
   format?: string;
@@ -127,6 +142,7 @@ export interface PlatformSettings {
   platformFaviconName?: string;
   platformFaviconR2Key?: string | null;
   industryImages?: Partial<Record<IndustrySolutionId, { url: string | null; name?: string; r2ObjectKey?: string | null }>>;
+  sectionMedia?: Record<string, SectionMediaEntry>;
   tiers?: PricingTier[];
   updatedAt?: string;
   updatedBy?: string;

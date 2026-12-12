@@ -33,6 +33,7 @@ import { triggerCsvDownload } from '../utils/inventoryCsv';
 import { MerchantDarajaSettingsPanel } from './common/MerchantDarajaSettingsPanel';
 import { TenantDigitaxCredentialsPanel } from './common/TenantDigitaxCredentialsPanel';
 import { SettingsSectionHeader } from './common/SettingsSectionHeader';
+import { SectionResizer, useResizablePaneSize } from './common/SectionResizer';
 import { FlipList, FlipItem, ModalOverlay } from './common/MotionPrimitives';
 import { isSuperAdminEmail } from '../data/initialData';
 import { PricingSlider } from './pricing/PricingSlider';
@@ -217,6 +218,12 @@ export const SuperAdminDashboardModal: React.FC<SuperAdminDashboardModalProps> =
   const [newBizOwnerEmail, setNewBizOwnerEmail] = useState('');
   const [newBizOwnerName, setNewBizOwnerName] = useState('');
   const [newBizPlan, setNewBizPlan] = useState<'free' | 'starter' | 'business' | 'premium'>('business');
+  const [sidebarWidth, setSidebarWidth, resetSidebarWidth] = useResizablePaneSize({
+    storageKey: 'sokopos_superadmin_sidebar_width_px',
+    defaultValue: 256,
+    min: 200,
+    max: 420,
+  });
 
   if (isOpen === false || isDemoSession) return null;
 
@@ -476,7 +483,8 @@ export const SuperAdminDashboardModal: React.FC<SuperAdminDashboardModalProps> =
         {/* Desktop Grouped Left Sidebar */}
         <aside
           aria-label="Platform console sections"
-          className="hidden lg:flex lg:flex-col w-64 shrink-0 bg-white dark:bg-slate-900 border-r border-slate-200 dark:border-slate-800 overflow-y-auto modal-scrollbar p-4 space-y-5"
+          style={{ '--pane-w': `${sidebarWidth}px` } as React.CSSProperties}
+          className="hidden lg:flex lg:flex-col lg:w-[var(--pane-w)] shrink-0 bg-white dark:bg-slate-900 overflow-y-auto modal-scrollbar p-4 space-y-5"
         >
           {visibleGroups.map((group) => (
             <div key={group.label} className="space-y-1">
@@ -517,6 +525,17 @@ export const SuperAdminDashboardModal: React.FC<SuperAdminDashboardModalProps> =
             </div>
           ))}
         </aside>
+
+        <SectionResizer
+          value={sidebarWidth}
+          min={200}
+          max={420}
+          defaultValue={256}
+          onChange={setSidebarWidth}
+          onReset={resetSidebarWidth}
+          label="Resize platform console sidebar"
+          className="hidden lg:block"
+        />
 
         {/* Mobile / Tablet Compact Switcher */}
         <div className="lg:hidden bg-white dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 px-3 py-2.5 shrink-0">
