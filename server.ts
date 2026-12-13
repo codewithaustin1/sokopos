@@ -8928,10 +8928,13 @@ Extract:
         return res.status(503).json({
           success: false,
           businesses: [],
+          complete: false,
           error: 'No server Firestore credentials available to query tenants.',
         });
       }
 
+      const MAX_ADMIN_BUSINESSES = 5000;
+      const PAGE_TIMEOUT_MS = 12_000;
       let lastStatusError: string | null = null;
       for (let i = 0; i < candidates.length; i++) {
         const { token, source } = candidates[i];
@@ -8940,14 +8943,24 @@ Extract:
         let failed = false;
 
         try {
-          while (collected.length < 1000) {
-            const batchSize = Math.min(500, 1000 - collected.length);
+          while (collected.length < MAX_ADMIN_BUSINESSES) {
+            const batchSize = Math.min(300, MAX_ADMIN_BUSINESSES - collected.length);
             const qp = new URLSearchParams({ pageSize: String(batchSize) });
             if (pageToken) qp.set('pageToken', pageToken);
             const url = `${firestoreCollectionUrl('businesses')}?${qp.toString()}`;
-            const resp = await fetch(url, {
-              headers: { Authorization: `Bearer ${token}` },
-            });
+
+            const controller = new AbortController();
+            const timeoutId = setTimeout(() => controller.abort(), PAGE_TIMEOUT_MS);
+            let resp: Response;
+            try {
+              resp = await fetch(url, {
+                headers: { Authorization: `Bearer ${token}` },
+                signal: controller.signal,
+              });
+            } finally {
+              clearTimeout(timeoutId);
+            }
+
             if (!resp.ok) {
               const errText = await resp.text().catch(() => '');
               if (isServerFirestoreQuotaError(resp.status, errText)) {
@@ -8955,6 +8968,7 @@ Extract:
                 return res.status(503).json({
                   success: false,
                   businesses: [],
+                  complete: false,
                   code: 'FIRESTORE_QUOTA_EXCEEDED',
                   retryAfterSeconds: retryAfter,
                   error: `Firestore daily quota exhausted (${retryAfter}s cooldown).`,
@@ -8981,6 +8995,7 @@ Extract:
                 success: true,
                 businesses: collected,
                 count: collected.length,
+                complete: true,
                 source,
               });
             }
@@ -8991,17 +9006,22 @@ Extract:
               success: true,
               businesses: collected,
               count: collected.length,
+              complete: false,
               source,
             });
           }
         } catch (err: any) {
-          lastStatusError = err?.message || 'Network error querying Firestore businesses.';
+          lastStatusError =
+            err?.name === 'AbortError'
+              ? 'Timed out querying Firestore tenant directory.'
+              : err?.message || 'Network error querying Firestore businesses.';
         }
       }
 
       return res.status(502).json({
         success: false,
         businesses: [],
+        complete: false,
         error: lastStatusError || 'Unable to load tenant directory from Firestore.',
       });
     } catch (err: any) {
@@ -9009,6 +9029,7 @@ Extract:
       return res.status(500).json({
         success: false,
         businesses: [],
+        complete: false,
         error: err?.message || 'Failed to load tenant directory.',
       });
     }

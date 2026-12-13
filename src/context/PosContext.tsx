@@ -171,7 +171,7 @@ import {
   ensureBusinessDocInFirestore,
   deleteBusinessFromFirestore,
   purgeTenantAllDataFromFirestore,
-  getBusinessesFromFirestore,
+  getBusinessesDirectoryFromFirestore,
   getBusinessByIdFromFirestore,
   getBusinessesByOwnerEmailFromFirestore,
   resolveBusinessUniquenessConflicts,
@@ -407,6 +407,7 @@ export interface ForeignOutboxSummary {
 interface PosContextType {
   // Authentication & Multi-tenancy
   currentUser: AuthUser | null;
+  firebaseUid: string | null;
   isFirebaseAuthLoading: boolean;
   isAuthTransitioning: boolean;
   lastStaffLoginError: string | null;
@@ -1872,8 +1873,11 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       if (!isSuperAdminEmail) {
         return [winner];
       }
+      if (hasAuthoritativeTenantsSyncRef.current && prev.some((b) => b.id === winner.id)) {
+        return prev;
+      }
       const filtered = prev.filter(
-        (b) => !conflictIds.has(b.id) && b.ownerEmail.toLowerCase() !== normalizedEmail
+        (b) => !conflictIds.has(b.id) && (b.ownerEmail || '').toLowerCase() !== normalizedEmail
       );
       const nextBizs = [...filtered, winner];
       return nextBizs;
@@ -2170,6 +2174,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       activeUser?.authProvider === 'credentials' ? activeUser.businessId : null;
     latestBusinesses.forEach((b) => {
       if (
+        !isSA &&
         b.id !== 'biz-demo' &&
         b.id !== activeCredBizId &&
         (!isValidBusinessOwnerEmail(b.ownerEmail) || b.id === 'biz-soko' || b.id === 'biz-quickmart')
@@ -13334,30 +13339,43 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         }
 
         if (hydrated.businesses && hydrated.businesses.length > 0) {
-          const cleaned = hydrated.businesses.filter(
-            (b) => isValidBusinessOwnerEmail(b.ownerEmail) && b.id !== 'biz-soko' && b.id !== 'biz-quickmart'
-          );
-          if (cleaned.length > 0) {
-            setBusinesses((prev) => {
-              const activeUser = currentUserRef.current;
-              const isSA = activeUser?.role === 'super_admin';
-              if (activeUser && !isSA && activeUser.businessId) {
-                const ownPrev = prev.find((b) => b.id === activeUser.businessId);
-                const ownHydrated = cleaned.find((b) => b.id === activeUser.businessId);
-                const resolvedOwn = ownPrev || ownHydrated;
-                if (resolvedOwn) return [resolvedOwn];
-                const nonUpfrontPrev = prev.filter((b) => b.id !== 'biz-upfront');
-                return nonUpfrontPrev.length > 0 ? nonUpfrontPrev : [INITIAL_DEMO_BUSINESS];
-              }
-              const merged = [...cleaned, ...prev].filter(
-                (b) => isSA || b.id !== 'biz-upfront'
-              );
-              const { uniqueBusinesses } = resolveBusinessUniquenessConflicts(merged);
-              if (uniqueBusinesses.length > 0) return uniqueBusinesses;
-              const nonUpfrontCleaned = cleaned.filter((b) => isSA || b.id !== 'biz-upfront');
-              return nonUpfrontCleaned.length > 0 ? nonUpfrontCleaned : [INITIAL_DEMO_BUSINESS];
+          setBusinesses((prev) => {
+            const activeUser = currentUserRef.current;
+            const isSA = activeUser?.role === 'super_admin';
+            if (isSA && hasAuthoritativeTenantsSyncRef.current) {
+              return prev;
+            }
+            const cleaned = hydrated.businesses.filter((b) => {
+              if (!b || !b.id || b.id === 'biz-soko' || b.id === 'biz-quickmart') return false;
+              if (isSA) return b.id !== 'biz-demo';
+              return isValidBusinessOwnerEmail(b.ownerEmail);
             });
-          }
+            if (cleaned.length === 0) return prev;
+            if (activeUser && !isSA && activeUser.businessId) {
+              const ownPrev = prev.find((b) => b.id === activeUser.businessId);
+              const ownHydrated = cleaned.find((b) => b.id === activeUser.businessId);
+              const resolvedOwn = ownPrev || ownHydrated;
+              if (resolvedOwn) return [resolvedOwn];
+              const nonUpfrontPrev = prev.filter((b) => b.id !== 'biz-upfront');
+              return nonUpfrontPrev.length > 0 ? nonUpfrontPrev : [INITIAL_DEMO_BUSINESS];
+            }
+            if (isSA) {
+              const byId = new Map<string, Business>();
+              cleaned.forEach((b) => byId.set(b.id, b));
+              prev.forEach((b) => {
+                if (b && b.id && b.id !== 'biz-soko' && b.id !== 'biz-quickmart' && b.id !== 'biz-demo') {
+                  byId.set(b.id, b);
+                }
+              });
+              const mergedList = Array.from(byId.values());
+              return mergedList.length > 0 ? mergedList : prev;
+            }
+            const merged = [...cleaned, ...prev].filter((b) => b.id !== 'biz-upfront');
+            const { uniqueBusinesses } = resolveBusinessUniquenessConflicts(merged);
+            if (uniqueBusinesses.length > 0) return uniqueBusinesses;
+            const nonUpfrontCleaned = cleaned.filter((b) => b.id !== 'biz-upfront');
+            return nonUpfrontCleaned.length > 0 ? nonUpfrontCleaned : [INITIAL_DEMO_BUSINESS];
+          });
         }
         if (hydrated.products && hydrated.products.length > 0) {
           const hasUpfront = hydrated.products.some((p) => p.businessId === 'biz-upfront');
@@ -14230,6 +14248,8 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
 
   const hasVerifiedConnectionRef = useRef<boolean>(false);
   const lastBusinessesFetchRef = useRef<number>(0);
+  const hasAuthoritativeTenantsSyncRef = useRef<boolean>(false);
+  const businessesRefreshInFlightRef = useRef<Promise<Business[]> | null>(null);
   const lastCategoriesFetchRef = useRef<Record<string, number>>({});
   const lastStaffFetchRef = useRef<Record<string, number>>({});
   const [isTenantsLoading, setIsTenantsLoading] = useState<boolean>(false);
@@ -14244,118 +14264,198 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
 
   const refreshAllBusinessesForSuperAdmin = useCallback(
     async (force = false): Promise<Business[]> => {
-      if (!isOnline || !auth.currentUser) return businessesRef.current;
+      if (!auth.currentUser) {
+        return businessesRef.current;
+      }
       const email = (auth.currentUser.email || '').trim().toLowerCase();
       const isSuperAdminCaller =
         email === SUPER_ADMIN_EMAIL.toLowerCase() || auth.currentUser.uid === SUPER_ADMIN_UID;
-      if (!isSuperAdminCaller) return businessesRef.current;
+      if (!isSuperAdminCaller) {
+        return businessesRef.current;
+      }
+
+      if (!isOnline) {
+        if (force && !hasAuthoritativeTenantsSyncRef.current) {
+          setTenantsLoadError('Offline: reconnect to load the full cloud business directory.');
+        }
+        return businessesRef.current;
+      }
 
       if (
         !force &&
+        hasAuthoritativeTenantsSyncRef.current &&
         businessesRef.current.length > 1 &&
         Date.now() - lastBusinessesFetchRef.current < ON_DEMAND_CACHE_TTL_MS
       ) {
         return businessesRef.current;
       }
 
-      setIsTenantsLoading(true);
-      setTenantsLoadError(null);
-      try {
-        let remoteBizs: Business[] = [];
-        let primarySucceeded = false;
-        let primaryError: string | null = null;
-
-        if (isCurrentUserSuperAdmin()) {
-          try {
-            remoteBizs = await getBusinessesFromFirestore();
-            primarySucceeded = true;
-          } catch (err: any) {
-            primaryError = err?.message || 'Firestore tenant query failed.';
-            console.warn('Super Admin Firestore tenant list notice:', err);
-          }
-        } else {
-          primaryError = 'Client session claims missing email_verified for Super Admin.';
-        }
-
-        // Authenticated server fallback when client Firestore list is blocked, unverified-in-memory, or incomplete
-        let fallbackError: string | null = null;
-        let fallbackSucceeded = false;
-        if (!primarySucceeded || remoteBizs.length <= 1) {
-          try {
-            const idToken = await auth.currentUser.getIdToken(true).catch(() => '');
-            if (idToken) {
-              const resp = await fetch(resolveApiUrl('/api/admin/businesses'), {
-                method: 'GET',
-                headers: {
-                  Authorization: `Bearer ${idToken}`,
-                  Accept: 'application/json',
-                },
-              });
-              const payload = await resp.json().catch(() => null);
-              if (resp.ok && payload?.success && Array.isArray(payload.businesses)) {
-                if (payload.businesses.length >= remoteBizs.length) {
-                  remoteBizs = payload.businesses as Business[];
-                }
-                fallbackSucceeded = true;
-              } else {
-                fallbackError =
-                  payload?.error || `Server tenant endpoint returned HTTP ${resp.status}.`;
-              }
-            } else {
-              fallbackError = 'Could not obtain Firebase ID token for server fallback.';
-            }
-          } catch (err: any) {
-            fallbackError = err?.message || 'Network error calling server tenant fallback.';
-          }
-        }
-
-        if (!primarySucceeded && !fallbackSucceeded) {
-          const message =
-            fallbackError ||
-            primaryError ||
-            'Unable to fetch the full tenant directory from Firestore or the server.';
-          setTenantsLoadError(message);
-          return businessesRef.current;
-        }
-
-        lastBusinessesFetchRef.current = Date.now();
-        const validRemote = (remoteBizs || []).filter(
-          (b) =>
-            b &&
-            b.id &&
-            isValidBusinessOwnerEmail(b.ownerEmail) &&
-            b.id !== 'biz-soko' &&
-            b.id !== 'biz-quickmart'
-        );
-
-        if (validRemote.length > 0) {
-          setBusinesses((prev) => {
-            const combined = [
-              ...prev.filter(
-                (b) =>
-                  b &&
-                  b.id &&
-                  isValidBusinessOwnerEmail(b.ownerEmail) &&
-                  b.id !== 'biz-soko' &&
-                  b.id !== 'biz-quickmart'
-              ),
-              ...validRemote,
-            ];
-            const { uniqueBusinesses } = resolveBusinessUniquenessConflicts(combined);
-            return uniqueBusinesses.length > 0 ? uniqueBusinesses : validRemote;
-          });
-          return validRemote;
-        }
-
-        return businessesRef.current;
-      } catch (err: any) {
-        const message = err?.message || 'Unexpected error refreshing tenant directory.';
-        setTenantsLoadError(message);
-        console.warn('Super Admin businesses refresh notice:', err);
-        return businessesRef.current;
-      } finally {
-        setIsTenantsLoading(false);
+      if (businessesRefreshInFlightRef.current) {
+        return businessesRefreshInFlightRef.current;
       }
+
+      const normalizeAuthoritativeDirectory = (rows: Business[]): Business[] => {
+        const byId = new Map<string, Business>();
+        for (const row of rows || []) {
+          if (!row || !row.id) continue;
+          if (row.id === 'biz-soko' || row.id === 'biz-quickmart' || row.id === 'biz-demo') continue;
+          byId.set(row.id, row);
+        }
+        return Array.from(byId.values());
+      };
+
+      const fetchPromise = (async (): Promise<Business[]> => {
+        setIsTenantsLoading(true);
+        setTenantsLoadError(null);
+        try {
+          let remoteBizs: Business[] = [];
+          let primarySucceeded = false;
+          let primaryComplete = false;
+          let primaryError: string | null = null;
+
+          if (isCurrentUserSuperAdmin()) {
+            try {
+              const primaryRes = await getBusinessesDirectoryFromFirestore(5000);
+              remoteBizs = primaryRes.businesses || [];
+              primarySucceeded = true;
+              primaryComplete = Boolean(primaryRes.complete);
+              if (!primaryComplete) {
+                primaryError =
+                  primaryRes.truncatedReason === 'quota_cooldown'
+                    ? 'Client Firestore read quota cooldown is active; verifying via server fallback.'
+                    : 'Client Firestore tenant query returned partial results.';
+              }
+            } catch (err: any) {
+              primaryError = err?.message || 'Firestore tenant query failed.';
+              console.warn('Super Admin Firestore tenant list notice:', err);
+            }
+          } else {
+            primaryError = 'Client session claims missing email_verified for Super Admin.';
+          }
+
+          // Authenticated server fallback when client query failed, was skipped, returned partial data, or looks incomplete
+          let fallbackError: string | null = null;
+          let fallbackSucceeded = false;
+          let fallbackComplete = false;
+
+          if (!primarySucceeded || !primaryComplete || remoteBizs.length <= 1) {
+            try {
+              const fbUser = auth.currentUser;
+              let idToken = fbUser
+                ? await withTimeout(fbUser.getIdToken(false).catch(() => ''), 3000, '')
+                : '';
+              if (!idToken && fbUser) {
+                idToken = await withTimeout(fbUser.getIdToken(true).catch(() => ''), 4500, '');
+              }
+
+              const callAdminBusinessesApi = async (token: string) => {
+                const controller = new AbortController();
+                const timeoutId = setTimeout(() => controller.abort(), 18_000);
+                try {
+                  const resp = await fetch(resolveApiUrl('/api/admin/businesses'), {
+                    method: 'GET',
+                    headers: {
+                      Authorization: `Bearer ${token}`,
+                      Accept: 'application/json',
+                    },
+                    signal: controller.signal,
+                  });
+                  const payload = await resp.json().catch(() => null);
+                  return { resp, payload };
+                } finally {
+                  clearTimeout(timeoutId);
+                }
+              };
+
+              if (idToken) {
+                let { resp, payload } = await callAdminBusinessesApi(idToken);
+                if (resp.status === 401 && fbUser) {
+                  const refreshedToken = await withTimeout(
+                    fbUser.getIdToken(true).catch(() => ''),
+                    4500,
+                    ''
+                  );
+                  if (refreshedToken && refreshedToken !== idToken) {
+                    ({ resp, payload } = await callAdminBusinessesApi(refreshedToken));
+                  }
+                }
+                if (resp.ok && payload?.success && Array.isArray(payload.businesses)) {
+                  const serverList = payload.businesses as Business[];
+                  const serverComplete = payload.complete !== false;
+                  if (serverComplete || serverList.length >= remoteBizs.length) {
+                    remoteBizs = serverList;
+                  }
+                  fallbackSucceeded = true;
+                  fallbackComplete = serverComplete;
+                } else {
+                  fallbackError =
+                    payload?.error || `Server tenant endpoint returned HTTP ${resp.status}.`;
+                }
+              } else {
+                fallbackError = 'Could not obtain Firebase ID token for server fallback.';
+              }
+            } catch (err: any) {
+              fallbackError =
+                err?.name === 'AbortError'
+                  ? 'Timed out waiting for server tenant fallback.'
+                  : err?.message || 'Network error calling server tenant fallback.';
+            }
+          }
+
+          const isAuthoritativeComplete =
+            (primarySucceeded && primaryComplete) || (fallbackSucceeded && fallbackComplete);
+
+          if (!primarySucceeded && !fallbackSucceeded) {
+            const message =
+              fallbackError ||
+              primaryError ||
+              'Unable to fetch the full tenant directory from Firestore or the server.';
+            setTenantsLoadError(message);
+            return businessesRef.current;
+          }
+
+          const normalizedRemote = normalizeAuthoritativeDirectory(remoteBizs);
+          const withUpfrontFallback = (() => {
+            if (normalizedRemote.some((b) => b.id === 'biz-upfront')) {
+              return normalizedRemote;
+            }
+            const localUpfront =
+              businessesRef.current.find((b) => b.id === 'biz-upfront') || INITIAL_BUSINESSES[0];
+            return localUpfront ? [localUpfront, ...normalizedRemote] : normalizedRemote;
+          })();
+
+          if (isAuthoritativeComplete) {
+            lastBusinessesFetchRef.current = Date.now();
+            hasAuthoritativeTenantsSyncRef.current = true;
+            setBusinesses(withUpfrontFallback);
+            setTenantsLoadError(null);
+            return withUpfrontFallback;
+          }
+
+          // Partial result only: surface warning and keep fuller snapshot without stamping cache as authoritative
+          setTenantsLoadError(
+            fallbackError ||
+              primaryError ||
+              'Cloud refresh returned a partial tenant directory. Click Retry to load all accounts.'
+          );
+          if (withUpfrontFallback.length > businessesRef.current.length) {
+            setBusinesses(withUpfrontFallback);
+            return withUpfrontFallback;
+          }
+          return businessesRef.current;
+        } catch (err: any) {
+          const message = err?.message || 'Unexpected error refreshing tenant directory.';
+          setTenantsLoadError(message);
+          console.warn('Super Admin businesses refresh notice:', err);
+          return businessesRef.current;
+        } finally {
+          setIsTenantsLoading(false);
+          businessesRefreshInFlightRef.current = null;
+        }
+      })();
+
+      businessesRefreshInFlightRef.current = fetchPromise;
+      return fetchPromise;
     },
     [isOnline]
   );
@@ -14696,15 +14796,22 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     let cancelled = false;
 
     const runInitialBootSync = async () => {
-      const connected = hasVerifiedConnectionRef.current ? true : await testFirebaseConnection();
-      if (cancelled) return;
-      hasVerifiedConnectionRef.current = connected;
+      if (!hasVerifiedConnectionRef.current) {
+        void testFirebaseConnection()
+          .then((ok) => {
+            if (!cancelled) {
+              hasVerifiedConnectionRef.current = ok;
+            }
+          })
+          .catch(() => {});
+      }
 
-      if (!connected || !auth.currentUser) return;
+      if (cancelled || !auth.currentUser) return;
       const userEmail = firebaseEmail || (auth.currentUser.email || '').toLowerCase().trim();
       if (!userEmail) return;
 
-      const isSuperAdminAccount = userEmail === SUPER_ADMIN_EMAIL.toLowerCase();
+      const isSuperAdminAccount =
+        userEmail === SUPER_ADMIN_EMAIL.toLowerCase() || auth.currentUser.uid === SUPER_ADMIN_UID;
       if (!isSuperAdminAccount && !auth.currentUser.emailVerified) {
         return;
       }
@@ -14717,8 +14824,10 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
             const upfront = await getBusinessByIdFromFirestore('biz-upfront');
             if (!cancelled && upfront) {
               setBusinesses((prev) => {
-                const { uniqueBusinesses } = resolveBusinessUniquenessConflicts([...prev, upfront]);
-                return uniqueBusinesses.length > 0 ? uniqueBusinesses : [...prev, upfront];
+                if (prev.some((b) => b.id === upfront.id)) {
+                  return prev.map((b) => (b.id === upfront.id ? upfront : b));
+                }
+                return [upfront, ...prev];
               });
             }
           }
@@ -18756,6 +18865,8 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         // Clear all in-memory fetch TTL refs
         hasVerifiedConnectionRef.current = false;
         lastBusinessesFetchRef.current = 0;
+        hasAuthoritativeTenantsSyncRef.current = false;
+        businessesRefreshInFlightRef.current = null;
         lastCategoriesFetchRef.current = {};
         lastStaffFetchRef.current = {};
         lastCustomersFetchRef.current = {};
@@ -18916,6 +19027,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     <PosContext.Provider
       value={{
         currentUser,
+        firebaseUid,
         isFirebaseAuthLoading,
         isAuthTransitioning,
         lastStaffLoginError,

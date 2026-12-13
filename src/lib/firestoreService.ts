@@ -428,13 +428,23 @@ async function purgeCollectionByBusinessInBatches(
 
 const DEFAULT_DIRECTORY_PAGE_SIZE = 200;
 
-async function fetchCollectionCursorPages<T>(params: {
+interface CursorPagesResult<T> {
+  items: T[];
+  complete: boolean;
+  hitQuotaCooldown: boolean;
+  hitMaxDocsCap: boolean;
+}
+
+async function fetchCollectionCursorPagesDetailed<T>(params: {
   path: string;
   constraints?: any[];
   pageSize?: number;
   maxDocs?: number;
-}): Promise<T[]> {
-  if (!db) return [];
+  injectDocId?: boolean;
+}): Promise<CursorPagesResult<T>> {
+  if (!db) {
+    return { items: [], complete: false, hitQuotaCooldown: false, hitMaxDocsCap: false };
+  }
   const pageSize = Math.min(Math.max(1, params.pageSize ?? DEFAULT_DIRECTORY_PAGE_SIZE), 500);
   const maxDocs = Math.max(pageSize, params.maxDocs ?? 1000);
   const baseConstraints = params.constraints ?? [];
@@ -442,7 +452,14 @@ async function fetchCollectionCursorPages<T>(params: {
   let cursorDoc: QueryDocumentSnapshot<DocumentData> | null = null;
 
   while (collected.length < maxDocs) {
-    if (isFirestoreQuotaCooldownActive()) break;
+    if (isFirestoreQuotaCooldownActive()) {
+      return {
+        items: collected,
+        complete: false,
+        hitQuotaCooldown: true,
+        hitMaxDocsCap: false,
+      };
+    }
     const remaining = maxDocs - collected.length;
     const batchLimit = Math.min(pageSize, remaining);
     const queryConstraints: any[] = [
@@ -453,40 +470,105 @@ async function fetchCollectionCursorPages<T>(params: {
     ];
 
     const snap = await getDocs(query(collection(db, params.path), ...queryConstraints));
-    if (snap.empty) break;
+    if (snap.empty) {
+      return {
+        items: collected,
+        complete: true,
+        hitQuotaCooldown: false,
+        hitMaxDocsCap: false,
+      };
+    }
     for (const docSnap of snap.docs) {
-      collected.push(docSnap.data() as T);
+      const data = docSnap.data() as Record<string, any>;
+      if (params.injectDocId && !data.id) {
+        collected.push({ ...data, id: docSnap.id } as T);
+      } else {
+        collected.push(data as T);
+      }
     }
     cursorDoc = snap.docs[snap.docs.length - 1];
-    if (snap.size < batchLimit) break;
+    if (snap.size < batchLimit) {
+      return {
+        items: collected,
+        complete: true,
+        hitQuotaCooldown: false,
+        hitMaxDocsCap: false,
+      };
+    }
   }
 
-  return collected.slice(0, maxDocs);
+  return {
+    items: collected.slice(0, maxDocs),
+    complete: false,
+    hitQuotaCooldown: false,
+    hitMaxDocsCap: true,
+  };
+}
+
+async function fetchCollectionCursorPages<T>(params: {
+  path: string;
+  constraints?: any[];
+  pageSize?: number;
+  maxDocs?: number;
+}): Promise<T[]> {
+  const res = await fetchCollectionCursorPagesDetailed<T>(params);
+  return res.items;
 }
 
 // -------------------------------------------------------------
 // Tenant Businesses Firestore API
 // -------------------------------------------------------------
-export async function getBusinessesFromFirestore(maxDocs = 1000): Promise<Business[]> {
+export interface BusinessesDirectoryFetchResult {
+  businesses: Business[];
+  complete: boolean;
+  truncatedReason?: 'not_authenticated' | 'not_super_admin' | 'quota_cooldown' | 'max_docs_cap';
+}
+
+export async function getBusinessesDirectoryFromFirestore(
+  maxDocs = 5000
+): Promise<BusinessesDirectoryFetchResult> {
+  if (!db || !auth.currentUser) {
+    return { businesses: [], complete: false, truncatedReason: 'not_authenticated' };
+  }
+  if (isFirestoreQuotaCooldownActive()) {
+    return { businesses: [], complete: false, truncatedReason: 'quota_cooldown' };
+  }
+  if (!isCurrentUserSuperAdmin()) {
+    return { businesses: [], complete: false, truncatedReason: 'not_super_admin' };
+  }
+  const path = 'businesses';
+  try {
+    const res = await fetchCollectionCursorPagesDetailed<Business>({
+      path,
+      pageSize: DEFAULT_DIRECTORY_PAGE_SIZE,
+      maxDocs: Math.min(Math.max(1, maxDocs), 5000),
+      injectDocId: true,
+    });
+    return {
+      businesses: res.items,
+      complete: res.complete,
+      ...(res.hitQuotaCooldown
+        ? { truncatedReason: 'quota_cooldown' as const }
+        : res.hitMaxDocsCap
+        ? { truncatedReason: 'max_docs_cap' as const }
+        : {}),
+    };
+  } catch (error) {
+    if (isFirestoreQuotaError(error)) {
+      markFirestoreQuotaExceeded();
+      throw error instanceof Error ? error : new Error(String(error));
+    }
+    handleFirestoreError(error, OperationType.LIST, path);
+  }
+}
+
+export async function getBusinessesFromFirestore(maxDocs = 5000): Promise<Business[]> {
   if (!db || !auth.currentUser || isFirestoreQuotaCooldownActive()) return [];
   if (!isCurrentUserSuperAdmin()) {
     return getBusinessesByOwnerEmailFromFirestore(auth.currentUser.email || '');
   }
-  const path = 'businesses';
-  try {
-    return await fetchCollectionCursorPages<Business>({
-      path,
-      pageSize: DEFAULT_DIRECTORY_PAGE_SIZE,
-      maxDocs: Math.min(Math.max(1, maxDocs), 1000),
-    });
-  } catch (error) {
-    if (isFirestoreQuotaError(error)) {
-      markFirestoreQuotaExceeded();
-      return [];
-    }
-    handleFirestoreError(error, OperationType.LIST, path);
-    return [];
-  }
+  const res = await getBusinessesDirectoryFromFirestore(maxDocs);
+  return res.businesses;
 }
 
 export async function getBusinessByIdFromFirestore(businessId: string): Promise<Business | null> {

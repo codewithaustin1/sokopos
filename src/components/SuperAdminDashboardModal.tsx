@@ -135,6 +135,9 @@ export const SuperAdminDashboardModal: React.FC<SuperAdminDashboardModalProps> =
     refreshAllBusinessesForSuperAdmin,
     isTenantsLoading,
     tenantsLoadError,
+    firebaseUid,
+    isFirebaseAuthLoading,
+    isOnline,
     showToast,
     isDemoSession,
   } = usePos();
@@ -188,10 +191,17 @@ export const SuperAdminDashboardModal: React.FC<SuperAdminDashboardModalProps> =
   const activeDigitaxBiz = selectedDigitaxBiz || lastDigitaxBizRef.current;
 
   useEffect(() => {
-    if (isOpen !== false && isSuperAdminUser) {
+    if (isOpen !== false && isSuperAdminUser && !isFirebaseAuthLoading && firebaseUid && isOnline) {
       refreshAllBusinessesForSuperAdmin(true).catch(() => {});
     }
-  }, [isOpen, isSuperAdminUser, refreshAllBusinessesForSuperAdmin]);
+  }, [
+    isOpen,
+    isSuperAdminUser,
+    isFirebaseAuthLoading,
+    firebaseUid,
+    isOnline,
+    refreshAllBusinessesForSuperAdmin,
+  ]);
 
   useEffect(() => {
     if (isOpen !== false && activeTab === 'pricing') {
@@ -329,11 +339,11 @@ export const SuperAdminDashboardModal: React.FC<SuperAdminDashboardModalProps> =
     const q = subSearchQuery.trim().toLowerCase();
     const matchQuery =
       !q ||
-      biz.name.toLowerCase().includes(q) ||
-      biz.code.toLowerCase().includes(q) ||
-      biz.ownerEmail.toLowerCase().includes(q) ||
-      biz.ownerName.toLowerCase().includes(q) ||
-      biz.taxNumber.toLowerCase().includes(q);
+      (biz.name || '').toLowerCase().includes(q) ||
+      (biz.code || '').toLowerCase().includes(q) ||
+      (biz.ownerEmail || '').toLowerCase().includes(q) ||
+      (biz.ownerName || '').toLowerCase().includes(q) ||
+      (biz.taxNumber || '').toLowerCase().includes(q);
 
     const matchStatus =
       subStatusFilter === 'all' ||
@@ -835,7 +845,7 @@ export const SuperAdminDashboardModal: React.FC<SuperAdminDashboardModalProps> =
                             <span className="text-slate-500 dark:text-slate-400 shrink-0">Owner Account</span>
                             <div className="flex items-center gap-1.5 min-w-0">
                               <span className="font-medium text-slate-800 dark:text-slate-200 truncate">
-                                {biz.ownerEmail}
+                                {biz.ownerEmail || 'No owner email'}
                               </span>
                               <span className="text-slate-300 dark:text-slate-700" aria-hidden="true">·</span>
                               <span
@@ -854,13 +864,15 @@ export const SuperAdminDashboardModal: React.FC<SuperAdminDashboardModalProps> =
 
                           <div className="flex items-center justify-between gap-2">
                             <span className="text-slate-500 dark:text-slate-400">Owner Name</span>
-                            <span className="font-medium text-slate-700 dark:text-slate-300">{biz.ownerName}</span>
+                            <span className="font-medium text-slate-700 dark:text-slate-300">
+                              {biz.ownerName || '—'}
+                            </span>
                           </div>
 
                           <div className="flex items-center justify-between gap-2">
                             <span className="text-slate-500 dark:text-slate-400">Tax PIN (KRA)</span>
                             <span className="font-mono tabular-nums text-slate-700 dark:text-slate-300">
-                              {biz.taxNumber}
+                              {biz.taxNumber || '—'}
                             </span>
                           </div>
 
