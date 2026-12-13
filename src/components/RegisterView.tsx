@@ -36,6 +36,7 @@ import {
   Inbox,
 } from 'lucide-react';
 import { usePos } from '../context/PosContext';
+import { useCheckout } from '../context/CheckoutContext';
 import { CartItem, DarajaC2BReceipt, PaymentMethod, Transaction } from '../types';
 import { matchesProductSearchTokens, tokenizeSearchQuery } from '../utils/productSearchIndex';
 import { ItemDiscountModal } from './ItemDiscountModal';
@@ -82,16 +83,6 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
     categories,
     categoryList,
     currentLocation,
-    cart,
-    addToCart,
-    updateCartQuantity,
-    removeFromCart,
-    clearCart,
-    cartSubtotal,
-    cartTax,
-    cartTaxBreakdown,
-    cartDiscount,
-    cartTotal,
     currentBusiness,
     handleBarcodeScanned,
     lookupProductByCodeInCloud,
@@ -103,16 +94,9 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
     openUnknownBarcodeModal,
     can,
     openReturnsModal,
-    settleExactCash,
     activeShift,
     openShiftManagement,
-    selectedCustomer,
-    setSelectedCustomer,
     isSellingMode,
-    heldOrders,
-    holdActiveCart,
-    resumeHeldOrder,
-    discardHeldOrder,
     transactions,
     analyticsRollups,
     analyticsTargets,
@@ -129,13 +113,32 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
     dismissedC2BIds,
     dismissBannerC2BReceipt,
     refreshC2BInbox,
-    settleCartWithC2BReceipt,
     setPendingCheckoutC2BReceipt,
     setActiveReceipt,
     openReceiptAndPrint,
     showToast,
     t,
   } = usePos();
+  const {
+    cart,
+    addToCart,
+    updateCartQuantity,
+    removeFromCart,
+    clearCart,
+    cartSubtotal,
+    cartTax,
+    cartTaxBreakdown,
+    cartDiscount,
+    cartTotal,
+    settleExactCash,
+    selectedCustomer,
+    setSelectedCustomer,
+    heldOrders,
+    holdActiveCart,
+    resumeHeldOrder,
+    discardHeldOrder,
+    settleCartWithC2BReceipt,
+  } = useCheckout();
 
   const canManageInventory = can('manageInventory');
   const canUseStoreCredit = isSuperAdmin || entitlements.capabilities.loyaltyAndStoreCredit;

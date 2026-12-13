@@ -10,6 +10,7 @@ import {
 } from 'lucide-react';
 import { Customer } from '../types';
 import { usePos } from '../context/PosContext';
+import { useCheckout } from '../context/CheckoutContext';
 import { CustomerFormModal } from './CustomerFormModal';
 import { maskPhoneNumber, isCustomerAnonymized } from '../utils/privacyAndKraSecurity';
 import { ModalOverlay, FlipList, FlipItem } from './common/MotionPrimitives';
@@ -25,7 +26,8 @@ export const CustomerSelectModal: React.FC<CustomerSelectModalProps> = ({
   onClose,
   onSelectCustomer,
 }) => {
-  const { customers, selectedCustomer, currentLocation, showToast } = usePos();
+  const { customers, currentLocation, showToast } = usePos();
+  const { selectedCustomer } = useCheckout();
 
   const [searchQuery, setSearchQuery] = useState('');
   const [isAddCustomerOpen, setIsAddCustomerOpen] = useState(false);

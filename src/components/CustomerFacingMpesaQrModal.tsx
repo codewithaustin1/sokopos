@@ -17,6 +17,7 @@ import {
 } from 'lucide-react';
 import QRCode from 'qrcode';
 import { usePos } from '../context/PosContext';
+import { useCheckout } from '../context/CheckoutContext';
 import { useCachedBrandingAsset } from '../hooks/useCachedBrandingAsset';
 import { ModalOverlay } from './common/MotionPrimitives';
 
@@ -33,7 +34,8 @@ export const CustomerFacingMpesaQrModal: React.FC<CustomerFacingMpesaQrModalProp
   onConfirmPayment,
   customAmount,
 }) => {
-  const { currentLocation, currentBusiness, cartTotal, soundFx, resolvedManualMpesa } = usePos();
+  const { currentLocation, currentBusiness, soundFx, resolvedManualMpesa } = usePos();
+  const { cartTotal } = useCheckout();
 
   const amount = customAmount !== undefined ? customAmount : cartTotal;
 

@@ -18,6 +18,7 @@ import {
 } from 'lucide-react';
 import { AnalyticsIcon } from './icons/AnalyticsIcon';
 import { usePos } from '../context/PosContext';
+import { useCheckout } from '../context/CheckoutContext';
 import { SectionResizer, useResizablePaneSize } from './common/SectionResizer';
 
 interface SidebarNavProps {
@@ -35,7 +36,6 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({
   setCurrentTab,
 }) => {
   const {
-    cart,
     pendingOfflineCount,
     currentUser,
     isSuperAdmin,
@@ -46,6 +46,7 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({
     entitlements,
     t,
   } = usePos();
+  const { cart } = useCheckout();
 
   const [isCollapsed, setIsCollapsed] = useState(false);
   const [isResizingWidth, setIsResizingWidth] = useState(false);

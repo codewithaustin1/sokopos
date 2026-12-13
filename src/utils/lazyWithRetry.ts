@@ -54,15 +54,25 @@ export function triggerGuardedPageReload(reason?: unknown): boolean {
   return false;
 }
 
+export function forceChunkRecoveryReload(): void {
+  if (typeof window === 'undefined') return;
+  try {
+    sessionStorage.removeItem(CHUNK_RELOAD_GUARD_KEY);
+  } catch {
+    // Ignore storage restrictions
+  }
+  window.location.reload();
+}
+
 const wait = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 /**
- * Wraps React.lazy with automatic transient-network retries so brief dev-server restarts,
- * connection blips, or Vite pre-bundle invalidations do not crash the React tree.
+ * Wraps React.lazy with automatic transient-network retries and guarded reload recovery
+ * so brief dev-server restarts, connection blips, or stale module hashes recover cleanly.
  */
 export function lazyWithRetry<T extends ComponentType<any>>(
   importer: () => Promise<{ default: T }>,
-  maxRetries = 5
+  maxRetries = 2
 ): LazyExoticComponent<T> {
   return lazy(async () => {
     let lastError: unknown;
@@ -72,11 +82,17 @@ export function lazyWithRetry<T extends ComponentType<any>>(
       } catch (err) {
         lastError = err;
         if (!isChunkLoadError(err) || attempt === maxRetries) {
-          throw err;
+          break;
         }
-        await wait(250 * Math.pow(2, attempt));
+        await wait(300 * (attempt + 1));
       }
     }
+
+    if (isChunkLoadError(lastError) && triggerGuardedPageReload(lastError)) {
+      // Allow browser reload to take effect without flashing an ErrorBoundary trace
+      await wait(1500);
+    }
+
     throw lastError;
   });
 }

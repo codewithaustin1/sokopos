@@ -50,11 +50,11 @@ export default defineConfig(() => {
             '*.{ico,png,svg,html}',
             'sounds/*.{mp3,wav,ogg}',
             'assets/*.css',
-            'assets/*.{woff,woff2}',
             'assets/index-*.js',
             'assets/vendor-react-*.js',
             'assets/vendor-firebase-*.js',
             'assets/vendor-icons-*.js',
+            'assets/vendor-motion-*.js',
           ],
           globIgnores: ['**/*.jpg', '**/assets/aistudio/**', '**/assets/*vendor-pdf*', '**/assets/*vendor-charts*'],
           runtimeCaching: [
@@ -149,6 +149,13 @@ export default defineConfig(() => {
             }
             if (id.includes('lucide-react')) {
               return 'vendor-icons';
+            }
+            if (
+              id.includes('framer-motion') ||
+              id.includes('motion-dom') ||
+              id.includes('motion-utils')
+            ) {
+              return 'vendor-motion';
             }
             return undefined;
           },

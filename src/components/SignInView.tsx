@@ -64,10 +64,17 @@ import {
 } from '../lib/affiliateService';
 import { auth } from '../lib/firebase';
 import { trackPlatformEvent } from '../lib/telemetryService';
-import { SolutionsGallery } from './landing/SolutionsGallery';
 import { AdaptiveMediaField, HeroMediaField } from './landing/HeroMediaField';
-import { LifecycleShowcase } from './landing/LifecycleShowcase';
-import { ZeroSetupTcoComparison } from './landing/ZeroSetupTcoComparison';
+
+const SolutionsGallery = lazyWithRetry(() =>
+  import('./landing/SolutionsGallery').then((m) => ({ default: m.SolutionsGallery }))
+);
+const LifecycleShowcase = lazyWithRetry(() =>
+  import('./landing/LifecycleShowcase').then((m) => ({ default: m.LifecycleShowcase }))
+);
+const ZeroSetupTcoComparison = lazyWithRetry(() =>
+  import('./landing/ZeroSetupTcoComparison').then((m) => ({ default: m.ZeroSetupTcoComparison }))
+);
 
 // Isolated Animated Counter Subcomponent: Keeps main-thread 60fps by updating the DOM ref directly without React state churn
 const AnimatedMetricCounter: React.FC<{ target?: number; duration?: number }> = React.memo(
@@ -2387,10 +2394,14 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
         </section>
 
         {/* SECTION 1: ROUNDED WHITE LIFECYCLE SHOWCASE (#payments) */}
-        <LifecycleShowcase
-          onLaunchDemo={handleLaunchDemoSandbox}
-          sectionMedia={sectionMedia}
-        />
+        <SilentLazyBoundary>
+          <Suspense fallback={null}>
+            <LifecycleShowcase
+              onLaunchDemo={handleLaunchDemoSandbox}
+              sectionMedia={sectionMedia}
+            />
+          </Suspense>
+        </SilentLazyBoundary>
 
         {/* EDITORIAL PULL-QUOTE #1 (Desktop / Tablet) */}
         <section aria-label="Merchant reconciliation story" className="hidden md:block py-12 sm:py-16">
@@ -2425,10 +2436,14 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
               </p>
             </div>
 
-            <SolutionsGallery
-              onLaunchDemo={handleLaunchDemoSandbox}
-              onCreateAccount={() => openAuthModal('register')}
-            />
+            <SilentLazyBoundary>
+              <Suspense fallback={null}>
+                <SolutionsGallery
+                  onLaunchDemo={handleLaunchDemoSandbox}
+                  onCreateAccount={() => openAuthModal('register')}
+                />
+              </Suspense>
+            </SilentLazyBoundary>
           </div>
         </section>
 
@@ -2516,13 +2531,17 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
         {/* SECTION 4: ZERO SETUP FEE YEAR-1 TCO COMPARISON & SALES SHEET (#compare - Desktop / Tablet) */}
         <section className="hidden md:block sp-s sp-reveal scroll-mt-20" id="compare">
           <div className="sp-wrap">
-            <ZeroSetupTcoComparison
-              pricingTiers={pricingTiers}
-              onLaunchDemo={handleLaunchDemoSandbox}
-              onCreateAccount={() => openAuthModal('register')}
-              onViewPricing={navigateToPricing}
-              variant="landing"
-            />
+            <SilentLazyBoundary>
+              <Suspense fallback={null}>
+                <ZeroSetupTcoComparison
+                  pricingTiers={pricingTiers}
+                  onLaunchDemo={handleLaunchDemoSandbox}
+                  onCreateAccount={() => openAuthModal('register')}
+                  onViewPricing={navigateToPricing}
+                  variant="landing"
+                />
+              </Suspense>
+            </SilentLazyBoundary>
           </div>
         </section>
 

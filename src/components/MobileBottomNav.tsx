@@ -9,6 +9,7 @@ import {
   Lock,
 } from 'lucide-react';
 import { usePos } from '../context/PosContext';
+import { useCheckout } from '../context/CheckoutContext';
 
 interface MobileBottomNavProps {
   currentTab: 'register' | 'inventory' | 'suppliers' | 'analytics' | 'reports' | 'cloud-sync' | 'staff' | 'shifts' | 'customers' | 'settings' | 'super-admin';
@@ -22,7 +23,6 @@ export const MobileBottomNav: React.FC<MobileBottomNavProps> = ({
   setCurrentTab,
 }) => {
   const {
-    cart,
     pendingOfflineCount,
     isOnline,
     syncStatus,
@@ -33,6 +33,7 @@ export const MobileBottomNav: React.FC<MobileBottomNavProps> = ({
     entitlements,
     t,
   } = usePos();
+  const { cart } = useCheckout();
 
   const totalCartItems = cart.reduce((acc, item) => acc + item.quantity, 0);
 

@@ -186,6 +186,7 @@ async function startServer() {
         "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
         "font-src 'self' data: https://fonts.gstatic.com",
         "img-src 'self' data: blob: https:",
+        "media-src 'self' data: blob: https:",
         `connect-src 'self'${r2CspOrigin} https://*.r2.dev https://*.r2.cloudflarestorage.com https://*.googleapis.com https://*.storage.googleapis.com https://firebasestorage.googleapis.com https://storage.googleapis.com https://*.firebasestorage.app https://*.firebaseio.com https://*.firebaseapp.com https://identitytoolkit.googleapis.com https://securetoken.googleapis.com https://firestore.googleapis.com https://api.digitax.tech https://sandbox.safaricom.co.ke https://api.safaricom.co.ke https://cloudflareinsights.com https://static.cloudflareinsights.com`,
         "frame-src 'self' https://*.firebaseapp.com https://accounts.google.com",
         "object-src 'none'",
@@ -16045,6 +16046,14 @@ Extract:
     }
   });
 
+  // Deterministic JSON 404 for unmatched /api/* routes (before static assets and SPA HTML fallbacks)
+  app.use('/api', (req, res) => {
+    return res.status(404).json({
+      ok: false,
+      error: `API route not found: ${req.method} ${req.originalUrl.split('?')[0]}`,
+    });
+  });
+
   // Serve public assets (og-image.jpg, robots.txt, sitemap.xml, icons, audio)
   app.use(express.static(path.join(process.cwd(), 'public')));
 
@@ -16102,6 +16111,31 @@ Extract:
       }
     });
   }
+
+  // Global Express error-handling middleware (handles body-parser errors and unexpected route faults)
+  app.use((err: any, req: express.Request, res: express.Response, next: express.NextFunction) => {
+    if (res.headersSent) {
+      return next(err);
+    }
+    const status =
+      typeof err?.status === 'number' && err.status >= 400 && err.status < 600
+        ? err.status
+        : typeof err?.statusCode === 'number' && err.statusCode >= 400 && err.statusCode < 600
+        ? err.statusCode
+        : 500;
+    console.error(`[Express Error] ${req.method} ${req.originalUrl}:`, err?.message || err);
+    const isApiRequest = req.originalUrl.startsWith('/api/') || req.originalUrl === '/api';
+    if (isApiRequest) {
+      return res.status(status).json({
+        ok: false,
+        error: status < 500 ? err?.message || 'Bad request.' : 'Internal server error.',
+      });
+    }
+    return res
+      .status(status)
+      .type('text/plain')
+      .send(status < 500 ? err?.message || 'Bad request.' : 'Internal server error.');
+  });
 
   // Periodic pruning for bounded in-memory payment/affiliate caches
   const cachePruneInterval = setInterval(() => {
@@ -16170,7 +16204,7 @@ Extract:
   });
 
   let isShuttingDown = false;
-  const handleShutdown = async () => {
+  const handleShutdown = async (exitCode = 0) => {
     if (isShuttingDown) return;
     isShuttingDown = true;
     clearInterval(cachePruneInterval);
@@ -16184,12 +16218,22 @@ Extract:
       flushTelemetryToR2(),
     ]);
     server.close(() => {
-      process.exit(0);
+      process.exit(exitCode);
     });
-    setTimeout(() => process.exit(0), 5000).unref();
+    setTimeout(() => process.exit(exitCode), 5000).unref();
   };
-  process.on('SIGTERM', () => { void handleShutdown(); });
-  process.on('SIGINT', () => { void handleShutdown(); });
+  process.on('SIGTERM', () => { void handleShutdown(0); });
+  process.on('SIGINT', () => { void handleShutdown(0); });
+  process.on('unhandledRejection', (reason) => {
+    console.error('[Process UnhandledRejection]:', reason);
+  });
+  process.on('uncaughtException', (err) => {
+    console.error('[Process UncaughtException]:', err);
+    void handleShutdown(1);
+  });
 }
 
-startServer();
+startServer().catch((err) => {
+  console.error('[Server Fatal Startup Error]:', err);
+  process.exit(1);
+});

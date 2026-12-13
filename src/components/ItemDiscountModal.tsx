@@ -16,6 +16,7 @@ import {
 } from 'lucide-react';
 import { CartItem } from '../types';
 import { usePos } from '../context/PosContext';
+import { useCheckout } from '../context/CheckoutContext';
 import { soundFx } from '../utils/audio';
 import { calculateMonthlyTargetPacing, getPeriodKey } from '../utils/biEngine';
 import { ModalOverlay, SPRING_ENTER_TRANSITION } from './common/MotionPrimitives';
@@ -35,8 +36,6 @@ export const ItemDiscountModal: React.FC<ItemDiscountModalProps> = ({
     currentLocation,
     currentCashier,
     currentUser,
-    applyItemDiscount,
-    removeItemDiscount,
     hasDiscountPermission,
     verifyManagerOverridePin,
     systemUsers,
@@ -48,6 +47,7 @@ export const ItemDiscountModal: React.FC<ItemDiscountModalProps> = ({
     shiftHistory,
     showToast,
   } = usePos();
+  const { applyItemDiscount, removeItemDiscount } = useCheckout();
 
   const branchTargetPacing = useMemo(
     () =>

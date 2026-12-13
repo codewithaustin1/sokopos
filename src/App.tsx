@@ -6,7 +6,6 @@
 import { Suspense, useState, useEffect, useCallback, useRef } from 'react';
 import { MotionConfig, AnimatePresence, motion } from 'framer-motion';
 import { PosProvider, usePos, STORAGE_KEYS } from './context/PosContext';
-import { SignInView } from './components/SignInView';
 import { Lock, AlertTriangle, RefreshCw, X } from 'lucide-react';
 import {
   useLazyMount,
@@ -35,7 +34,8 @@ import { prefetchEssentialPosChunks, schedulePosBackgroundPrefetch } from './uti
 import { lazyWithRetry, SilentLazyBoundary } from './utils/lazyWithRetry';
 import { WorkspaceTabErrorBoundary } from './components/common/WorkspaceTabErrorBoundary';
 
-// Lazy-loaded POS Workspace Chrome & Feature Modules (split out of initial public landing TTI)
+// Lazy-loaded Public Landing & POS Workspace Chrome / Feature Modules (split out of initial entry bundle)
+const SignInView = lazyWithRetry(() => import('./components/SignInView').then((m) => ({ default: m.SignInView })));
 const Header = lazyWithRetry(() => import('./components/Header').then((m) => ({ default: m.Header })));
 const SidebarNav = lazyWithRetry(() => import('./components/SidebarNav').then((m) => ({ default: m.SidebarNav })));
 const MobileBottomNav = lazyWithRetry(() => import('./components/MobileBottomNav').then((m) => ({ default: m.MobileBottomNav })));
@@ -106,7 +106,6 @@ function PosAppContent() {
     setIsShiftModalOpen,
     activeShift,
     showToast,
-    setSelectedCustomer,
     isBusinessSettingsOpen,
     setIsBusinessSettingsOpen,
     businessSettingsDefaultTab,
@@ -854,7 +853,16 @@ function PosAppContent() {
       >
         {/* CSS-Animated Toast Notification Stack */}
         <ToastContainer toasts={toasts} onDismiss={dismissToast} topOffsetClass="top-6" />
-        <SignInView onLoginSuccess={navigateToTerminal} />
+        <Suspense
+          fallback={
+            <div className="min-h-screen w-full flex flex-col items-center justify-center bg-[#f8fafc] text-slate-600">
+              <div className="w-8 h-8 rounded-full border-2 border-[#28a745] border-t-transparent animate-spin mb-3" />
+              <span className="text-xs font-medium">Loading SokoPoS...</span>
+            </div>
+          }
+        >
+          <SignInView onLoginSuccess={navigateToTerminal} />
+        </Suspense>
 
         {/* Hidden Dynamic Sitemap View triggered by console command */}
         {mountSitemapModal && (
@@ -1035,8 +1043,7 @@ function PosAppContent() {
                 {!isSellingMode && currentTab === 'shifts' && <ShiftManagementView />}
                 {!isSellingMode && currentTab === 'customers' && (
                   <CustomerManagementView
-                    onAssignCustomerToCart={(cust) => {
-                      setSelectedCustomer(cust);
+                    onAssignCustomerToCart={() => {
                       setCurrentTab('register');
                     }}
                   />

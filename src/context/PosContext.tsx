@@ -369,6 +369,12 @@ import {
   releaseDarajaC2BReceipt,
 } from '../lib/paymentService';
 import firebaseConfig from '../../firebase-applet-config.json';
+import {
+  CheckoutBridgeHandle,
+  CheckoutProvider,
+  ProcessPaymentDetails,
+  SettleCartWithC2BOptions,
+} from './CheckoutContext';
 
 export class SaleStockConflictError extends Error {
   code: string;
@@ -703,12 +709,6 @@ interface PosContextType {
     pin: string
   ) => Promise<{ success: boolean; verifiedBy?: string; error?: string }>;
 
-  // Device-local Held Orders (Park & Resume carts inside Register)
-  heldOrders: HeldOrder[];
-  holdActiveCart: (note?: string) => boolean;
-  resumeHeldOrder: (heldId: string) => void;
-  discardHeldOrder: (heldId: string) => void;
-
   // Products & Inventory (Scoped to Current Business)
   products: Product[];
   categories: string[];
@@ -822,45 +822,15 @@ interface PosContextType {
   ) => Promise<ServerProductSearchResponse>;
   syncR2InventoryMirrorNow: (source?: 'catalog_mutation' | 'csv_import' | 'periodic_sync') => Promise<boolean>;
 
-  // Cart
-  cart: CartItem[];
-  canUndoCart: boolean;
-  canRedoCart: boolean;
-  undoCartAction: () => void;
-  redoCartAction: () => void;
-  addToCart: (product: Product, quantity?: number) => void;
-  updateCartQuantity: (productId: string, quantity: number) => void;
-  removeFromCart: (productId: string) => void;
-  clearCart: () => void;
-  applyItemDiscount: (
-    productId: string,
-    type: 'percentage' | 'flat',
-    value: number,
-    options?: {
-      reason?: string;
-      authorizedBy?: string;
-      authorizingSupervisorId?: string;
-      authorizingSupervisorName?: string;
-      authorizingSupervisorRole?: string;
-      isSupervisorOverride?: boolean;
-    }
-  ) => void;
-  removeItemDiscount: (productId: string) => void;
+  // Discount Permissions & Manager Override
   hasDiscountPermission: (cashier?: Cashier) => boolean;
   verifyManagerOverridePin: (
     pin: string,
     managerId?: string
   ) => Promise<{ success: boolean; managerName?: string; managerId?: string; managerRole?: string; error?: string }>;
-  cartSubtotal: number;
-  cartTax: number;
-  cartDiscount: number;
-  cartTotal: number;
-  cartTaxBreakdown: TaxBreakdownEntry[];
 
   // Customer & Store Credit Directory (CRM)
   customers: Customer[];
-  selectedCustomer: Customer | null;
-  setSelectedCustomer: (customer: Customer | null) => void;
   addCustomer: (customer: Omit<Customer, 'id' | 'businessId' | 'totalSpent' | 'visitCount' | 'firstVisitAt' | 'lastVisitAt' | 'createdAt'>) => Promise<Customer>;
   updateCustomer: (id: string, updates: Partial<Customer>) => Promise<void>;
   deleteCustomer: (id: string) => Promise<boolean>;
@@ -968,31 +938,6 @@ interface PosContextType {
   openReceiptAndPrint: (tx: Transaction) => void;
   activeRefundReceipt: { refund: RefundRecord; originalTx: Transaction } | null;
   setActiveRefundReceipt: (data: { refund: RefundRecord; originalTx: Transaction } | null) => void;
-  processPayment: (
-    paymentMethod: PaymentMethod,
-    details: {
-      mpesaPhone?: string;
-      mpesaCode?: string;
-      cashTendered?: number;
-      cashChange?: number;
-      cardLast4?: string;
-      cardNetwork?: string;
-      cardAuthCode?: string;
-      roundingDifference?: number;
-      storeCreditUsed?: number;
-      loyaltyPointsRedeemed?: number;
-      notes?: string;
-      mpesaMode?: string;
-      mpesaType?: string;
-      mpesaTarget?: string;
-      paymentProvider?: 'paystack' | 'daraja' | 'intasend';
-      paymentReference?: string;
-      splitBreakdown?: SplitPaymentTender[];
-      c2bTransId?: string;
-      deferReceiptModal?: boolean;
-    }
-  ) => Promise<Transaction>;
-  settleExactCash: () => Promise<boolean>;
   c2bReceipts: DarajaC2BReceipt[];
   c2bStreamStatus: C2BStreamConnectionStatus;
   dismissedC2BIds: string[];
@@ -1005,14 +950,6 @@ interface PosContextType {
   ) => Promise<{ success: boolean; conflict?: boolean; receipt?: DarajaC2BReceipt; error?: string }>;
   attachSaleToC2BReceipt: (transId: string, tx: Transaction) => Promise<boolean>;
   releaseClaimedC2BReceipt: (transId: string) => Promise<boolean>;
-  settleCartWithC2BReceipt: (
-    receipt: DarajaC2BReceipt,
-    options?: {
-      deferReceiptModal?: boolean;
-      onStageChange?: (stage: 'claiming' | 'committing') => void;
-      onCommitted?: (tx: Transaction) => void;
-    }
-  ) => Promise<boolean>;
   processRefund: (params: {
     transactionId: string;
     refundMethod: 'original' | 'cash' | 'mpesa' | 'card' | 'store_credit';
@@ -1463,6 +1400,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       preservePendingCheckout?: boolean;
     }) => Promise<void>
   >(async () => {});
+  const checkoutBridgeRef = useRef<CheckoutBridgeHandle | null>(null);
   const [isAuthTransitioning, setIsAuthTransitioning] = useState<boolean>(false);
   const [lastStaffLoginError, setLastStaffLoginError] = useState<string | null>(null);
   const [sessionEpoch, setSessionEpoch] = useState<number>(0);
@@ -7129,13 +7067,6 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     return allCustomers.filter((c) => c.businessId === activeBusinessId);
   }, [allCustomers, activeBusinessId]);
 
-  // Selected customer assigned to current cart / sale
-  const [selectedCustomer, setSelectedCustomer] = useState<Customer | null>(null);
-
-  useEffect(() => {
-    setSelectedCustomer(null);
-  }, [activeBusinessId]);
-
   // On-demand, session-cached (15-min TTL) customer directory fetcher
   const ON_DEMAND_CACHE_TTL_MS = 15 * 60 * 1000;
   const lastCustomersFetchRef = useRef<Record<string, number>>({});
@@ -7304,8 +7235,8 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
 
     setAllCustomers((prev) => prev.map((c) => (c.id === id ? updatedCust : c)));
 
-    if (selectedCustomer?.id === id) {
-      setSelectedCustomer(updatedCust);
+    if (checkoutBridgeRef.current?.getSelectedCustomer()?.id === id) {
+      checkoutBridgeRef.current.setSelectedCustomer(updatedCust);
     }
 
     void queueMutationToOutbox({
@@ -7352,8 +7283,8 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     };
 
     setAllCustomers((prev) => prev.map((c) => (c.id === id ? anonymizedCust : c)));
-    if (selectedCustomer?.id === id) {
-      setSelectedCustomer(anonymizedCust);
+    if (checkoutBridgeRef.current?.getSelectedCustomer()?.id === id) {
+      checkoutBridgeRef.current.setSelectedCustomer(anonymizedCust);
     }
 
     // Scrub customer personal fields on historical receipts while keeping totals & eTIMS fiscal signatures intact
@@ -7445,8 +7376,8 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
 
     setAllCustomers((prev) => prev.filter((c) => c.id !== id));
 
-    if (selectedCustomer?.id === id) {
-      setSelectedCustomer(null);
+    if (checkoutBridgeRef.current?.getSelectedCustomer()?.id === id) {
+      checkoutBridgeRef.current.setSelectedCustomer(null);
     }
 
     void queueMutationToOutbox({
@@ -7505,8 +7436,8 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
 
     setAllCustomers((prev) => prev.map((c) => (c.id === customerId ? updatedCust : c)));
 
-    if (selectedCustomer?.id === customerId) {
-      setSelectedCustomer(updatedCust);
+    if (checkoutBridgeRef.current?.getSelectedCustomer()?.id === customerId) {
+      checkoutBridgeRef.current.setSelectedCustomer(updatedCust);
     }
 
     void queueMutationToOutbox({
@@ -7551,8 +7482,8 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     };
 
     setAllCustomers((prev) => prev.map((c) => (c.id === customerId ? updatedCust : c)));
-    if (selectedCustomer?.id === customerId) {
-      setSelectedCustomer(updatedCust);
+    if (checkoutBridgeRef.current?.getSelectedCustomer()?.id === customerId) {
+      checkoutBridgeRef.current.setSelectedCustomer(updatedCust);
     }
 
     void queueMutationToOutbox({
@@ -8711,31 +8642,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     setIsShiftModalOpen(true);
   }, []);
 
-  // 12. Cart State (with atomic Undo / Redo history stack)
-  const [cartHistory, setCartHistory] = useState<{
-    present: CartItem[];
-    past: CartItem[][];
-    future: CartItem[][];
-  }>({ present: [], past: [], future: [] });
-  const cart = cartHistory.present;
-  const canUndoCart = cartHistory.past.length > 0;
-  const canRedoCart = cartHistory.future.length > 0;
-
-  const commitCart = useCallback((updater: (prev: CartItem[]) => CartItem[]) => {
-    setCartHistory((prev) => {
-      const next = updater(prev.present);
-      if (next === prev.present) return prev;
-      return {
-        present: next,
-        past: [...prev.past.slice(-29), prev.present],
-        future: [],
-      };
-    });
-  }, []);
-
-  const resetCartWith = useCallback((nextCart: CartItem[] = []) => {
-    setCartHistory({ present: nextCart, past: [], future: [] });
-  }, []);
+  // 12. Active Receipts & Returns State (Cart state isolated inside CheckoutProvider)
   const [activeReceipt, setActiveReceipt] = useState<Transaction | null>(null);
   const [oneShotPrintReceiptId, setOneShotPrintReceiptId] = useState<string | null>(null);
   const clearOneShotPrintReceiptId = useCallback(() => {
@@ -9043,469 +8950,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     [storeSalesBackups, activeBusinessId, showToast]
   );
 
-  // Clear cart when tenant switches
-  useEffect(() => {
-    resetCartWith([]);
-  }, [activeBusinessId, resetCartWith]);
-
-  const isTaxExclusive = currentBusiness?.taxSettings?.pricingType === 'exclusive';
-
-  const cartSubtotal = useMemo(() => {
-    return cart.reduce((sum, item) => {
-      const discountedPrice = getItemDiscountedUnitPrice(item);
-      const prod = allProducts.find((p) => p.id === item.productId);
-      const effectiveTaxRate = resolveDynamicTaxRate(
-        { category: prod?.category || (item as any).category, taxRate: item.taxRate, id: item.productId },
-        currentLocation.id,
-        currentBusiness?.taxSettings
-      ).rate;
-      if (isTaxExclusive) {
-        return sum + discountedPrice * item.quantity;
-      }
-      const netItemPrice = discountedPrice / (1 + effectiveTaxRate);
-      return sum + netItemPrice * item.quantity;
-    }, 0);
-  }, [cart, currentLocation.id, currentBusiness?.taxSettings, allProducts, isTaxExclusive]);
-
-  const cartTax = useMemo(() => {
-    return cart.reduce((sum, item) => {
-      const discountedPrice = getItemDiscountedUnitPrice(item);
-      const prod = allProducts.find((p) => p.id === item.productId);
-      const effectiveTaxRate = resolveDynamicTaxRate(
-        { category: prod?.category || (item as any).category, taxRate: item.taxRate, id: item.productId },
-        currentLocation.id,
-        currentBusiness?.taxSettings
-      ).rate;
-      if (isTaxExclusive) {
-        const itemTax = discountedPrice * effectiveTaxRate;
-        return sum + itemTax * item.quantity;
-      }
-      const netItemPrice = discountedPrice / (1 + effectiveTaxRate);
-      const itemTax = discountedPrice - netItemPrice;
-      return sum + itemTax * item.quantity;
-    }, 0);
-  }, [cart, currentLocation.id, currentBusiness?.taxSettings, allProducts, isTaxExclusive]);
-
-  const cartTotal = useMemo(() => {
-    if (isTaxExclusive) {
-      return cartSubtotal + cartTax;
-    }
-    return cart.reduce((sum, item) => {
-      const discountedPrice = getItemDiscountedUnitPrice(item);
-      return sum + discountedPrice * item.quantity;
-    }, 0);
-  }, [cart, isTaxExclusive, cartSubtotal, cartTax]);
-
-  const cartDiscount = useMemo(() => {
-    return cart.reduce((sum, item) => {
-      const discountedPrice = getItemDiscountedUnitPrice(item);
-      return sum + (item.unitPrice - discountedPrice) * item.quantity;
-    }, 0);
-  }, [cart]);
-
-  const cartTaxBreakdown = useMemo(() => {
-    return calculateCartTaxBreakdown(
-      cart,
-      currentLocation.id,
-      currentBusiness?.taxSettings,
-      allProducts
-    );
-  }, [cart, currentLocation.id, currentBusiness?.taxSettings, allProducts]);
-
-  // Device-local Held Orders scoped to active business + branch
-  const heldOrdersStorageKey = useMemo(
-    () => STORAGE_KEYS.getTenantHeldOrdersKey(activeBusinessId, currentLocation.id),
-    [activeBusinessId, currentLocation.id]
-  );
-
-  const [heldOrders, setHeldOrders] = useState<HeldOrder[]>(() => {
-    try {
-      const raw = localStorage.getItem(
-        STORAGE_KEYS.getTenantHeldOrdersKey(activeBusinessId, currentLocation.id)
-      );
-      if (!raw) return [];
-      const parsed = JSON.parse(raw);
-      return Array.isArray(parsed) ? parsed : [];
-    } catch {
-      return [];
-    }
-  });
-
-  useEffect(() => {
-    try {
-      const raw = localStorage.getItem(heldOrdersStorageKey);
-      if (!raw) {
-        setHeldOrders([]);
-        return;
-      }
-      const parsed = JSON.parse(raw);
-      setHeldOrders(Array.isArray(parsed) ? parsed : []);
-    } catch {
-      setHeldOrders([]);
-    }
-  }, [heldOrdersStorageKey]);
-
-  const persistHeldOrders = useCallback(
-    (nextOrders: HeldOrder[]) => {
-      setHeldOrders(nextOrders);
-      try {
-        localStorage.setItem(heldOrdersStorageKey, JSON.stringify(nextOrders));
-      } catch {}
-    },
-    [heldOrdersStorageKey]
-  );
-
-  const holdActiveCart = useCallback(
-    (note?: string): boolean => {
-      if (cart.length === 0) return false;
-      const newHeld: HeldOrder = {
-        id: `hold-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-        heldAt: new Date().toISOString(),
-        cashierName: currentCashier.name,
-        customerId: selectedCustomer?.id || null,
-        customerName: selectedCustomer?.name || null,
-        customerPhone: selectedCustomer?.phone || null,
-        note: note?.trim() || undefined,
-        items: [...cart],
-        total: Number(cartTotal.toFixed(2)),
-      };
-      persistHeldOrders([newHeld, ...heldOrders].slice(0, 20));
-      resetCartWith([]);
-      setSelectedCustomer(null);
-      soundFx.playBeep(520, 0.08);
-      showToast(
-        selectedCustomer
-          ? `Order for ${selectedCustomer.name} placed on hold`
-          : 'Current basket placed on hold',
-        'info'
-      );
-      return true;
-    },
-    [cart, cartTotal, currentCashier.name, heldOrders, persistHeldOrders, resetCartWith, selectedCustomer, showToast]
-  );
-
-  const resumeHeldOrder = useCallback(
-    (heldId: string) => {
-      const target = heldOrders.find((h) => h.id === heldId);
-      if (!target) return;
-
-      let nextHeld = heldOrders.filter((h) => h.id !== heldId);
-      // If an active basket already has items, park it automatically so nothing is lost
-      if (cart.length > 0) {
-        const parkedCurrent: HeldOrder = {
-          id: `hold-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-          heldAt: new Date().toISOString(),
-          cashierName: currentCashier.name,
-          customerId: selectedCustomer?.id || null,
-          customerName: selectedCustomer?.name || null,
-          customerPhone: selectedCustomer?.phone || null,
-          items: [...cart],
-          total: Number(cartTotal.toFixed(2)),
-        };
-        nextHeld = [parkedCurrent, ...nextHeld].slice(0, 20);
-      }
-
-      persistHeldOrders(nextHeld);
-      resetCartWith(target.items);
-
-      if (target.customerId) {
-        const matchedCustomer = customers.find((c) => c.id === target.customerId) || null;
-        setSelectedCustomer(matchedCustomer);
-      } else {
-        setSelectedCustomer(null);
-      }
-
-      soundFx.playSuccess();
-      showToast(
-        cart.length > 0
-          ? 'Current cart parked & held order resumed'
-          : target.customerName
-          ? `Resumed held order for ${target.customerName}`
-          : 'Held order resumed to cart',
-        'success'
-      );
-    },
-    [
-      cart,
-      cartTotal,
-      currentCashier.name,
-      customers,
-      heldOrders,
-      persistHeldOrders,
-      resetCartWith,
-      selectedCustomer,
-      showToast,
-    ]
-  );
-
-  const discardHeldOrder = useCallback(
-    (heldId: string) => {
-      const nextHeld = heldOrders.filter((h) => h.id !== heldId);
-      persistHeldOrders(nextHeld);
-      showToast('Held order removed', 'info');
-    },
-    [heldOrders, persistHeldOrders, showToast]
-  );
-
-  const addToCart = (product: Product, quantity = 1) => {
-    // Strict Guardrail: Sales interface & cart actions require an open shift session
-    if (!activeShift || activeShift.status !== 'open') {
-      soundFx.playError();
-      showToast(
-        'Sales Blocked: An active shift session is required before initiating a sale or adding items to the cart. Please open a shift first.',
-        'error'
-      );
-      setIsShiftModalOpen(true);
-      return;
-    }
-
-    const currLocStock = product.stockByLocation[currentLocation.id] ?? 0;
-
-    // Strict Rule: A product with Zero (0) stock size cannot be sold
-    if (currLocStock <= 0) {
-      soundFx.playError();
-      showToast(
-        `Cannot sell "${product.name}": Out of stock (0 units available at ${currentLocation.name}).`,
-        'error'
-      );
-      return;
-    }
-
-    const existing = cart.find((item) => item.productId === product.id);
-    const existingQty = existing ? existing.quantity : 0;
-
-    // Prevent adding more than available physical inventory
-    if (existingQty + quantity > currLocStock) {
-      soundFx.playError();
-      showToast(
-        `Cannot add more units of "${product.name}". Available stock is ${currLocStock} (currently ${existingQty} in cart).`,
-        'warning'
-      );
-      return;
-    }
-
-    soundFx.playBeep(650, 0.08);
-    Haptics.light();
-
-    const resolvedTax = resolveDynamicTaxRate(
-      product,
-      currentLocation.id,
-      currentBusiness?.taxSettings
-    );
-
-    commitCart((prev) => {
-      const itemIndex = prev.findIndex((item) => item.productId === product.id);
-      if (itemIndex > -1) {
-        return prev.map((item, idx) =>
-          idx === itemIndex
-            ? { ...item, quantity: item.quantity + quantity, taxRate: resolvedTax.rate }
-            : item
-        );
-      }
-      return [
-        ...prev,
-        {
-          productId: product.id,
-          productName: product.name,
-          sku: product.sku,
-          barcode: product.barcode,
-          unitPrice: product.sellingPrice,
-          quantity,
-          discountPercent: 0,
-          taxRate: resolvedTax.rate,
-        },
-      ];
-    });
-  };
-
-  const updateCartQuantity = (productId: string, quantity: number) => {
-    if (quantity <= 0) {
-      removeFromCart(productId);
-      return;
-    }
-
-    const product = allProducts.find((p) => p.id === productId);
-    const currLocStock = product ? (product.stockByLocation[currentLocation.id] ?? 0) : 0;
-
-    // Strict zero stock enforcement
-    if (currLocStock <= 0) {
-      removeFromCart(productId);
-      soundFx.playError();
-      showToast(
-        `"${product?.name || 'Item'}" has 0 stock at this location and was removed from the cart.`,
-        'error'
-      );
-      return;
-    }
-
-    // Do not permit cart quantity to exceed location stock
-    if (quantity > currLocStock) {
-      soundFx.playError();
-      showToast(
-        `Cannot sell ${quantity} units: Only ${currLocStock} available for "${product?.name || 'Item'}".`,
-        'warning'
-      );
-      commitCart((prev) =>
-        prev.map((item) =>
-          item.productId === productId ? { ...item, quantity: currLocStock } : item
-        )
-      );
-      return;
-    }
-
-    Haptics.light();
-    commitCart((prev) =>
-      prev.map((item) => (item.productId === productId ? { ...item, quantity } : item))
-    );
-  };
-
-  const removeFromCart = (productId: string) => {
-    Haptics.warning();
-    commitCart((prev) => prev.filter((item) => item.productId !== productId));
-  };
-
-  const clearCart = () => {
-    commitCart(() => []);
-  };
-
-  const clampCartSnapshotToStock = useCallback(
-    (snapshot: CartItem[]): CartItem[] => {
-      return snapshot
-        .map((item) => {
-          const prod = allProducts.find((p) => p.id === item.productId);
-          if (!prod) return item;
-          const stock = prod.stockByLocation[currentLocation.id] ?? 0;
-          if (stock <= 0) return null;
-          return item.quantity > stock ? { ...item, quantity: stock } : item;
-        })
-        .filter((item): item is CartItem => item !== null);
-    },
-    [allProducts, currentLocation.id]
-  );
-
-  const undoCartAction = useCallback(() => {
-    setCartHistory((prev) => {
-      if (prev.past.length === 0) return prev;
-      const previousCart = prev.past[prev.past.length - 1];
-      const nextPast = prev.past.slice(0, -1);
-      return {
-        present: clampCartSnapshotToStock(previousCart),
-        past: nextPast,
-        future: [prev.present, ...prev.future].slice(0, 30),
-      };
-    });
-    Haptics.light();
-  }, [clampCartSnapshotToStock]);
-
-  const redoCartAction = useCallback(() => {
-    setCartHistory((prev) => {
-      if (prev.future.length === 0) return prev;
-      const nextCart = prev.future[0];
-      const nextFuture = prev.future.slice(1);
-      return {
-        present: clampCartSnapshotToStock(nextCart),
-        past: [...prev.past.slice(-29), prev.present],
-        future: nextFuture,
-      };
-    });
-    Haptics.light();
-  }, [clampCartSnapshotToStock]);
-
-  const applyItemDiscount = (
-    productId: string,
-    type: 'percentage' | 'flat',
-    value: number,
-    options?: {
-      reason?: string;
-      authorizedBy?: string;
-      authorizingSupervisorId?: string;
-      authorizingSupervisorName?: string;
-      authorizingSupervisorRole?: string;
-      isSupervisorOverride?: boolean;
-    }
-  ) => {
-    const itemTarget = cart.find((i) => i.productId === productId);
-    commitCart((prev) =>
-      prev.map((item) => {
-        if (item.productId !== productId) return item;
-        if (value <= 0) {
-          return {
-            ...item,
-            discountPercent: 0,
-            discountAmount: 0,
-            discountType: undefined,
-            discountReason: undefined,
-            discountAuthorizedBy: undefined,
-            authorizingSupervisorId: undefined,
-            authorizingSupervisorName: undefined,
-            authorizingSupervisorRole: undefined,
-            performingOperatorId: undefined,
-            performingOperatorName: undefined,
-          };
-        }
-        if (type === 'flat') {
-          const boundedAmount = Math.min(item.unitPrice, Math.max(0, value));
-          return {
-            ...item,
-            discountType: 'flat',
-            discountAmount: boundedAmount,
-            discountPercent: 0,
-            discountReason: options?.reason,
-            discountAuthorizedBy: options?.authorizingSupervisorName || options?.authorizedBy,
-            authorizingSupervisorId: options?.authorizingSupervisorId,
-            authorizingSupervisorName: options?.authorizingSupervisorName,
-            authorizingSupervisorRole: options?.authorizingSupervisorRole,
-            performingOperatorId: currentCashier.id,
-            performingOperatorName: currentCashier.name,
-          };
-        } else {
-          const boundedPercent = Math.min(100, Math.max(0, value));
-          return {
-            ...item,
-            discountType: 'percentage',
-            discountPercent: boundedPercent,
-            discountAmount: 0,
-            discountReason: options?.reason,
-            discountAuthorizedBy: options?.authorizingSupervisorName || options?.authorizedBy,
-            authorizingSupervisorId: options?.authorizingSupervisorId,
-            authorizingSupervisorName: options?.authorizingSupervisorName,
-            authorizingSupervisorRole: options?.authorizingSupervisorRole,
-            performingOperatorId: currentCashier.id,
-            performingOperatorName: currentCashier.name,
-          };
-        }
-      })
-    );
-
-    // Edge Case 1: If supervisor override was performed, log to dedicated supervisor audit ledger
-    if (itemTarget && value > 0 && (options?.isSupervisorOverride || options?.authorizingSupervisorId)) {
-      logSupervisorOverride({
-        locationId: currentLocation.id,
-        locationName: currentLocation.name,
-        shiftId: activeShift?.id,
-        overrideType: 'discount',
-        performingOperatorId: currentCashier.id,
-        performingOperatorName: currentCashier.name,
-        performingOperatorRole: currentCashier.role,
-        authorizingSupervisorId: options.authorizingSupervisorId || 'Supervisor',
-        authorizingSupervisorName: options.authorizingSupervisorName || options.authorizedBy || 'Authorized Supervisor',
-        authorizingSupervisorRole: options.authorizingSupervisorRole || 'Supervisor',
-        reason: options.reason || 'Manager discount override',
-        details: {
-          productId,
-          productName: itemTarget.productName,
-          discountPercent: type === 'percentage' ? value : undefined,
-          amount: type === 'flat' ? value : undefined,
-          discountType: type,
-        },
-      });
-    }
-  };
-
-  const removeItemDiscount = (productId: string) => {
-    applyItemDiscount(productId, 'percentage', 0);
-  };
-
+  // Cart calculations, held orders, and line-item discount mutations live in CheckoutProvider.
   // Live Role Privileges & Access Control (RBAC)
   const rolePermissions: RolePermissionsMap = useMemo(() => {
     if (currentBusiness?.rolePermissions) {
@@ -10901,7 +10346,8 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         };
       }
 
-      const inCart = cart.find((c) => c.productId === match.id);
+      const currentCart = checkoutBridgeRef.current?.getCart() ?? [];
+      const inCart = currentCart.find((c) => c.productId === match.id);
       if (inCart && inCart.quantity + 1 > currLocStock) {
         soundFx.playError();
         showToast(
@@ -10918,7 +10364,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
 
       soundFx.playBarcodeBeep();
       Haptics.scanSuccess();
-      addToCart(match, 1);
+      checkoutBridgeRef.current?.addToCart(match, 1);
       showToast(`+1 ${match.name} added to cart (${currentLocation.currency} ${match.sellingPrice})`, 'success');
       return { success: true, message: `Scanned: ${match.name}`, product: match, reason: 'found' };
     }
@@ -11655,28 +11101,16 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
   // Process Payment (Server-Atomic Commit online + IndexedDB atomic_sales queue offline)
   const processPayment = async (
     paymentMethod: PaymentMethod,
-    details: {
-      mpesaPhone?: string;
-      mpesaCode?: string;
-      cashTendered?: number;
-      cashChange?: number;
-      cardLast4?: string;
-      cardNetwork?: string;
-      cardAuthCode?: string;
-      roundingDifference?: number;
-      storeCreditUsed?: number;
-      loyaltyPointsRedeemed?: number;
-      notes?: string;
-      mpesaMode?: string;
-      mpesaType?: string;
-      mpesaTarget?: string;
-      paymentProvider?: 'paystack' | 'daraja' | 'intasend';
-      paymentReference?: string;
-      splitBreakdown?: SplitPaymentTender[];
-      c2bTransId?: string;
-      deferReceiptModal?: boolean;
-    }
+    details: ProcessPaymentDetails
   ): Promise<Transaction> => {
+    const bridge = checkoutBridgeRef.current;
+    const currentCart = bridge ? bridge.getCart() : [];
+    const currentCartSubtotal = bridge ? bridge.getCartSubtotal() : 0;
+    const currentCartTax = bridge ? bridge.getCartTax() : 0;
+    const currentCartDiscount = bridge ? bridge.getCartDiscount() : 0;
+    const currentCartTotal = bridge ? bridge.getCartTotal() : 0;
+    const currentCartTaxBreakdown = bridge ? bridge.getCartTaxBreakdown() : [];
+
     // Strict Guardrail: No transaction may be tendered or completed without an open shift session
     if (!activeShift || activeShift.status !== 'open') {
       soundFx.playError();
@@ -11696,7 +11130,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     // When online against live cloud, still block obvious 0-stock items in local cache unless server overrides,
     // and let commitAtomicSaleOnServer enforce authoritative concurrent stock locks.
     if (!shouldAttemptServerAtomic) {
-      for (const cartItem of cart) {
+      for (const cartItem of currentCart) {
         const prod = allProducts.find((p) => p.id === cartItem.productId);
         const stock = prod ? (prod.stockByLocation[currentLocation.id] ?? 0) : 0;
         if (stock <= 0) {
@@ -11746,15 +11180,15 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       .padEnd(3, 'X');
     const receiptNum = `RCP-${yymmdd}-${locTag}-${randSuffix}`;
 
-    const guardrail = calculatePaymentGuardrails(cartTotal, paymentMethod);
+    const guardrail = calculatePaymentGuardrails(currentCartTotal, paymentMethod);
 
-    const itemWithOverride = cart.find((i) => i.authorizingSupervisorId || i.discountAuthorizedBy);
+    const itemWithOverride = currentCart.find((i) => i.authorizingSupervisorId || i.discountAuthorizedBy);
     const authorizingSupervisorId = itemWithOverride?.authorizingSupervisorId;
     const authorizingSupervisorName = itemWithOverride?.authorizingSupervisorName || itemWithOverride?.discountAuthorizedBy;
     const overrideType: 'discount' | 'refund' | 'void' | undefined = itemWithOverride ? 'discount' : undefined;
 
     // Customer, Loyalty, and Store Credit handling
-    const customer = selectedCustomer;
+    const customer = bridge ? bridge.getSelectedCustomer() : null;
     let loyaltyPointsEarned = 0;
     const loyaltyRate =
       loyaltySettings.pointsPerCurrencyUnit > 0 ? loyaltySettings.pointsPerCurrencyUnit : 10;
@@ -11839,7 +11273,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       ? Math.max(0, previousPoints + loyaltyPointsEarned - loyaltyPointsRedeemed)
       : undefined;
 
-    const mappedItems: CartItem[] = cart.map((item) => {
+    const mappedItems: CartItem[] = currentCart.map((item) => {
       const prod = allProducts.find((p) => p.id === item.productId);
       const resolved = resolveDynamicTaxRate(
         { category: prod?.category || (item as any).category, taxRate: item.taxRate, id: item.productId },
@@ -11906,12 +11340,12 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       clientTransactionId,
       receiptNumber: receiptNum,
       clientTimestamp: nowIso,
-      subtotal: Number(cartSubtotal.toFixed(2)),
-      taxAmount: Number(cartTax.toFixed(2)),
+      subtotal: Number(currentCartSubtotal.toFixed(2)),
+      taxAmount: Number(currentCartTax.toFixed(2)),
       taxLabel: currentBusiness?.taxSettings?.taxLabel || 'VAT',
-      taxBreakdown: cartTaxBreakdown,
+      taxBreakdown: currentCartTaxBreakdown,
       pricingType: currentBusiness?.taxSettings?.pricingType || 'inclusive',
-      discountAmount: cartDiscount,
+      discountAmount: currentCartDiscount,
       rawTotal: guardrail.rawTotal,
       roundingAmount: guardrail.roundingDifference,
       total: guardrail.payableAmount,
@@ -11961,9 +11395,9 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
           setAllCustomers((prev) =>
             prev.map((c) => (c.id === committedCust.id ? committedCust : c))
           );
-          setSelectedCustomer(null);
+          checkoutBridgeRef.current?.setSelectedCustomer(null);
         } else if (customer) {
-          setSelectedCustomer(null);
+          checkoutBridgeRef.current?.setSelectedCustomer(null);
         }
         if (commitRes.updatedC2BReceipt) {
           setC2bReceipts((prev) => {
@@ -12033,14 +11467,14 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
           ...prev,
         ]);
 
-        resetCartWith([]);
+        checkoutBridgeRef.current?.resetCartWith([]);
         if (!details.deferReceiptModal) {
           setActiveReceipt(committedTx);
         }
         soundFx.playSuccess();
         const roundingNote =
           guardrail.roundingDifference !== 0
-            ? ` (Half-up rounded from ${currentLocation.currency} ${cartTotal.toFixed(2)})`
+            ? ` (Half-up rounded from ${currentLocation.currency} ${currentCartTotal.toFixed(2)})`
             : '';
         showToast(
           `Sale #${committedTx.receiptNumber} completed — ${currentLocation.currency} ${guardrail.payableAmount.toFixed(2)}${roundingNote}`,
@@ -12101,12 +11535,12 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       authorizingSupervisorName,
       overrideType,
       items: mappedItems,
-      subtotal: Number(cartSubtotal.toFixed(2)),
-      taxAmount: Number(cartTax.toFixed(2)),
+      subtotal: Number(currentCartSubtotal.toFixed(2)),
+      taxAmount: Number(currentCartTax.toFixed(2)),
       taxLabel: currentBusiness?.taxSettings?.taxLabel || 'VAT',
-      taxBreakdown: cartTaxBreakdown,
+      taxBreakdown: currentCartTaxBreakdown,
       pricingType: currentBusiness?.taxSettings?.pricingType || 'inclusive',
-      discountAmount: cartDiscount,
+      discountAmount: currentCartDiscount,
       rawTotal: guardrail.rawTotal,
       roundingAmount: guardrail.roundingDifference,
       total: guardrail.payableAmount,
@@ -12119,7 +11553,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     };
 
     const cartDeductions = new Map<string, number>();
-    for (const ci of cart) {
+    for (const ci of currentCart) {
       cartDeductions.set(ci.productId, (cartDeductions.get(ci.productId) || 0) + ci.quantity);
     }
 
@@ -12219,7 +11653,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
           amount: -storeCreditUsed,
           balanceAfter: newStoreCreditBalance ?? ((customer.storeCreditBalance || 0) - storeCreditUsed),
           referenceId: receiptNum,
-          notes: `Sale #${receiptNum} (${paymentMethod === 'split' ? 'Split payment (Store Credit tab)' : 'Charged to credit tab'}, ${cart.length} item${cart.length > 1 ? 's' : ''})`,
+          notes: `Sale #${receiptNum} (${paymentMethod === 'split' ? 'Split payment (Store Credit tab)' : 'Charged to credit tab'}, ${currentCart.length} item${currentCart.length > 1 ? 's' : ''})`,
           recordedByCashierId: currentCashier?.id,
           recordedByCashierName: currentCashier?.name,
         };
@@ -12238,7 +11672,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       };
 
       setAllCustomers((prev) => prev.map((c) => (c.id === customer.id ? updatedCustomer : c)));
-      setSelectedCustomer(null);
+      checkoutBridgeRef.current?.setSelectedCustomer(null);
     }
 
     const logEvent: SyncLogEvent = {
@@ -12256,14 +11690,14 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     };
     setAllSyncLogs((prev) => [logEvent, ...prev]);
 
-    resetCartWith([]);
+    checkoutBridgeRef.current?.resetCartWith([]);
     if (!details.deferReceiptModal) {
       setActiveReceipt(newTx);
     }
     soundFx.playSuccess();
     const roundingNote =
       guardrail.roundingDifference !== 0
-        ? ` (Half-up rounded from ${currentLocation.currency} ${cartTotal.toFixed(2)})`
+        ? ` (Half-up rounded from ${currentLocation.currency} ${currentCartTotal.toFixed(2)})`
         : '';
     showToast(
       isDemoBusinessId(activeBusinessId)
@@ -12287,14 +11721,17 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       return false;
     }
 
-    if (cart.length === 0) {
+    const currentCart = checkoutBridgeRef.current?.getCart() ?? [];
+    const currentCartTotal = checkoutBridgeRef.current?.getCartTotal() ?? 0;
+
+    if (currentCart.length === 0) {
       soundFx.playError();
       showToast('Cart is empty. Add items before settling.', 'warning');
       return false;
     }
 
     if (!isOnlineRef.current || isDemoBusinessId(activeBusinessId)) {
-      for (const cartItem of cart) {
+      for (const cartItem of currentCart) {
         const prod = allProducts.find((p) => p.id === cartItem.productId);
         const stock = prod ? (prod.stockByLocation[currentLocation.id] ?? 0) : 0;
         if (stock <= 0) {
@@ -12311,7 +11748,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     }
 
     try {
-      const guardrail = calculatePaymentGuardrails(cartTotal, 'cash');
+      const guardrail = calculatePaymentGuardrails(currentCartTotal, 'cash');
       await processPayment('cash', {
         cashTendered: guardrail.payableAmount,
         cashChange: 0,
@@ -12327,7 +11764,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       console.error('Exact cash checkout error:', err);
       return false;
     }
-  }, [cart, allProducts, currentLocation, cartTotal, processPayment, showToast, activeShift, setIsShiftModalOpen, activeBusinessId]);
+  }, [allProducts, currentLocation, processPayment, showToast, activeShift, setIsShiftModalOpen, activeBusinessId]);
 
   // Live Daraja C2B v2 Shared Branch Inbox & SSE Stream
   const [c2bReceipts, setC2bReceipts] = useState<DarajaC2BReceipt[]>([]);
@@ -12637,11 +12074,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
   const settleCartWithC2BReceipt = useCallback(
     async (
       receipt: DarajaC2BReceipt,
-      options?: {
-        deferReceiptModal?: boolean;
-        onStageChange?: (stage: 'claiming' | 'committing') => void;
-        onCommitted?: (tx: Transaction) => void;
-      }
+      options?: SettleCartWithC2BOptions
     ): Promise<boolean> => {
       if (!activeShift || activeShift.status !== 'open') {
         soundFx.playError();
@@ -12653,13 +12086,16 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         return false;
       }
 
-      if (cart.length === 0) {
+      const currentCart = checkoutBridgeRef.current?.getCart() ?? [];
+      const currentCartTotal = checkoutBridgeRef.current?.getCartTotal() ?? 0;
+
+      if (currentCart.length === 0) {
         soundFx.playError();
         showToast('Cart is empty. Add items or use Apply / Split in checkout.', 'warning');
         return false;
       }
 
-      for (const cartItem of cart) {
+      for (const cartItem of currentCart) {
         const prod = allProducts.find((p) => p.id === cartItem.productId);
         const stock = prod ? (prod.stockByLocation[currentLocation.id] ?? 0) : 0;
         if (stock <= 0) {
@@ -12680,10 +12116,10 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         }
       }
 
-      if (Math.abs(receipt.transAmount - cartTotal) > 0.5) {
+      if (Math.abs(receipt.transAmount - currentCartTotal) > 0.5) {
         soundFx.playError();
         showToast(
-          `M-Pesa amount (${currentLocation.currency} ${receipt.transAmount.toFixed(2)}) differs from cart (${currentLocation.currency} ${cartTotal.toFixed(2)}). Use Apply / Split instead.`,
+          `M-Pesa amount (${currentLocation.currency} ${receipt.transAmount.toFixed(2)}) differs from cart (${currentLocation.currency} ${currentCartTotal.toFixed(2)}). Use Apply / Split instead.`,
           'warning'
         );
         return false;
@@ -12733,8 +12169,6 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       activeShift,
       allProducts,
       attachSaleToC2BReceipt,
-      cart,
-      cartTotal,
       claimC2BReceiptForCheckout,
       currentLocation,
       processPayment,
@@ -13069,8 +12503,8 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
             updatedAt: timestamp,
           };
           setAllCustomers((prev) => prev.map((c) => (c.id === matchingCust.id ? updatedCust : c)));
-          if (selectedCustomer?.id === matchingCust.id) {
-            setSelectedCustomer(updatedCust);
+          if (checkoutBridgeRef.current?.getSelectedCustomer()?.id === matchingCust.id) {
+            checkoutBridgeRef.current.setSelectedCustomer(updatedCust);
           }
           void queueMutationToOutbox({
             businessId: matchingCust.businessId || activeBusinessId,
@@ -13478,7 +12912,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       setAllShifts(updatedShiftsSnapshot);
 
       // Clear any pending register cart items and receipts on shift close
-      resetCartWith([]);
+      checkoutBridgeRef.current?.resetCartWith([]);
       setActiveReceipt(null);
 
       // Automatic OPFS binary checkpoint on every Shift Close
@@ -17019,7 +16453,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
               localStorage.setItem(STORAGE_KEYS.CURRENT_LOC, targetLocationId);
             }
 
-            clearCart();
+            checkoutBridgeRef.current?.resetCartWith([]);
             setActiveReceipt(null);
             setActiveRefundReceipt(null);
             setLastStaffLoginError(null);
@@ -19372,9 +18806,9 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         setOlderTransactionsLoadedFrom(null);
 
         // Reset register, receipts, modals, and transient UI state
-        resetCartWith([]);
-        setHeldOrders([]);
-        setSelectedCustomer(null);
+        checkoutBridgeRef.current?.resetCartWith([]);
+        checkoutBridgeRef.current?.resetHeldOrders();
+        checkoutBridgeRef.current?.setSelectedCustomer(null);
         setActiveReceipt(null);
         setActiveRefundReceipt(null);
         setIsReturnsModalOpen(false);
@@ -19717,36 +19151,14 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         searchCatalogPageOnServer,
         syncR2InventoryMirrorNow,
 
-        cart,
-        canUndoCart,
-        canRedoCart,
-        undoCartAction,
-        redoCartAction,
-        addToCart,
-        updateCartQuantity,
-        removeFromCart,
-        clearCart,
-        applyItemDiscount,
-        removeItemDiscount,
         hasDiscountPermission,
         verifyManagerOverridePin,
-        cartSubtotal,
-        cartTax,
-        cartTaxBreakdown,
-        cartDiscount,
-        cartTotal,
-        heldOrders,
-        holdActiveCart,
-        resumeHeldOrder,
-        discardHeldOrder,
         isSellingMode,
         enterSellingMode,
         verifyAndExitSellingMode,
 
         // Customer & Store Credit Directory (CRM)
         customers,
-        selectedCustomer,
-        setSelectedCustomer,
         addCustomer,
         updateCustomer,
         deleteCustomer,
@@ -19796,8 +19208,6 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         openReceiptAndPrint,
         activeRefundReceipt,
         setActiveRefundReceipt,
-        processPayment,
-        settleExactCash,
         c2bReceipts,
         c2bStreamStatus,
         dismissedC2BIds,
@@ -19808,7 +19218,6 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         claimC2BReceiptForCheckout,
         attachSaleToC2BReceipt,
         releaseClaimedC2BReceipt,
-        settleCartWithC2BReceipt,
         processRefund,
         retryTransactionEtims,
         retryRefundCreditNote,
@@ -19874,7 +19283,25 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         logAdminActivity,
       }}
     >
-      {children}
+      <CheckoutProvider
+        checkoutBridgeRef={checkoutBridgeRef}
+        activeBusinessId={activeBusinessId}
+        currentBusiness={currentBusiness}
+        currentLocation={currentLocation}
+        currentCashier={currentCashier}
+        allProducts={allProducts}
+        customers={customers}
+        activeShift={activeShift}
+        setIsShiftModalOpen={setIsShiftModalOpen}
+        showToast={showToast}
+        logSupervisorOverride={logSupervisorOverride}
+        getTenantHeldOrdersKey={STORAGE_KEYS.getTenantHeldOrdersKey}
+        processPayment={processPayment}
+        settleExactCash={settleExactCash}
+        settleCartWithC2BReceipt={settleCartWithC2BReceipt}
+      >
+        {children}
+      </CheckoutProvider>
     </PosContext.Provider>
   );
 };

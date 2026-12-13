@@ -10,6 +10,7 @@ import {
   PackagePlus,
 } from 'lucide-react';
 import { usePos } from '../context/PosContext';
+import { useCheckout } from '../context/CheckoutContext';
 import { Product } from '../types';
 import { ScannerBurstMetadata } from '../utils/backgroundScanner';
 import { ModalOverlay } from './common/MotionPrimitives';
@@ -37,12 +38,12 @@ export const InventoryQuickCheckHUD: React.FC<InventoryQuickCheckHUDProps> = ({
     currentBusiness,
     locations,
     addProduct,
-    addToCart,
     showToast,
     soundFx,
     activeShift,
     can,
   } = usePos();
+  const { addToCart } = useCheckout();
 
   const canManageInventory = can('manageInventory');
   const canViewCost = can('viewCostPrice');

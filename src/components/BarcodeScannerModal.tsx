@@ -24,6 +24,7 @@ import {
 } from 'lucide-react';
 import type { BrowserMultiFormatReader } from '@zxing/library';
 import { usePos } from '../context/PosContext';
+import { useCheckout } from '../context/CheckoutContext';
 import { soundFx } from '../utils/audio';
 import { BarcodeVisual } from './BarcodeVisual';
 import { Product } from '../types';
@@ -59,8 +60,8 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({ isOpen
     lookupProductByCodeInCloud,
     openUnknownBarcodeModal,
     currentLocation,
-    cart,
   } = usePos();
+  const { cart } = useCheckout();
 
   const [manualCode, setManualCode] = useState('');
   const [cameraError, setCameraError] = useState<string | null>(null);

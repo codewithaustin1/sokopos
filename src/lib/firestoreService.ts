@@ -12,6 +12,7 @@ import {
   orderBy,
   limit,
   startAfter,
+  documentId,
   onSnapshot,
   writeBatch,
   Unsubscribe,
@@ -387,18 +388,97 @@ async function commitBatchDeletes(refs: DocumentReference[]): Promise<number> {
   return deleted;
 }
 
+const FIRESTORE_PURGE_PAGE_LIMIT = FIRESTORE_BATCH_LIMIT;
+const FIRESTORE_PURGE_MAX_PAGES = 250;
+
+async function purgeCollectionByBusinessInBatches(
+  collName: string,
+  businessId: string,
+  throwOnError = false
+): Promise<number> {
+  if (!db) return 0;
+  let totalDeleted = 0;
+  for (let page = 0; page < FIRESTORE_PURGE_MAX_PAGES; page++) {
+    if (isFirestoreQuotaCooldownActive()) break;
+    try {
+      const q = query(
+        collection(db, collName),
+        where('businessId', '==', businessId),
+        limit(FIRESTORE_PURGE_PAGE_LIMIT)
+      );
+      const snap = await getDocs(q);
+      if (snap.empty) break;
+      const batchCount = await commitBatchDeletes(snap.docs.map((d) => d.ref));
+      totalDeleted += batchCount;
+      if (batchCount === 0 || snap.size < FIRESTORE_PURGE_PAGE_LIMIT) break;
+    } catch (err) {
+      if (isFirestoreQuotaError(err)) {
+        markFirestoreQuotaExceeded();
+        break;
+      }
+      if (throwOnError) {
+        handleFirestoreError(err, OperationType.DELETE, collName);
+      }
+      logFirestoreErrorInfo(err, OperationType.DELETE, collName);
+      break;
+    }
+  }
+  return totalDeleted;
+}
+
+const DEFAULT_DIRECTORY_PAGE_SIZE = 200;
+
+async function fetchCollectionCursorPages<T>(params: {
+  path: string;
+  constraints?: any[];
+  pageSize?: number;
+  maxDocs?: number;
+}): Promise<T[]> {
+  if (!db) return [];
+  const pageSize = Math.min(Math.max(1, params.pageSize ?? DEFAULT_DIRECTORY_PAGE_SIZE), 500);
+  const maxDocs = Math.max(pageSize, params.maxDocs ?? 1000);
+  const baseConstraints = params.constraints ?? [];
+  const collected: T[] = [];
+  let cursorDoc: QueryDocumentSnapshot<DocumentData> | null = null;
+
+  while (collected.length < maxDocs) {
+    if (isFirestoreQuotaCooldownActive()) break;
+    const remaining = maxDocs - collected.length;
+    const batchLimit = Math.min(pageSize, remaining);
+    const queryConstraints: any[] = [
+      ...baseConstraints,
+      orderBy(documentId(), 'asc'),
+      ...(cursorDoc ? [startAfter(cursorDoc)] : []),
+      limit(batchLimit),
+    ];
+
+    const snap = await getDocs(query(collection(db, params.path), ...queryConstraints));
+    if (snap.empty) break;
+    for (const docSnap of snap.docs) {
+      collected.push(docSnap.data() as T);
+    }
+    cursorDoc = snap.docs[snap.docs.length - 1];
+    if (snap.size < batchLimit) break;
+  }
+
+  return collected.slice(0, maxDocs);
+}
+
 // -------------------------------------------------------------
 // Tenant Businesses Firestore API
 // -------------------------------------------------------------
-export async function getBusinessesFromFirestore(): Promise<Business[]> {
+export async function getBusinessesFromFirestore(maxDocs = 1000): Promise<Business[]> {
   if (!db || !auth.currentUser || isFirestoreQuotaCooldownActive()) return [];
   if (!isCurrentUserSuperAdmin()) {
     return getBusinessesByOwnerEmailFromFirestore(auth.currentUser.email || '');
   }
   const path = 'businesses';
   try {
-    const snap = await getDocs(collection(db, path));
-    return snap.docs.map((d) => d.data() as Business);
+    return await fetchCollectionCursorPages<Business>({
+      path,
+      pageSize: DEFAULT_DIRECTORY_PAGE_SIZE,
+      maxDocs: Math.min(Math.max(1, maxDocs), 1000),
+    });
   } catch (error) {
     if (isFirestoreQuotaError(error)) {
       markFirestoreQuotaExceeded();
@@ -448,12 +528,22 @@ export async function getBusinessesByOwnerEmailFromFirestore(email: string): Pro
   const path = 'businesses';
   try {
     const lowerEmail = cleanEmail.toLowerCase();
-    const qLower = query(collection(db, path), where('ownerEmail', '==', lowerEmail));
+    const qLower = query(
+      collection(db, path),
+      where('ownerEmail', '==', lowerEmail),
+      orderBy(documentId(), 'asc'),
+      limit(100)
+    );
     const snapLower = await getDocs(qLower);
     const results = snapLower.docs.map((d) => d.data() as Business);
 
     if (results.length === 0 && cleanEmail !== lowerEmail && isCurrentUserSuperAdmin()) {
-      const qExact = query(collection(db, path), where('ownerEmail', '==', cleanEmail));
+      const qExact = query(
+        collection(db, path),
+        where('ownerEmail', '==', cleanEmail),
+        orderBy(documentId(), 'asc'),
+        limit(100)
+      );
       const snapExact = await getDocs(qExact);
       return snapExact.docs.map((d) => d.data() as Business);
     }
@@ -839,19 +929,8 @@ export async function purgeTenantAllDataFromFirestore(businessId: string): Promi
   ];
 
   for (const collName of collectionsToPurge) {
-    try {
-      const q = query(collection(db, collName), where('businessId', '==', businessId));
-      const snap = await getDocs(q);
-      if (!snap.empty) {
-        purgedRecords += await commitBatchDeletes(snap.docs.map((d) => d.ref));
-      }
-    } catch (err) {
-      if (isFirestoreQuotaError(err)) {
-        markFirestoreQuotaExceeded();
-        break;
-      }
-      logFirestoreErrorInfo(err, OperationType.DELETE, collName);
-    }
+    if (isFirestoreQuotaCooldownActive()) break;
+    purgedRecords += await purgeCollectionByBusinessInBatches(collName, businessId, false);
   }
 
   return { purgedRecords };
@@ -964,6 +1043,7 @@ export async function getTenantProductsPageFromFirestore(
     if (withOrderByName) {
       constraints.push(orderBy('name', 'asc'));
     }
+    constraints.push(orderBy(documentId(), 'asc'));
     if (options?.cursorDoc) {
       constraints.push(startAfter(options.cursorDoc));
     }
@@ -1014,6 +1094,7 @@ export async function getTenantProductsPageFromFirestore(
         const qFallback = query(
           collection(db, path),
           where('businessId', '==', businessId),
+          orderBy(documentId(), 'asc'),
           ...(options?.cursorDoc ? [startAfter(options.cursorDoc)] : []),
           limit(pageSize + 1)
         );
@@ -1442,13 +1523,19 @@ export async function batchDeleteProductsFromFirestore(productIds: string[]): Pr
 // -------------------------------------------------------------
 // Tenant Categories Firestore API (Unique per Shop)
 // -------------------------------------------------------------
-export async function getTenantCategoriesFromFirestore(businessId: string): Promise<Category[]> {
+export async function getTenantCategoriesFromFirestore(
+  businessId: string,
+  maxDocs = 500
+): Promise<Category[]> {
   if (!db || !businessId || isDemoBusinessId(businessId) || !auth.currentUser || isFirestoreQuotaCooldownActive()) return [];
   const path = 'categories';
   try {
-    const q = query(collection(db, path), where('businessId', '==', businessId));
-    const snap = await getDocs(q);
-    return snap.docs.map((d) => d.data() as Category);
+    return await fetchCollectionCursorPages<Category>({
+      path,
+      constraints: [where('businessId', '==', businessId)],
+      pageSize: DEFAULT_DIRECTORY_PAGE_SIZE,
+      maxDocs: Math.min(Math.max(1, maxDocs), 500),
+    });
   } catch (error) {
     if (!auth.currentUser || isFirestoreQuotaError(error)) {
       if (isFirestoreQuotaError(error)) markFirestoreQuotaExceeded();
@@ -1470,7 +1557,12 @@ export function subscribeToTenantLocations(
     return () => {};
   }
   const path = 'locations';
-  const q = query(collection(db, path), where('businessId', '==', businessId));
+  const q = query(
+    collection(db, path),
+    where('businessId', '==', businessId),
+    orderBy(documentId(), 'asc'),
+    limit(100)
+  );
   return onSnapshot(
     q,
     (snap) => {
@@ -1519,13 +1611,19 @@ export async function saveLocationToFirestore(loc: Location): Promise<void> {
 // -------------------------------------------------------------
 // Tenant Cashiers / Staff Firestore API
 // -------------------------------------------------------------
-export async function getTenantCashiersFromFirestore(businessId: string): Promise<Cashier[]> {
+export async function getTenantCashiersFromFirestore(
+  businessId: string,
+  maxDocs = 500
+): Promise<Cashier[]> {
   if (!db || !businessId || isDemoBusinessId(businessId) || !auth.currentUser || isFirestoreQuotaCooldownActive()) return [];
   const path = 'cashiers';
   try {
-    const q = query(collection(db, path), where('businessId', '==', businessId));
-    const snap = await getDocs(q);
-    return snap.docs.map((d) => d.data() as Cashier);
+    return await fetchCollectionCursorPages<Cashier>({
+      path,
+      constraints: [where('businessId', '==', businessId)],
+      pageSize: DEFAULT_DIRECTORY_PAGE_SIZE,
+      maxDocs: Math.min(Math.max(1, maxDocs), 500),
+    });
   } catch (error) {
     if (!auth.currentUser || isFirestoreQuotaError(error)) {
       if (isFirestoreQuotaError(error)) markFirestoreQuotaExceeded();
@@ -1612,10 +1710,12 @@ export async function getTenantTransactionsRangeFromFirestore(
         );
       }
       try {
+        const fallbackCap = Math.min(Math.max(1, maxDocs), 500);
         const fallbackQ = query(
           collection(db, path),
           where('businessId', '==', businessId),
-          limit(Math.max(maxDocs, 2000))
+          orderBy(documentId(), 'asc'),
+          limit(fallbackCap)
         );
         const fallbackSnap = await getDocs(fallbackQ);
         return sortTransactionsNewestFirst(
@@ -1685,7 +1785,7 @@ export async function getTenantTransactionsPageFromFirestore(
     if (endIso) {
       constraints.push(where('timestamp', '<=', endIso));
     }
-    constraints.push(orderBy('timestamp', 'desc'));
+    constraints.push(orderBy('timestamp', 'desc'), orderBy(documentId(), 'desc'));
     if (cursor) {
       constraints.push(startAfter(cursor));
     }
@@ -1711,13 +1811,14 @@ export async function getTenantTransactionsPageFromFirestore(
     const errMsg = String(error?.message || '').toLowerCase();
     if (error?.code === 'failed-precondition' || errMsg.includes('index')) {
       try {
-        // Fallback while composite indexes build: drop locationId or orderBy filter cleanly
+        // Fallback while composite indexes build: drop locationId filter cleanly
         const fallbackQ = query(
           collection(db, path),
           where('businessId', '==', businessId),
           ...(startIso ? [where('timestamp', '>=', startIso)] : []),
           ...(endIso ? [where('timestamp', '<=', endIso)] : []),
           orderBy('timestamp', 'desc'),
+          orderBy(documentId(), 'desc'),
           ...(cursor ? [startAfter(cursor)] : []),
           limit(fetchLimit)
         );
@@ -1886,7 +1987,8 @@ export function subscribeToTenantTransactions(
   if (!db || !businessId || isDemoBusinessId(businessId) || !auth.currentUser || isFirestoreQuotaCooldownActive()) {
     return () => {};
   }
-  const { windowDays = 7, maxDocs = 4000 } = options;
+  const { windowDays = 7, maxDocs = 500 } = options;
+  const boundedMaxDocs = Math.min(Math.max(1, maxDocs), 500);
   const cutoffIso = new Date(Date.now() - windowDays * 24 * 60 * 60 * 1000).toISOString();
   const path = 'transactions';
 
@@ -1898,7 +2000,8 @@ export function subscribeToTenantTransactions(
     const fallbackQ = query(
       collection(db, path),
       where('businessId', '==', businessId),
-      limit(Math.max(maxDocs, 4500))
+      orderBy(documentId(), 'asc'),
+      limit(boundedMaxDocs)
     );
     activeUnsub = onSnapshot(
       fallbackQ,
@@ -1907,7 +2010,7 @@ export function subscribeToTenantTransactions(
           snap.docs
             .map((d) => d.data() as Transaction)
             .filter((tx) => !tx.timestamp || tx.timestamp >= cutoffIso)
-        ).slice(0, maxDocs);
+        ).slice(0, boundedMaxDocs);
         onData(docs);
       },
       (error) => {
@@ -1929,7 +2032,8 @@ export function subscribeToTenantTransactions(
     where('businessId', '==', businessId),
     where('timestamp', '>=', cutoffIso),
     orderBy('timestamp', 'desc'),
-    limit(maxDocs)
+    orderBy(documentId(), 'desc'),
+    limit(boundedMaxDocs)
   );
 
   activeUnsub = onSnapshot(
@@ -2039,19 +2143,7 @@ export async function savePurgedSalesBackupToFirestore(backup: StoreSalesBackup)
 
 export async function purgeTenantTransactionsFromFirestore(businessId: string): Promise<number> {
   if (!db || !businessId || !auth.currentUser || isDemoBusinessId(businessId) || isFirestoreQuotaCooldownActive()) return 0;
-  const path = 'transactions';
-  try {
-    const q = query(collection(db, path), where('businessId', '==', businessId));
-    const snap = await getDocs(q);
-    if (snap.empty) return 0;
-    return await commitBatchDeletes(snap.docs.map((d) => d.ref));
-  } catch (error) {
-    if (isFirestoreQuotaError(error)) {
-      markFirestoreQuotaExceeded();
-      return 0;
-    }
-    handleFirestoreError(error, OperationType.DELETE, path);
-  }
+  return purgeCollectionByBusinessInBatches('transactions', businessId, true);
 }
 
 // -------------------------------------------------------------
@@ -3108,40 +3200,50 @@ export async function savePricingTiersToFirestore(
 // -------------------------------------------------------------
 // Customers & Store Credit Directory (Tenant Scoped)
 // -------------------------------------------------------------
-export async function getTenantCustomersFromFirestore(businessId: string): Promise<Customer[]> {
+export async function getTenantCustomersFromFirestore(
+  businessId: string,
+  maxDocs = 2000
+): Promise<Customer[]> {
   if (!db || !businessId || isDemoBusinessId(businessId) || !auth.currentUser || isFirestoreQuotaCooldownActive()) return [];
   try {
-    const q = query(collection(db, 'customers'), where('businessId', '==', businessId));
-    const snap = await getDocs(q);
-    const customers: Customer[] = [];
-    snap.forEach((d) => customers.push(d.data() as Customer));
-    return customers;
+    return await fetchCollectionCursorPages<Customer>({
+      path: 'customers',
+      constraints: [where('businessId', '==', businessId)],
+      pageSize: DEFAULT_DIRECTORY_PAGE_SIZE,
+      maxDocs: Math.min(Math.max(1, maxDocs), 2000),
+    });
   } catch (error) {
     if (!auth.currentUser || isFirestoreQuotaError(error)) {
       if (isFirestoreQuotaError(error)) markFirestoreQuotaExceeded();
       return [];
     }
     handleFirestoreError(error, OperationType.LIST, 'customers');
+    return [];
   }
 }
 
 // -------------------------------------------------------------
 // Suppliers Management (Tenant Scoped)
 // -------------------------------------------------------------
-export async function getTenantSuppliersFromFirestore(businessId: string): Promise<Supplier[]> {
+export async function getTenantSuppliersFromFirestore(
+  businessId: string,
+  maxDocs = 500
+): Promise<Supplier[]> {
   if (!db || !businessId || isDemoBusinessId(businessId) || !auth.currentUser || isFirestoreQuotaCooldownActive()) return [];
   try {
-    const q = query(collection(db, 'suppliers'), where('businessId', '==', businessId));
-    const snap = await getDocs(q);
-    const suppliers: Supplier[] = [];
-    snap.forEach((d) => suppliers.push(d.data() as Supplier));
-    return suppliers;
+    return await fetchCollectionCursorPages<Supplier>({
+      path: 'suppliers',
+      constraints: [where('businessId', '==', businessId)],
+      pageSize: DEFAULT_DIRECTORY_PAGE_SIZE,
+      maxDocs: Math.min(Math.max(1, maxDocs), 500),
+    });
   } catch (error) {
     if (!auth.currentUser || isFirestoreQuotaError(error)) {
       if (isFirestoreQuotaError(error)) markFirestoreQuotaExceeded();
       return [];
     }
     handleFirestoreError(error, OperationType.LIST, 'suppliers');
+    return [];
   }
 }
 

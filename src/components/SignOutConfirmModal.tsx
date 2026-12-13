@@ -1,6 +1,7 @@
 import React from 'react';
 import { LogOut, AlertTriangle, X, ShieldAlert, ShoppingBag } from 'lucide-react';
 import { usePos } from '../context/PosContext';
+import { useCheckout } from '../context/CheckoutContext';
 import { isSuperAdminEmail } from '../data/initialData';
 import { ModalOverlay } from './common/MotionPrimitives';
 
@@ -17,13 +18,12 @@ export const SignOutConfirmModal: React.FC<SignOutConfirmModalProps> = ({
     currentUser,
     currentBusiness,
     currentLocation,
-    cart,
-    cartTotal,
     logout,
     activeShift,
     isDemoSession,
     isAuthTransitioning,
   } = usePos();
+  const { cart, cartTotal } = useCheckout();
 
   const isShiftOpen = !!activeShift && activeShift.status === 'open';
 

@@ -25,6 +25,11 @@ export const prefetchEssentialPosChunks = (): void => {
     () => import('../components/InventoryView'),
     () => import('../components/SupplierManagementView'),
     () => import('../components/AnalyticsView'),
+    () => import('../components/ReportsView'),
+    () => import('../components/CloudSyncView'),
+    () => import('../components/StaffManagementView'),
+    () => import('../components/BusinessProfileSettingsModal'),
+    () => import('../components/SuperAdminDashboardModal'),
   ];
 
   // Stagger slightly so we don't spike main-thread contention all at once

@@ -19,6 +19,7 @@ import {
 } from 'lucide-react';
 import { Customer } from '../types';
 import { usePos } from '../context/PosContext';
+import { useCheckout } from '../context/CheckoutContext';
 import { CustomerFormModal } from './CustomerFormModal';
 import { CustomerCreditAdjustmentModal } from './CustomerCreditAdjustmentModal';
 import { CustomerDetailModal } from './CustomerDetailModal';
@@ -48,8 +49,6 @@ export const CustomerManagementView: React.FC<CustomerManagementViewProps> = ({
     customers,
     currentBusiness,
     currentLocation,
-    setSelectedCustomer,
-    selectedCustomer,
     showToast,
     openBusinessSettings,
     refreshTenantCustomers,
@@ -60,6 +59,7 @@ export const CustomerManagementView: React.FC<CustomerManagementViewProps> = ({
     logAdminActivity,
     requireCapability,
   } = usePos();
+  const { selectedCustomer, setSelectedCustomer } = useCheckout();
 
   const hasLoyaltyAndCredit = isSuperAdmin || entitlements.capabilities.loyaltyAndStoreCredit;
   const canRevealPii = canViewUnmaskedCustomerPii(currentUser?.role, isSuperAdmin);

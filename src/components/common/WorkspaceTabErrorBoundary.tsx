@@ -1,6 +1,7 @@
 import { Component, ErrorInfo, ReactNode } from 'react';
 import { AlertTriangle, RefreshCw, RotateCcw } from 'lucide-react';
 import {
+  forceChunkRecoveryReload,
   isChunkLoadError,
   isStaleReactHookMismatchError,
   triggerGuardedPageReload,
@@ -62,6 +63,13 @@ export class WorkspaceTabErrorBoundary extends Component<
   }
 
   private handleRetryModule = () => {
+    if (
+      isChunkLoadError(this.state.error) ||
+      isStaleReactHookMismatchError(this.state.error)
+    ) {
+      forceChunkRecoveryReload();
+      return;
+    }
     this.setState((prev) => ({
       hasError: false,
       error: null,

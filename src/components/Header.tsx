@@ -20,6 +20,7 @@ import {
 } from 'lucide-react';
 import { AnimatePresence, motion } from 'framer-motion';
 import { usePos } from '../context/PosContext';
+import { useCheckout } from '../context/CheckoutContext';
 import { ScannerStatusBadge } from './ScannerStatusBadge';
 import { AppLogo } from './common/AppLogo';
 import { PWAInstallButton } from './PWAInstallButton';
@@ -68,12 +69,14 @@ export const Header: React.FC<HeaderProps> = ({
     isSellingMode,
     isDemoSession,
     enterSellingMode,
+    t,
+  } = usePos();
+  const {
     canUndoCart,
     canRedoCart,
     undoCartAction,
     redoCartAction,
-    t,
-  } = usePos();
+  } = useCheckout();
 
   const [isLocationMenuOpen, setIsLocationMenuOpen] = useState(false);
   const [isUserMenuOpen, setIsUserMenuOpen] = useState(false);

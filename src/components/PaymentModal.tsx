@@ -31,6 +31,7 @@ import { AnimatePresence } from 'framer-motion';
 import QRCode from 'qrcode';
 import { DarajaC2BReceipt, PaymentMethod, SplitPaymentTender, Transaction } from '../types';
 import { SaleStockConflictError, usePos } from '../context/PosContext';
+import { useCheckout } from '../context/CheckoutContext';
 import type { SaleStockConflict } from '../lib/posServerApi';
 import { maskPhoneNumber } from '../utils/privacyAndKraSecurity';
 import { auth } from '../lib/firebase';
@@ -56,23 +57,12 @@ interface PaymentModalProps {
 
 export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, initialMethod }) => {
   const {
-    cart,
-    cartSubtotal,
-    cartTax,
-    cartDiscount,
-    cartTotal,
-    cartTaxBreakdown,
     currentBusiness,
     currentLocation,
-    processPayment,
-    updateCartQuantity,
-    removeFromCart,
     products,
     autoPrintReceipt,
     setAutoPrintReceipt,
     activeShift,
-    selectedCustomer,
-    setSelectedCustomer,
     showToast,
     soundFx,
     currentUser,
@@ -96,6 +86,19 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
     setActiveReceipt,
     openReceiptAndPrint,
   } = usePos();
+  const {
+    cart,
+    cartSubtotal,
+    cartTax,
+    cartDiscount,
+    cartTotal,
+    cartTaxBreakdown,
+    processPayment,
+    updateCartQuantity,
+    removeFromCart,
+    selectedCustomer,
+    setSelectedCustomer,
+  } = useCheckout();
 
   const canUseStoreCredit = isSuperAdmin || entitlements.capabilities.loyaltyAndStoreCredit;
   const canRedeemLoyalty = can('manageLoyalty');
