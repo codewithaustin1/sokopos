@@ -1012,6 +1012,169 @@ export async function fetchDarajaC2BInbox(
   }
 }
 
+export function subscribeToDarajaC2BStream(params: {
+  businessId: string;
+  locationId?: string;
+  getToken: () => Promise<string | null>;
+  onSnapshot: (receipts: import('../types').DarajaC2BReceipt[]) => void;
+  onEvent: (
+    event: 'c2b_received' | 'c2b_claimed' | 'c2b_released',
+    receipt: import('../types').DarajaC2BReceipt
+  ) => void;
+  onStatusChange?: (status: C2BStreamConnectionStatus) => void;
+  onFatalFallback?: (reason: 'auth' | 'unsupported') => void;
+}): () => void {
+  let disposed = false;
+  let activeAbort: AbortController | null = null;
+  let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  let retryDelayMs = 1500;
+
+  const scheduleReconnect = () => {
+    if (disposed) return;
+    if (reconnectTimer) clearTimeout(reconnectTimer);
+    const delay = retryDelayMs;
+    retryDelayMs = Math.min(30_000, Math.round(retryDelayMs * 1.8));
+    reconnectTimer = setTimeout(() => {
+      void connect();
+    }, delay);
+  };
+
+  const connect = async () => {
+    if (disposed) return;
+    params.onStatusChange?.('connecting');
+    const token = await params.getToken().catch(() => null);
+    if (disposed) return;
+    if (!token) {
+      params.onStatusChange?.('offline');
+      params.onFatalFallback?.('auth');
+      return;
+    }
+
+    const qs = new URLSearchParams({ businessId: params.businessId });
+    if (params.locationId) qs.set('locationId', params.locationId);
+
+    const controller = new AbortController();
+    activeAbort = controller;
+
+    try {
+      const resp = await fetch(
+        resolveApiUrl(`/api/merchants/daraja/c2b/stream?${qs.toString()}`),
+        {
+          method: 'GET',
+          headers: {
+            Accept: 'text/event-stream',
+            Authorization: `Bearer ${token}`,
+          },
+          signal: controller.signal,
+        }
+      );
+
+      if (disposed) return;
+      if (resp.status === 401 || resp.status === 403) {
+        params.onStatusChange?.('offline');
+        params.onFatalFallback?.('auth');
+        return;
+      }
+      if (!resp.ok || !resp.body || typeof resp.body.getReader !== 'function') {
+        if (resp.ok && (!resp.body || typeof resp.body.getReader !== 'function')) {
+          params.onFatalFallback?.('unsupported');
+          return;
+        }
+        params.onStatusChange?.('reconnecting');
+        scheduleReconnect();
+        return;
+      }
+
+      retryDelayMs = 1500;
+      params.onStatusChange?.('connected');
+
+      const reader = resp.body.getReader();
+      const decoder = new TextDecoder('utf-8');
+      let buffer = '';
+
+      const processBlock = (rawBlock: string) => {
+        const lines = rawBlock.split(/\r?\n/);
+        let eventName = 'message';
+        const dataLines: string[] = [];
+        for (const line of lines) {
+          if (!line || line.startsWith(':')) continue;
+          if (line.startsWith('event:')) {
+            eventName = line.slice(6).trim();
+          } else if (line.startsWith('data:')) {
+            dataLines.push(line.slice(5).trimStart());
+          }
+        }
+        if (dataLines.length === 0) return;
+        try {
+          const parsed = JSON.parse(dataLines.join('\n'));
+          if (eventName === 'snapshot' && Array.isArray(parsed?.receipts)) {
+            params.onSnapshot(parsed.receipts);
+          } else if (
+            (eventName === 'c2b_received' ||
+              eventName === 'c2b_claimed' ||
+              eventName === 'c2b_released') &&
+            parsed?.receipt
+          ) {
+            params.onEvent(eventName, parsed.receipt);
+          }
+        } catch {
+          // ignore malformed SSE frame
+        }
+      };
+
+      while (!disposed) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        if (!value) continue;
+        buffer += decoder.decode(value, { stream: true });
+        let sepIdx = buffer.indexOf('\n\n');
+        let sepLen = 2;
+        const crlfIdx = buffer.indexOf('\r\n\r\n');
+        if (crlfIdx !== -1 && (sepIdx === -1 || crlfIdx < sepIdx)) {
+          sepIdx = crlfIdx;
+          sepLen = 4;
+        }
+        while (sepIdx !== -1) {
+          const block = buffer.slice(0, sepIdx);
+          buffer = buffer.slice(sepIdx + sepLen);
+          processBlock(block);
+          sepIdx = buffer.indexOf('\n\n');
+          sepLen = 2;
+          const nextCrlf = buffer.indexOf('\r\n\r\n');
+          if (nextCrlf !== -1 && (sepIdx === -1 || nextCrlf < sepIdx)) {
+            sepIdx = nextCrlf;
+            sepLen = 4;
+          }
+        }
+      }
+
+      if (!disposed) {
+        params.onStatusChange?.('reconnecting');
+        scheduleReconnect();
+      }
+    } catch {
+      if (!disposed && !controller.signal.aborted) {
+        params.onStatusChange?.('reconnecting');
+        scheduleReconnect();
+      }
+    }
+  };
+
+  void connect();
+
+  return () => {
+    disposed = true;
+    if (reconnectTimer) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
+    if (activeAbort) {
+      activeAbort.abort();
+      activeAbort = null;
+    }
+  };
+}
+
 export async function claimDarajaC2BReceipt(
   payload: {
     businessId: string;

@@ -11,8 +11,11 @@ import {
   getCloudDocWithMeta,
   listCloudDocs,
   queryCloudDocs,
+  runCloudStructuredQuery,
+  toCloudFirestoreValue,
   tryAcquireOrRenewCloudLease,
 } from './cloudStateStore';
+import { getJsonFromR2, getR2ConfigStatus, putJsonToR2 } from './r2Storage';
 
 function fmtMoney(currency: string, n: number | undefined): string {
   return `${currency} ${Number(n || 0).toLocaleString(undefined, {
@@ -340,6 +343,10 @@ export async function dispatchShiftSummaryEmailServer(params: {
     params.fallbackBearerToken
   ).catch(() => {});
 
+  if (deliveryStatus === 'sent' && params.dispatchType === 'daily_eod') {
+    markShiftDispatchDone(params.dispatchId);
+  }
+
   return {
     ok: deliveryStatus === 'sent',
     status: deliveryStatus === 'sent' ? 200 : isResendConfigured ? 502 : 503,
@@ -371,6 +378,215 @@ function getLocalHourAndDateKey(now: Date, timeZone: string): { hour: number; da
       dateKey: now.toISOString().slice(0, 10),
     };
   }
+}
+
+const ENABLED_BIZ_CACHE_TTL_MS = 30 * 60_000;
+const BRANCH_CACHE_TTL_MS = 6 * 60 * 60_000;
+const IDLE_BRANCH_COOLDOWN_MS = 30 * 60_000;
+const ENABLED_BIZ_R2_KEY = 'platform/shift-summary/enabled-businesses.json';
+const DISPATCHED_SENTINEL_R2_KEY = 'platform/shift-summary/dispatched-cache.json';
+
+let cachedEnabledBusinesses: { items: Business[]; fetchedAtMs: number } | null = null;
+const dispatchedSentinelSet = new Set<string>();
+let dispatchedHydratedFromR2 = false;
+const bizDispatchedDateMap = new Map<string, string>();
+const branchLocationCache = new Map<
+  string,
+  { locations: Array<{ id: string; name: string; currency?: string }>; cachedAtMs: number }
+>();
+const idleBranchCooldownMap = new Map<string, number>();
+
+function markShiftDispatchDone(dispatchId: string): void {
+  if (!dispatchId) return;
+  dispatchedSentinelSet.add(dispatchId);
+  if (dispatchedSentinelSet.size > 2000) {
+    const excess = dispatchedSentinelSet.size - 2000;
+    const iter = dispatchedSentinelSet.values();
+    for (let i = 0; i < excess; i++) {
+      const next = iter.next();
+      if (next.done) break;
+      dispatchedSentinelSet.delete(next.value);
+    }
+  }
+}
+
+async function hydrateDispatchedSentinelsFromR2(): Promise<void> {
+  if (dispatchedHydratedFromR2 || !getR2ConfigStatus().configured) {
+    dispatchedHydratedFromR2 = true;
+    return;
+  }
+  dispatchedHydratedFromR2 = true;
+  try {
+    const cached = await getJsonFromR2<{ ids?: string[] }>(DISPATCHED_SENTINEL_R2_KEY);
+    if (Array.isArray(cached?.ids)) {
+      for (const id of cached.ids.slice(-2000)) {
+        if (typeof id === 'string' && id.trim()) {
+          dispatchedSentinelSet.add(id.trim());
+        }
+      }
+    }
+  } catch {
+    // non-fatal
+  }
+}
+
+async function persistDispatchedSentinelsToR2(): Promise<void> {
+  if (!getR2ConfigStatus().configured) return;
+  try {
+    await putJsonToR2({
+      objectKey: DISPATCHED_SENTINEL_R2_KEY,
+      data: {
+        updatedAt: new Date().toISOString(),
+        ids: Array.from(dispatchedSentinelSet).slice(-1500),
+      },
+    });
+  } catch {
+    // non-fatal
+  }
+}
+
+export function invalidateDailyShiftSummaryScheduleCache(businessId?: string): void {
+  cachedEnabledBusinesses = null;
+  if (businessId) {
+    branchLocationCache.delete(businessId);
+    bizDispatchedDateMap.delete(businessId);
+  } else {
+    branchLocationCache.clear();
+    bizDispatchedDateMap.clear();
+  }
+}
+
+async function loadEnabledEodBusinesses(): Promise<Business[]> {
+  const nowMs = Date.now();
+  if (
+    cachedEnabledBusinesses &&
+    nowMs - cachedEnabledBusinesses.fetchedAtMs < ENABLED_BIZ_CACHE_TTL_MS
+  ) {
+    return cachedEnabledBusinesses.items;
+  }
+
+  if (getR2ConfigStatus().configured) {
+    try {
+      const r2Cached = await getJsonFromR2<{ fetchedAtMs?: number; items?: Business[] }>(
+        ENABLED_BIZ_R2_KEY
+      );
+      if (
+        r2Cached &&
+        Array.isArray(r2Cached.items) &&
+        Number.isFinite(Number(r2Cached.fetchedAtMs)) &&
+        nowMs - Number(r2Cached.fetchedAtMs) < ENABLED_BIZ_CACHE_TTL_MS
+      ) {
+        cachedEnabledBusinesses = {
+          items: r2Cached.items,
+          fetchedAtMs: Number(r2Cached.fetchedAtMs),
+        };
+        return cachedEnabledBusinesses.items;
+      }
+    } catch {
+      // fall through to Firestore filtered query
+    }
+  }
+
+  const queryRes = await runCloudStructuredQuery({
+    from: [{ collectionId: 'businesses' }],
+    where: {
+      fieldFilter: {
+        field: { fieldPath: 'shiftSummarySettings.dailyAutoEmailEnabled' },
+        op: 'EQUAL',
+        value: toCloudFirestoreValue(true),
+      },
+    },
+    limit: 200,
+  }).catch(() => ({ ok: false, docs: [] as Array<{ data: Record<string, any> }>, indexMissing: false }));
+
+  let items: Business[] = [];
+  if (queryRes.ok) {
+    items = queryRes.docs.map((d) => d.data as Business);
+  } else if (queryRes.indexMissing) {
+    const all = await listCloudDocs('businesses', 200).catch(() => []);
+    items = all
+      .map((b) => b as Business)
+      .filter((b) => Boolean(b?.shiftSummarySettings?.dailyAutoEmailEnabled));
+  } else {
+    return cachedEnabledBusinesses?.items || [];
+  }
+
+  cachedEnabledBusinesses = { items, fetchedAtMs: nowMs };
+  if (getR2ConfigStatus().configured) {
+    void putJsonToR2({
+      objectKey: ENABLED_BIZ_R2_KEY,
+      data: { fetchedAtMs: nowMs, items },
+    }).catch(() => {});
+  }
+  return items;
+}
+
+async function loadBranchesForEodBusiness(
+  biz: Business
+): Promise<Array<{ id: string; name: string; currency?: string }>> {
+  const nowMs = Date.now();
+  const cached = branchLocationCache.get(biz.id);
+  if (cached && nowMs - cached.cachedAtMs < BRANCH_CACHE_TTL_MS) {
+    return cached.locations;
+  }
+
+  const locations = await queryCloudDocs('locations', 'businessId', biz.id, 50).catch(() => []);
+  const branchList =
+    locations.length > 0
+      ? locations.map((loc: any) => ({
+          id: String(loc.id || 'loc-main'),
+          name: String(loc.name || 'Main Branch'),
+          currency: loc.currency ? String(loc.currency) : biz.currency || 'KES',
+        }))
+      : [{ id: 'loc-main', name: 'Main Branch', currency: biz.currency || 'KES' }];
+
+  branchLocationCache.set(biz.id, { locations: branchList, cachedAtMs: nowMs });
+  return branchList;
+}
+
+async function queryBusinessDayBoundedDocs(params: {
+  collection: 'transactions' | 'goods_received_notes' | 'stocktake_audits';
+  businessId: string;
+  dateField: 'timestamp' | 'receivedAt' | 'updatedAt';
+  cutoffIso: string;
+  limit: number;
+}): Promise<Record<string, any>[]> {
+  const res = await runCloudStructuredQuery({
+    from: [{ collectionId: params.collection }],
+    where: {
+      compositeFilter: {
+        op: 'AND',
+        filters: [
+          {
+            fieldFilter: {
+              field: { fieldPath: 'businessId' },
+              op: 'EQUAL',
+              value: toCloudFirestoreValue(params.businessId),
+            },
+          },
+          {
+            fieldFilter: {
+              field: { fieldPath: params.dateField },
+              op: 'GREATER_THAN_OR_EQUAL',
+              value: toCloudFirestoreValue(params.cutoffIso),
+            },
+          },
+        ],
+      },
+    },
+    orderBy: [{ field: { fieldPath: params.dateField }, direction: 'DESCENDING' }],
+    limit: params.limit,
+  }).catch(() => ({ ok: false, docs: [] as Array<{ data: Record<string, any> }>, indexMissing: false }));
+
+  if (res.ok) {
+    return res.docs.map((d) => d.data);
+  }
+  if (res.indexMissing) {
+    return queryCloudDocs(params.collection, 'businessId', params.businessId, params.limit).catch(
+      () => []
+    );
+  }
+  return [];
 }
 
 export class DailyShiftSummaryScheduler {
@@ -409,11 +625,16 @@ export class DailyShiftSummaryScheduler {
       });
       if (!lease.acquired) return;
 
-      const businesses = await listCloudDocs('businesses', 200).catch(() => []);
-      const now = new Date();
+      await hydrateDispatchedSentinelsFromR2();
 
-      for (const rawBiz of businesses) {
-        const biz = rawBiz as Business;
+      const businesses = await loadEnabledEodBusinesses();
+      if (businesses.length === 0) return;
+
+      const now = new Date();
+      const nowMs = now.getTime();
+      let sentinelDirty = false;
+
+      for (const biz of businesses) {
         if (!biz?.id || biz.id === 'biz-demo' || biz.status === 'suspended') continue;
         const cfg = biz.shiftSummarySettings;
         if (!cfg?.dailyAutoEmailEnabled) continue;
@@ -432,28 +653,93 @@ export class DailyShiftSummaryScheduler {
           : 21;
         const { hour, dateKey } = getLocalHourAndDateKey(now, tz);
         if (hour < targetHour) continue;
+        if (bizDispatchedDateMap.get(biz.id) === dateKey) continue;
 
-        const [locations, txs, grns, audits] = await Promise.all([
-          queryCloudDocs('locations', 'businessId', biz.id, 50).catch(() => []),
-          queryCloudDocs('transactions', 'businessId', biz.id, 250).catch(() => []),
-          queryCloudDocs('goods_received_notes', 'businessId', biz.id, 100).catch(() => []),
-          queryCloudDocs('stocktake_audits', 'businessId', biz.id, 100).catch(() => []),
-        ]);
-
-        const branchList =
-          locations.length > 0
-            ? locations
-            : [{ id: 'loc-main', name: 'Main Branch', currency: biz.currency || 'KES' }];
+        const branchList = await loadBranchesForEodBusiness(biz);
+        const pendingBranches: Array<{
+          locationId: string;
+          locationName: string;
+          currency: string;
+          dispatchId: string;
+        }> = [];
+        let dispatchedCountForBiz = 0;
 
         for (const loc of branchList) {
           const locationId = String(loc.id || 'loc-main');
           const locationName = String(loc.name || 'Main Branch');
-          const dispatchId = `eod__${biz.id}__${locationId}__${dateKey}`.replace(/[^a-zA-Z0-9_.-]/g, '_');
-
-          const existingMeta = await getCloudDocWithMeta('shift_summary_dispatches', dispatchId).catch(
-            () => null
+          const dispatchId = `eod__${biz.id}__${locationId}__${dateKey}`.replace(
+            /[^a-zA-Z0-9_.-]/g,
+            '_'
           );
-          if (existingMeta?.exists) continue;
+
+          if (dispatchedSentinelSet.has(dispatchId)) {
+            dispatchedCountForBiz += 1;
+            continue;
+          }
+
+          const existingMeta = await getCloudDocWithMeta(
+            'shift_summary_dispatches',
+            dispatchId
+          ).catch(() => null);
+          if (existingMeta?.exists) {
+            markShiftDispatchDone(dispatchId);
+            sentinelDirty = true;
+            dispatchedCountForBiz += 1;
+            continue;
+          }
+
+          const cooldownUntil = idleBranchCooldownMap.get(dispatchId) || 0;
+          if (nowMs < cooldownUntil) {
+            continue;
+          }
+
+          pendingBranches.push({
+            locationId,
+            locationName,
+            currency: String(loc.currency || biz.currency || 'KES'),
+            dispatchId,
+          });
+        }
+
+        if (dispatchedCountForBiz === branchList.length && branchList.length > 0) {
+          bizDispatchedDateMap.set(biz.id, dateKey);
+        }
+
+        if (pendingBranches.length === 0) continue;
+
+        // Safe 24h buffer before local midnight ISO so all timezones (-12..+14) are included
+        const localDayMidnightApproxMs = Date.parse(`${dateKey}T00:00:00.000Z`);
+        const queryCutoffIso = new Date(
+          (Number.isFinite(localDayMidnightApproxMs) ? localDayMidnightApproxMs : nowMs) -
+            24 * 60 * 60 * 1000
+        ).toISOString();
+
+        const [txs, grns, audits] = await Promise.all([
+          queryBusinessDayBoundedDocs({
+            collection: 'transactions',
+            businessId: biz.id,
+            dateField: 'timestamp',
+            cutoffIso: queryCutoffIso,
+            limit: 250,
+          }),
+          queryBusinessDayBoundedDocs({
+            collection: 'goods_received_notes',
+            businessId: biz.id,
+            dateField: 'receivedAt',
+            cutoffIso: queryCutoffIso,
+            limit: 100,
+          }),
+          queryBusinessDayBoundedDocs({
+            collection: 'stocktake_audits',
+            businessId: biz.id,
+            dateField: 'updatedAt',
+            cutoffIso: queryCutoffIso,
+            limit: 100,
+          }),
+        ]);
+
+        for (const branch of pendingBranches) {
+          const { locationId, locationName, currency, dispatchId } = branch;
 
           const dayTxs = txs.filter(
             (t: any) =>
@@ -475,8 +761,9 @@ export class DailyShiftSummaryScheduler {
               a.reviewedAt.slice(0, 10) === dateKey
           );
 
-          // Skip completely idle branches with 0 activity today unless GRN or stocktake happened
+          // Skip completely idle branches with 0 activity today and back off for 30 minutes
           if (dayTxs.length === 0 && dayGrns.length === 0 && dayAudits.length === 0) {
+            idleBranchCooldownMap.set(dispatchId, nowMs + IDLE_BRANCH_COOLDOWN_MS);
             continue;
           }
 
@@ -553,7 +840,7 @@ export class DailyShiftSummaryScheduler {
             topItems,
           };
 
-          await dispatchShiftSummaryEmailServer({
+          const dispatchRes = await dispatchShiftSummaryEmailServer({
             businessId: biz.id,
             locationId,
             locationName,
@@ -561,12 +848,19 @@ export class DailyShiftSummaryScheduler {
             dispatchType: 'daily_eod',
             dateKey,
             recipients,
-            currency: String(loc.currency || biz.currency || 'KES'),
+            currency,
             snapshot,
             dispatchedByName: 'Automated EOD Scheduler',
             idempotentPreconditionExistsFalse: true,
           });
+          if (dispatchRes.ok) {
+            sentinelDirty = true;
+          }
         }
+      }
+
+      if (sentinelDirty) {
+        await persistDispatchedSentinelsToR2();
       }
     } catch (err) {
       console.warn('[DailyShiftSummaryScheduler] tick notice:', err);

@@ -1,7 +1,14 @@
 import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
-import { getJsonFromR2, getR2ConfigStatus, putJsonToR2 } from './r2Storage';
+import {
+  getJsonFromR2,
+  getJsonFromR2WithMeta,
+  getR2ConfigStatus,
+  putJsonToR2,
+  putJsonToR2Conditional,
+  sanitizeBusinessIdForR2,
+} from './r2Storage';
 
 interface FirebaseTargetConfig {
   projectId: string;
@@ -1129,15 +1136,56 @@ export function getCachedSharedSecretKey(keyName: string): ResolvedSharedSecretK
 }
 
 // ---------------------------------------------------------------------------
-// Distributed Lease Election (e.g. single active Daraja poller across nodes)
+// Distributed Lease Election (Cloudflare R2 ETag locks w/ in-memory fallback)
 // ---------------------------------------------------------------------------
+interface StoredCloudLeaseDoc {
+  id: string;
+  holderId: string;
+  leaseExpiresAtMs: number;
+  heartbeatAt: string;
+  acquiredAt: string;
+}
+
+const localLeaseFallbackMap = new Map<string, StoredCloudLeaseDoc>();
+
+function buildCloudLeaseR2Key(leaseId: string): string {
+  const safeId = sanitizeBusinessIdForR2(
+    String(leaseId || 'default_lease')
+      .trim()
+      .replace(/[^a-zA-Z0-9_-]/g, '_')
+      .slice(0, 120) || 'default_lease'
+  );
+  return `platform/leases/${safeId}.json`;
+}
+
+function tryAcquireOrRenewLocalLease(
+  leaseId: string,
+  holderId: string,
+  nowMs: number,
+  expiresAtMs: number,
+  nowIso: string
+): { acquired: boolean; mode: 'local_fallback'; holderId: string } {
+  const existing = localLeaseFallbackMap.get(leaseId);
+  if (!existing || existing.holderId === holderId || existing.leaseExpiresAtMs <= nowMs) {
+    localLeaseFallbackMap.set(leaseId, {
+      id: leaseId,
+      holderId,
+      leaseExpiresAtMs: expiresAtMs,
+      heartbeatAt: nowIso,
+      acquiredAt: existing?.holderId === holderId ? existing.acquiredAt : nowIso,
+    });
+    return { acquired: true, mode: 'local_fallback', holderId };
+  }
+  return { acquired: false, mode: 'local_fallback', holderId: existing.holderId };
+}
+
 export async function tryAcquireOrRenewCloudLease(params: {
   leaseId: string;
   holderId: string;
   ttlMs?: number;
 }): Promise<{
   acquired: boolean;
-  mode: 'firestore_lease' | 'local_fallback';
+  mode: 'r2_lease' | 'local_fallback';
   holderId: string;
 }> {
   const ttlMs = Math.max(10_000, params.ttlMs ?? 25_000);
@@ -1145,86 +1193,94 @@ export async function tryAcquireOrRenewCloudLease(params: {
   const expiresAtMs = nowMs + ttlMs;
   const nowIso = new Date(nowMs).toISOString();
 
-  const meta = await getCloudDocWithMeta('system_leases', params.leaseId).catch(() => null);
-  if (!meta) {
-    // Firestore Admin token unavailable (e.g. pure offline dev); allow single-container execution
-    return { acquired: true, mode: 'local_fallback', holderId: params.holderId };
+  if (!getR2ConfigStatus().configured) {
+    return tryAcquireOrRenewLocalLease(params.leaseId, params.holderId, nowMs, expiresAtMs, nowIso);
   }
 
-  if (!meta.exists) {
-    const createRes = await commitCloudWrite({
-      collection: 'system_leases',
-      docId: params.leaseId,
+  const r2Key = buildCloudLeaseR2Key(params.leaseId);
+  try {
+    const meta = await getJsonFromR2WithMeta<StoredCloudLeaseDoc>(r2Key);
+    if (!meta) {
+      const createRes = await putJsonToR2Conditional({
+        objectKey: r2Key,
+        data: {
+          id: params.leaseId,
+          holderId: params.holderId,
+          leaseExpiresAtMs: expiresAtMs,
+          heartbeatAt: nowIso,
+          acquiredAt: nowIso,
+        } satisfies StoredCloudLeaseDoc,
+        ifNoneMatch: '*',
+      });
+      return {
+        acquired: createRes.ok,
+        mode: 'r2_lease',
+        holderId: params.holderId,
+      };
+    }
+
+    const currentHolder = String(meta.data?.holderId || '');
+    const currentExpiry = Number(meta.data?.leaseExpiresAtMs || 0);
+    const isOurs = currentHolder === params.holderId;
+    const isExpired = !Number.isFinite(currentExpiry) || currentExpiry <= nowMs;
+
+    if (!isOurs && !isExpired) {
+      return {
+        acquired: false,
+        mode: 'r2_lease',
+        holderId: currentHolder,
+      };
+    }
+
+    const updateRes = await putJsonToR2Conditional({
+      objectKey: r2Key,
       data: {
         id: params.leaseId,
         holderId: params.holderId,
         leaseExpiresAtMs: expiresAtMs,
         heartbeatAt: nowIso,
-        acquiredAt: nowIso,
-      },
-      precondition: { exists: false },
+        acquiredAt: isOurs ? String(meta.data?.acquiredAt || nowIso) : nowIso,
+      } satisfies StoredCloudLeaseDoc,
+      ...(meta.etag ? { ifMatch: meta.etag } : {}),
     });
+
     return {
-      acquired: createRes.ok,
-      mode: 'firestore_lease',
+      acquired: updateRes.ok,
+      mode: 'r2_lease',
       holderId: params.holderId,
     };
+  } catch {
+    return tryAcquireOrRenewLocalLease(params.leaseId, params.holderId, nowMs, expiresAtMs, nowIso);
   }
-
-  const currentHolder = String(meta.data?.holderId || '');
-  const currentExpiry = Number(meta.data?.leaseExpiresAtMs || 0);
-  const isOurs = currentHolder === params.holderId;
-  const isExpired = !Number.isFinite(currentExpiry) || currentExpiry <= nowMs;
-
-  if (!isOurs && !isExpired) {
-    return {
-      acquired: false,
-      mode: 'firestore_lease',
-      holderId: currentHolder,
-    };
-  }
-
-  if (!meta.updateTime) {
-    return { acquired: false, mode: 'firestore_lease', holderId: currentHolder };
-  }
-
-  const updateRes = await commitCloudWrite({
-    collection: 'system_leases',
-    docId: params.leaseId,
-    data: {
-      id: params.leaseId,
-      holderId: params.holderId,
-      leaseExpiresAtMs: expiresAtMs,
-      heartbeatAt: nowIso,
-      acquiredAt: isOurs ? String(meta.data?.acquiredAt || nowIso) : nowIso,
-    },
-    precondition: { updateTime: meta.updateTime },
-  });
-
-  return {
-    acquired: updateRes.ok,
-    mode: 'firestore_lease',
-    holderId: params.holderId,
-  };
 }
 
 export async function releaseCloudLease(leaseId: string, holderId: string): Promise<void> {
-  const meta = await getCloudDocWithMeta('system_leases', leaseId).catch(() => null);
-  if (!meta?.exists || !meta.updateTime) return;
-  if (String(meta.data?.holderId || '') !== holderId) return;
+  const local = localLeaseFallbackMap.get(leaseId);
+  if (local?.holderId === holderId) {
+    localLeaseFallbackMap.delete(leaseId);
+  }
 
-  await commitCloudWrite({
-    collection: 'system_leases',
-    docId: leaseId,
-    data: {
-      id: leaseId,
-      holderId: '',
-      leaseExpiresAtMs: 0,
-      heartbeatAt: new Date().toISOString(),
-      acquiredAt: String(meta.data?.acquiredAt || ''),
-    },
-    precondition: { updateTime: meta.updateTime },
-  }).catch(() => {});
+  if (!getR2ConfigStatus().configured) return;
+
+  const r2Key = buildCloudLeaseR2Key(leaseId);
+  try {
+    const meta = await getJsonFromR2WithMeta<StoredCloudLeaseDoc>(r2Key);
+    if (!meta?.data || String(meta.data.holderId || '') !== holderId) return;
+
+    await putJsonToR2Conditional({
+      objectKey: r2Key,
+      data: {
+        id: leaseId,
+        holderId: '',
+        leaseExpiresAtMs: 0,
+        heartbeatAt: new Date().toISOString(),
+        acquiredAt: String(meta.data.acquiredAt || ''),
+      } satisfies StoredCloudLeaseDoc,
+      ...(meta.etag ? { ifMatch: meta.etag } : {}),
+    }).catch(() => {});
+  } catch {
+    // non-fatal lease cleanup
+  }
 }
 
 export function readLegacyJsonFileSafe<T = any>(filePath: string): T | null {

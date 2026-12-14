@@ -13,7 +13,12 @@ import {
   readDarajaSecretEnvelope,
   type StoredDarajaSecretEnvelope,
 } from './darajaMerchantVault';
-import { sanitizeBusinessIdForR2 } from './r2Storage';
+import {
+  getJsonFromR2,
+  getR2ConfigStatus,
+  putJsonToR2,
+  sanitizeBusinessIdForR2,
+} from './r2Storage';
 
 const DATA_DIR = path.resolve(process.cwd(), '.data');
 const C2B_INBOX_COLLECTION = 'daraja_c2b_receipts';
@@ -35,6 +40,96 @@ export interface C2BSseListener {
 
 const listenersByBusiness = new Map<string, Map<string, C2BSseListener>>();
 const localFallbackReceipts = new Map<string, DarajaC2BReceipt>();
+
+const C2B_INBOX_MEM_TTL_MS = 20_000;
+const SHORTCODE_CACHE_TTL_MS = 5 * 60_000;
+const c2bInboxMemCache = new Map<
+  string,
+  { receipts: DarajaC2BReceipt[]; cachedAtMs: number }
+>();
+const c2bCacheWriteChains = new Map<string, Promise<void>>();
+const shortCodeMerchantCache = new Map<
+  string,
+  { businessId: string; locationId?: string; cachedAtMs: number }
+>();
+
+function buildC2BInboxR2Key(businessId: string): string {
+  const safeBiz = sanitizeBusinessIdForR2(businessId);
+  return `${safeBiz}/payments/c2b-inbox.json`;
+}
+
+function pruneAndSortC2BReceipts(receipts: DarajaC2BReceipt[], nowMs = Date.now()): DarajaC2BReceipt[] {
+  const deduped = new Map<string, DarajaC2BReceipt>();
+  for (const r of receipts) {
+    if (!r || !r.businessId || !r.transId) continue;
+    const ts = new Date(r.receivedAt || 0).getTime();
+    if (Number.isFinite(ts) && nowMs - ts > C2B_TTL_MS) continue;
+    const key = buildC2BDocId(r.businessId, r.transId);
+    deduped.set(key, r);
+  }
+  return Array.from(deduped.values())
+    .sort((a, b) => new Date(b.receivedAt).getTime() - new Date(a.receivedAt).getTime())
+    .slice(0, MAX_C2B_RECEIPTS_PER_BUSINESS);
+}
+
+async function persistC2BInboxCacheToR2(businessId: string, receipts: DarajaC2BReceipt[]): Promise<void> {
+  const cleanBiz = sanitizeBusinessIdForR2(businessId);
+  const pruned = pruneAndSortC2BReceipts(receipts);
+  c2bInboxMemCache.set(cleanBiz, { receipts: pruned, cachedAtMs: Date.now() });
+  if (!getR2ConfigStatus().configured) return;
+  try {
+    await putJsonToR2({
+      objectKey: buildC2BInboxR2Key(cleanBiz),
+      data: {
+        version: 1,
+        businessId: cleanBiz,
+        updatedAt: new Date().toISOString(),
+        receipts: pruned,
+      },
+    });
+  } catch {
+    // non-fatal R2 cache update
+  }
+}
+
+function enqueueC2BReceiptCacheUpsert(businessId: string, receipt: DarajaC2BReceipt): void {
+  const cleanBiz = String(businessId || '').trim();
+  if (!cleanBiz) return;
+
+  const prev = c2bCacheWriteChains.get(cleanBiz) || Promise.resolve();
+  const next = prev
+    .catch(() => {})
+    .then(async () => {
+      let base: DarajaC2BReceipt[] = [];
+      const mem = c2bInboxMemCache.get(cleanBiz);
+      if (mem) {
+        base = mem.receipts;
+      } else if (getR2ConfigStatus().configured) {
+        const r2Doc = await getJsonFromR2<{ receipts?: unknown[] }>(
+          buildC2BInboxR2Key(cleanBiz)
+        ).catch(() => null);
+        if (Array.isArray(r2Doc?.receipts)) {
+          base = r2Doc.receipts
+            .map((raw) => normalizeReceiptFromDoc(raw as Record<string, any>))
+            .filter(Boolean) as DarajaC2BReceipt[];
+        }
+      }
+
+      const targetKey = buildC2BDocId(cleanBiz, receipt.transId);
+      const nextList = [
+        receipt,
+        ...base.filter((item) => buildC2BDocId(item.businessId, item.transId) !== targetKey),
+      ];
+      await persistC2BInboxCacheToR2(cleanBiz, nextList);
+    })
+    .finally(() => {
+      if (c2bCacheWriteChains.get(cleanBiz) === next) {
+        c2bCacheWriteChains.delete(cleanBiz);
+      }
+    });
+
+  c2bCacheWriteChains.set(cleanBiz, next);
+}
 
 function buildC2BDocId(businessId: string, transId: string): string {
   const safeBiz = sanitizeBusinessIdForR2(businessId);
@@ -296,6 +391,34 @@ export async function listC2BReceiptsForBusiness(
   const cleanLoc = locationId ? String(locationId).trim() : undefined;
   if (!cleanBiz) return [];
 
+  const now = Date.now();
+  const filterAndSlice = (list: DarajaC2BReceipt[]) =>
+    pruneAndSortC2BReceipts(list, now)
+      .filter((item) => !item.locationId || !cleanLoc || item.locationId === cleanLoc)
+      .slice(0, Math.max(1, Math.min(limit, 200)));
+
+  // 1. Fresh process memory cache
+  const mem = c2bInboxMemCache.get(cleanBiz);
+  if (mem && now - mem.cachedAtMs < C2B_INBOX_MEM_TTL_MS) {
+    return filterAndSlice(mem.receipts);
+  }
+
+  // 2. R2 48-hour tenant inbox snapshot (0 Firestore reads)
+  if (getR2ConfigStatus().configured) {
+    const r2Doc = await getJsonFromR2<{ receipts?: unknown[] }>(
+      buildC2BInboxR2Key(cleanBiz)
+    ).catch(() => null);
+    if (Array.isArray(r2Doc?.receipts)) {
+      const normalized = r2Doc.receipts
+        .map((raw) => normalizeReceiptFromDoc(raw as Record<string, any>))
+        .filter(Boolean) as DarajaC2BReceipt[];
+      const pruned = pruneAndSortC2BReceipts(normalized, now);
+      c2bInboxMemCache.set(cleanBiz, { receipts: pruned, cachedAtMs: now });
+      return filterAndSlice(pruned);
+    }
+  }
+
+  // 3. Cold-start / R2-unconfigured Firestore fallback -> warms R2 + RAM cache
   const docs = await queryCloudDocs(
     C2B_INBOX_COLLECTION,
     'businessId',
@@ -303,7 +426,6 @@ export async function listC2BReceiptsForBusiness(
     MAX_C2B_RECEIPTS_PER_BUSINESS
   ).catch(() => []);
 
-  const now = Date.now();
   const byDocId = new Map<string, DarajaC2BReceipt>();
 
   for (const raw of docs) {
@@ -327,10 +449,10 @@ export async function listC2BReceiptsForBusiness(
     }
   }
 
-  return Array.from(byDocId.values())
-    .filter((item) => !item.locationId || !cleanLoc || item.locationId === cleanLoc)
-    .sort((a, b) => new Date(b.receivedAt).getTime() - new Date(a.receivedAt).getTime())
-    .slice(0, Math.max(1, Math.min(limit, 200)));
+  const combined = pruneAndSortC2BReceipts(Array.from(byDocId.values()), now);
+  void persistC2BInboxCacheToR2(cleanBiz, combined);
+
+  return filterAndSlice(combined);
 }
 
 /**
@@ -380,8 +502,18 @@ export async function resolveMerchantFromC2BWebhook(params: {
     return { matched: false, signatureVerified: false };
   }
 
-  // Stateless Firestore index lookup by BusinessShortCode / PartyB if URL has no query signature
+  // Cached / stateless Firestore index lookup by BusinessShortCode / PartyB if URL has no query signature
   if (cleanShortCode) {
+    const cachedShortCode = shortCodeMerchantCache.get(cleanShortCode);
+    if (cachedShortCode && Date.now() - cachedShortCode.cachedAtMs < SHORTCODE_CACHE_TTL_MS) {
+      return {
+        matched: true,
+        signatureVerified: false,
+        businessId: cachedShortCode.businessId,
+        locationId: cachedShortCode.locationId,
+      };
+    }
+
     const [byShortCode, byPartyB] = await Promise.all([
       queryCloudDocs(DARAJA_CONFIG_INDEX_COLLECTION, 'shortCode', cleanShortCode, 10).catch(() => []),
       queryCloudDocs(DARAJA_CONFIG_INDEX_COLLECTION, 'partyB', cleanShortCode, 10).catch(() => []),
@@ -400,6 +532,11 @@ export async function resolveMerchantFromC2BWebhook(params: {
     }
 
     if (candidates.length === 1) {
+      shortCodeMerchantCache.set(cleanShortCode, {
+        businessId: candidates[0].businessId,
+        locationId: candidates[0].locationId,
+        cachedAtMs: Date.now(),
+      });
       return {
         matched: true,
         signatureVerified: false,
@@ -478,6 +615,7 @@ export async function ingestC2BReceipt(params: {
     localFallbackReceipts.set(docId, receipt);
   }
 
+  enqueueC2BReceiptCacheUpsert(cleanBiz, receipt);
   broadcastLocalC2BEvent('c2b_received', receipt);
   return { inserted: true, receipt };
 }
@@ -547,6 +685,7 @@ export async function claimC2BReceipt(params: {
         ...(params.locationId ? { claimedLocationId: String(params.locationId).trim() } : {}),
       };
       localFallbackReceipts.set(docId, localUpdated);
+      enqueueC2BReceiptCacheUpsert(cleanBiz, localUpdated);
       broadcastLocalC2BEvent('c2b_claimed', localUpdated);
       return { success: true, receipt: localUpdated };
     }
@@ -607,6 +746,7 @@ export async function claimC2BReceipt(params: {
     });
 
     if (commitRes.ok) {
+      enqueueC2BReceiptCacheUpsert(cleanBiz, updated);
       broadcastLocalC2BEvent('c2b_claimed', updated);
       return { success: true, receipt: updated };
     }
@@ -656,6 +796,7 @@ export async function attachSaleToClaimedC2BReceipt(params: {
         claimedReceiptNumber: String(params.receiptNumber || '').trim(),
       };
       localFallbackReceipts.set(docId, localUpdated);
+      enqueueC2BReceiptCacheUpsert(cleanBiz, localUpdated);
       broadcastLocalC2BEvent('c2b_claimed', localUpdated);
       return localUpdated;
     }
@@ -680,6 +821,7 @@ export async function attachSaleToClaimedC2BReceipt(params: {
     });
 
     if (commitRes.ok) {
+      enqueueC2BReceiptCacheUpsert(cleanBiz, updated);
       broadcastLocalC2BEvent('c2b_claimed', updated);
       return updated;
     }
@@ -747,6 +889,7 @@ export async function releaseC2BReceipt(params: {
       delete localReleased.claimedTransactionId;
       delete localReleased.claimedReceiptNumber;
       localFallbackReceipts.set(docId, localReleased);
+      enqueueC2BReceiptCacheUpsert(cleanBiz, localReleased);
       broadcastLocalC2BEvent('c2b_released', localReleased);
       return { success: true, receipt: localReleased };
     }
@@ -807,6 +950,7 @@ export async function releaseC2BReceipt(params: {
     });
 
     if (commitRes.ok) {
+      enqueueC2BReceiptCacheUpsert(cleanBiz, released);
       broadcastLocalC2BEvent('c2b_released', released);
       return { success: true, receipt: released };
     }

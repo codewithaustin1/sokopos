@@ -2063,19 +2063,45 @@ export async function findTenantTransactionInCloud(
 
 export function subscribeToTenantTransactions(
   businessId: string,
-  onData: (transactions: Transaction[]) => void,
-  options: { windowDays?: number; maxDocs?: number } = {}
+  onData: (
+    transactions: Transaction[],
+    meta?: { isFromCache?: boolean; maxSyncedTimestamp?: string }
+  ) => void,
+  options: {
+    windowDays?: number;
+    maxDocs?: number;
+    sinceIso?: string | null;
+    overlapMs?: number;
+  } = {}
 ): Unsubscribe {
   if (!db || !businessId || isDemoBusinessId(businessId) || !auth.currentUser || isFirestoreQuotaCooldownActive()) {
     return () => {};
   }
-  const { windowDays = 7, maxDocs = 500 } = options;
+  const { windowDays = 7, maxDocs = 500, sinceIso = null, overlapMs = 15 * 60 * 1000 } = options;
   const boundedMaxDocs = Math.min(Math.max(1, maxDocs), 500);
-  const cutoffIso = new Date(Date.now() - windowDays * 24 * 60 * 60 * 1000).toISOString();
+  const sevenDaysCutoffIso = new Date(Date.now() - windowDays * 24 * 60 * 60 * 1000).toISOString();
+  const parsedSinceMs = sinceIso ? new Date(sinceIso).getTime() : NaN;
+  const effectiveCutoffIso =
+    Number.isFinite(parsedSinceMs) && parsedSinceMs > 0
+      ? (() => {
+          const overlapIso = new Date(Math.max(0, parsedSinceMs - Math.max(0, overlapMs))).toISOString();
+          return overlapIso > sevenDaysCutoffIso ? overlapIso : sevenDaysCutoffIso;
+        })()
+      : sevenDaysCutoffIso;
   const path = 'transactions';
 
   let activeUnsub: Unsubscribe = () => {};
   let disposed = false;
+
+  const extractMaxTimestamp = (items: Transaction[]): string | undefined => {
+    let maxTs = '';
+    for (const tx of items) {
+      if (tx?.timestamp && tx.timestamp > maxTs) {
+        maxTs = tx.timestamp;
+      }
+    }
+    return maxTs || undefined;
+  };
 
   const attachFallbackListener = () => {
     if (disposed || !db || !auth.currentUser) return;
@@ -2087,13 +2113,18 @@ export function subscribeToTenantTransactions(
     );
     activeUnsub = onSnapshot(
       fallbackQ,
+      { includeMetadataChanges: true },
       (snap) => {
+        const isFromCache = snap.metadata.fromCache;
         const docs = sortTransactionsNewestFirst(
           snap.docs
             .map((d) => d.data() as Transaction)
-            .filter((tx) => !tx.timestamp || tx.timestamp >= cutoffIso)
+            .filter((tx) => !tx.timestamp || tx.timestamp >= effectiveCutoffIso)
         ).slice(0, boundedMaxDocs);
-        onData(docs);
+        onData(docs, {
+          isFromCache,
+          maxSyncedTimestamp: !isFromCache ? extractMaxTimestamp(docs) : undefined,
+        });
       },
       (error) => {
         if (!auth.currentUser || isFirestoreQuotaError(error)) {
@@ -2112,7 +2143,7 @@ export function subscribeToTenantTransactions(
   const indexedQ = query(
     collection(db, path),
     where('businessId', '==', businessId),
-    where('timestamp', '>=', cutoffIso),
+    where('timestamp', '>=', effectiveCutoffIso),
     orderBy('timestamp', 'desc'),
     orderBy(documentId(), 'desc'),
     limit(boundedMaxDocs)
@@ -2120,8 +2151,14 @@ export function subscribeToTenantTransactions(
 
   activeUnsub = onSnapshot(
     indexedQ,
+    { includeMetadataChanges: true },
     (snap) => {
-      onData(snap.docs.map((d) => d.data() as Transaction));
+      const isFromCache = snap.metadata.fromCache;
+      const docs = snap.docs.map((d) => d.data() as Transaction);
+      onData(docs, {
+        isFromCache,
+        maxSyncedTimestamp: !isFromCache ? extractMaxTimestamp(docs) : undefined,
+      });
     },
     (error: any) => {
       if (!auth.currentUser || isFirestoreQuotaError(error)) {

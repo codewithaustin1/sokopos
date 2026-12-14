@@ -828,6 +828,23 @@ async function runFallbackScanSearch(params: {
   backfilledCount: number;
   fallbackBearerToken?: string;
 }): Promise<ServerProductSearchResult> {
+  // 1. Prefer warm Cloudflare R2 inventory mirror first (0 Firestore reads instead of 500-doc fallback scan)
+  const r2FirstAttempt = await runR2MirrorFallbackSearch({
+    businessId: params.businessId,
+    query: params.rawQuery,
+    category: params.category,
+    locationId: params.locationId,
+    inStockOnly: params.inStockOnly,
+    codeOnly: false,
+    pageSize: params.pageSize,
+    offset: params.offset,
+    backfilledCount: params.backfilledCount,
+  });
+  if (r2FirstAttempt.ok) {
+    return r2FirstAttempt;
+  }
+
+  // 2. Last-resort bounded Firestore scan only if R2 inventory mirror is not yet populated
   const queryRes = await runCloudStructuredQuery(
     {
       from: [{ collectionId: 'products' }],

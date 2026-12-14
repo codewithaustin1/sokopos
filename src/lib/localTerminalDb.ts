@@ -327,7 +327,13 @@ export async function clearTenantTerminalCacheKeepOutbox(): Promise<void> {
       memoryFallbackStore.delete(`col:${colKey}`);
     }
     for (const key of Array.from(memoryFallbackStore.keys())) {
-      if (key.startsWith('meta:productDeltaCursor:')) {
+      if (
+        key.startsWith('meta:productDeltaCursor:') ||
+        key.startsWith('meta:txDeltaCursor:') ||
+        key.startsWith('meta:retailOpsCache:') ||
+        key.startsWith('meta:customersLastFetched:') ||
+        key.startsWith('meta:suppliersLastFetched:')
+      ) {
         memoryFallbackStore.delete(key);
       }
     }
@@ -350,7 +356,14 @@ export async function clearTenantTerminalCacheKeepOutbox(): Promise<void> {
   const metaStore = tx.objectStore('terminal_meta');
   const metaKeys = (await reqToPromise(metaStore.getAllKeys())) as string[];
   for (const metaKey of metaKeys) {
-    if (typeof metaKey === 'string' && metaKey.startsWith('productDeltaCursor:')) {
+    if (
+      typeof metaKey === 'string' &&
+      (metaKey.startsWith('productDeltaCursor:') ||
+        metaKey.startsWith('txDeltaCursor:') ||
+        metaKey.startsWith('retailOpsCache:') ||
+        metaKey.startsWith('customersLastFetched:') ||
+        metaKey.startsWith('suppliersLastFetched:'))
+    ) {
       metaStore.delete(metaKey);
     }
   }

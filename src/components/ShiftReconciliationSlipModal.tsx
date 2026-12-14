@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useMemo, useRef, useState, useEffect } from 'react';
 import {
   X,
   Printer,
@@ -37,6 +37,7 @@ export const ShiftReconciliationSlipModal: React.FC<ShiftReconciliationSlipModal
     transactions,
     goodsReceivedNotes,
     stocktakeAudits,
+    refreshRetailOpsData,
     sendShiftSummaryEmail,
     can,
     isSuperAdmin,
@@ -44,6 +45,12 @@ export const ShiftReconciliationSlipModal: React.FC<ShiftReconciliationSlipModal
   } = usePos();
   const printRef = useRef<HTMLDivElement>(null);
   const [isSendingEmail, setIsSendingEmail] = useState(false);
+
+  useEffect(() => {
+    if (isOpen) {
+      refreshRetailOpsData(false).catch(() => {});
+    }
+  }, [isOpen, refreshRetailOpsData]);
 
   const lastShiftRef = useRef<ShiftSession | null>(shift);
   if (shift) {

@@ -68,6 +68,9 @@ export interface StaffTerminalBootstrapResult {
   suppliers?: Supplier[];
   transactions?: Transaction[];
   cashiers?: Cashier[];
+  productsMode?: 'r2_mirror' | 'firestore';
+  mirrorUpdatedAt?: string | null;
+  crmDeferred?: boolean;
   error?: string;
 }
 
@@ -449,6 +452,9 @@ export async function fetchStaffTerminalBootstrap(
       suppliers: Array.isArray(data.suppliers) ? data.suppliers : [],
       transactions: Array.isArray(data.transactions) ? data.transactions : [],
       cashiers: Array.isArray(data.cashiers) ? data.cashiers : [],
+      productsMode: data.productsMode,
+      mirrorUpdatedAt: typeof data.mirrorUpdatedAt === 'string' ? data.mirrorUpdatedAt : null,
+      crmDeferred: Boolean(data.crmDeferred),
     };
   } catch {
     return { success: false, error: 'Server unreachable during staff terminal hydration.' };
@@ -540,22 +546,63 @@ export async function syncStaffOutboxViaServer(
   }
 }
 
-export async function pullStaffSyncViaServer(staffToken?: string | null): Promise<{
+export async function pullStaffSyncViaServer(
+  options?:
+    | string
+    | null
+    | {
+        staffToken?: string | null;
+        includeOps?: boolean;
+        includeCustomers?: boolean;
+        includeSuppliers?: boolean;
+        txSince?: string | null;
+        productSince?: string | null;
+        mirrorUpdatedAt?: string | null;
+      }
+): Promise<{
   success: boolean;
   businessId?: string;
   business?: Business;
   locations?: Location[];
+  locationsUnchanged?: boolean;
   products?: Product[];
+  productsUnchanged?: boolean;
+  productsMode?: 'r2_mirror' | 'r2_delta' | 'firestore';
+  mirrorUpdatedAt?: string | null;
   transactions?: Transaction[];
+  customers?: Customer[];
+  suppliers?: Supplier[];
   purchaseOrders?: PurchaseOrder[];
   goodsReceivedNotes?: GoodsReceivedNote[];
   stocktakeAudits?: StocktakeAudit[];
   shiftSummaryDispatches?: ShiftSummaryDispatch[];
+  syncedAt?: string;
 }> {
-  const token = staffToken || getStaffTerminalToken();
+  const opts: {
+    staffToken?: string | null;
+    includeOps?: boolean;
+    includeCustomers?: boolean;
+    includeSuppliers?: boolean;
+    txSince?: string | null;
+    productSince?: string | null;
+    mirrorUpdatedAt?: string | null;
+  } =
+    typeof options === 'object' && options !== null
+      ? options
+      : { staffToken: typeof options === 'string' ? options : undefined };
+  const token = opts.staffToken || getStaffTerminalToken();
   if (!token) return { success: false };
   try {
-    const response = await fetch(resolveApiUrl('/api/staff/sync-pull'), {
+    const qs = new URLSearchParams();
+    if (opts.includeOps) qs.set('includeOps', '1');
+    if (opts.includeCustomers) qs.set('includeCustomers', '1');
+    if (opts.includeSuppliers) qs.set('includeSuppliers', '1');
+    if (opts.txSince) qs.set('txSince', opts.txSince);
+    if (opts.productSince) qs.set('productSince', opts.productSince);
+    if (opts.mirrorUpdatedAt) qs.set('mirrorUpdatedAt', opts.mirrorUpdatedAt);
+    const queryStr = qs.toString();
+    const url = resolveApiUrl(`/api/staff/sync-pull${queryStr ? `?${queryStr}` : ''}`);
+    const response = await fetch(url, {
       method: 'GET',
       headers: { Authorization: `Bearer ${token}` },
     });
@@ -567,12 +614,23 @@ export async function pullStaffSyncViaServer(staffToken?: string | null): Promis
       businessId: data.businessId,
       business: data.business,
       locations: Array.isArray(data.locations) ? data.locations : [],
+      locationsUnchanged: Boolean(data.locationsUnchanged),
       products: Array.isArray(data.products) ? data.products : [],
+      productsUnchanged: Boolean(data.productsUnchanged),
+      productsMode: data.productsMode,
+      mirrorUpdatedAt: typeof data.mirrorUpdatedAt === 'string' ? data.mirrorUpdatedAt : null,
       transactions: Array.isArray(data.transactions) ? data.transactions : [],
-      purchaseOrders: Array.isArray(data.purchaseOrders) ? data.purchaseOrders : [],
-      goodsReceivedNotes: Array.isArray(data.goodsReceivedNotes) ? data.goodsReceivedNotes : [],
-      stocktakeAudits: Array.isArray(data.stocktakeAudits) ? data.stocktakeAudits : [],
-      shiftSummaryDispatches: Array.isArray(data.shiftSummaryDispatches) ? data.shiftSummaryDispatches : [],
+      ...(Array.isArray(data.customers) ? { customers: data.customers } : {}),
+      ...(Array.isArray(data.suppliers) ? { suppliers: data.suppliers } : {}),
+      ...(Array.isArray(data.purchaseOrders) ? { purchaseOrders: data.purchaseOrders } : {}),
+      ...(Array.isArray(data.goodsReceivedNotes)
+        ? { goodsReceivedNotes: data.goodsReceivedNotes }
+        : {}),
+      ...(Array.isArray(data.stocktakeAudits) ? { stocktakeAudits: data.stocktakeAudits } : {}),
+      ...(Array.isArray(data.shiftSummaryDispatches)
+        ? { shiftSummaryDispatches: data.shiftSummaryDispatches }
+        : {}),
+      syncedAt: typeof data.syncedAt === 'string' ? data.syncedAt : undefined,
     };
   } catch {
     return { success: false };

@@ -364,6 +364,7 @@ import {
   clearPendingSubscriptionCheckout,
   C2BStreamConnectionStatus,
   fetchDarajaC2BInbox,
+  subscribeToDarajaC2BStream,
   claimDarajaC2BReceipt,
   attachSaleToDarajaC2BReceipt,
   releaseDarajaC2BReceipt,
@@ -7080,17 +7081,40 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
 
   const refreshTenantCustomers = useCallback(
     async (force = false) => {
-      if (!isOnline || !auth.currentUser || !activeBusinessId || isDemoBusinessId(activeBusinessId)) {
+      const hasSession = Boolean(auth.currentUser || getStaffTerminalToken());
+      if (!isOnline || !hasSession || !activeBusinessId || isDemoBusinessId(activeBusinessId)) {
         return;
       }
       const lastFetched = lastCustomersFetchRef.current[activeBusinessId] || 0;
       if (!force && Date.now() - lastFetched < ON_DEMAND_CACHE_TTL_MS) {
         return;
       }
+      if (!force) {
+        const persistedFetchedAt = await getTerminalMeta<number>(
+          `customersLastFetched:${activeBusinessId}`
+        ).catch(() => null);
+        if (
+          typeof persistedFetchedAt === 'number' &&
+          Date.now() - persistedFetchedAt < ON_DEMAND_CACHE_TTL_MS
+        ) {
+          lastCustomersFetchRef.current[activeBusinessId] = persistedFetchedAt;
+          return;
+        }
+      }
       setIsCustomersLoading(true);
       try {
-        const remoteCustomers = await getTenantCustomersFromFirestore(activeBusinessId);
-        lastCustomersFetchRef.current[activeBusinessId] = Date.now();
+        let remoteCustomers: Customer[] = [];
+        if (auth.currentUser) {
+          remoteCustomers = await getTenantCustomersFromFirestore(activeBusinessId);
+        } else if (getStaffTerminalToken()) {
+          const pull = await pullStaffSyncViaServer({ includeCustomers: true });
+          if (pull.success && pull.businessId === activeBusinessId && Array.isArray(pull.customers)) {
+            remoteCustomers = pull.customers;
+          }
+        }
+        const fetchedAt = Date.now();
+        lastCustomersFetchRef.current[activeBusinessId] = fetchedAt;
+        void setTerminalMeta(`customersLastFetched:${activeBusinessId}`, fetchedAt).catch(() => {});
         if (remoteCustomers && remoteCustomers.length > 0) {
           setAllCustomers((prev) => {
             const others = prev.filter((c) => c.businessId !== activeBusinessId);
@@ -7527,17 +7551,40 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
 
   const refreshTenantSuppliers = useCallback(
     async (force = false) => {
-      if (!isOnline || !auth.currentUser || !activeBusinessId || isDemoBusinessId(activeBusinessId)) {
+      const hasSession = Boolean(auth.currentUser || getStaffTerminalToken());
+      if (!isOnline || !hasSession || !activeBusinessId || isDemoBusinessId(activeBusinessId)) {
         return;
       }
       const lastFetched = lastSuppliersFetchRef.current[activeBusinessId] || 0;
       if (!force && Date.now() - lastFetched < ON_DEMAND_CACHE_TTL_MS) {
         return;
       }
+      if (!force) {
+        const persistedFetchedAt = await getTerminalMeta<number>(
+          `suppliersLastFetched:${activeBusinessId}`
+        ).catch(() => null);
+        if (
+          typeof persistedFetchedAt === 'number' &&
+          Date.now() - persistedFetchedAt < ON_DEMAND_CACHE_TTL_MS
+        ) {
+          lastSuppliersFetchRef.current[activeBusinessId] = persistedFetchedAt;
+          return;
+        }
+      }
       setIsSuppliersLoading(true);
       try {
-        const remoteSuppliers = await getTenantSuppliersFromFirestore(activeBusinessId);
-        lastSuppliersFetchRef.current[activeBusinessId] = Date.now();
+        let remoteSuppliers: Supplier[] = [];
+        if (auth.currentUser) {
+          remoteSuppliers = await getTenantSuppliersFromFirestore(activeBusinessId);
+        } else if (getStaffTerminalToken()) {
+          const pull = await pullStaffSyncViaServer({ includeSuppliers: true });
+          if (pull.success && pull.businessId === activeBusinessId && Array.isArray(pull.suppliers)) {
+            remoteSuppliers = pull.suppliers;
+          }
+        }
+        const fetchedAt = Date.now();
+        lastSuppliersFetchRef.current[activeBusinessId] = fetchedAt;
+        void setTerminalMeta(`suppliersLastFetched:${activeBusinessId}`, fetchedAt).catch(() => {});
         if (remoteSuppliers && remoteSuppliers.length > 0) {
           setAllSuppliers((prev) => {
             const others = prev.filter((s) => s.businessId !== activeBusinessId);
@@ -9019,13 +9066,85 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
   );
 
   // Deeper Retail Operations Actions (POs, GRNs, Stocktake Audits & Shift Summaries)
+  const RETAIL_OPS_CACHE_TTL_MS = 15 * 60 * 1000;
   const lastRetailOpsFetchRef = useRef<Record<string, number>>({});
+  const retailOpsCacheHydratedRef = useRef<Record<string, boolean>>({});
+
+  interface PersistedRetailOpsCache {
+    fetchedAt: number;
+    purchaseOrders: PurchaseOrder[];
+    goodsReceivedNotes: GoodsReceivedNote[];
+    stocktakeAudits: StocktakeAudit[];
+    shiftSummaryDispatches: ShiftSummaryDispatch[];
+  }
+
+  const mergeRetailOpsTenantLists = useCallback(
+    (
+      bizId: string,
+      payload: {
+        purchaseOrders?: PurchaseOrder[];
+        goodsReceivedNotes?: GoodsReceivedNote[];
+        stocktakeAudits?: StocktakeAudit[];
+        shiftSummaryDispatches?: ShiftSummaryDispatch[];
+      }
+    ) => {
+      if (Array.isArray(payload.purchaseOrders)) {
+        setAllPurchaseOrders((prev) => {
+          const map = new Map<string, PurchaseOrder>();
+          prev.filter((x) => x.businessId === bizId).forEach((x) => map.set(x.id, x));
+          payload.purchaseOrders!.forEach((x) => map.set(x.id, x));
+          return [...prev.filter((x) => x.businessId !== bizId), ...Array.from(map.values())];
+        });
+      }
+      if (Array.isArray(payload.goodsReceivedNotes)) {
+        setAllGoodsReceivedNotes((prev) => {
+          const map = new Map<string, GoodsReceivedNote>();
+          prev.filter((x) => x.businessId === bizId).forEach((x) => map.set(x.id, x));
+          payload.goodsReceivedNotes!.forEach((x) => map.set(x.id, x));
+          return [...prev.filter((x) => x.businessId !== bizId), ...Array.from(map.values())];
+        });
+      }
+      if (Array.isArray(payload.stocktakeAudits)) {
+        setAllStocktakeAudits((prev) => {
+          const map = new Map<string, StocktakeAudit>();
+          prev.filter((x) => x.businessId === bizId).forEach((x) => map.set(x.id, x));
+          payload.stocktakeAudits!.forEach((x) => map.set(x.id, x));
+          return [...prev.filter((x) => x.businessId !== bizId), ...Array.from(map.values())];
+        });
+      }
+      if (Array.isArray(payload.shiftSummaryDispatches)) {
+        setAllShiftSummaryDispatches((prev) => {
+          const map = new Map<string, ShiftSummaryDispatch>();
+          prev.filter((x) => x.businessId === bizId).forEach((x) => map.set(x.id, x));
+          payload.shiftSummaryDispatches!.forEach((x) => map.set(x.id, x));
+          return [...prev.filter((x) => x.businessId !== bizId), ...Array.from(map.values())];
+        });
+      }
+    },
+    []
+  );
 
   const refreshRetailOpsData = useCallback(
     async (force = false) => {
-      if (!isOnline || !activeBusinessId || isDemoBusinessId(activeBusinessId)) return;
+      const hasSession = Boolean(auth.currentUser || getStaffTerminalToken());
+      if (!isOnline || !hasSession || !activeBusinessId || isDemoBusinessId(activeBusinessId)) return;
+
       const lastFetched = lastRetailOpsFetchRef.current[activeBusinessId] || 0;
-      if (!force && Date.now() - lastFetched < 120_000) return;
+      if (!force && Date.now() - lastFetched < RETAIL_OPS_CACHE_TTL_MS) return;
+
+      if (!force) {
+        const cached = await getTerminalMeta<PersistedRetailOpsCache>(
+          `retailOpsCache:${activeBusinessId}`
+        ).catch(() => null);
+        if (cached && typeof cached.fetchedAt === 'number') {
+          mergeRetailOpsTenantLists(activeBusinessId, cached);
+          retailOpsCacheHydratedRef.current[activeBusinessId] = true;
+          if (Date.now() - cached.fetchedAt < RETAIL_OPS_CACHE_TTL_MS) {
+            lastRetailOpsFetchRef.current[activeBusinessId] = cached.fetchedAt;
+            return;
+          }
+        }
+      }
 
       setIsRetailOpsLoading(true);
       try {
@@ -9038,7 +9157,9 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
               rows.length > 0 ? rows : fetchShiftSummaryHistoryFromServer(activeBusinessId)
             ),
           ]);
-          lastRetailOpsFetchRef.current[activeBusinessId] = Date.now();
+          const fetchedAt = Date.now();
+          lastRetailOpsFetchRef.current[activeBusinessId] = fetchedAt;
+          retailOpsCacheHydratedRef.current[activeBusinessId] = true;
           setAllPurchaseOrders((prev) => [
             ...prev.filter((x) => x.businessId !== activeBusinessId),
             ...remotePos,
@@ -9055,34 +9176,56 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
             ...prev.filter((x) => x.businessId !== activeBusinessId),
             ...remoteDispatches,
           ]);
+          void setTerminalMeta(`retailOpsCache:${activeBusinessId}`, {
+            fetchedAt,
+            purchaseOrders: remotePos,
+            goodsReceivedNotes: remoteGrns,
+            stocktakeAudits: remoteAudits,
+            shiftSummaryDispatches: remoteDispatches,
+          } satisfies PersistedRetailOpsCache).catch(() => {});
         } else if (getStaffTerminalToken()) {
-          const pull = await pullStaffSyncViaServer();
+          const pull = await pullStaffSyncViaServer({ includeOps: true });
           if (pull.success && pull.businessId === activeBusinessId) {
-            lastRetailOpsFetchRef.current[activeBusinessId] = Date.now();
+            const fetchedAt = Date.now();
+            lastRetailOpsFetchRef.current[activeBusinessId] = fetchedAt;
+            retailOpsCacheHydratedRef.current[activeBusinessId] = true;
+            const nextPos = Array.isArray(pull.purchaseOrders) ? pull.purchaseOrders : [];
+            const nextGrns = Array.isArray(pull.goodsReceivedNotes) ? pull.goodsReceivedNotes : [];
+            const nextAudits = Array.isArray(pull.stocktakeAudits) ? pull.stocktakeAudits : [];
+            const nextDispatches = Array.isArray(pull.shiftSummaryDispatches)
+              ? pull.shiftSummaryDispatches
+              : [];
             if (Array.isArray(pull.purchaseOrders)) {
               setAllPurchaseOrders((prev) => [
                 ...prev.filter((x) => x.businessId !== activeBusinessId),
-                ...pull.purchaseOrders!,
+                ...nextPos,
               ]);
             }
             if (Array.isArray(pull.goodsReceivedNotes)) {
               setAllGoodsReceivedNotes((prev) => [
                 ...prev.filter((x) => x.businessId !== activeBusinessId),
-                ...pull.goodsReceivedNotes!,
+                ...nextGrns,
               ]);
             }
             if (Array.isArray(pull.stocktakeAudits)) {
               setAllStocktakeAudits((prev) => [
                 ...prev.filter((x) => x.businessId !== activeBusinessId),
-                ...pull.stocktakeAudits!,
+                ...nextAudits,
               ]);
             }
             if (Array.isArray(pull.shiftSummaryDispatches)) {
               setAllShiftSummaryDispatches((prev) => [
                 ...prev.filter((x) => x.businessId !== activeBusinessId),
-                ...pull.shiftSummaryDispatches!,
+                ...nextDispatches,
               ]);
             }
+            void setTerminalMeta(`retailOpsCache:${activeBusinessId}`, {
+              fetchedAt,
+              purchaseOrders: nextPos,
+              goodsReceivedNotes: nextGrns,
+              stocktakeAudits: nextAudits,
+              shiftSummaryDispatches: nextDispatches,
+            } satisfies PersistedRetailOpsCache).catch(() => {});
           }
         }
       } catch (err) {
@@ -9091,14 +9234,32 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         setIsRetailOpsLoading(false);
       }
     },
-    [activeBusinessId, isOnline]
+    [activeBusinessId, isOnline, mergeRetailOpsTenantLists]
   );
 
+  // Keep persisted 15-min retail ops snapshot updated after local PO/GRN/Stocktake/Dispatch mutations
   useEffect(() => {
-    if (!isOnline || !activeBusinessId || isDemoBusinessId(activeBusinessId)) return;
-    if (!auth.currentUser && !getStaffTerminalToken()) return;
-    void refreshRetailOpsData(false);
-  }, [activeBusinessId, isOnline, refreshRetailOpsData]);
+    if (!activeBusinessId || isDemoBusinessId(activeBusinessId)) return;
+    if (!retailOpsCacheHydratedRef.current[activeBusinessId]) return;
+    const fetchedAt = lastRetailOpsFetchRef.current[activeBusinessId];
+    if (!fetchedAt) return;
+    const payload: PersistedRetailOpsCache = {
+      fetchedAt,
+      purchaseOrders: allPurchaseOrders.filter((x) => x.businessId === activeBusinessId),
+      goodsReceivedNotes: allGoodsReceivedNotes.filter((x) => x.businessId === activeBusinessId),
+      stocktakeAudits: allStocktakeAudits.filter((x) => x.businessId === activeBusinessId),
+      shiftSummaryDispatches: allShiftSummaryDispatches.filter(
+        (x) => x.businessId === activeBusinessId
+      ),
+    };
+    void setTerminalMeta(`retailOpsCache:${activeBusinessId}`, payload).catch(() => {});
+  }, [
+    activeBusinessId,
+    allPurchaseOrders,
+    allGoodsReceivedNotes,
+    allStocktakeAudits,
+    allShiftSummaryDispatches,
+  ]);
 
   const savePurchaseOrder = useCallback(
     async (params: {
@@ -11840,6 +12001,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     let cancelled = false;
     let unsubAuth: (() => void) | undefined;
     let unsubSnapshot: (() => void) | undefined;
+    let unsubSse: (() => void) | undefined;
     let pollTimer: ReturnType<typeof setInterval> | null = null;
 
     const handleIncomingReceiptsSnapshot = (incoming: DarajaC2BReceipt[]) => {
@@ -11877,6 +12039,13 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       }
     };
 
+    const stopSse = () => {
+      if (unsubSse) {
+        unsubSse();
+        unsubSse = undefined;
+      }
+    };
+
     const pollInboxOnce = async () => {
       if (cancelled) return;
       const token = await getC2BAuthToken();
@@ -11897,33 +12066,60 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       }
     };
 
-    const startStatelessPolling = () => {
+    const startSlowPollingFallback = () => {
       if (cancelled || pollTimer) return;
       setC2bStreamStatus('connecting');
       void pollInboxOnce();
       pollTimer = setInterval(() => {
+        if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
         void pollInboxOnce();
-      }, 5000);
+      }, 30_000);
+    };
+
+    const startAuthenticatedSse = () => {
+      if (cancelled || unsubSse) return;
+      stopPolling();
+      unsubSse = subscribeToDarajaC2BStream({
+        businessId: activeBusinessId,
+        locationId: currentLocation.id,
+        getToken: getC2BAuthToken,
+        onStatusChange: (status) => {
+          if (!cancelled) setC2bStreamStatus(status);
+        },
+        onSnapshot: (receipts) => {
+          handleIncomingReceiptsSnapshot(receipts);
+        },
+        onEvent: (_event, receipt) => {
+          if (cancelled || !receipt?.transId) return;
+          const seen = seenC2BTransIdsRef.current;
+          const isNewAvailable = !seen.has(receipt.transId) && receipt.status === 'available';
+          seen.add(receipt.transId);
+          if (isNewAvailable) {
+            soundFx.playSuccess();
+            setDismissedC2BIds((prev) => prev.filter((id) => id !== receipt.transId));
+          }
+          mergeC2BReceiptUpdate(receipt);
+        },
+        onFatalFallback: (reason) => {
+          if (cancelled) return;
+          stopSse();
+          if (reason === 'unsupported') {
+            startSlowPollingFallback();
+          }
+        },
+      });
     };
 
     const attachFirestoreOrFallback = () => {
       if (cancelled) return;
       if (auth.currentUser && !isFirestoreQuotaCooldownActive()) {
         stopPolling();
+        stopSse();
         if (unsubSnapshot) {
           unsubSnapshot();
           unsubSnapshot = undefined;
         }
         setC2bStreamStatus('connecting');
-
-        // Seed initial state via stateless REST so cashiers see receipts immediately while snapshot attaches
-        void getC2BAuthToken().then(async (tk) => {
-          if (cancelled || !tk) return;
-          const res = await fetchDarajaC2BInbox(activeBusinessId, tk, currentLocation.id);
-          if (!cancelled && res.success) {
-            handleIncomingReceiptsSnapshot(res.receipts);
-          }
-        });
 
         unsubSnapshot = subscribeToC2BReceipts(
           activeBusinessId,
@@ -11939,11 +12135,11 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
               unsubSnapshot();
               unsubSnapshot = undefined;
             }
-            startStatelessPolling();
+            startAuthenticatedSse();
           }
         );
       } else {
-        startStatelessPolling();
+        startAuthenticatedSse();
       }
     };
 
@@ -11958,6 +12154,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     return () => {
       cancelled = true;
       stopPolling();
+      stopSse();
       if (unsubSnapshot) unsubSnapshot();
       if (unsubAuth) unsubAuth();
     };
@@ -11967,6 +12164,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     currentLocation.id,
     hasVerifiedDarajaForTenant,
     getC2BAuthToken,
+    mergeC2BReceiptUpdate,
   ]);
 
   const dismissBannerC2BReceipt = useCallback((transId: string) => {
@@ -14098,6 +14296,12 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     return () => clearInterval(intervalId);
   }, [canRunBackgroundOutboxLoop, triggerCloudSync, activeBusinessId, syncR2InventoryMirrorNow]);
 
+  const txDeltaCursorRef = useRef<Record<string, string>>({});
+  const staffSyncCursorRef = useRef<
+    Record<string, { txSince?: string; productSince?: string; mirrorUpdatedAt?: string }>
+  >({});
+  const lastStaffPullAtRef = useRef<number>(0);
+
   // Delta pull loop for Staff PIN relay sessions when Firebase custom tokens are unavailable
   useEffect(() => {
     if (
@@ -14114,86 +14318,136 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     }
 
     let cancelled = false;
-    const runStaffPull = async () => {
-      const pull = await pullStaffSyncViaServer();
-      if (cancelled || !pull.success || pull.businessId !== activeBusinessId) return;
+    let pullInFlight = false;
 
-      if (pull.business && pull.business.id === activeBusinessId) {
-        setBusinesses((prev) =>
-          prev.map((b) => (b.id === activeBusinessId ? { ...b, ...pull.business } : b))
-        );
-      }
-      if (pull.locations && pull.locations.length > 0) {
-        setAllLocations((prev) => {
-          const otherTenants = prev.filter((l) => l.businessId !== activeBusinessId);
-          const localPending = prev.filter((l) => l.businessId === activeBusinessId && l.isPendingCloudSync);
-          const map = new Map<string, Location>();
-          pull.locations!.forEach((l) => map.set(l.id, { ...l, isPendingCloudSync: false }));
-          localPending.forEach((l) => map.set(l.id, l));
-          return [...Array.from(map.values()), ...otherTenants];
+    const runStaffPull = async () => {
+      if (cancelled || pullInFlight) return;
+      pullInFlight = true;
+      lastStaffPullAtRef.current = Date.now();
+      try {
+        const prevCursor = staffSyncCursorRef.current[activeBusinessId] || {};
+        const pull = await pullStaffSyncViaServer({
+          txSince: prevCursor.txSince,
+          productSince: prevCursor.productSince,
+          mirrorUpdatedAt: prevCursor.mirrorUpdatedAt || r2MirrorLastSyncedAt,
         });
-      }
-      if (pull.products && pull.products.length > 0) {
-        setAllProducts((prev) => {
-          const otherTenants = prev.filter((p) => p.businessId !== activeBusinessId);
-          const localTenant = prev.filter((p) => p.businessId === activeBusinessId);
-          const map = new Map<string, Product>();
-          localTenant.forEach((p) => map.set(p.id, p));
-          pull.products!.forEach((remoteProd) => {
-            const existing = map.get(remoteProd.id);
-            if (existing?.isPendingCloudSync) return;
-            map.set(remoteProd.id, { ...remoteProd, isPendingCloudSync: false });
-          });
-          return [...Array.from(map.values()), ...otherTenants];
-        });
-      }
-      if (pull.transactions && pull.transactions.length > 0) {
-        setAllTransactions((prev) => {
-          const otherTenants = prev.filter((t) => t.businessId !== activeBusinessId);
-          const map = new Map<string, Transaction>();
-          prev
-            .filter((t) => t.businessId === activeBusinessId)
-            .forEach((t) => map.set(t.id, t));
-          pull.transactions!.forEach((rt) => map.set(rt.id, { ...rt, syncedToCloud: true }));
-          const merged = Array.from(map.values()).sort(
-            (a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime()
+        if (cancelled || !pull.success || pull.businessId !== activeBusinessId) return;
+
+        let nextTxSince = prevCursor.txSince;
+        if (Array.isArray(pull.transactions) && pull.transactions.length > 0) {
+          for (const rt of pull.transactions) {
+            if (rt?.timestamp && (!nextTxSince || rt.timestamp > nextTxSince)) {
+              nextTxSince = rt.timestamp;
+            }
+          }
+        } else if (!nextTxSince && pull.syncedAt) {
+          nextTxSince = pull.syncedAt;
+        }
+        if (nextTxSince && (!txDeltaCursorRef.current[activeBusinessId] || nextTxSince > txDeltaCursorRef.current[activeBusinessId])) {
+          txDeltaCursorRef.current[activeBusinessId] = nextTxSince;
+          void setTerminalMeta(`txDeltaCursor:${activeBusinessId}`, nextTxSince).catch(() => {});
+        }
+
+        let nextProductSince = prevCursor.productSince;
+        if (Array.isArray(pull.products) && pull.products.length > 0) {
+          for (const rp of pull.products) {
+            if (rp?.updatedAt && (!nextProductSince || rp.updatedAt > nextProductSince)) {
+              nextProductSince = rp.updatedAt;
+            }
+          }
+        } else if (!nextProductSince && pull.syncedAt) {
+          nextProductSince = pull.syncedAt;
+        }
+
+        const nextMirrorAt = pull.mirrorUpdatedAt ?? prevCursor.mirrorUpdatedAt;
+        staffSyncCursorRef.current[activeBusinessId] = {
+          txSince: nextTxSince,
+          productSince: nextProductSince,
+          mirrorUpdatedAt: nextMirrorAt,
+        };
+        if (nextMirrorAt) {
+          setR2MirrorLastSyncedAt(nextMirrorAt);
+        }
+
+        if (pull.business && pull.business.id === activeBusinessId) {
+          setBusinesses((prev) =>
+            prev.map((b) => (b.id === activeBusinessId ? { ...b, ...pull.business } : b))
           );
-          return [...merged, ...otherTenants];
-        });
-      }
-      if (Array.isArray(pull.purchaseOrders)) {
-        setAllPurchaseOrders((prev) => [
-          ...prev.filter((x) => x.businessId !== activeBusinessId),
-          ...pull.purchaseOrders!,
-        ]);
-      }
-      if (Array.isArray(pull.goodsReceivedNotes)) {
-        setAllGoodsReceivedNotes((prev) => [
-          ...prev.filter((x) => x.businessId !== activeBusinessId),
-          ...pull.goodsReceivedNotes!,
-        ]);
-      }
-      if (Array.isArray(pull.stocktakeAudits)) {
-        setAllStocktakeAudits((prev) => [
-          ...prev.filter((x) => x.businessId !== activeBusinessId),
-          ...pull.stocktakeAudits!,
-        ]);
-      }
-      if (Array.isArray(pull.shiftSummaryDispatches)) {
-        setAllShiftSummaryDispatches((prev) => [
-          ...prev.filter((x) => x.businessId !== activeBusinessId),
-          ...pull.shiftSummaryDispatches!,
-        ]);
+        }
+        if (pull.locations && pull.locations.length > 0) {
+          setAllLocations((prev) => {
+            const otherTenants = prev.filter((l) => l.businessId !== activeBusinessId);
+            const localPending = prev.filter((l) => l.businessId === activeBusinessId && l.isPendingCloudSync);
+            const map = new Map<string, Location>();
+            pull.locations!.forEach((l) => map.set(l.id, { ...l, isPendingCloudSync: false }));
+            localPending.forEach((l) => map.set(l.id, l));
+            return [...Array.from(map.values()), ...otherTenants];
+          });
+        }
+        if (pull.products && pull.products.length > 0) {
+          if (pull.productsMode === 'r2_mirror') {
+            setInventorySource('r2_mirror');
+          }
+          setAllProducts((prev) => {
+            const otherTenants = prev.filter((p) => p.businessId !== activeBusinessId);
+            const localTenant = prev.filter((p) => p.businessId === activeBusinessId);
+            const map = new Map<string, Product>();
+            localTenant.forEach((p) => map.set(p.id, p));
+            pull.products!.forEach((remoteProd) => {
+              const existing = map.get(remoteProd.id);
+              if (existing?.isPendingCloudSync) return;
+              if (remoteProd.isDeleted) {
+                map.delete(remoteProd.id);
+              } else {
+                map.set(remoteProd.id, { ...remoteProd, isPendingCloudSync: false });
+              }
+            });
+            return [...Array.from(map.values()), ...otherTenants];
+          });
+        }
+        if (pull.transactions && pull.transactions.length > 0) {
+          setAllTransactions((prev) => {
+            const otherTenants = prev.filter((t) => t.businessId !== activeBusinessId);
+            const map = new Map<string, Transaction>();
+            prev
+              .filter((t) => t.businessId === activeBusinessId)
+              .forEach((t) => map.set(t.id, t));
+            pull.transactions!.forEach((rt) => map.set(rt.id, { ...rt, syncedToCloud: true }));
+            const merged = Array.from(map.values()).sort(
+              (a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime()
+            );
+            return [...merged, ...otherTenants];
+          });
+        }
+      } finally {
+        pullInFlight = false;
       }
     };
 
     const intervalId = setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+        return;
+      }
       void runStaffPull();
     }, 30_000);
+
+    const handleVisibilityChange = () => {
+      if (typeof document === 'undefined' || document.visibilityState !== 'visible') return;
+      if (Date.now() - lastStaffPullAtRef.current >= 15_000) {
+        void runStaffPull();
+      }
+    };
+
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', handleVisibilityChange);
+    }
 
     return () => {
       cancelled = true;
       clearInterval(intervalId);
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', handleVisibilityChange);
+      }
     };
   }, [
     isOnline,
@@ -14202,6 +14456,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     currentUserProvider,
     currentUserBusinessId,
     sessionEpoch,
+    r2MirrorLastSyncedAt,
   ]);
 
   // Automated sync on network reconnect (online/offline) and tab focus/visibility
@@ -15042,57 +15297,96 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       });
       releaseLocations = registerActiveListener(rawUnsubLocations);
 
-      const rawUnsubTransactions = subscribeToTenantTransactions(
-        activeBusinessId,
-        (remoteTxs) => {
+      const txCursorKey = `txDeltaCursor:${activeBusinessId}`;
+      void getTerminalMeta<string>(txCursorKey)
+        .then((storedTxCursor) => {
           if (isDisposed || !auth.currentUser) return;
-          if (Array.isArray(remoteTxs)) {
-            setAllTransactions((prev) => {
-              const currentTenantLocal = prev.filter((t) => t.businessId === activeBusinessId);
-              const otherTenants = prev.filter((t) => t.businessId !== activeBusinessId);
-
-              const map = new Map<string, Transaction>();
-              currentTenantLocal.forEach((t) => map.set(t.id, t));
-              remoteTxs.forEach((r) => map.set(r.id, { ...r, syncedToCloud: true }));
-
-              const queuedTxOrAtomicIds = new Set(
-                outboxItemsRef.current
-                  .filter(
-                    (e) => e.collectionName === 'atomic_sales' || e.collectionName === 'transactions'
-                  )
-                  .map((e) => e.docId)
-              );
-              const pendingOffline = Array.from(map.values()).filter(
-                (t) => !t.syncedToCloud && !queuedTxOrAtomicIds.has(t.id)
-              );
-              if (pendingOffline.length > 0) {
-                flushPendingDocsBatch(
-                  pendingOffline.map((tx) => ({
-                    collectionName: 'transactions' as const,
-                    id: tx.id,
-                    data: { ...tx, syncedToCloud: true },
-                  }))
-                ).catch((err) => console.warn('Auto-sync offline transactions batch:', err));
+          let resolvedTxCursor = storedTxCursor || txDeltaCursorRef.current[activeBusinessId] || null;
+          if (!resolvedTxCursor) {
+            let newestSyncedLocal = '';
+            for (const tx of allTransactionsRef.current) {
+              if (
+                tx.businessId === activeBusinessId &&
+                tx.syncedToCloud &&
+                tx.timestamp &&
+                tx.timestamp > newestSyncedLocal
+              ) {
+                newestSyncedLocal = tx.timestamp;
               }
-
-              const localCutoffMs = Date.now() - LOCAL_TX_RETENTION_DAYS * 24 * 60 * 60 * 1000;
-              const mergedTenantTxs = Array.from(map.values())
-                .filter((tx) => {
-                  if (!tx.syncedToCloud) return true;
-                  const ts = tx.timestamp ? new Date(tx.timestamp).getTime() : NaN;
-                  return Number.isNaN(ts) || ts >= localCutoffMs;
-                })
-                .sort(
-                  (a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime()
-                );
-
-              return [...mergedTenantTxs, ...otherTenants];
-            });
+            }
+            if (newestSyncedLocal) {
+              resolvedTxCursor = newestSyncedLocal;
+              txDeltaCursorRef.current[activeBusinessId] = newestSyncedLocal;
+              void setTerminalMeta(txCursorKey, newestSyncedLocal).catch(() => {});
+            }
+          } else {
+            txDeltaCursorRef.current[activeBusinessId] = resolvedTxCursor;
           }
-        },
-        { windowDays: 7, maxDocs: 4000 }
-      );
-      releaseTransactions = registerActiveListener(rawUnsubTransactions);
+
+          const rawUnsubTransactions = subscribeToTenantTransactions(
+            activeBusinessId,
+            (remoteTxs, meta) => {
+              if (isDisposed || !auth.currentUser) return;
+              if (!meta?.isFromCache && meta?.maxSyncedTimestamp) {
+                const prevCursor = txDeltaCursorRef.current[activeBusinessId] || '';
+                if (!prevCursor || meta.maxSyncedTimestamp > prevCursor) {
+                  txDeltaCursorRef.current[activeBusinessId] = meta.maxSyncedTimestamp;
+                  void setTerminalMeta(txCursorKey, meta.maxSyncedTimestamp).catch(() => {});
+                }
+              }
+              if (Array.isArray(remoteTxs)) {
+                setAllTransactions((prev) => {
+                  const currentTenantLocal = prev.filter((t) => t.businessId === activeBusinessId);
+                  const otherTenants = prev.filter((t) => t.businessId !== activeBusinessId);
+
+                  const map = new Map<string, Transaction>();
+                  currentTenantLocal.forEach((t) => map.set(t.id, t));
+                  remoteTxs.forEach((r) => map.set(r.id, { ...r, syncedToCloud: true }));
+
+                  const queuedTxOrAtomicIds = new Set(
+                    outboxItemsRef.current
+                      .filter(
+                        (e) => e.collectionName === 'atomic_sales' || e.collectionName === 'transactions'
+                      )
+                      .map((e) => e.docId)
+                  );
+                  const pendingOffline = Array.from(map.values()).filter(
+                    (t) => !t.syncedToCloud && !queuedTxOrAtomicIds.has(t.id)
+                  );
+                  if (pendingOffline.length > 0) {
+                    flushPendingDocsBatch(
+                      pendingOffline.map((tx) => ({
+                        collectionName: 'transactions' as const,
+                        id: tx.id,
+                        data: { ...tx, syncedToCloud: true },
+                      }))
+                    ).catch((err) => console.warn('Auto-sync offline transactions batch:', err));
+                  }
+
+                  const localCutoffMs = Date.now() - LOCAL_TX_RETENTION_DAYS * 24 * 60 * 60 * 1000;
+                  const mergedTenantTxs = Array.from(map.values())
+                    .filter((tx) => {
+                      if (!tx.syncedToCloud) return true;
+                      const ts = tx.timestamp ? new Date(tx.timestamp).getTime() : NaN;
+                      return Number.isNaN(ts) || ts >= localCutoffMs;
+                    })
+                    .sort(
+                      (a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime()
+                    );
+
+                  return [...mergedTenantTxs, ...otherTenants];
+                });
+              }
+            },
+            { windowDays: 7, maxDocs: 500, sinceIso: resolvedTxCursor, overlapMs: 15 * 60 * 1000 }
+          );
+          if (isDisposed) {
+            rawUnsubTransactions();
+          } else {
+            releaseTransactions = registerActiveListener(rawUnsubTransactions);
+          }
+        })
+        .catch(() => {});
     } catch (subErr) {
       console.warn('Firestore subscription notice:', subErr);
     }
@@ -16446,6 +16740,13 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
               setAllLocations(hydratedLocations);
 
               if (bootstrapRes?.success) {
+                if (bootstrapRes.productsMode === 'r2_mirror') {
+                  setInventorySource('r2_mirror');
+                }
+                if (bootstrapRes.mirrorUpdatedAt) {
+                  setR2MirrorLastSyncedAt(bootstrapRes.mirrorUpdatedAt);
+                }
+
                 const scopedCachedProducts = preResetProducts.filter((p) => p.businessId === targetBizId);
                 setAllProducts(
                   bootstrapRes.products && bootstrapRes.products.length > 0
@@ -16460,22 +16761,49 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
                 );
                 const scopedCachedCustomers = preResetCustomers.filter((c) => c.businessId === targetBizId);
                 setAllCustomers(
-                  bootstrapRes.customers && bootstrapRes.customers.length > 0
+                  !bootstrapRes.crmDeferred &&
+                    bootstrapRes.customers &&
+                    bootstrapRes.customers.length > 0
                     ? bootstrapRes.customers.filter((c) => c.businessId === targetBizId)
                     : scopedCachedCustomers
                 );
                 const scopedCachedSuppliers = preResetSuppliers.filter((s) => s.businessId === targetBizId);
                 setAllSuppliers(
-                  bootstrapRes.suppliers && bootstrapRes.suppliers.length > 0
+                  !bootstrapRes.crmDeferred &&
+                    bootstrapRes.suppliers &&
+                    bootstrapRes.suppliers.length > 0
                     ? bootstrapRes.suppliers.filter((s) => s.businessId === targetBizId)
                     : scopedCachedSuppliers
                 );
                 const scopedCachedTxs = preResetTransactions.filter((t) => t.businessId === targetBizId);
-                setAllTransactions(
+                const hydratedTxs =
                   bootstrapRes.transactions && bootstrapRes.transactions.length > 0
                     ? bootstrapRes.transactions.filter((t) => t.businessId === targetBizId)
-                    : scopedCachedTxs
-                );
+                    : scopedCachedTxs;
+                setAllTransactions(hydratedTxs);
+
+                let maxBootstrapTxTs = '';
+                for (const bt of hydratedTxs) {
+                  if (bt?.timestamp && bt.timestamp > maxBootstrapTxTs) {
+                    maxBootstrapTxTs = bt.timestamp;
+                  }
+                }
+                let maxBootstrapProdAt = '';
+                for (const bp of bootstrapRes.products || []) {
+                  if (bp?.updatedAt && bp.updatedAt > maxBootstrapProdAt) {
+                    maxBootstrapProdAt = bp.updatedAt;
+                  }
+                }
+                staffSyncCursorRef.current[targetBizId] = {
+                  ...(maxBootstrapTxTs ? { txSince: maxBootstrapTxTs } : {}),
+                  ...(maxBootstrapProdAt ? { productSince: maxBootstrapProdAt } : {}),
+                  ...(bootstrapRes.mirrorUpdatedAt ? { mirrorUpdatedAt: bootstrapRes.mirrorUpdatedAt } : {}),
+                };
+                if (maxBootstrapTxTs) {
+                  txDeltaCursorRef.current[targetBizId] = maxBootstrapTxTs;
+                  void setTerminalMeta(`txDeltaCursor:${targetBizId}`, maxBootstrapTxTs).catch(() => {});
+                }
+
                 const bootstrapStaff = (bootstrapRes.cashiers || []).filter((u) => u.businessId === targetBizId);
                 const scopedCachedStaff = preResetUsers.filter((u) => u.businessId === targetBizId);
                 const mergedStaff = bootstrapStaff.length > 0 ? bootstrapStaff : scopedCachedStaff;

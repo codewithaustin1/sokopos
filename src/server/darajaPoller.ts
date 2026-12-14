@@ -68,7 +68,7 @@ export interface DarajaPollerStatus {
   darajaEnv: 'sandbox' | 'production';
   leaseHolderId: string;
   isLeaseLeader: boolean;
-  leaseMode: 'firestore_lease' | 'local_fallback' | 'unknown';
+  leaseMode: 'r2_lease' | 'firestore_lease' | 'local_fallback' | 'unknown';
   pendingCount: number;
   inFlightCount: number;
   lastTickAt?: string;
@@ -98,13 +98,14 @@ export class DarajaSubscriptionPoller {
   private timer: NodeJS.Timeout | null = null;
   private isTickRunning = false;
   private lastSweepAtMs = 0;
+  private lastLeaseRenewedAtMs = 0;
   private lastTickAtIso: string | undefined;
   private lastSweepAtIso: string | undefined;
   private totalPollsExecuted = 0;
   private totalResolvedSuccess = 0;
   private totalResolvedFailed = 0;
   private isLeaseLeader = false;
-  private leaseMode: 'firestore_lease' | 'local_fallback' | 'unknown' = 'unknown';
+  private leaseMode: 'r2_lease' | 'firestore_lease' | 'local_fallback' | 'unknown' = 'unknown';
 
   constructor(
     adapter: DarajaAdapter,
@@ -118,7 +119,7 @@ export class DarajaSubscriptionPoller {
     this.initialGraceMs = Math.max(0, options.initialGraceMs ?? 6_000);
     this.maxPendingAgeMs = Math.max(30_000, options.maxPendingAgeMs ?? 5 * 60_000);
     this.firestoreSweepIntervalMs = Math.max(5_000, options.firestoreSweepIntervalMs ?? 30_000);
-    this.idleSweepIntervalMs = Math.max(60_000, options.idleSweepIntervalMs ?? 10 * 60_000);
+    this.idleSweepIntervalMs = Math.max(60_000, options.idleSweepIntervalMs ?? 15 * 60_000);
     this.maxAttemptsPerTxn = Math.max(1, options.maxAttemptsPerTxn ?? 45);
     this.leaseId = options.leaseId || 'daraja_subscription_poller';
     this.leaseTtlMs = Math.max(12_000, options.leaseTtlMs ?? 25_000);
@@ -150,6 +151,7 @@ export class DarajaSubscriptionPoller {
       void releaseCloudLease(this.leaseId, this.holderId);
       this.isLeaseLeader = false;
     }
+    this.lastLeaseRenewedAtMs = 0;
     this.activeTasks.clear();
     this.inFlightRefs.clear();
   }
@@ -206,29 +208,51 @@ export class DarajaSubscriptionPoller {
       return { checked: 0, swept: false };
     }
 
+    const nowBeforeLock = Date.now();
+    const effectiveSweepInterval =
+      this.activeTasks.size > 0 ? this.firestoreSweepIntervalMs : this.idleSweepIntervalMs;
+    const isSweepDue =
+      forceSweep || nowBeforeLock - this.lastSweepAtMs >= effectiveSweepInterval;
+
+    // Skip lease renewal and remote sweeps completely while idle between recovery windows
+    if (this.activeTasks.size === 0 && !isSweepDue) {
+      if (this.isLeaseLeader && nowBeforeLock - this.lastLeaseRenewedAtMs > this.leaseTtlMs) {
+        this.isLeaseLeader = false;
+      }
+      return { checked: 0, swept: false };
+    }
+
     this.isTickRunning = true;
     this.lastTickAtIso = new Date().toISOString();
     let swept = false;
     let checked = 0;
 
     try {
-      // Distributed leader lease check so horizontally scaled containers do not duplicate STK Query calls
-      const leaseRes = await tryAcquireOrRenewCloudLease({
-        leaseId: this.leaseId,
-        holderId: this.holderId,
-        ttlMs: this.leaseTtlMs,
-      });
-      this.isLeaseLeader = leaseRes.acquired;
-      this.leaseMode = leaseRes.mode;
+      const now = Date.now();
+      const needsLeaseRenewal =
+        forceSweep ||
+        !this.isLeaseLeader ||
+        now - this.lastLeaseRenewedAtMs >= Math.floor(this.leaseTtlMs * 0.5);
 
-      if (!leaseRes.acquired && !forceSweep) {
+      if (needsLeaseRenewal) {
+        // Distributed leader lease check so horizontally scaled containers do not duplicate STK Query calls
+        const leaseRes = await tryAcquireOrRenewCloudLease({
+          leaseId: this.leaseId,
+          holderId: this.holderId,
+          ttlMs: this.leaseTtlMs,
+        });
+        this.isLeaseLeader = leaseRes.acquired;
+        this.leaseMode = leaseRes.mode;
+        if (leaseRes.acquired) {
+          this.lastLeaseRenewedAtMs = now;
+        }
+      }
+
+      if (!this.isLeaseLeader && !forceSweep) {
         return { checked: 0, swept: false, skippedByLease: true };
       }
 
-      const now = Date.now();
-      const effectiveSweepInterval =
-        this.activeTasks.size > 0 ? this.firestoreSweepIntervalMs : this.idleSweepIntervalMs;
-      if (forceSweep || now - this.lastSweepAtMs >= effectiveSweepInterval) {
+      if (isSweepDue) {
         this.lastSweepAtMs = now;
         this.lastSweepAtIso = new Date(now).toISOString();
         swept = true;

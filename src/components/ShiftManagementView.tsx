@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import {
   Clock,
   CheckCircle2,
@@ -76,11 +76,16 @@ export const ShiftManagementView: React.FC = () => {
     goodsReceivedNotes,
     stocktakeAudits,
     shiftSummaryDispatches,
+    refreshRetailOpsData,
     sendShiftSummaryEmail,
     can,
     isSuperAdmin,
     t,
   } = usePos();
+
+  useEffect(() => {
+    refreshRetailOpsData(false).catch(() => {});
+  }, [refreshRetailOpsData]);
 
   const currency = currentLocation.currency || 'KES';
 

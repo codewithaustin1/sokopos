@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import {
   X,
   Search,
@@ -26,11 +26,17 @@ export const CustomerSelectModal: React.FC<CustomerSelectModalProps> = ({
   onClose,
   onSelectCustomer,
 }) => {
-  const { customers, currentLocation, showToast } = usePos();
+  const { customers, refreshTenantCustomers, currentLocation, showToast } = usePos();
   const { selectedCustomer } = useCheckout();
 
   const [searchQuery, setSearchQuery] = useState('');
   const [isAddCustomerOpen, setIsAddCustomerOpen] = useState(false);
+
+  useEffect(() => {
+    if (isOpen) {
+      refreshTenantCustomers(false).catch(() => {});
+    }
+  }, [isOpen, refreshTenantCustomers]);
 
   const filteredCustomers = useMemo(() => {
     const activeCustomers = customers.filter((c) => !isCustomerAnonymized(c));
