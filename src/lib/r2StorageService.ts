@@ -16,6 +16,7 @@ import {
 } from '../types';
 import { hasLegacyTierPricing, normalizePricingTiersArray } from '../types/pricing';
 import type { AnalyticsDailyRollup } from '../types/reporting';
+import { isYouTubeUrl, parseYouTubeUrl } from '../utils/youtubeMedia';
 
 export const BRANDING_CACHE_API_NAME = 'sokopos-branding-cdn-v1';
 export const PRODUCT_PHOTOS_CACHE_API_NAME = 'sokopos-product-photos-v1';
@@ -1054,8 +1055,9 @@ export async function warmBrandingAssetCache(
     return false;
   }
 
-  // Video assets stream directly via HTTP Range requests and should not be pre-buffered as whole Blobs
+  // Video streams & YouTube embeds should not be pre-buffered as whole Blobs
   if (
+    isYouTubeUrl(cdnUrl) ||
     /\.(mp4|webm|mov|m4v|ogv|ogg)(\?|#|$)/i.test(cdnUrl) ||
     (preloadedBlob?.type && preloadedBlob.type.toLowerCase().startsWith('video/'))
   ) {
@@ -1308,10 +1310,35 @@ export async function verifyBrandingSlotHealth(params: {
     };
   }
 
+  const ytMedia = parseYouTubeUrl(candidateUrl);
   const isVideoAsset =
     Boolean(candidateUrl && /\.(mp4|webm|mov|m4v|ogv|ogg)(\?|#|$)/i.test(candidateUrl));
 
   if (candidateUrl) {
+    if (ytMedia) {
+      const thumbOk = await probeImageElementLoad(ytMedia.fallbackPosterUrl, 5000);
+      if (thumbOk) {
+        return {
+          slotId,
+          status: 'healthy',
+          url: candidateUrl,
+          r2ObjectKey: extractedKey,
+          repaired: false,
+          cachedOffline: false,
+          detail: `${ytMedia.formatLabel} video link verified and ready for click-to-play embed.`,
+        };
+      }
+      return {
+        slotId,
+        status: 'broken_url',
+        url: candidateUrl,
+        r2ObjectKey: extractedKey,
+        repaired: false,
+        cachedOffline: false,
+        detail: 'YouTube video thumbnail could not be reached. Verify the video ID and network.',
+      };
+    }
+
     if (isVideoAsset) {
       try {
         const headResp = await fetch(candidateUrl, { method: 'HEAD', mode: 'cors' });

@@ -1,9 +1,10 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Pause, Play, Volume2, VolumeX } from 'lucide-react';
+import { Pause, Play, Volume2, VolumeX, X } from 'lucide-react';
 import { useCachedBrandingAsset } from '../../hooks/useCachedBrandingAsset';
+import { parseYouTubeUrl } from '../../utils/youtubeMedia';
 import heroKenyanPos from '../../assets/images/hero_kenyan_pos_1794857444336.jpg';
 
-export type AdaptiveMediaKind = 'image' | 'video';
+export type AdaptiveMediaKind = 'image' | 'video' | 'youtube';
 export type HeroMediaKind = AdaptiveMediaKind;
 
 const VIDEO_EXTENSION_REGEX = /\.(mp4|webm|mov|m4v|ogv|ogg)(\?|#|$)/i;
@@ -14,7 +15,13 @@ export function detectAdaptiveMediaKind(
   mediaName?: string | null,
   formatHint?: string | null
 ): AdaptiveMediaKind {
+  if (parseYouTubeUrl(mediaUrl)) {
+    return 'youtube';
+  }
   const hint = String(formatHint || '').trim();
+  if (hint && /^youtube/i.test(hint)) {
+    return 'youtube';
+  }
   if (hint && VIDEO_FORMAT_HINT_REGEX.test(hint)) {
     return 'video';
   }
@@ -77,7 +84,8 @@ export interface AdaptiveMediaFieldProps {
  * 1. Transparent-background images (PNG, SVG, WebP) floating cleanly with subtle alpha drop-shadow
  * 2. Opaque photos or UI screenshots with balanced aspect framing
  * 3. Looping showcase videos (MP4, WebM, MOV) with reduced-motion respect and accessible controls
- * 4. Optional built-in fallback widget (e.g., interactive simulators or card badges) when unset
+ * 4. Click-to-play YouTube videos & Shorts using thumbnail poster facades and youtube-nocookie.com embeds
+ * 5. Optional built-in fallback widget (e.g., interactive simulators or card badges) when unset
  */
 export const AdaptiveMediaField: React.FC<AdaptiveMediaFieldProps> = ({
   mediaUrl,
@@ -94,11 +102,16 @@ export const AdaptiveMediaField: React.FC<AdaptiveMediaFieldProps> = ({
   controlsSize = 'md',
   onMediaError,
 }) => {
+  const youtubeMedia = parseYouTubeUrl(mediaUrl);
   const hasCustomUrl = Boolean(mediaUrl && isRenderableMediaUrl(mediaUrl));
   const mediaKind = detectAdaptiveMediaKind(mediaUrl, mediaName, mediaFormat);
+  const canPlayYoutube = hasCustomUrl && mediaKind === 'youtube' && Boolean(youtubeMedia);
   const canPlayVideo = hasCustomUrl && mediaKind === 'video' && isRenderableVideoSource(mediaUrl);
 
   const [assetFailed, setAssetFailed] = useState(false);
+  const [isYoutubePlaying, setIsYoutubePlaying] = useState(false);
+  const [ytPosterSrc, setYtPosterSrc] = useState<string>(() => youtubeMedia?.posterUrl || '');
+  const [ytPosterFallbackUsed, setYtPosterFallbackUsed] = useState(false);
   const [isMuted, setIsMuted] = useState(true);
   const [isPlaying, setIsPlaying] = useState(() => {
     if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
@@ -111,10 +124,13 @@ export const AdaptiveMediaField: React.FC<AdaptiveMediaFieldProps> = ({
 
   useEffect(() => {
     setAssetFailed(false);
-  }, [mediaUrl]);
+    setIsYoutubePlaying(false);
+    setYtPosterFallbackUsed(false);
+    setYtPosterSrc(youtubeMedia?.posterUrl || '');
+  }, [mediaUrl, youtubeMedia?.posterUrl]);
 
   const resolvedImage = useCachedBrandingAsset(
-    canPlayVideo || !hasCustomUrl || assetFailed ? null : mediaUrl,
+    canPlayYoutube || canPlayVideo || !hasCustomUrl || assetFailed ? null : mediaUrl,
     fallbackImage || ''
   );
 
@@ -151,6 +167,99 @@ export const AdaptiveMediaField: React.FC<AdaptiveMediaFieldProps> = ({
     el.muted = nextMuted;
     setIsMuted(nextMuted);
   };
+
+  if (canPlayYoutube && !assetFailed && youtubeMedia) {
+    const aspectFrameClass = youtubeMedia.isShorts
+      ? `aspect-[9/16] w-full max-w-[260px] ${maxHeightClass} mx-auto`
+      : `aspect-video w-full ${maxHeightClass}`;
+
+    return (
+      <div
+        className={`relative w-full flex items-center justify-center bg-transparent ${className}`}
+      >
+        <div
+          onClick={(e) => {
+            if (isYoutubePlaying) e.stopPropagation();
+          }}
+          className={`group/yt relative ${aspectFrameClass} rounded-2xl overflow-hidden bg-slate-950 [filter:drop-shadow(0_18px_32px_rgba(9,13,22,0.16))] ${mediaClassName}`}
+        >
+          {isYoutubePlaying ? (
+            <>
+              <iframe
+                src={youtubeMedia.embedUrl}
+                title={alt}
+                allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share"
+                referrerPolicy="strict-origin-when-cross-origin"
+                allowFullScreen
+                className="w-full h-full border-0 block"
+              />
+              {showVideoControls && (
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setIsYoutubePlaying(false);
+                  }}
+                  aria-label="Close YouTube video preview"
+                  className="absolute top-2.5 right-2.5 inline-flex items-center justify-center w-8 h-8 rounded-full bg-slate-950/75 hover:bg-slate-950/90 text-white opacity-0 group-hover/yt:opacity-100 focus-visible:opacity-100 transition-opacity cursor-pointer focus-visible:outline-2 focus-visible:outline-white"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              )}
+            </>
+          ) : (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                setIsYoutubePlaying(true);
+              }}
+              aria-label={`Play video: ${alt}`}
+              className="relative w-full h-full block cursor-pointer text-left focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-500"
+            >
+              <img
+                src={ytPosterSrc || youtubeMedia.posterUrl}
+                alt={alt}
+                referrerPolicy="no-referrer"
+                onLoad={(e) => {
+                  if (!ytPosterFallbackUsed && e.currentTarget.naturalWidth <= 120) {
+                    setYtPosterFallbackUsed(true);
+                    setYtPosterSrc(youtubeMedia.fallbackPosterUrl);
+                  }
+                }}
+                onError={() => {
+                  if (!ytPosterFallbackUsed) {
+                    setYtPosterFallbackUsed(true);
+                    setYtPosterSrc(youtubeMedia.fallbackPosterUrl);
+                  } else {
+                    setAssetFailed(true);
+                    onMediaError?.();
+                  }
+                }}
+                className="w-full h-full object-cover block"
+              />
+              <span
+                aria-hidden="true"
+                className="absolute inset-0 bg-gradient-to-t from-black/75 via-black/25 to-black/15 transition-opacity duration-200 group-hover/yt:from-black/80 group-hover/yt:via-black/30"
+              />
+              <span
+                aria-hidden="true"
+                className={`absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 inline-flex items-center justify-center rounded-full bg-white/95 text-slate-950 shadow-lg transition-transform duration-200 motion-reduce:transition-none motion-reduce:transform-none group-hover/yt:scale-105 ${
+                  controlsSize === 'sm' ? 'w-11 h-11' : 'w-14 h-14 sm:w-16 sm:h-16'
+                }`}
+              >
+                <Play
+                  className={`${
+                    controlsSize === 'sm' ? 'w-4 h-4' : 'w-6 h-6'
+                  } translate-x-0.5 fill-current`}
+                />
+              </span>
+            </button>
+          )}
+        </div>
+      </div>
+    );
+  }
 
   if (canPlayVideo && !assetFailed && mediaUrl) {
     return (

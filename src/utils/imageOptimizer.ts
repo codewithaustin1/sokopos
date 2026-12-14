@@ -9,6 +9,11 @@ import {
   getBuiltinSectionDefinition,
   isValidSectionSlotId,
 } from '../config/landingSectionRegistry';
+import {
+  isYouTubeHostname,
+  parseYouTubeUrl,
+  probeYouTubePoster,
+} from './youtubeMedia';
 
 export interface BrandingSlotSpec {
   slotId: BrandingSlotId;
@@ -196,7 +201,7 @@ export interface InspectedImageAsset {
   height: number;
   aspectRatio: number;
   format?: string;
-  mediaKind?: 'image' | 'video';
+  mediaKind?: 'image' | 'video' | 'youtube';
   error?: string;
 }
 
@@ -225,8 +230,12 @@ export function detectBrandingMediaKind(
   src?: string | null,
   fallbackName?: string | null,
   declaredFormat?: string | null
-): 'image' | 'video' {
+): 'image' | 'video' | 'youtube' {
+  if (parseYouTubeUrl(src)) {
+    return 'youtube';
+  }
   const hint = (declaredFormat || '').trim().toLowerCase();
+  if (hint.startsWith('youtube')) return 'youtube';
   if (/^(mp4|webm|mov|m4v|ogv|ogg|quicktime|video\/)/.test(hint)) return 'video';
   const lower = (src || '').trim().toLowerCase();
   const lowerName = (fallbackName || '').trim().toLowerCase();
@@ -241,6 +250,8 @@ export function detectBrandingMediaKind(
 }
 
 export function detectImageFormatLabel(src: string, fallbackName?: string | null): string {
+  const yt = parseYouTubeUrl(src);
+  if (yt) return yt.formatLabel;
   const lower = (src || '').toLowerCase();
   const lowerName = (fallbackName || '').toLowerCase();
   if (lower.startsWith('data:video/mp4') || /\.mp4(\?|#|$)/i.test(lower) || lowerName.endsWith('.mp4')) {
@@ -310,12 +321,26 @@ export function validateBrandingAssetUrl(
     if (parsed.protocol !== 'https:') {
       return { valid: false, error: 'URL must use https:// for CDN and PWA security.' };
     }
+    if (isYouTubeHostname(parsed.hostname)) {
+      if (!options.allowVideo) {
+        return {
+          valid: false,
+          error: 'YouTube video links are only supported in Hero and Landing Section media slots.',
+        };
+      }
+      if (!parseYouTubeUrl(trimmed)) {
+        return {
+          valid: false,
+          error: 'Enter a valid YouTube video link (watch, youtu.be, Shorts, or embed URL with a video ID).',
+        };
+      }
+    }
     return { valid: true };
   } catch {
     return {
       valid: false,
       error: options.allowVideo
-        ? 'Enter a valid https:// image or video URL.'
+        ? 'Enter a valid https:// image, video, or YouTube URL.'
         : 'Enter a valid https:// image URL.',
     };
   }
@@ -618,11 +643,24 @@ export function inspectVideoAsset(
   });
 }
 
-export function inspectMediaAsset(
+export async function inspectMediaAsset(
   src: string,
   fallbackName?: string | null,
   timeoutMs = 9000
 ): Promise<InspectedImageAsset> {
+  const yt = parseYouTubeUrl(src);
+  if (yt) {
+    const ytRes = await probeYouTubePoster(yt, timeoutMs);
+    return {
+      valid: ytRes.valid,
+      width: ytRes.width,
+      height: ytRes.height,
+      aspectRatio: ytRes.aspectRatio,
+      format: yt.formatLabel,
+      mediaKind: 'youtube',
+      error: ytRes.error,
+    };
+  }
   if (detectBrandingMediaKind(src, fallbackName) === 'video') {
     return inspectVideoAsset(src, fallbackName, timeoutMs);
   }

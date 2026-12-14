@@ -16,6 +16,7 @@ import {
   Lock,
   Menu,
   Moon,
+  Play,
   Plus,
   RefreshCw,
   RotateCcw,
@@ -62,6 +63,7 @@ import {
 } from '../../lib/r2StorageService';
 import { isFirestoreQuotaCooldownActive } from '../../lib/firestoreService';
 import { useCachedBrandingAsset } from '../../hooks/useCachedBrandingAsset';
+import { parseYouTubeUrl } from '../../utils/youtubeMedia';
 import bgModernHypermarket from '../../assets/images/bg_modern_hypermarket_1794745035042.jpg';
 import bgEveningMarket from '../../assets/images/bg_evening_market_1794745035836.jpg';
 import bgMinimalBoutique from '../../assets/images/bg_minimal_boutique_1794745035140.jpg';
@@ -214,7 +216,10 @@ function getAssetReadinessChecks(
     ];
   }
 
-  const isVideo = metrics?.mediaKind === 'video' || detectBrandingMediaKind(assetUrl) === 'video';
+  const isYoutube =
+    metrics?.mediaKind === 'youtube' || detectBrandingMediaKind(assetUrl) === 'youtube';
+  const isVideo =
+    metrics?.mediaKind === 'video' || detectBrandingMediaKind(assetUrl) === 'video';
   const format = metrics?.format || detectImageFormatLabel(assetUrl);
   const renderOk = Boolean(!previewLoadError && metrics?.valid);
 
@@ -227,6 +232,9 @@ function getAssetReadinessChecks(
     } else if (tab === 'favicon') {
       ratioOk = Math.abs(metrics.aspectRatio - 1) <= 0.25 && metrics.width >= 32;
       ratioDetail = ratioOk ? `${metrics.width} × ${metrics.height} px (Square)` : `Non-square or small (${metrics.width} × ${metrics.height} px)`;
+    } else if (isYoutube) {
+      ratioOk = metrics.width >= 640 && metrics.height >= 360;
+      ratioDetail = `${metrics.width} × ${metrics.height} px (${format} embed)`;
     } else if (isVideo) {
       ratioOk = metrics.width >= 640 && metrics.height >= 360;
       ratioDetail = ratioOk ? `${metrics.width} × ${metrics.height} px (Video fit)` : `Low-res video (${metrics.width} × ${metrics.height} px)`;
@@ -239,6 +247,8 @@ function getAssetReadinessChecks(
   const isHttps = isCdnHttpsUrl(assetUrl);
   const cdnDetail = !isHttps
     ? 'Invalid non-HTTPS asset'
+    : isYoutube
+    ? 'YouTube URL · Click-to-play embed'
     : isVideo
     ? 'CDN URL · Streaming video'
     : cachedOffline
@@ -668,25 +678,35 @@ export const SuperAdminBrandingTab: React.FC = () => {
     if (!urlCheck.valid) {
       setSectionErrors((prev) => ({
         ...prev,
-        [slotId]: urlCheck.error || 'Enter a valid image or video URL.',
+        [slotId]: urlCheck.error || 'Enter a valid image, video, or YouTube URL.',
       }));
       return;
     }
 
+    const yt = parseYouTubeUrl(raw);
+    const resolvedUrl = yt ? yt.canonicalWatchUrl : raw;
+
     setSectionErrors((prev) => ({ ...prev, [slotId]: null }));
     setSectionProcessingId(slotId);
     try {
-      const check = await inspectMediaAsset(raw);
+      const check = await inspectMediaAsset(resolvedUrl);
       if (!check.valid) {
         setSectionErrors((prev) => ({
           ...prev,
           [slotId]:
-            check.error || 'URL did not resolve to a loadable image or video. Verify the link and CORS headers.',
+            check.error || 'URL did not resolve to a loadable image, video, or YouTube thumbnail.',
         }));
         return;
       }
-      const fallbackName = check.mediaKind === 'video' ? 'External Section Video' : 'External Section Visual';
-      await setSectionMedia(slotId, raw, fallbackName, {
+      const fallbackName =
+        check.mediaKind === 'youtube'
+          ? yt?.isShorts
+            ? 'YouTube Shorts Video'
+            : 'YouTube Showcase Video'
+          : check.mediaKind === 'video'
+          ? 'External Section Video'
+          : 'External Section Visual';
+      await setSectionMedia(slotId, resolvedUrl, fallbackName, {
         width: check.width,
         height: check.height,
         format: check.format,
@@ -740,15 +760,18 @@ export const SuperAdminBrandingTab: React.FC = () => {
       return;
     }
 
+    const yt = allowVideo ? parseYouTubeUrl(raw) : null;
+    const resolvedUrl = yt ? yt.canonicalWatchUrl : raw;
+
     setAssetError(null);
     setIsApplyingUrl(true);
     try {
       const check = allowVideo
-        ? await inspectMediaAsset(raw)
-        : await inspectImageAsset(raw);
+        ? await inspectMediaAsset(resolvedUrl)
+        : await inspectImageAsset(resolvedUrl);
       if (!check.valid) {
         setAssetError(
-          check.error || 'URL did not resolve to a loadable media file. Verify the link and CORS headers.'
+          check.error || 'URL did not resolve to a loadable media file or YouTube video.'
         );
         return;
       }
@@ -758,10 +781,14 @@ export const SuperAdminBrandingTab: React.FC = () => {
           ? 'External Brand Logo'
           : subTab === 'favicon'
           ? 'External Favicon Asset'
+          : check.mediaKind === 'youtube'
+          ? yt?.isShorts
+            ? 'YouTube Shorts Hero Video'
+            : 'YouTube Hero Video'
           : check.mediaKind === 'video'
           ? 'External Hero Video'
           : 'External Hero Visual';
-      await applyAssetForTab(raw, fallbackLabel, {
+      await applyAssetForTab(resolvedUrl, fallbackLabel, {
         width: check.width,
         height: check.height,
         format: check.format,
@@ -833,14 +860,14 @@ export const SuperAdminBrandingTab: React.FC = () => {
     },
     'login-bg': {
       title: 'Landing Hero Showcase Media',
-      subtitle: 'Featured in the landing Hero area. Accommodates transparent-background PNG/SVG cutouts, photos, or looping MP4/WebM videos.',
+      subtitle: 'Featured in the landing Hero area. Accommodates transparent-background PNG/SVG cutouts, photos, looping MP4/WebM videos, or YouTube links.',
       accept: BRANDING_SLOT_SPECS.hero.accept,
-      formatsLabel: BRANDING_SLOT_SPECS.hero.formatsLabel,
+      formatsLabel: `${BRANDING_SLOT_SPECS.hero.formatsLabel} | YouTube Link`,
       dimensionsHint: BRANDING_SLOT_SPECS.hero.recommendedHint,
       recommendedBadge: BRANDING_SLOT_SPECS.hero.recommendedDimensions,
       inputId: 'login-bg-file-input',
       dropzoneId: 'login-bg-dropzone',
-      urlPlaceholder: 'https://cdn.example.com/hero-cutout.png or hero-demo.mp4',
+      urlPlaceholder: 'https://youtube.com/watch?v=... or https://cdn.example.com/hero.mp4',
       buttonLabel: 'Verify & Apply',
       selectButtonLabel: 'Select Image or Video',
     },
@@ -1288,9 +1315,12 @@ export const SuperAdminBrandingTab: React.FC = () => {
                           }
                         >
                           {hasMedia
-                            ? detectBrandingMediaKind(activeUrl, entry?.name, mediaFormatHint) === 'video'
-                              ? 'Custom video'
-                              : 'Custom image'
+                            ? (() => {
+                                const secKind = detectBrandingMediaKind(activeUrl, entry?.name, mediaFormatHint);
+                                if (secKind === 'youtube') return 'YouTube video';
+                                if (secKind === 'video') return 'Custom video';
+                                return 'Custom image';
+                              })()
                             : 'Built-in visual active'}
                         </span>
                       </div>
@@ -1386,7 +1416,11 @@ export const SuperAdminBrandingTab: React.FC = () => {
                       }
                     />
 
-                    {(isCardProcessing || isCardDragging || hasMedia) && (
+                    {(isCardProcessing ||
+                      isCardDragging ||
+                      (hasMedia &&
+                        detectBrandingMediaKind(activeUrl, entry?.name, mediaFormatHint) !==
+                          'youtube')) && (
                       <div
                         className={`absolute inset-0 flex flex-col items-center justify-center p-4 text-center transition-opacity pointer-events-none ${
                           isCardProcessing || isCardDragging
@@ -1457,7 +1491,7 @@ export const SuperAdminBrandingTab: React.FC = () => {
                                 [slotId]: e.target.value,
                               }))
                             }
-                            placeholder="https://cdn.example.com/cutout.png or demo.mp4"
+                            placeholder="https://youtube.com/watch?v=... or https://cdn.example.com/demo.mp4"
                             className="flex-1 min-w-0 px-2.5 py-1.5 text-xs border border-slate-300 dark:border-slate-700 rounded-lg bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-500"
                           />
                           <button
@@ -1976,7 +2010,7 @@ export const SuperAdminBrandingTab: React.FC = () => {
                 className="block text-xs font-medium text-slate-700 dark:text-slate-300"
               >
                 {subTab === 'login-bg'
-                  ? 'Or apply a verified image or video URL'
+                  ? 'Or apply a verified image, video, or YouTube URL'
                   : 'Or apply a verified image URL'}
               </label>
               <form onSubmit={handleApplyUrl} className="flex flex-col sm:flex-row gap-2">
@@ -2043,6 +2077,24 @@ export const SuperAdminBrandingTab: React.FC = () => {
                   <div className="w-16 h-11 rounded-lg overflow-hidden border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 shrink-0 p-1 flex items-center justify-center">
                     {previewLoadError ? (
                       <AlertCircle className="w-4 h-4 text-rose-500" />
+                    ) : subTab === 'login-bg' &&
+                      currentAssetUrl &&
+                      detectBrandingMediaKind(currentAssetUrl, currentAssetName, activeMetrics?.format) === 'youtube' ? (
+                      <div className="relative w-full h-full">
+                        <img
+                          src={parseYouTubeUrl(currentAssetUrl)?.fallbackPosterUrl || ''}
+                          alt={currentAssetName}
+                          referrerPolicy="no-referrer"
+                          onError={() => setPreviewLoadError(true)}
+                          className="w-full h-full object-cover rounded-sm"
+                        />
+                        <span
+                          aria-hidden="true"
+                          className="absolute inset-0 flex items-center justify-center bg-black/30 rounded-sm"
+                        >
+                          <Play className="w-3.5 h-3.5 text-white fill-current" />
+                        </span>
+                      </div>
                     ) : subTab === 'login-bg' &&
                       currentAssetUrl &&
                       detectBrandingMediaKind(currentAssetUrl, currentAssetName, activeMetrics?.format) === 'video' ? (
@@ -2686,21 +2738,25 @@ export const SuperAdminBrandingTab: React.FC = () => {
                       showVideoControls={true}
                       onMediaError={() => setPreviewLoadError(true)}
                     />
-                    <div
-                      className={`absolute inset-0 flex flex-col items-center justify-center p-4 text-center transition-opacity pointer-events-none ${
-                        isPreviewDragging
-                          ? 'bg-slate-950/70 opacity-100'
-                          : 'bg-slate-950/50 opacity-0 group-hover:opacity-100 group-focus-visible:opacity-100'
-                      }`}
-                    >
-                      <UploadCloud className="w-6 h-6 text-white mb-1.5" />
-                      <span className="text-xs font-semibold text-white">
-                        Click or drop transparent PNG, image, or video
-                      </span>
-                      <span className="text-[11px] font-mono tabular-nums text-blue-200 mt-0.5">
-                        PNG, SVG, WebP, JPG · MP4, WebM, MOV
-                      </span>
-                    </div>
+                    {(isPreviewDragging ||
+                      detectBrandingMediaKind(loginBgGraphic, loginBgGraphicName, activeMetrics?.format) !==
+                        'youtube') && (
+                      <div
+                        className={`absolute inset-0 flex flex-col items-center justify-center p-4 text-center transition-opacity pointer-events-none ${
+                          isPreviewDragging
+                            ? 'bg-slate-950/70 opacity-100'
+                            : 'bg-slate-950/50 opacity-0 group-hover:opacity-100 group-focus-visible:opacity-100'
+                        }`}
+                      >
+                        <UploadCloud className="w-6 h-6 text-white mb-1.5" />
+                        <span className="text-xs font-semibold text-white">
+                          Click or drop transparent PNG, image, or video
+                        </span>
+                        <span className="text-[11px] font-mono tabular-nums text-blue-200 mt-0.5">
+                          PNG, SVG, WebP, JPG · MP4, WebM, MOV
+                        </span>
+                      </div>
+                    )}
                   </div>
                 </div>
               )}

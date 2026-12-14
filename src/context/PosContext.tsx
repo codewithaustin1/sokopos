@@ -3000,7 +3000,8 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       Boolean(
         u &&
           (/\.(mp4|webm|mov|m4v|ogv|ogg)(\?|#|$)/i.test(u) ||
-            /^(mp4|webm|mov)/i.test(fmt || ''))
+            /^https:\/\/(www\.|m\.|music\.)?(youtube\.com|youtube-nocookie\.com|youtu\.be)\//i.test(u) ||
+            /^(mp4|webm|mov|youtube)/i.test(fmt || ''))
       );
     const urls = [
       platformLogo,
