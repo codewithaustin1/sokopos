@@ -14,7 +14,9 @@ import {
   buildTelemetryMonthObjectKey,
   checkR2BucketHealth,
   deleteImageFromR2,
+  deleteJsonFromR2,
   getJsonFromR2,
+  getJsonFromR2WithMeta,
   getR2ConfigStatus,
   getR2PublicConfigUrls,
   headR2Object,
@@ -27,6 +29,7 @@ import {
   PLATFORM_TELEMETRY_MIGRATION_KEY,
   PLATFORM_TELEMETRY_MILESTONES_KEY,
   putJsonToR2,
+  putJsonToR2Conditional,
   sanitizeArchiveYear,
   sanitizeBackupIdForR2,
   sanitizeBusinessIdForR2,
@@ -3523,55 +3526,140 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
     createdAt: number;
   }
 
-  // RAM fallback map ONLY used when Firestore Admin credentials are unavailable (offline dev)
+  // In-memory cache & fallback map (used when R2 is unconfigured or temporarily unreachable)
   const ephemeralOtpStore = new Map<string, StoredEmailOtpChallenge>();
   const ephemeralResetTokenStore = new Map<string, StoredPasswordResetToken>();
 
-  function hashOtpChallengeDocId(key: string): string {
-    return crypto.createHash('sha256').update(key).digest('hex').slice(0, 40);
+  interface EncryptedAuthEnvelope {
+    v: 1;
+    iv: string;
+    tag: string;
+    ct: string;
+  }
+
+  function deriveOtpDomainKey(rawSecret: string, domain: string): Buffer {
+    return crypto.createHmac('sha256', rawSecret).update(`sokopos::${domain}`).digest();
+  }
+
+  function buildR2OtpChallengeKey(key: string, rawSecret: string): string {
+    const id = crypto
+      .createHmac('sha256', deriveOtpDomainKey(rawSecret, 'otp-challenge-path'))
+      .update(key)
+      .digest('hex')
+      .slice(0, 40);
+    return `platform/auth/otp-challenges/${id}.json`;
+  }
+
+  function buildR2ResetTokenKey(jti: string, rawSecret: string): string {
+    const id = crypto
+      .createHmac('sha256', deriveOtpDomainKey(rawSecret, 'reset-token-path'))
+      .update(jti)
+      .digest('hex')
+      .slice(0, 40);
+    return `platform/auth/password-reset-tokens/${id}.json`;
+  }
+
+  function buildR2ResetEmailPointerKey(cleanEmail: string, rawSecret: string): string {
+    const id = crypto
+      .createHmac('sha256', deriveOtpDomainKey(rawSecret, 'reset-email-index'))
+      .update(cleanEmail)
+      .digest('hex')
+      .slice(0, 40);
+    return `platform/auth/password-reset-index/${id}.json`;
+  }
+
+  function encryptAuthEnvelope(payload: unknown, rawSecret: string): EncryptedAuthEnvelope {
+    const key = deriveOtpDomainKey(rawSecret, 'auth-r2-cipher');
+    const iv = crypto.randomBytes(12);
+    const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+    const encrypted = Buffer.concat([cipher.update(JSON.stringify(payload), 'utf8'), cipher.final()]);
+    const tag = cipher.getAuthTag();
+    return {
+      v: 1,
+      iv: iv.toString('base64'),
+      tag: tag.toString('base64'),
+      ct: encrypted.toString('base64'),
+    };
+  }
+
+  function decryptAuthEnvelope<T>(raw: unknown, rawSecret: string): T | null {
+    if (!raw || typeof raw !== 'object') return null;
+    const env = raw as Partial<EncryptedAuthEnvelope>;
+    if (
+      env.v !== 1 ||
+      typeof env.iv !== 'string' ||
+      typeof env.tag !== 'string' ||
+      typeof env.ct !== 'string'
+    ) {
+      return null;
+    }
+    try {
+      const key = deriveOtpDomainKey(rawSecret, 'auth-r2-cipher');
+      const decipher = crypto.createDecipheriv('aes-256-gcm', key, Buffer.from(env.iv, 'base64'));
+      decipher.setAuthTag(Buffer.from(env.tag, 'base64'));
+      const decrypted = Buffer.concat([
+        decipher.update(Buffer.from(env.ct, 'base64')),
+        decipher.final(),
+      ]).toString('utf8');
+      return JSON.parse(decrypted) as T;
+    } catch {
+      return null;
+    }
   }
 
   async function loadOtpChallengeFromCloud(key: string): Promise<{
     record?: StoredEmailOtpChallenge;
-    updateTime?: string;
+    etag?: string;
     useCloud: boolean;
   }> {
-    const admin = await getAdminFirestoreToken().catch(() => null);
-    if (!admin) {
-      const local = ephemeralOtpStore.get(key);
-      if (local && local.expiresAt > Date.now()) {
-        return { record: local, useCloud: false };
+    const r2Ready = getR2ConfigStatus().configured;
+    if (r2Ready) {
+      const secret = await getEmailOtpHmacKey();
+      const objectKey = buildR2OtpChallengeKey(key, secret);
+      try {
+        const meta = await getJsonFromR2WithMeta<EncryptedAuthEnvelope>(objectKey);
+        if (!meta) {
+          ephemeralOtpStore.delete(key);
+          return { useCloud: true };
+        }
+        const remote = decryptAuthEnvelope<StoredEmailOtpChallenge & { consumed?: boolean }>(
+          meta.data,
+          secret
+        );
+        if (
+          remote &&
+          typeof remote.expiresAt === 'number' &&
+          remote.expiresAt > Date.now() &&
+          remote.otpHmac &&
+          !remote.consumed
+        ) {
+          const cleanRecord: StoredEmailOtpChallenge = {
+            email: String(remote.email || ''),
+            purpose: (remote.purpose as ServerEmailOtpPurpose) || 'passwordless_login',
+            salt: String(remote.salt || ''),
+            otpHmac: String(remote.otpHmac || ''),
+            expiresAt: Number(remote.expiresAt),
+            resendAfter: Number(remote.resendAfter || 0),
+            attempts: Number(remote.attempts || 0),
+            maxAttempts: Number(remote.maxAttempts || EMAIL_OTP_MAX_ATTEMPTS),
+            createdAt: Number(remote.createdAt || Date.now()),
+          };
+          ephemeralOtpStore.set(key, cleanRecord);
+          return { record: cleanRecord, etag: meta.etag, useCloud: true };
+        }
+        ephemeralOtpStore.delete(key);
+        return { etag: meta.etag, useCloud: true };
+      } catch (err: any) {
+        console.warn('R2 OTP challenge read fallback to memory:', err?.message || err);
       }
-      ephemeralOtpStore.delete(key);
-      return { useCloud: false };
     }
-    const docId = hashOtpChallengeDocId(key);
-    const meta = await getCloudDocWithMeta('email_otp_challenges', docId).catch(() => null);
-    const remote = meta?.exists ? meta.data : null;
-    if (
-      remote &&
-      typeof remote.expiresAt === 'number' &&
-      remote.expiresAt > Date.now() &&
-      remote.otpHmac &&
-      !remote.consumed
-    ) {
-      return {
-        record: {
-          email: String(remote.email || ''),
-          purpose: (remote.purpose as ServerEmailOtpPurpose) || 'passwordless_login',
-          salt: String(remote.salt || ''),
-          otpHmac: String(remote.otpHmac || ''),
-          expiresAt: Number(remote.expiresAt),
-          resendAfter: Number(remote.resendAfter || 0),
-          attempts: Number(remote.attempts || 0),
-          maxAttempts: Number(remote.maxAttempts || EMAIL_OTP_MAX_ATTEMPTS),
-          createdAt: Number(remote.createdAt || Date.now()),
-        },
-        updateTime: meta?.updateTime,
-        useCloud: true,
-      };
+
+    const local = ephemeralOtpStore.get(key);
+    if (local && local.expiresAt > Date.now()) {
+      return { record: local, useCloud: false };
     }
-    return { updateTime: meta?.updateTime, useCloud: true };
+    ephemeralOtpStore.delete(key);
+    return { useCloud: false };
   }
 
   async function saveOtpChallengeToCloud(key: string, rec: StoredEmailOtpChallenge | null): Promise<void> {
@@ -3580,101 +3668,112 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
     } else {
       ephemeralOtpStore.set(key, rec);
     }
-    const admin = await getAdminFirestoreToken().catch(() => null);
-    if (!admin) return;
-    const docId = hashOtpChallengeDocId(key);
-    if (!rec) {
-      await deleteCloudDoc('email_otp_challenges', docId).catch(() => {});
-      return;
+    if (!getR2ConfigStatus().configured) return;
+    try {
+      const secret = await getEmailOtpHmacKey();
+      const objectKey = buildR2OtpChallengeKey(key, secret);
+      if (!rec) {
+        await deleteJsonFromR2(objectKey).catch(() => {});
+        return;
+      }
+      const envelope = encryptAuthEnvelope({ ...rec, consumed: false }, secret);
+      await putJsonToR2({
+        objectKey,
+        data: envelope,
+        cacheControl: 'private, no-store, max-age=0',
+      }).catch(() => {});
+    } catch {
+      // keep in-memory fallback copy
     }
-    await setCloudDoc('email_otp_challenges', docId, {
-      id: docId,
-      email: rec.email,
-      purpose: rec.purpose,
-      salt: rec.salt,
-      otpHmac: rec.otpHmac,
-      expiresAt: rec.expiresAt,
-      resendAfter: rec.resendAfter,
-      attempts: rec.attempts,
-      maxAttempts: rec.maxAttempts,
-      createdAt: rec.createdAt,
-      consumed: false,
-    }).catch(() => {});
   }
 
   async function consumeOtpChallengeAtomically(
     key: string,
     rec: StoredEmailOtpChallenge,
-    updateTime?: string
+    etag?: string
   ): Promise<boolean> {
-    ephemeralOtpStore.delete(key);
-    const admin = await getAdminFirestoreToken().catch(() => null);
-    if (!admin || !updateTime) {
-      if (admin) {
-        await deleteCloudDoc('email_otp_challenges', hashOtpChallengeDocId(key)).catch(() => {});
-      }
-      return true;
+    const existedInMemory = ephemeralOtpStore.delete(key);
+    if (!getR2ConfigStatus().configured) {
+      return existedInMemory;
     }
-    const docId = hashOtpChallengeDocId(key);
-    const res = await commitCloudWrite({
-      collection: 'email_otp_challenges',
-      docId,
-      data: {
-        id: docId,
-        email: rec.email,
-        purpose: rec.purpose,
-        salt: rec.salt,
-        otpHmac: rec.otpHmac,
-        expiresAt: 0,
-        resendAfter: rec.resendAfter,
-        attempts: rec.attempts,
-        maxAttempts: rec.maxAttempts,
-        createdAt: rec.createdAt,
-        consumed: true,
-      },
-      precondition: { updateTime },
-    }).catch(() => ({ ok: false, conflict: false }));
-    if (res.conflict) return false;
-    await deleteCloudDoc('email_otp_challenges', docId).catch(() => {});
-    return res.ok;
+    try {
+      const secret = await getEmailOtpHmacKey();
+      const objectKey = buildR2OtpChallengeKey(key, secret);
+      if (!etag) {
+        await deleteJsonFromR2(objectKey).catch(() => {});
+        return existedInMemory;
+      }
+      const consumedEnvelope = encryptAuthEnvelope(
+        {
+          ...rec,
+          expiresAt: 0,
+          consumed: true,
+        },
+        secret
+      );
+      const res = await putJsonToR2Conditional({
+        objectKey,
+        data: consumedEnvelope,
+        ifMatch: etag,
+        cacheControl: 'private, no-store, max-age=0',
+      });
+      if (res.conflict) return false;
+      await deleteJsonFromR2(objectKey).catch(() => {});
+      return res.ok;
+    } catch {
+      return existedInMemory;
+    }
   }
 
   async function loadResetTokenFromCloud(jti: string): Promise<{
     record?: StoredPasswordResetToken;
-    updateTime?: string;
+    etag?: string;
     useCloud: boolean;
   }> {
-    const admin = await getAdminFirestoreToken().catch(() => null);
-    if (!admin) {
-      const local = ephemeralResetTokenStore.get(jti);
-      if (local && local.expiresAt > Date.now()) {
-        return { record: local, useCloud: false };
+    const r2Ready = getR2ConfigStatus().configured;
+    if (r2Ready) {
+      const secret = await getEmailOtpHmacKey();
+      const objectKey = buildR2ResetTokenKey(jti, secret);
+      try {
+        const meta = await getJsonFromR2WithMeta<EncryptedAuthEnvelope>(objectKey);
+        if (!meta) {
+          ephemeralResetTokenStore.delete(jti);
+          return { useCloud: true };
+        }
+        const remote = decryptAuthEnvelope<StoredPasswordResetToken & { consumed?: boolean }>(
+          meta.data,
+          secret
+        );
+        if (
+          remote &&
+          typeof remote.expiresAt === 'number' &&
+          remote.expiresAt > Date.now() &&
+          remote.uid &&
+          !remote.consumed
+        ) {
+          const cleanRecord: StoredPasswordResetToken = {
+            jti: String(remote.jti || jti),
+            email: String(remote.email || ''),
+            uid: String(remote.uid || ''),
+            expiresAt: Number(remote.expiresAt),
+            createdAt: Number(remote.createdAt || Date.now()),
+          };
+          ephemeralResetTokenStore.set(jti, cleanRecord);
+          return { record: cleanRecord, etag: meta.etag, useCloud: true };
+        }
+        ephemeralResetTokenStore.delete(jti);
+        return { etag: meta.etag, useCloud: true };
+      } catch (err: any) {
+        console.warn('R2 reset token read fallback to memory:', err?.message || err);
       }
-      ephemeralResetTokenStore.delete(jti);
-      return { useCloud: false };
     }
-    const meta = await getCloudDocWithMeta('password_reset_tokens', jti).catch(() => null);
-    const remote = meta?.exists ? meta.data : null;
-    if (
-      remote &&
-      typeof remote.expiresAt === 'number' &&
-      remote.expiresAt > Date.now() &&
-      remote.uid &&
-      !remote.consumed
-    ) {
-      return {
-        record: {
-          jti: String(remote.jti || jti),
-          email: String(remote.email || ''),
-          uid: String(remote.uid || ''),
-          expiresAt: Number(remote.expiresAt),
-          createdAt: Number(remote.createdAt || Date.now()),
-        },
-        updateTime: meta?.updateTime,
-        useCloud: true,
-      };
+
+    const local = ephemeralResetTokenStore.get(jti);
+    if (local && local.expiresAt > Date.now()) {
+      return { record: local, useCloud: false };
     }
-    return { updateTime: meta?.updateTime, useCloud: true };
+    ephemeralResetTokenStore.delete(jti);
+    return { useCloud: false };
   }
 
   async function saveResetTokenToCloud(jti: string, rec: StoredPasswordResetToken | null): Promise<void> {
@@ -3683,20 +3782,34 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
     } else {
       ephemeralResetTokenStore.set(jti, rec);
     }
-    const admin = await getAdminFirestoreToken().catch(() => null);
-    if (!admin) return;
-    if (!rec) {
-      await deleteCloudDoc('password_reset_tokens', jti).catch(() => {});
-      return;
+    if (!getR2ConfigStatus().configured) return;
+    try {
+      const secret = await getEmailOtpHmacKey();
+      const objectKey = buildR2ResetTokenKey(jti, secret);
+      if (!rec) {
+        await deleteJsonFromR2(objectKey).catch(() => {});
+        return;
+      }
+      const tokenEnvelope = encryptAuthEnvelope({ ...rec, consumed: false }, secret);
+      const pointerEnvelope = encryptAuthEnvelope(
+        { jti: rec.jti, expiresAt: rec.expiresAt },
+        secret
+      );
+      await Promise.all([
+        putJsonToR2({
+          objectKey,
+          data: tokenEnvelope,
+          cacheControl: 'private, no-store, max-age=0',
+        }),
+        putJsonToR2({
+          objectKey: buildR2ResetEmailPointerKey(rec.email, secret),
+          data: pointerEnvelope,
+          cacheControl: 'private, no-store, max-age=0',
+        }),
+      ]).catch(() => {});
+    } catch {
+      // keep in-memory fallback copy
     }
-    await setCloudDoc('password_reset_tokens', jti, {
-      jti: rec.jti,
-      email: rec.email,
-      uid: rec.uid,
-      expiresAt: rec.expiresAt,
-      createdAt: rec.createdAt,
-      consumed: false,
-    }).catch(() => {});
   }
 
   async function invalidateResetTokensForEmail(cleanEmail: string): Promise<void> {
@@ -3705,48 +3818,66 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
         ephemeralResetTokenStore.delete(existingJti);
       }
     }
-    const existingDocs = await queryCloudDocs('password_reset_tokens', 'email', cleanEmail, 25).catch(() => []);
-    for (const d of existingDocs) {
-      const existingJti = String(d?.jti || d?.id || '').trim();
-      if (existingJti) {
-        await deleteCloudDoc('password_reset_tokens', existingJti).catch(() => {});
+    if (!getR2ConfigStatus().configured) return;
+    try {
+      const secret = await getEmailOtpHmacKey();
+      const pointerKey = buildR2ResetEmailPointerKey(cleanEmail, secret);
+      const pointerRaw = await getJsonFromR2<EncryptedAuthEnvelope>(pointerKey).catch(() => null);
+      const pointer = pointerRaw
+        ? decryptAuthEnvelope<{ jti?: string }>(pointerRaw, secret)
+        : null;
+      const oldJti = String(pointer?.jti || '').trim();
+      if (oldJti) {
+        await deleteJsonFromR2(buildR2ResetTokenKey(oldJti, secret)).catch(() => {});
       }
+      if (pointerRaw) {
+        await deleteJsonFromR2(pointerKey).catch(() => {});
+      }
+    } catch {
+      // ignore R2 pointer cleanup failures
     }
   }
 
   async function consumeResetTokenAtomically(
     jti: string,
     rec: StoredPasswordResetToken,
-    updateTime?: string
+    etag?: string
   ): Promise<boolean> {
-    ephemeralResetTokenStore.delete(jti);
-    const admin = await getAdminFirestoreToken().catch(() => null);
-    if (!admin || !updateTime) {
-      if (admin) {
-        await deleteCloudDoc('password_reset_tokens', jti).catch(() => {});
-      }
-      return true;
+    const existedInMemory = ephemeralResetTokenStore.delete(jti);
+    if (!getR2ConfigStatus().configured) {
+      return existedInMemory;
     }
-    const res = await commitCloudWrite({
-      collection: 'password_reset_tokens',
-      docId: jti,
-      data: {
-        jti: rec.jti,
-        email: rec.email,
-        uid: rec.uid,
-        expiresAt: 0,
-        createdAt: rec.createdAt,
-        consumed: true,
-      },
-      precondition: { updateTime },
-    }).catch(() => ({ ok: false, conflict: false }));
-    if (res.conflict) return false;
-    await deleteCloudDoc('password_reset_tokens', jti).catch(() => {});
-    return res.ok;
+    try {
+      const secret = await getEmailOtpHmacKey();
+      const objectKey = buildR2ResetTokenKey(jti, secret);
+      if (!etag) {
+        await deleteJsonFromR2(objectKey).catch(() => {});
+        return existedInMemory;
+      }
+      const consumedEnvelope = encryptAuthEnvelope(
+        {
+          ...rec,
+          expiresAt: 0,
+          consumed: true,
+        },
+        secret
+      );
+      const res = await putJsonToR2Conditional({
+        objectKey,
+        data: consumedEnvelope,
+        ifMatch: etag,
+        cacheControl: 'private, no-store, max-age=0',
+      });
+      if (res.conflict) return false;
+      await deleteJsonFromR2(objectKey).catch(() => {});
+      return res.ok;
+    } catch {
+      return existedInMemory;
+    }
   }
 
   async function migrateLegacyOtpAndResetTokensToCloud(): Promise<{ otps: number; resets: number }> {
-    const admin = await getAdminFirestoreToken().catch(() => null);
+    const r2Ready = getR2ConfigStatus().configured;
     const now = Date.now();
     let otps = 0;
     let resets = 0;
@@ -3756,25 +3887,15 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
       for (const [key, item] of Object.entries(legacyOtps)) {
         if (!item || typeof item.expiresAt !== 'number' || item.expiresAt <= now || !item.otpHmac) continue;
         ephemeralOtpStore.set(key, item);
-        if (admin) {
-          const docId = hashOtpChallengeDocId(key);
-          const res = await commitCloudWrite({
-            collection: 'email_otp_challenges',
-            docId,
-            data: {
-              id: docId,
-              email: item.email,
-              purpose: item.purpose,
-              salt: item.salt,
-              otpHmac: item.otpHmac,
-              expiresAt: item.expiresAt,
-              resendAfter: item.resendAfter,
-              attempts: item.attempts,
-              maxAttempts: item.maxAttempts,
-              createdAt: item.createdAt,
-              consumed: false,
-            },
-            precondition: { exists: false },
+        if (r2Ready) {
+          const secret = await getEmailOtpHmacKey();
+          const objectKey = buildR2OtpChallengeKey(key, secret);
+          const envelope = encryptAuthEnvelope({ ...item, consumed: false }, secret);
+          const res = await putJsonToR2Conditional({
+            objectKey,
+            data: envelope,
+            ifNoneMatch: '*',
+            cacheControl: 'private, no-store, max-age=0',
           }).catch(() => ({ ok: false, conflict: false }));
           if (res.ok) otps++;
         }
@@ -3786,19 +3907,15 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
       for (const [jti, item] of Object.entries(legacyResets)) {
         if (!item || typeof item.expiresAt !== 'number' || item.expiresAt <= now || !item.uid) continue;
         ephemeralResetTokenStore.set(jti, item);
-        if (admin) {
-          const res = await commitCloudWrite({
-            collection: 'password_reset_tokens',
-            docId: jti,
-            data: {
-              jti: item.jti || jti,
-              email: item.email,
-              uid: item.uid,
-              expiresAt: item.expiresAt,
-              createdAt: item.createdAt,
-              consumed: false,
-            },
-            precondition: { exists: false },
+        if (r2Ready) {
+          const secret = await getEmailOtpHmacKey();
+          const objectKey = buildR2ResetTokenKey(jti, secret);
+          const envelope = encryptAuthEnvelope({ ...item, consumed: false }, secret);
+          const res = await putJsonToR2Conditional({
+            objectKey,
+            data: envelope,
+            ifNoneMatch: '*',
+            cacheControl: 'private, no-store, max-age=0',
           }).catch(() => ({ ok: false, conflict: false }));
           if (res.ok) resets++;
         }
@@ -4118,7 +4235,7 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
       }
 
       const key = `${cleanEmail}::${purpose}`;
-      const { record, updateTime } = await loadOtpChallengeFromCloud(key);
+      const { record, etag } = await loadOtpChallengeFromCloud(key);
       const now = Date.now();
 
       if (!record || now > record.expiresAt) {
@@ -4170,7 +4287,7 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
       }
 
       // Single-use challenge: atomically consume on verification match
-      const consumed = await consumeOtpChallengeAtomically(key, record, updateTime);
+      const consumed = await consumeOtpChallengeAtomically(key, record, etag);
       if (!consumed) {
         return res.status(400).json({
           success: false,
@@ -4290,7 +4407,7 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
         });
       }
 
-      const { record: storedRecord, updateTime: resetUpdateTime } = await loadResetTokenFromCloud(parsedToken.jti);
+      const { record: storedRecord, etag: resetEtag } = await loadResetTokenFromCloud(parsedToken.jti);
       if (
         !storedRecord ||
         storedRecord.email !== cleanEmail ||
@@ -4308,7 +4425,7 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
       }
 
       // Enforce atomic single-use before mutating Firebase credentials
-      const consumedReset = await consumeResetTokenAtomically(parsedToken.jti, storedRecord, resetUpdateTime);
+      const consumedReset = await consumeResetTokenAtomically(parsedToken.jti, storedRecord, resetEtag);
       if (!consumedReset) {
         return res.status(401).json({
           success: false,
@@ -16185,6 +16302,13 @@ Extract:
       const firstVal = processedAffiliateRefs.values().next().value;
       if (!firstVal) break;
       processedAffiliateRefs.delete(firstVal);
+    }
+    const nowMs = Date.now();
+    for (const [k, rec] of ephemeralOtpStore.entries()) {
+      if (rec.expiresAt <= nowMs) ephemeralOtpStore.delete(k);
+    }
+    for (const [jti, rec] of ephemeralResetTokenStore.entries()) {
+      if (rec.expiresAt <= nowMs) ephemeralResetTokenStore.delete(jti);
     }
   }, 10 * 60 * 1000);
   cachePruneInterval.unref();

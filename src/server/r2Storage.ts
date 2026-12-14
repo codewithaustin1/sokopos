@@ -657,7 +657,9 @@ export async function putJsonToR2(params: {
   };
 }
 
-export async function getJsonFromR2<T = any>(objectKey: string): Promise<T | null> {
+export async function getJsonFromR2WithMeta<T = any>(
+  objectKey: string
+): Promise<{ data: T; etag?: string } | null> {
   const status = getR2ConfigStatus();
   if (!status.configured) return null;
 
@@ -677,11 +679,70 @@ export async function getJsonFromR2<T = any>(objectKey: string): Promise<T | nul
     );
     const raw = await streamToUtf8String(resp.Body);
     if (!raw) return null;
-    return JSON.parse(raw) as T;
+    return {
+      data: JSON.parse(raw) as T,
+      etag: resp.ETag,
+    };
   } catch (err: any) {
     const statusCode = err?.$metadata?.httpStatusCode;
     if (statusCode === 404 || err?.name === 'NoSuchKey' || err?.Code === 'NoSuchKey') {
       return null;
+    }
+    throw err;
+  }
+}
+
+export async function getJsonFromR2<T = any>(objectKey: string): Promise<T | null> {
+  const res = await getJsonFromR2WithMeta<T>(objectKey);
+  return res ? res.data : null;
+}
+
+export async function putJsonToR2Conditional(params: {
+  objectKey: string;
+  data: unknown;
+  ifMatch?: string;
+  ifNoneMatch?: string;
+  cacheControl?: string;
+  metadata?: Record<string, string>;
+}): Promise<{ ok: boolean; conflict: boolean; etag?: string }> {
+  const cleanKey = String(params.objectKey || '').trim().replace(/^\/+/, '');
+  if (!cleanKey || cleanKey.includes('..') || cleanKey.includes('\\')) {
+    throw new Error('Invalid R2 JSON object key.');
+  }
+  const status = getR2ConfigStatus();
+  if (!status.configured) {
+    return { ok: false, conflict: false };
+  }
+  const cfg = getResolvedR2Config();
+  const client = getR2S3Client(cfg);
+  const jsonText = JSON.stringify(params.data);
+  const buf = Buffer.from(jsonText, 'utf-8');
+
+  try {
+    const resp = await client.send(
+      new PutObjectCommand({
+        Bucket: cfg.bucketName,
+        Key: cleanKey,
+        Body: buf,
+        ContentType: 'application/json; charset=utf-8',
+        CacheControl: params.cacheControl || 'private, no-store, max-age=0',
+        ...(params.ifMatch ? { IfMatch: params.ifMatch } : {}),
+        ...(params.ifNoneMatch ? { IfNoneMatch: params.ifNoneMatch } : {}),
+        ...(params.metadata ? { Metadata: params.metadata } : {}),
+      })
+    );
+    return { ok: true, conflict: false, etag: resp.ETag };
+  } catch (err: any) {
+    const statusCode = err?.$metadata?.httpStatusCode;
+    if (
+      statusCode === 412 ||
+      statusCode === 409 ||
+      err?.name === 'PreconditionFailed' ||
+      err?.Code === 'PreconditionFailed' ||
+      err?.name === 'ConditionalRequestConflict' ||
+      err?.Code === 'ConditionalRequestConflict'
+    ) {
+      return { ok: false, conflict: true };
     }
     throw err;
   }
