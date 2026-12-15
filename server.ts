@@ -158,6 +158,12 @@ import {
 import { searchTenantProductsServer } from './src/server/productSearchServer';
 import { commitAtomicSaleServer } from './src/server/atomicSaleServer';
 import {
+  flushAllRollupDeltas,
+  flushTenantRollupDeltas,
+  mergeRollupsWithBufferedDeltas,
+  startRollupBufferFlusher,
+} from './src/server/analyticsRollupBuffer';
+import {
   receiveGrnServer,
   reviewStocktakeAuditServer,
 } from './src/server/retailOpsServer';
@@ -2584,6 +2590,262 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
     }
   });
 
+  async function queryTenantCollectionWithCaller(
+    collectionId: string,
+    businessId: string,
+    limitCount: number,
+    fallbackBearerToken?: string
+  ): Promise<Record<string, any>[]> {
+    const res = await runCloudStructuredQuery(
+      {
+        from: [{ collectionId }],
+        where: {
+          fieldFilter: {
+            field: { fieldPath: 'businessId' },
+            op: 'EQUAL',
+            value: toCloudFirestoreValue(businessId),
+          },
+        },
+        limit: limitCount,
+      },
+      fallbackBearerToken
+    ).catch(() => ({ ok: false, docs: [] as Array<{ data: Record<string, any> }> }));
+    if (res.ok) {
+      return res.docs.map((d) => d.data);
+    }
+    if (!fallbackBearerToken) {
+      return queryFirestoreDocs(collectionId, 'businessId', businessId, limitCount).catch(() => []);
+    }
+    return [];
+  }
+
+  function sanitizeCashiersList(rawList: unknown, businessId: string): Record<string, any>[] {
+    if (!Array.isArray(rawList)) return [];
+    const out: Record<string, any>[] = [];
+    for (const c of rawList) {
+      if (!c || typeof c !== 'object') continue;
+      const rec = c as Record<string, any>;
+      if (rec.businessId && String(rec.businessId).trim() !== businessId) continue;
+      if (!rec.id) continue;
+      const { pinHash: _ph, pinSalt: _ps, password: _pw, passwordHash: _pwh, ...rest } = rec;
+      out.push({
+        ...rest,
+        id: String(rec.id),
+        businessId,
+        pin: '••••••••',
+        isPendingCloudSync: false,
+      });
+    }
+    return out;
+  }
+
+  async function handleTenantBootstrap(
+    req: express.Request,
+    res: express.Response,
+    targetBizId: string,
+    authType: 'staff_terminal' | 'firebase',
+    fallbackBearerToken?: string
+  ) {
+    if (!targetBizId || targetBizId === 'biz-demo') {
+      return res.status(400).json({
+        success: false,
+        error: 'Tenant bootstrap is only applicable to live shop accounts.',
+      });
+    }
+
+    const skipTransactions =
+      req.query.skipTransactions === '1' ||
+      String(req.query.skipTransactions || '').toLowerCase() === 'true';
+
+    const cachedBiz = staffBizDocCache.get(targetBizId);
+    const nowMs = Date.now();
+    const bizDoc =
+      cachedBiz && nowMs - cachedBiz.fetchedAtMs < 45_000
+        ? cachedBiz.doc
+        : await getCloudDocWithMeta('businesses', targetBizId, fallbackBearerToken)
+            .then((meta) => {
+              const doc = meta?.exists && meta.data ? meta.data : null;
+              staffBizDocCache.set(targetBizId, { doc, fetchedAtMs: Date.now() });
+              return doc;
+            })
+            .catch(() => cachedBiz?.doc ?? null);
+    if (bizDoc && bizDoc.status === 'suspended') {
+      return res.status(403).json({
+        success: false,
+        error: `Access Blocked: Business "${bizDoc.name || targetBizId}" is suspended.`,
+      });
+    }
+
+    const catalogAndMetaPromise = (async () => {
+      const mirror = await readR2InventoryMirror(targetBizId).catch(() => null);
+      if (mirror && Array.isArray(mirror.products)) {
+        const validProducts = mirror.products.filter(
+          (p) => p && !p.isDeleted && (!p.businessId || p.businessId === targetBizId)
+        );
+        const hasMirrorLocations = Array.isArray(mirror.locations) && mirror.locations.length > 0;
+        const hasMirrorCategories = Array.isArray(mirror.categories) && mirror.categories.length > 0;
+        const hasMirrorCashiers = Array.isArray(mirror.cashiers) && mirror.cashiers.length > 0;
+
+        const [fetchedLocations, fetchedCategories, fetchedCashiers] = await Promise.all([
+          hasMirrorLocations
+            ? Promise.resolve(null)
+            : queryTenantCollectionWithCaller('locations', targetBizId, 100, fallbackBearerToken),
+          hasMirrorCategories
+            ? Promise.resolve(null)
+            : queryTenantCollectionWithCaller('categories', targetBizId, 200, fallbackBearerToken),
+          hasMirrorCashiers
+            ? Promise.resolve(null)
+            : queryTenantCollectionWithCaller('cashiers', targetBizId, 200, fallbackBearerToken),
+        ]);
+
+        const locations = (
+          hasMirrorLocations ? mirror.locations! : Array.isArray(fetchedLocations) ? fetchedLocations : []
+        ).filter((l) => l && (!l.businessId || l.businessId === targetBizId));
+        const categories = (
+          hasMirrorCategories
+            ? mirror.categories!
+            : Array.isArray(fetchedCategories)
+            ? fetchedCategories
+            : []
+        ).filter((c) => c && (!c.businessId || c.businessId === targetBizId));
+        const cashiers = sanitizeCashiersList(
+          hasMirrorCashiers ? mirror.cashiers! : Array.isArray(fetchedCashiers) ? fetchedCashiers : [],
+          targetBizId
+        );
+
+        if (
+          (!hasMirrorLocations && locations.length > 0) ||
+          (!hasMirrorCategories && categories.length > 0) ||
+          (!hasMirrorCashiers && cashiers.length > 0)
+        ) {
+          void upsertR2InventoryMirrorSnapshot({
+            businessId: targetBizId,
+            products: [],
+            ...(locations.length > 0 && !hasMirrorLocations ? { locations } : {}),
+            ...(categories.length > 0 && !hasMirrorCategories ? { categories } : {}),
+            ...(cashiers.length > 0 && !hasMirrorCashiers ? { cashiers } : {}),
+            source: 'server_firestore_warm',
+          }).catch(() => {});
+        }
+
+        return {
+          products: validProducts,
+          locations,
+          categories,
+          cashiers,
+          productsMode: 'r2_mirror' as const,
+          mirrorUpdatedAt: mirror.updatedAt || null,
+        };
+      }
+
+      // Cold R2 miss: query Firestore once across core operational tables and warm R2
+      const [fsLocations, fsProducts, fsCategories, fsCashiers] = await Promise.all([
+        queryTenantCollectionWithCaller('locations', targetBizId, 100, fallbackBearerToken),
+        queryTenantCollectionWithCaller('products', targetBizId, 1000, fallbackBearerToken),
+        queryTenantCollectionWithCaller('categories', targetBizId, 200, fallbackBearerToken),
+        queryTenantCollectionWithCaller('cashiers', targetBizId, 200, fallbackBearerToken),
+      ]);
+      const validLocations = fsLocations.filter((l) => l && l.businessId === targetBizId);
+      const validProducts = fsProducts.filter((p) => p && p.businessId === targetBizId);
+      const validCategories = fsCategories.filter((c) => c && c.businessId === targetBizId);
+      const maskedCashiers = sanitizeCashiersList(fsCashiers, targetBizId);
+
+      let warmedUpdatedAt: string | null = null;
+      if (
+        validProducts.length > 0 ||
+        validLocations.length > 0 ||
+        validCategories.length > 0 ||
+        maskedCashiers.length > 0
+      ) {
+        const warmRes = await upsertR2InventoryMirrorSnapshot({
+          businessId: targetBizId,
+          products: validProducts,
+          locations: validLocations,
+          categories: validCategories,
+          cashiers: maskedCashiers,
+          replaceCatalog: true,
+          source: 'server_firestore_warm',
+        }).catch(() => null);
+        warmedUpdatedAt = warmRes?.updatedAt || null;
+      }
+      return {
+        products: validProducts.filter((p) => !p.isDeleted),
+        locations: validLocations,
+        categories: validCategories,
+        cashiers: maskedCashiers,
+        productsMode: 'firestore' as const,
+        mirrorUpdatedAt: warmedUpdatedAt,
+      };
+    })();
+
+    const sevenDaysAgoIso = new Date(nowMs - 7 * 24 * 60 * 60 * 1000).toISOString();
+    const transactionsPromise = skipTransactions
+      ? Promise.resolve([] as Record<string, any>[])
+      : (async () => {
+          const txRes = await runCloudStructuredQuery(
+            {
+              from: [{ collectionId: 'transactions' }],
+              where: {
+                compositeFilter: {
+                  op: 'AND',
+                  filters: [
+                    {
+                      fieldFilter: {
+                        field: { fieldPath: 'businessId' },
+                        op: 'EQUAL',
+                        value: toCloudFirestoreValue(targetBizId),
+                      },
+                    },
+                    {
+                      fieldFilter: {
+                        field: { fieldPath: 'timestamp' },
+                        op: 'GREATER_THAN_OR_EQUAL',
+                        value: toCloudFirestoreValue(sevenDaysAgoIso),
+                      },
+                    },
+                  ],
+                },
+              },
+              orderBy: [{ field: { fieldPath: 'timestamp' }, direction: 'DESCENDING' }],
+              limit: 150,
+            },
+            fallbackBearerToken
+          ).catch(() => ({ ok: false, docs: [] as Array<{ data: Record<string, any> }>, indexMissing: false }));
+          if (txRes.ok) {
+            return txRes.docs.map((d) => d.data).filter((t) => t && t.businessId === targetBizId);
+          }
+          return queryTenantCollectionWithCaller('transactions', targetBizId, 100, fallbackBearerToken);
+        })();
+
+    const [catalogRes, transactions, dirtyStamp] = await Promise.all([
+      catalogAndMetaPromise,
+      transactionsPromise,
+      getTenantDirtyStamp(targetBizId),
+    ]);
+
+    return res.json({
+      success: true,
+      businessId: targetBizId,
+      business:
+        authType === 'staff_terminal'
+          ? sanitizeBusinessForStaffTerminal(bizDoc)
+          : bizDoc || undefined,
+      locations: catalogRes.locations,
+      products: catalogRes.products,
+      categories: catalogRes.categories,
+      customers: [],
+      suppliers: [],
+      transactions: Array.isArray(transactions) ? transactions : [],
+      cashiers: catalogRes.cashiers,
+      productsMode: catalogRes.productsMode,
+      mirrorUpdatedAt: catalogRes.mirrorUpdatedAt,
+      dirtyVersion: dirtyStamp.dirtyVersion,
+      lastChangeAt: dirtyStamp.lastChangeAt,
+      scopes: dirtyStamp.scopes,
+      crmDeferred: true,
+    });
+  }
+
   // Server-Authenticated Staff Terminal Bootstrap (hydrates business, branches & catalog on clean browsers)
   app.get('/api/staff/terminal-bootstrap', async (req, res) => {
     try {
@@ -2594,187 +2856,34 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
           error: 'Unauthorized: Valid Staff Terminal session token required.',
         });
       }
-
-      const targetBizId = tokenPayload.businessId;
-      if (!targetBizId || targetBizId === 'biz-demo') {
-        return res.status(400).json({
-          success: false,
-          error: 'Tenant bootstrap is only applicable to live shop accounts.',
-        });
-      }
-
-      const cachedBiz = staffBizDocCache.get(targetBizId);
-      const nowMs = Date.now();
-      const bizDoc =
-        cachedBiz && nowMs - cachedBiz.fetchedAtMs < 45_000
-          ? cachedBiz.doc
-          : await getFirestoreDoc('businesses', targetBizId)
-              .then((doc) => {
-                staffBizDocCache.set(targetBizId, { doc: doc || null, fetchedAtMs: Date.now() });
-                return doc;
-              })
-              .catch(() => cachedBiz?.doc ?? null);
-      if (bizDoc && bizDoc.status === 'suspended') {
-        return res.status(403).json({
-          success: false,
-          error: `Access Blocked: Business "${bizDoc.name || targetBizId}" is suspended.`,
-        });
-      }
-
-      const catalogLocationsCategoriesPromise = (async () => {
-        const mirror = await readR2InventoryMirror(targetBizId).catch(() => null);
-        if (mirror && Array.isArray(mirror.products)) {
-          const validProducts = mirror.products.filter(
-            (p) => p && !p.isDeleted && (!p.businessId || p.businessId === targetBizId)
-          );
-          const hasMirrorLocations = Array.isArray(mirror.locations) && mirror.locations.length > 0;
-          const hasMirrorCategories = Array.isArray(mirror.categories) && mirror.categories.length > 0;
-
-          const [fetchedLocations, fetchedCategories] = await Promise.all([
-            hasMirrorLocations
-              ? Promise.resolve(null)
-              : queryFirestoreDocs('locations', 'businessId', targetBizId, 100).catch(() => []),
-            hasMirrorCategories
-              ? Promise.resolve(null)
-              : queryFirestoreDocs('categories', 'businessId', targetBizId, 200).catch(() => []),
-          ]);
-
-          const locations = (
-            hasMirrorLocations ? mirror.locations! : Array.isArray(fetchedLocations) ? fetchedLocations : []
-          ).filter((l) => l && (!l.businessId || l.businessId === targetBizId));
-          const categories = (
-            hasMirrorCategories
-              ? mirror.categories!
-              : Array.isArray(fetchedCategories)
-              ? fetchedCategories
-              : []
-          ).filter((c) => c && (!c.businessId || c.businessId === targetBizId));
-
-          if ((!hasMirrorLocations && locations.length > 0) || (!hasMirrorCategories && categories.length > 0)) {
-            void upsertR2InventoryMirrorSnapshot({
-              businessId: targetBizId,
-              products: [],
-              ...(locations.length > 0 && !hasMirrorLocations ? { locations } : {}),
-              ...(categories.length > 0 && !hasMirrorCategories ? { categories } : {}),
-              source: 'server_firestore_warm',
-            }).catch(() => {});
-          }
-
-          return {
-            products: validProducts,
-            locations,
-            categories,
-            productsMode: 'r2_mirror' as const,
-            mirrorUpdatedAt: mirror.updatedAt || null,
-          };
-        }
-
-        // Cold R2 miss: query Firestore once and warm the R2 mirror
-        const [fsLocations, fsProducts, fsCategories] = await Promise.all([
-          queryFirestoreDocs('locations', 'businessId', targetBizId, 100).catch(() => []),
-          queryFirestoreDocs('products', 'businessId', targetBizId, 500).catch(() => []),
-          queryFirestoreDocs('categories', 'businessId', targetBizId, 200).catch(() => []),
-        ]);
-        const validLocations = (Array.isArray(fsLocations) ? fsLocations : []).filter(
-          (l) => l && l.businessId === targetBizId
-        );
-        const validProducts = (Array.isArray(fsProducts) ? fsProducts : []).filter(
-          (p) => p && p.businessId === targetBizId
-        );
-        const validCategories = (Array.isArray(fsCategories) ? fsCategories : []).filter(
-          (c) => c && c.businessId === targetBizId
-        );
-        let warmedUpdatedAt: string | null = null;
-        if (validProducts.length > 0 || validLocations.length > 0 || validCategories.length > 0) {
-          const warmRes = await upsertR2InventoryMirrorSnapshot({
-            businessId: targetBizId,
-            products: validProducts,
-            locations: validLocations,
-            categories: validCategories,
-            replaceCatalog: true,
-            source: 'server_firestore_warm',
-          }).catch(() => null);
-          warmedUpdatedAt = warmRes?.updatedAt || null;
-        }
-        return {
-          products: validProducts.filter((p) => !p.isDeleted),
-          locations: validLocations,
-          categories: validCategories,
-          productsMode: 'firestore' as const,
-          mirrorUpdatedAt: warmedUpdatedAt,
-        };
-      })();
-
-      const sevenDaysAgoIso = new Date(nowMs - 7 * 24 * 60 * 60 * 1000).toISOString();
-      const transactionsPromise = (async () => {
-        const txRes = await runCloudStructuredQuery({
-          from: [{ collectionId: 'transactions' }],
-          where: {
-            compositeFilter: {
-              op: 'AND',
-              filters: [
-                {
-                  fieldFilter: {
-                    field: { fieldPath: 'businessId' },
-                    op: 'EQUAL',
-                    value: toCloudFirestoreValue(targetBizId),
-                  },
-                },
-                {
-                  fieldFilter: {
-                    field: { fieldPath: 'timestamp' },
-                    op: 'GREATER_THAN_OR_EQUAL',
-                    value: toCloudFirestoreValue(sevenDaysAgoIso),
-                  },
-                },
-              ],
-            },
-          },
-          orderBy: [{ field: { fieldPath: 'timestamp' }, direction: 'DESCENDING' }],
-          limit: 150,
-        }).catch(() => ({ ok: false, docs: [] as Array<{ data: Record<string, any> }>, indexMissing: false }));
-        if (txRes.ok) {
-          return txRes.docs.map((d) => d.data).filter((t) => t && t.businessId === targetBizId);
-        }
-        return queryFirestoreDocs('transactions', 'businessId', targetBizId, 100).catch(() => []);
-      })();
-
-      const [catalogRes, transactions, rawCashiers, dirtyStamp] = await Promise.all([
-        catalogLocationsCategoriesPromise,
-        transactionsPromise,
-        queryFirestoreDocs('cashiers', 'businessId', targetBizId, 100).catch(() => []),
-        getTenantDirtyStamp(targetBizId),
-      ]);
-
-      const maskedCashiers = (Array.isArray(rawCashiers) ? rawCashiers : [])
-        .filter((c) => c && c.businessId === targetBizId)
-        .map((c) => ({
-          ...c,
-          pin: '••••••••',
-        }));
-
-      return res.json({
-        success: true,
-        businessId: targetBizId,
-        business: sanitizeBusinessForStaffTerminal(bizDoc),
-        locations: catalogRes.locations,
-        products: catalogRes.products,
-        categories: catalogRes.categories,
-        customers: [],
-        suppliers: [],
-        transactions: Array.isArray(transactions) ? transactions : [],
-        cashiers: maskedCashiers,
-        productsMode: catalogRes.productsMode,
-        mirrorUpdatedAt: catalogRes.mirrorUpdatedAt,
-        dirtyVersion: dirtyStamp.dirtyVersion,
-        lastChangeAt: dirtyStamp.lastChangeAt,
-        crmDeferred: true,
-      });
+      return await handleTenantBootstrap(req, res, tokenPayload.businessId, 'staff_terminal');
     } catch (err: any) {
       console.error('Error in /api/staff/terminal-bootstrap:', err);
       return res.status(500).json({
         success: false,
         error: 'Failed to hydrate staff terminal context.',
+      });
+    }
+  });
+
+  // Unified R2-First Tenant Bootstrap for Web Owners, Managers, and Staff Terminals
+  app.get('/api/tenant/bootstrap', async (req, res) => {
+    try {
+      const targetBizId = String(req.query?.businessId || '').trim();
+      const caller = await resolveTenantSearchOrPosCaller(req, res, targetBizId);
+      if (!caller) return;
+      return await handleTenantBootstrap(
+        req,
+        res,
+        caller.businessId,
+        caller.authType,
+        caller.fallbackBearerToken
+      );
+    } catch (err: any) {
+      console.error('Error in /api/tenant/bootstrap:', err);
+      return res.status(500).json({
+        success: false,
+        error: 'Failed to hydrate tenant workspace from R2 snapshot.',
       });
     }
   });
@@ -3275,6 +3384,7 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
         : undefined;
       const categories = Array.isArray(body.categories) ? body.categories.slice(0, 500) : undefined;
       const locations = Array.isArray(body.locations) ? body.locations.slice(0, 200) : undefined;
+      const cashiers = Array.isArray(body.cashiers) ? body.cashiers.slice(0, 250) : undefined;
       const allowedSources = new Set([
         'catalog_mutation',
         'csv_import',
@@ -3291,6 +3401,7 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
         deletedIds,
         categories,
         locations,
+        cashiers,
         replaceCatalog: Boolean(body.replaceCatalog),
         source,
       });
@@ -3304,6 +3415,7 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
       if (shouldBumpMirrorStamp) {
         const scopes: TenantDirtyScope[] = ['catalog'];
         if (locations && locations.length > 0) scopes.push('locations');
+        if (cashiers && cashiers.length > 0) scopes.push('staff');
         void bumpTenantDirtyStamp({
           businessId: caller.businessId,
           scopes,
@@ -3343,6 +3455,7 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
         products: snapshot?.products || [],
         categories: snapshot?.categories || [],
         locations: snapshot?.locations || [],
+        cashiers: snapshot?.cashiers || [],
         quotaExhausted: quotaStatus.active,
         retryAfterSeconds: quotaStatus.active ? quotaStatus.retryAfterSeconds : 0,
       });
@@ -3432,7 +3545,9 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
         transaction: commitResult.transaction,
         updatedProducts: commitResult.updatedProducts,
         updatedCustomer: commitResult.updatedCustomer,
+        customerDelta: commitResult.customerDelta || null,
         updatedRollup: commitResult.updatedRollup,
+        rollupDelta: commitResult.rollupDelta || null,
         updatedC2BReceipt: commitResult.updatedC2BReceipt,
       });
     } catch (err: any) {
@@ -3757,6 +3872,459 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
     return new Date(ms).toISOString();
   }
 
+  async function handleTenantSyncPull(
+    req: express.Request,
+    res: express.Response,
+    targetBizId: string,
+    authType: 'staff_terminal' | 'firebase',
+    fallbackBearerToken?: string
+  ) {
+    if (!targetBizId || targetBizId === 'biz-demo') {
+      return res.status(400).json({ success: false, error: 'Not applicable to demo accounts.' });
+    }
+
+    const includeOps =
+      req.query.includeOps === '1' || String(req.query.includeOps || '').toLowerCase() === 'true';
+    const includeCustomers =
+      req.query.includeCustomers === '1' ||
+      String(req.query.includeCustomers || '').toLowerCase() === 'true';
+    const includeSuppliers =
+      req.query.includeSuppliers === '1' ||
+      String(req.query.includeSuppliers || '').toLowerCase() === 'true';
+    const rawDirtyVersion = Number(req.query.dirtyVersion);
+    const clientDirtyVersion =
+      Number.isFinite(rawDirtyVersion) && rawDirtyVersion > 0 ? Math.floor(rawDirtyVersion) : null;
+    const sinceFallback = parseOptionalIsoCursor(req.query.since);
+    const txSince = parseOptionalIsoCursor(req.query.txSince) || sinceFallback;
+    const productSince = parseOptionalIsoCursor(req.query.productSince) || sinceFallback;
+    const clientMirrorUpdatedAt = parseOptionalIsoCursor(req.query.mirrorUpdatedAt);
+    const lastSyncChangeAt = parseOptionalIsoCursor(req.query.lastChangeAt);
+    const explicitScopesRaw = String(req.query.scopes || '').trim();
+    const explicitScopes = explicitScopesRaw
+      ? new Set(explicitScopesRaw.split(',').map((s) => s.trim()).filter(Boolean))
+      : null;
+
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+
+    const stampSnapshot = await getTenantDirtyStamp(targetBizId);
+
+    // Zero-Firestore Short-Circuit: Idle periodic polls whose dirtyVersion matches the server stamp
+    if (
+      !includeOps &&
+      !includeCustomers &&
+      !includeSuppliers &&
+      clientDirtyVersion !== null &&
+      clientDirtyVersion === stampSnapshot.dirtyVersion
+    ) {
+      return res.json({
+        success: true,
+        businessId: targetBizId,
+        unchanged: true,
+        dirtyVersion: stampSnapshot.dirtyVersion,
+        lastChangeAt: stampSnapshot.lastChangeAt,
+        scopes: stampSnapshot.scopes,
+        syncedAt: nowIso,
+      });
+    }
+
+    const hasScopeMetadata = Boolean(
+      stampSnapshot.scopes && Object.keys(stampSnapshot.scopes).length > 0
+    );
+    const isScopeDirty = (scope: Exclude<TenantDirtyScope, 'all'>): boolean => {
+      if (explicitScopes && explicitScopes.size > 0) {
+        return explicitScopes.has('all') || explicitScopes.has(scope);
+      }
+      if (!lastSyncChangeAt || !hasScopeMetadata) return true;
+      const scopeTs = stampSnapshot.scopes?.[scope];
+      if (!scopeTs) return false;
+      return scopeTs > lastSyncChangeAt;
+    };
+
+    const catalogDirty = isScopeDirty('catalog');
+    const locationsDirty = isScopeDirty('locations');
+    const staffDirty = isScopeDirty('staff');
+    const transactionsDirty = isScopeDirty('transactions') || includeOps;
+    const businessDirty = isScopeDirty('business') || includeOps;
+
+    // 1. Scoped Business Profile (skipped if business scope timestamp has not changed)
+    const bizPromise: Promise<{ bizDoc: Record<string, any> | null; unchanged: boolean }> =
+      !businessDirty
+        ? Promise.resolve({ bizDoc: null, unchanged: true })
+        : (async () => {
+            const cachedBiz = !includeOps ? staffBizDocCache.get(targetBizId) : undefined;
+            if (cachedBiz && nowMs - cachedBiz.fetchedAtMs < 45_000) {
+              return { bizDoc: cachedBiz.doc, unchanged: false };
+            }
+            const meta = await getCloudDocWithMeta(
+              'businesses',
+              targetBizId,
+              fallbackBearerToken
+            ).catch(() => null);
+            const doc = meta?.exists && meta.data ? meta.data : cachedBiz?.doc ?? null;
+            staffBizDocCache.set(targetBizId, { doc, fetchedAtMs: Date.now() });
+            return { bizDoc: doc, unchanged: false };
+          })();
+
+    // 2. R2-First Catalog, Categories, Locations & Cashiers with Strict Zero-Overlap Cursors
+    const catalogAndMetaPromise = (async () => {
+      if (!catalogDirty && !locationsDirty && !staffDirty) {
+        return {
+          products: [] as Record<string, any>[],
+          deletedProductIds: [] as string[],
+          categories: [] as Record<string, any>[],
+          locations: [] as Record<string, any>[],
+          cashiers: [] as Record<string, any>[],
+          mirrorUpdatedAt: clientMirrorUpdatedAt || null,
+          productsMode: 'r2_delta' as const,
+          productsUnchanged: true,
+          locationsUnchanged: true,
+          cashiersUnchanged: true,
+        };
+      }
+
+      const mirror = await readR2InventoryMirror(targetBizId).catch(() => null);
+      if (mirror && Array.isArray(mirror.products)) {
+        // Locations (serve from R2 if dirty, else skip)
+        let locations: Record<string, any>[] = [];
+        let locationsUnchanged = !locationsDirty;
+        if (locationsDirty) {
+          if (Array.isArray(mirror.locations) && mirror.locations.length > 0) {
+            locations = mirror.locations.filter(
+              (l) => l && (!l.businessId || l.businessId === targetBizId)
+            );
+          } else {
+            locations = await queryTenantCollectionWithCaller(
+              'locations',
+              targetBizId,
+              100,
+              fallbackBearerToken
+            );
+          }
+          locationsUnchanged = false;
+        }
+
+        // Staff / Cashiers (serve masked roster from R2 if dirty, else skip)
+        let cashiers: Record<string, any>[] = [];
+        let cashiersUnchanged = !staffDirty;
+        if (staffDirty) {
+          if (Array.isArray(mirror.cashiers) && mirror.cashiers.length > 0) {
+            cashiers = sanitizeCashiersList(mirror.cashiers, targetBizId);
+          } else {
+            const rawCashiers = await queryTenantCollectionWithCaller(
+              'cashiers',
+              targetBizId,
+              200,
+              fallbackBearerToken
+            );
+            cashiers = sanitizeCashiersList(rawCashiers, targetBizId);
+            if (cashiers.length > 0) {
+              void upsertR2InventoryMirrorSnapshot({
+                businessId: targetBizId,
+                products: [],
+                cashiers,
+                source: 'server_firestore_warm',
+              }).catch(() => {});
+            }
+          }
+          cashiersUnchanged = false;
+        }
+
+        const categories =
+          catalogDirty && Array.isArray(mirror.categories)
+            ? mirror.categories.filter(
+                (c) => c && (!c.businessId || c.businessId === targetBizId)
+              )
+            : [];
+
+        // Catalog Products: R2 delta filter when R2 updated, Firestore strict '>' fallback only if R2 stamp didn't change
+        let products: Record<string, any>[] = [];
+        let deletedProductIds: string[] = [];
+        let productsUnchanged = !catalogDirty;
+        let productsMode: 'r2_mirror' | 'r2_delta' | 'firestore' = 'r2_mirror';
+
+        if (catalogDirty) {
+          const mirrorAdvanced = Boolean(
+            mirror.updatedAt && (!clientMirrorUpdatedAt || mirror.updatedAt > clientMirrorUpdatedAt)
+          );
+          if (productSince && mirrorAdvanced) {
+            // Strict zero-overlap delta straight out of R2 memory/snapshot (0 Firestore reads!)
+            productsMode = 'r2_delta';
+            products = mirror.products.filter(
+              (p) =>
+                p &&
+                !p.isDeleted &&
+                (!p.businessId || p.businessId === targetBizId) &&
+                typeof p.updatedAt === 'string' &&
+                p.updatedAt > productSince
+            );
+            deletedProductIds = (mirror.recentDeletedIds || [])
+              .filter((d) => d?.id && d.deletedAt > productSince)
+              .map((d) => d.id);
+            productsUnchanged = products.length === 0 && deletedProductIds.length === 0;
+          } else if (clientMirrorUpdatedAt && mirror.updatedAt && clientMirrorUpdatedAt === mirror.updatedAt) {
+            // Client already has exact mirror snapshot; query only Firestore updates strictly > productSince
+            const deltaFloor =
+              productSince && productSince > mirror.updatedAt ? productSince : mirror.updatedAt;
+            const deltaRes = await runCloudStructuredQuery(
+              {
+                from: [{ collectionId: 'products' }],
+                where: {
+                  compositeFilter: {
+                    op: 'AND',
+                    filters: [
+                      {
+                        fieldFilter: {
+                          field: { fieldPath: 'businessId' },
+                          op: 'EQUAL',
+                          value: toCloudFirestoreValue(targetBizId),
+                        },
+                      },
+                      {
+                        fieldFilter: {
+                          field: { fieldPath: 'updatedAt' },
+                          op: 'GREATER_THAN',
+                          value: toCloudFirestoreValue(deltaFloor),
+                        },
+                      },
+                    ],
+                  },
+                },
+                orderBy: [{ field: { fieldPath: 'updatedAt' }, direction: 'ASCENDING' }],
+                limit: 100,
+              },
+              fallbackBearerToken
+            ).catch(() => ({ ok: false, docs: [] as Array<{ data: Record<string, any> }> }));
+
+            productsMode = 'r2_delta';
+            if (deltaRes.ok && deltaRes.docs.length > 0) {
+              products = deltaRes.docs.map((d) => d.data);
+              deletedProductIds = products.filter((p) => p?.isDeleted && p.id).map((p) => String(p.id));
+              void patchR2InventoryMirrorProducts(targetBizId, products, 'server_firestore_warm').catch(
+                () => {}
+              );
+              productsUnchanged = false;
+            } else {
+              productsUnchanged = true;
+            }
+          } else {
+            products = mirror.products.filter(
+              (p) => p && !p.isDeleted && (!p.businessId || p.businessId === targetBizId)
+            );
+            productsUnchanged = false;
+          }
+        }
+
+        return {
+          products,
+          deletedProductIds,
+          categories,
+          locations,
+          cashiers,
+          mirrorUpdatedAt: mirror.updatedAt || null,
+          productsMode,
+          productsUnchanged,
+          locationsUnchanged,
+          cashiersUnchanged,
+        };
+      }
+
+      // Cold R2 fallback
+      const [fsLocations, fsProducts, fsCategories, fsCashiers] = await Promise.all([
+        locationsDirty
+          ? queryTenantCollectionWithCaller('locations', targetBizId, 100, fallbackBearerToken)
+          : Promise.resolve([]),
+        catalogDirty
+          ? queryTenantCollectionWithCaller('products', targetBizId, 500, fallbackBearerToken)
+          : Promise.resolve([]),
+        catalogDirty
+          ? queryTenantCollectionWithCaller('categories', targetBizId, 200, fallbackBearerToken)
+          : Promise.resolve([]),
+        staffDirty
+          ? queryTenantCollectionWithCaller('cashiers', targetBizId, 200, fallbackBearerToken)
+          : Promise.resolve([]),
+      ]);
+      const validLocations = fsLocations.filter((l) => l && l.businessId === targetBizId);
+      const validProducts = fsProducts.filter((p) => p && p.businessId === targetBizId);
+      const validCategories = fsCategories.filter((c) => c && c.businessId === targetBizId);
+      const maskedCashiers = sanitizeCashiersList(fsCashiers, targetBizId);
+      let warmedUpdatedAt: string | null = null;
+      if (
+        validProducts.length > 0 ||
+        validLocations.length > 0 ||
+        validCategories.length > 0 ||
+        maskedCashiers.length > 0
+      ) {
+        const warmRes = await upsertR2InventoryMirrorSnapshot({
+          businessId: targetBizId,
+          products: validProducts,
+          locations: validLocations,
+          categories: validCategories,
+          cashiers: maskedCashiers,
+          replaceCatalog: true,
+          source: 'server_firestore_warm',
+        }).catch(() => null);
+        warmedUpdatedAt = warmRes?.updatedAt || null;
+      }
+      return {
+        products: validProducts.filter((p) => !p.isDeleted),
+        deletedProductIds: [],
+        categories: validCategories,
+        locations: validLocations,
+        cashiers: maskedCashiers,
+        mirrorUpdatedAt: warmedUpdatedAt,
+        productsMode: 'firestore' as const,
+        productsUnchanged: !catalogDirty,
+        locationsUnchanged: !locationsDirty,
+        cashiersUnchanged: !staffDirty,
+      };
+    })();
+
+    // 3. Strict Zero-Overlap Delta Transactions Query (skipped if transactions scope unchanged)
+    const transactionsPromise: Promise<{ transactions: Record<string, any>[]; unchanged: boolean }> =
+      !transactionsDirty
+        ? Promise.resolve({ transactions: [], unchanged: true })
+        : (async () => {
+            const sevenDaysAgoIso = new Date(nowMs - 7 * 24 * 60 * 60 * 1000).toISOString();
+            const hasValidTxCursor = Boolean(txSince && txSince > sevenDaysAgoIso);
+            const effectiveFloor = hasValidTxCursor ? txSince! : sevenDaysAgoIso;
+            const op = hasValidTxCursor ? 'GREATER_THAN' : 'GREATER_THAN_OR_EQUAL';
+
+            const txRes = await runCloudStructuredQuery(
+              {
+                from: [{ collectionId: 'transactions' }],
+                where: {
+                  compositeFilter: {
+                    op: 'AND',
+                    filters: [
+                      {
+                        fieldFilter: {
+                          field: { fieldPath: 'businessId' },
+                          op: 'EQUAL',
+                          value: toCloudFirestoreValue(targetBizId),
+                        },
+                      },
+                      {
+                        fieldFilter: {
+                          field: { fieldPath: 'timestamp' },
+                          op,
+                          value: toCloudFirestoreValue(effectiveFloor),
+                        },
+                      },
+                    ],
+                  },
+                },
+                orderBy: [{ field: { fieldPath: 'timestamp' }, direction: 'DESCENDING' }],
+                limit: 200,
+              },
+              fallbackBearerToken
+            ).catch(() => ({
+              ok: false,
+              docs: [] as Array<{ data: Record<string, any> }>,
+              indexMissing: false,
+            }));
+
+            if (txRes.ok) {
+              return {
+                transactions: txRes.docs
+                  .map((d) => d.data)
+                  .filter((t) => t && t.businessId === targetBizId),
+                unchanged: false,
+              };
+            }
+            if (txRes.indexMissing && !txSince) {
+              const fallback = await queryTenantCollectionWithCaller(
+                'transactions',
+                targetBizId,
+                200,
+                fallbackBearerToken
+              );
+              return { transactions: fallback, unchanged: false };
+            }
+            return { transactions: [], unchanged: true };
+          })();
+
+    // 4. Back-office Operations & CRM Directories (on-demand only)
+    const opsPromise = includeOps
+      ? Promise.all([
+          queryTenantCollectionWithCaller('purchase_orders', targetBizId, 150, fallbackBearerToken),
+          queryTenantCollectionWithCaller('goods_received_notes', targetBizId, 150, fallbackBearerToken),
+          queryTenantCollectionWithCaller('stocktake_audits', targetBizId, 100, fallbackBearerToken),
+          queryTenantCollectionWithCaller('shift_summary_dispatches', targetBizId, 60, fallbackBearerToken),
+        ])
+      : Promise.resolve(null);
+
+    const customersPromise = includeCustomers
+      ? queryTenantCollectionWithCaller('customers', targetBizId, 300, fallbackBearerToken)
+      : Promise.resolve(null);
+    const suppliersPromise = includeSuppliers
+      ? queryTenantCollectionWithCaller('suppliers', targetBizId, 200, fallbackBearerToken)
+      : Promise.resolve(null);
+
+    const [bizRes, catalogRes, txRes, opsRes, crmCustomers, crmSuppliers] = await Promise.all([
+      bizPromise,
+      catalogAndMetaPromise,
+      transactionsPromise,
+      opsPromise,
+      customersPromise,
+      suppliersPromise,
+    ]);
+
+    return res.json({
+      success: true,
+      businessId: targetBizId,
+      unchanged: false,
+      dirtyVersion: stampSnapshot.dirtyVersion,
+      lastChangeAt: stampSnapshot.lastChangeAt,
+      scopes: stampSnapshot.scopes,
+      business:
+        bizRes.bizDoc && authType === 'staff_terminal'
+          ? sanitizeBusinessForStaffTerminal(bizRes.bizDoc)
+          : bizRes.bizDoc || undefined,
+      businessUnchanged: bizRes.unchanged,
+      locations: catalogRes.locations,
+      locationsUnchanged: catalogRes.locationsUnchanged,
+      categories: catalogRes.categories,
+      cashiers: catalogRes.cashiers,
+      cashiersUnchanged: catalogRes.cashiersUnchanged,
+      products: catalogRes.products,
+      deletedProductIds: catalogRes.deletedProductIds,
+      productsUnchanged: catalogRes.productsUnchanged,
+      productsMode: catalogRes.productsMode,
+      mirrorUpdatedAt: catalogRes.mirrorUpdatedAt,
+      transactions: txRes.transactions,
+      transactionsUnchanged: txRes.unchanged,
+      includeOps,
+      ...(Array.isArray(crmCustomers)
+        ? {
+            customers: crmCustomers.filter((c) => c && c.businessId === targetBizId),
+          }
+        : {}),
+      ...(Array.isArray(crmSuppliers)
+        ? {
+            suppliers: crmSuppliers.filter((s) => s && s.businessId === targetBizId),
+          }
+        : {}),
+      ...(opsRes
+        ? {
+            purchaseOrders: (Array.isArray(opsRes[0]) ? opsRes[0] : []).filter(
+              (po) => po && po.businessId === targetBizId
+            ),
+            goodsReceivedNotes: (Array.isArray(opsRes[1]) ? opsRes[1] : []).filter(
+              (g) => g && g.businessId === targetBizId
+            ),
+            stocktakeAudits: (Array.isArray(opsRes[2]) ? opsRes[2] : []).filter(
+              (a) => a && a.businessId === targetBizId
+            ),
+            shiftSummaryDispatches: (Array.isArray(opsRes[3]) ? opsRes[3] : []).filter(
+              (d) => d && d.businessId === targetBizId
+            ),
+          }
+        : {}),
+      syncedAt: nowIso,
+    });
+  }
+
   app.get('/api/staff/sync-pull', async (req, res) => {
     try {
       const tokenPayload = await verifyStaffTerminalToken(req.headers.authorization);
@@ -3766,300 +4334,32 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
           error: 'Unauthorized: Valid Staff Terminal session token required.',
         });
       }
-      const targetBizId = tokenPayload.businessId;
-      if (!targetBizId || targetBizId === 'biz-demo') {
-        return res.status(400).json({ success: false, error: 'Not applicable to demo accounts.' });
-      }
-
-      const includeOps =
-        req.query.includeOps === '1' || String(req.query.includeOps || '').toLowerCase() === 'true';
-      const includeCustomers =
-        req.query.includeCustomers === '1' ||
-        String(req.query.includeCustomers || '').toLowerCase() === 'true';
-      const includeSuppliers =
-        req.query.includeSuppliers === '1' ||
-        String(req.query.includeSuppliers || '').toLowerCase() === 'true';
-      const rawDirtyVersion = Number(req.query.dirtyVersion);
-      const clientDirtyVersion =
-        Number.isFinite(rawDirtyVersion) && rawDirtyVersion > 0 ? Math.floor(rawDirtyVersion) : null;
-      const sinceFallback = parseOptionalIsoCursor(req.query.since);
-      const txSince = parseOptionalIsoCursor(req.query.txSince) || sinceFallback;
-      const productSince = parseOptionalIsoCursor(req.query.productSince) || sinceFallback;
-      const clientMirrorUpdatedAt = parseOptionalIsoCursor(req.query.mirrorUpdatedAt);
-      const nowMs = Date.now();
-      const nowIso = new Date(nowMs).toISOString();
-
-      const stampSnapshot = await getTenantDirtyStamp(targetBizId);
-
-      // Zero-Firestore Short-Circuit: Idle periodic polls whose dirtyVersion matches the server stamp
-      if (
-        !includeOps &&
-        !includeCustomers &&
-        !includeSuppliers &&
-        clientDirtyVersion !== null &&
-        clientDirtyVersion === stampSnapshot.dirtyVersion
-      ) {
-        return res.json({
-          success: true,
-          businessId: targetBizId,
-          unchanged: true,
-          dirtyVersion: stampSnapshot.dirtyVersion,
-          lastChangeAt: stampSnapshot.lastChangeAt,
-          syncedAt: nowIso,
-        });
-      }
-
-      // 1. Cached Business Profile (45s TTL for periodic polls; bypassed when includeOps=1)
-      const cachedBiz = !includeOps ? staffBizDocCache.get(targetBizId) : undefined;
-      const bizPromise =
-        cachedBiz && nowMs - cachedBiz.fetchedAtMs < 45_000
-          ? Promise.resolve(cachedBiz.doc)
-          : getFirestoreDoc('businesses', targetBizId)
-              .then((doc) => {
-                staffBizDocCache.set(targetBizId, { doc: doc || null, fetchedAtMs: Date.now() });
-                return doc;
-              })
-              .catch(() => cachedBiz?.doc ?? null);
-
-      // 2. R2-First Catalog & Locations + Optional Incremental Product Delta
-      const catalogAndLocationsPromise = (async () => {
-        const mirror = await readR2InventoryMirror(targetBizId).catch(() => null);
-        if (mirror && Array.isArray(mirror.products)) {
-          const mirrorUnchanged = Boolean(
-            clientMirrorUpdatedAt && mirror.updatedAt && clientMirrorUpdatedAt === mirror.updatedAt
-          );
-          let locations: Record<string, any>[] = [];
-          let locationsUnchanged = false;
-
-          if (Array.isArray(mirror.locations) && mirror.locations.length > 0) {
-            if (mirrorUnchanged) {
-              locationsUnchanged = true;
-            } else {
-              locations = mirror.locations.filter((l) => l && (!l.businessId || l.businessId === targetBizId));
-            }
-          } else if (!mirrorUnchanged) {
-            locations = await queryFirestoreDocs('locations', 'businessId', targetBizId, 100).catch(
-              () => []
-            );
-          }
-
-          let products: Record<string, any>[] = [];
-          let productsUnchanged = false;
-          let productsMode: 'r2_mirror' | 'r2_delta' | 'firestore' = 'r2_mirror';
-
-          if (mirrorUnchanged) {
-            const deltaFloor =
-              productSince && mirror.updatedAt && productSince > mirror.updatedAt
-                ? productSince
-                : mirror.updatedAt;
-            const deltaRes = await runCloudStructuredQuery({
-              from: [{ collectionId: 'products' }],
-              where: {
-                compositeFilter: {
-                  op: 'AND',
-                  filters: [
-                    {
-                      fieldFilter: {
-                        field: { fieldPath: 'businessId' },
-                        op: 'EQUAL',
-                        value: toCloudFirestoreValue(targetBizId),
-                      },
-                    },
-                    {
-                      fieldFilter: {
-                        field: { fieldPath: 'updatedAt' },
-                        op: 'GREATER_THAN',
-                        value: toCloudFirestoreValue(deltaFloor),
-                      },
-                    },
-                  ],
-                },
-              },
-              orderBy: [{ field: { fieldPath: 'updatedAt' }, direction: 'ASCENDING' }],
-              limit: 100,
-            }).catch(() => ({ ok: false, docs: [] as Array<{ data: Record<string, any> }> }));
-
-            if (deltaRes.ok) {
-              productsMode = 'r2_delta';
-              if (deltaRes.docs.length > 0) {
-                products = deltaRes.docs.map((d) => d.data);
-                void patchR2InventoryMirrorProducts(targetBizId, products, 'server_firestore_warm').catch(
-                  () => {}
-                );
-              } else {
-                productsUnchanged = true;
-              }
-            } else {
-              productsMode = 'r2_delta';
-              productsUnchanged = true;
-            }
-          } else {
-            products = mirror.products.filter(
-              (p) => p && !p.isDeleted && (!p.businessId || p.businessId === targetBizId)
-            );
-          }
-
-          return {
-            products,
-            locations,
-            mirrorUpdatedAt: mirror.updatedAt || null,
-            productsMode,
-            productsUnchanged,
-            locationsUnchanged,
-          };
-        }
-
-        // Cold fallback before R2 mirror exists: pull from Firestore and warm R2
-        const [fsLocations, fsProducts] = await Promise.all([
-          queryFirestoreDocs('locations', 'businessId', targetBizId, 100).catch(() => []),
-          queryFirestoreDocs('products', 'businessId', targetBizId, 500).catch(() => []),
-        ]);
-        const validLocations = (Array.isArray(fsLocations) ? fsLocations : []).filter(
-          (l) => l && l.businessId === targetBizId
-        );
-        const validProducts = (Array.isArray(fsProducts) ? fsProducts : []).filter(
-          (p) => p && p.businessId === targetBizId
-        );
-        let warmedUpdatedAt: string | null = null;
-        if (validProducts.length > 0 || validLocations.length > 0) {
-          const warmRes = await upsertR2InventoryMirrorSnapshot({
-            businessId: targetBizId,
-            products: validProducts,
-            locations: validLocations,
-            replaceCatalog: true,
-            source: 'server_firestore_warm',
-          }).catch(() => null);
-          warmedUpdatedAt = warmRes?.updatedAt || null;
-        }
-        return {
-          products: validProducts.filter((p) => !p.isDeleted),
-          locations: validLocations,
-          mirrorUpdatedAt: warmedUpdatedAt,
-          productsMode: 'firestore' as const,
-          productsUnchanged: false,
-          locationsUnchanged: false,
-        };
-      })();
-
-      // 3. Delta-Cursored Recent Transactions (uses existing businessId + timestamp DESC composite index)
-      const transactionsPromise = (async () => {
-        const sevenDaysAgoIso = new Date(nowMs - 7 * 24 * 60 * 60 * 1000).toISOString();
-        const effectiveFloor = txSince && txSince > sevenDaysAgoIso ? txSince : sevenDaysAgoIso;
-        const op = txSince && txSince > sevenDaysAgoIso ? 'GREATER_THAN' : 'GREATER_THAN_OR_EQUAL';
-
-        const txRes = await runCloudStructuredQuery({
-          from: [{ collectionId: 'transactions' }],
-          where: {
-            compositeFilter: {
-              op: 'AND',
-              filters: [
-                {
-                  fieldFilter: {
-                    field: { fieldPath: 'businessId' },
-                    op: 'EQUAL',
-                    value: toCloudFirestoreValue(targetBizId),
-                  },
-                },
-                {
-                  fieldFilter: {
-                    field: { fieldPath: 'timestamp' },
-                    op,
-                    value: toCloudFirestoreValue(effectiveFloor),
-                  },
-                },
-              ],
-            },
-          },
-          orderBy: [{ field: { fieldPath: 'timestamp' }, direction: 'DESCENDING' }],
-          limit: 200,
-        }).catch(() => ({ ok: false, docs: [] as Array<{ data: Record<string, any> }>, indexMissing: false }));
-
-        if (txRes.ok) {
-          return txRes.docs.map((d) => d.data).filter((t) => t && t.businessId === targetBizId);
-        }
-        if (txRes.indexMissing && !txSince) {
-          return queryFirestoreDocs('transactions', 'businessId', targetBizId, 200).catch(() => []);
-        }
-        return [];
-      })();
-
-      // 4. Back-office Operations (fetched ON DEMAND only when includeOps=1)
-      const opsPromise = includeOps
-        ? Promise.all([
-            queryFirestoreDocs('purchase_orders', 'businessId', targetBizId, 150).catch(() => []),
-            queryFirestoreDocs('goods_received_notes', 'businessId', targetBizId, 150).catch(() => []),
-            queryFirestoreDocs('stocktake_audits', 'businessId', targetBizId, 100).catch(() => []),
-            queryFirestoreDocs('shift_summary_dispatches', 'businessId', targetBizId, 60).catch(() => []),
-          ])
-        : Promise.resolve(null);
-
-      // 5. On-Demand CRM Directories (only when Customers, Suppliers, Inventory, or Reports open)
-      const customersPromise = includeCustomers
-        ? queryFirestoreDocs('customers', 'businessId', targetBizId, 300).catch(() => [])
-        : Promise.resolve(null);
-      const suppliersPromise = includeSuppliers
-        ? queryFirestoreDocs('suppliers', 'businessId', targetBizId, 200).catch(() => [])
-        : Promise.resolve(null);
-
-      const [bizDoc, catalogRes, transactions, opsRes, crmCustomers, crmSuppliers] = await Promise.all([
-        bizPromise,
-        catalogAndLocationsPromise,
-        transactionsPromise,
-        opsPromise,
-        customersPromise,
-        suppliersPromise,
-      ]);
-
-      return res.json({
-        success: true,
-        businessId: targetBizId,
-        unchanged: false,
-        dirtyVersion: stampSnapshot.dirtyVersion,
-        lastChangeAt: stampSnapshot.lastChangeAt,
-        business: sanitizeBusinessForStaffTerminal(bizDoc),
-        locations: catalogRes.locations,
-        locationsUnchanged: catalogRes.locationsUnchanged,
-        products: catalogRes.products,
-        productsUnchanged: catalogRes.productsUnchanged,
-        productsMode: catalogRes.productsMode,
-        mirrorUpdatedAt: catalogRes.mirrorUpdatedAt,
-        transactions,
-        includeOps,
-        ...(Array.isArray(crmCustomers)
-          ? {
-              customers: crmCustomers.filter((c) => c && c.businessId === targetBizId),
-            }
-          : {}),
-        ...(Array.isArray(crmSuppliers)
-          ? {
-              suppliers: crmSuppliers.filter((s) => s && s.businessId === targetBizId),
-            }
-          : {}),
-        ...(opsRes
-          ? {
-              purchaseOrders: (Array.isArray(opsRes[0]) ? opsRes[0] : []).filter(
-                (po) => po && po.businessId === targetBizId
-              ),
-              goodsReceivedNotes: (Array.isArray(opsRes[1]) ? opsRes[1] : []).filter(
-                (g) => g && g.businessId === targetBizId
-              ),
-              stocktakeAudits: (Array.isArray(opsRes[2]) ? opsRes[2] : []).filter(
-                (a) => a && a.businessId === targetBizId
-              ),
-              shiftSummaryDispatches: (Array.isArray(opsRes[3]) ? opsRes[3] : []).filter(
-                (d) => d && d.businessId === targetBizId
-              ),
-            }
-          : {}),
-        syncedAt: nowIso,
-      });
+      return await handleTenantSyncPull(req, res, tokenPayload.businessId, 'staff_terminal');
     } catch (err: any) {
       console.error('Error in /api/staff/sync-pull:', err);
       return res.status(500).json({ success: false, error: 'Staff delta pull failed.' });
     }
   });
 
-  // Lightweight authenticated ping for direct Firebase owner/manager edits to notify connected Staff PIN terminals
+  app.get('/api/tenant/sync-pull', async (req, res) => {
+    try {
+      const targetBizId = String(req.query?.businessId || '').trim();
+      const caller = await resolveTenantSearchOrPosCaller(req, res, targetBizId);
+      if (!caller) return;
+      return await handleTenantSyncPull(
+        req,
+        res,
+        caller.businessId,
+        caller.authType,
+        caller.fallbackBearerToken
+      );
+    } catch (err: any) {
+      console.error('Error in /api/tenant/sync-pull:', err);
+      return res.status(500).json({ success: false, error: 'Tenant delta pull failed.' });
+    }
+  });
+
+  // Lightweight authenticated ping for direct Firebase owner/manager edits to notify connected terminals & tabs
   app.post('/api/tenant/sync-stamp/ping', async (req, res) => {
     try {
       const body = req.body && typeof req.body === 'object' ? req.body : {};
@@ -4072,6 +4372,7 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
         'transactions',
         'business',
         'locations',
+        'staff',
         'ops',
         'all',
       ]);
@@ -4099,6 +4400,7 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
         businessId: caller.businessId,
         dirtyVersion: stamp.dirtyVersion,
         lastChangeAt: stamp.lastChangeAt,
+        scopes: stamp.scopes,
       });
     } catch (err: any) {
       console.error('Error in /api/tenant/sync-stamp/ping:', err);
@@ -11355,6 +11657,7 @@ Extract:
       receipts: initialReceipts,
       dirtyVersion: currentStamp.dirtyVersion,
       lastChangeAt: currentStamp.lastChangeAt,
+      scopes: currentStamp.scopes,
       serverTime: new Date().toISOString(),
     });
 
@@ -16682,6 +16985,92 @@ Extract:
     }
   });
 
+  // Live BI Daily Rollups: flushes buffered RAM/R2 increments via FieldTransform and merges any un-flushed deltas
+  app.get('/api/analytics/rollups/live', async (req, res) => {
+    try {
+      const targetBizId = String(req.query?.businessId || '').trim();
+      const caller = await resolveTenantSearchOrPosCaller(req, res, targetBizId);
+      if (!caller) return;
+
+      const rawStartDateKey = String(req.query?.startDateKey || '').trim();
+      const startDateKey = /^\d{4}-\d{2}-\d{2}$/.test(rawStartDateKey)
+        ? rawStartDateKey
+        : new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
+
+      const flushRes = await flushTenantRollupDeltas(
+        caller.businessId,
+        caller.fallbackBearerToken
+      ).catch(() => ({ flushedDocs: 0, remainingDocs: 0, ok: false }));
+
+      let firestoreRollups: Record<string, any>[] = [];
+      if (!getServerFirestoreQuotaStatus().active) {
+        const queryRes = await runCloudStructuredQuery(
+          {
+            from: [{ collectionId: 'analytics_daily_rollups' }],
+            where: {
+              compositeFilter: {
+                op: 'AND',
+                filters: [
+                  {
+                    fieldFilter: {
+                      field: { fieldPath: 'businessId' },
+                      op: 'EQUAL',
+                      value: toCloudFirestoreValue(caller.businessId),
+                    },
+                  },
+                  {
+                    fieldFilter: {
+                      field: { fieldPath: 'dateKey' },
+                      op: 'GREATER_THAN_OR_EQUAL',
+                      value: toCloudFirestoreValue(startDateKey),
+                    },
+                  },
+                ],
+              },
+            },
+            orderBy: [{ field: { fieldPath: 'dateKey' }, direction: 'DESCENDING' }],
+            limit: 500,
+          },
+          caller.fallbackBearerToken
+        ).catch(() => ({ ok: false, docs: [] as Array<{ data: Record<string, any> }> }));
+
+        if (queryRes.ok) {
+          firestoreRollups = queryRes.docs
+            .map((d) => d.data)
+            .filter((r) => r && r.businessId === caller.businessId);
+        } else {
+          const allTenantRollups = await queryTenantCollectionWithCaller(
+            'analytics_daily_rollups',
+            caller.businessId,
+            500,
+            caller.fallbackBearerToken
+          );
+          firestoreRollups = allTenantRollups.filter(
+            (r) => r && r.businessId === caller.businessId && String(r.dateKey || '') >= startDateKey
+          );
+        }
+      }
+
+      const mergedRollups = await mergeRollupsWithBufferedDeltas(
+        caller.businessId,
+        firestoreRollups
+      );
+
+      return res.json({
+        ok: true,
+        businessId: caller.businessId,
+        rollups: mergedRollups,
+        flushedDocs: flushRes.flushedDocs,
+        remainingBufferedDocs: flushRes.remainingDocs,
+      });
+    } catch (err: any) {
+      return res.status(500).json({
+        ok: false,
+        error: err?.message || 'Failed to load live BI rollups.',
+      });
+    }
+  });
+
   // Private Tenant Purged Sales Backups ({businessId}/backups/{backupId}.json + index.json)
   app.get('/api/storage/sales-backup', r2StorageLimiter, async (req, res) => {
     try {
@@ -16972,6 +17361,8 @@ Extract:
   }
   void runStartupCloudMigrations();
 
+  const stopRollupFlusher = startRollupBufferFlusher(30_000);
+
   const server = app.listen(PORT, '0.0.0.0', () => {
     console.log(`Server running on http://localhost:${PORT}`);
   });
@@ -16989,6 +17380,7 @@ Extract:
     if (isShuttingDown) return;
     isShuttingDown = true;
     clearInterval(cachePruneInterval);
+    stopRollupFlusher();
     if (flushTimer) {
       clearTimeout(flushTimer);
       flushTimer = null;
@@ -16997,6 +17389,7 @@ Extract:
       darajaPoller.stop(),
       dailyShiftSummaryScheduler.stop(),
       flushTelemetryToR2(),
+      flushAllRollupDeltas(),
     ]);
     server.close(() => {
       process.exit(exitCode);

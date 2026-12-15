@@ -1753,7 +1753,7 @@ export async function saveCashierToFirestore(cashier: Cashier): Promise<void> {
     await setDoc(doc(db, 'cashiers', cashier.id), sanitizeForFirestore(publicDoc));
     scheduleOwnerTenantDirtyPing({
       businessId: cashier.businessId,
-      scopes: ['business'],
+      scopes: ['staff', 'business'],
       reason: 'owner_cashier_save',
     });
 
@@ -3993,9 +3993,32 @@ export async function flushOutboxMutationToFirestore(entry: {
     };
   }
 
+  const pingOutboxMutationScope = () => {
+    const scopeMap: Record<string, Array<'catalog' | 'transactions' | 'business' | 'locations' | 'staff' | 'ops'>> = {
+      products: ['catalog'],
+      categories: ['catalog'],
+      locations: ['locations'],
+      cashiers: ['staff'],
+      transactions: ['transactions'],
+      purchase_orders: ['ops'],
+      goods_received_notes: ['ops'],
+      stocktake_audits: ['ops'],
+      shift_summary_dispatches: ['ops'],
+    };
+    const scopes = scopeMap[entry.collectionName];
+    if (scopes && scopes.length > 0) {
+      scheduleOwnerTenantDirtyPing({
+        businessId: entry.businessId,
+        scopes,
+        reason: `owner_outbox_${entry.collectionName}_${entry.operation}`,
+      });
+    }
+  };
+
   const path = `${entry.collectionName}/${entry.docId}`;
   try {
     await executeOutboxWriteToFirestore(entry);
+    pingOutboxMutationScope();
     return { status: 'acked' };
   } catch (error: any) {
     if (isFirestoreQuotaError(error)) {
@@ -4017,6 +4040,7 @@ export async function flushOutboxMutationToFirestore(entry: {
       if (healed) {
         try {
           await executeOutboxWriteToFirestore(entry);
+          pingOutboxMutationScope();
           return { status: 'acked' };
         } catch (retryErr: any) {
           finalError = retryErr;

@@ -15,7 +15,9 @@ import {
 import { getStaffTerminalToken, syncStaffOutboxViaServer } from './pinSecurityService';
 import {
   AtomicSaleCommitRequest,
+  BufferedRollupDelta,
   commitAtomicSaleOnServer,
+  CustomerCheckoutDelta,
   SaleStockConflict,
 } from './posServerApi';
 import {
@@ -51,7 +53,9 @@ export interface AtomicSaleReconciledEvent {
   transaction: Transaction;
   updatedProducts: Product[];
   updatedCustomer: Customer | null;
+  customerDelta: CustomerCheckoutDelta | null;
   updatedRollup: Record<string, any> | null;
+  rollupDelta: BufferedRollupDelta | null;
 }
 
 export interface AtomicSaleConflictEvent {
@@ -241,7 +245,9 @@ export async function flushSyncOutbox(params: {
         transaction: commitRes.transaction,
         updatedProducts: commitRes.updatedProducts,
         updatedCustomer: commitRes.updatedCustomer,
+        customerDelta: commitRes.customerDelta || null,
         updatedRollup: commitRes.updatedRollup,
+        rollupDelta: commitRes.rollupDelta || null,
       });
     } else if (
       commitRes.quotaExhausted ||

@@ -3,16 +3,24 @@ import { resolveApiUrl } from './apiConfig';
 import { markFirestoreQuotaExceeded } from './firestoreService';
 import { getStaffTerminalToken } from './pinSecurityService';
 import type {
+  Business,
   CartItem,
+  Cashier,
   Category,
   Customer,
   CustomerCreditLedgerEntry,
+  GoodsReceivedNote,
   Location,
   PaymentMethod,
   Product,
+  PurchaseOrder,
+  ShiftSummaryDispatch,
+  StocktakeAudit,
+  Supplier,
   TaxBreakdownEntry,
   Transaction,
 } from '../types';
+import type { AnalyticsDailyRollup } from '../types/reporting';
 
 export interface ServerProductSearchRequest {
   businessId: string;
@@ -47,7 +55,9 @@ export interface R2MirrorSyncRequest {
   deletedIds?: string[];
   categories?: Category[];
   locations?: Location[];
+  cashiers?: Cashier[];
   replaceCatalog?: boolean;
+  bumpStamp?: boolean;
   source?: 'catalog_mutation' | 'csv_import' | 'periodic_sync';
 }
 
@@ -59,6 +69,7 @@ export interface R2MirrorFetchResponse {
   products: Product[];
   categories: Category[];
   locations: Location[];
+  cashiers?: Cashier[];
   quotaExhausted?: boolean;
   retryAfterSeconds?: number;
   error?: string;
@@ -112,6 +123,41 @@ export interface AtomicSaleCommitRequest {
   isOfflineReplay?: boolean;
 }
 
+export interface CustomerCheckoutDelta {
+  id: string;
+  businessId: string;
+  totalSpentDelta: number;
+  visitCountDelta: number;
+  loyaltyPointsDelta: number;
+  lastVisitAt: string;
+  updatedAt: string;
+}
+
+export interface BufferedRollupDelta {
+  id: string;
+  businessId: string;
+  locationId: string;
+  locationName: string;
+  dateKey: string;
+  updatedAt: string;
+  grossSales: number;
+  refundsTotal: number;
+  discountsTotal: number;
+  netSales: number;
+  taxTotal: number;
+  cogsTotal: number;
+  grossProfit: number;
+  operatingExpenses: number;
+  transactionCount: number;
+  unitsSold: number;
+  mpesaTotal: number;
+  cashTotal: number;
+  cardTotal: number;
+  storeCreditTotal: number;
+  loyaltyPointsTotal: number;
+  uncostedRevenue: number;
+}
+
 export interface AtomicSaleCommitResponse {
   ok: boolean;
   status?: number;
@@ -123,8 +169,10 @@ export interface AtomicSaleCommitResponse {
   transaction?: Transaction;
   updatedProducts?: Product[];
   updatedCustomer?: Customer | null;
+  customerDelta?: CustomerCheckoutDelta | null;
   createdLedgerEntry?: CustomerCreditLedgerEntry | null;
   updatedRollup?: Record<string, any> | null;
+  rollupDelta?: BufferedRollupDelta | null;
   updatedC2BReceipt?: Record<string, any> | null;
   conflicts?: SaleStockConflict[];
   networkError?: boolean;
@@ -250,6 +298,8 @@ export async function syncR2InventoryMirrorOnServer(
         ...(params.deletedIds?.length ? { deletedIds: params.deletedIds } : {}),
         ...(params.categories?.length ? { categories: params.categories } : {}),
         ...(params.locations?.length ? { locations: params.locations } : {}),
+        ...(params.cashiers?.length ? { cashiers: params.cashiers } : {}),
+        ...(params.bumpStamp ? { bumpStamp: true } : {}),
         replaceCatalog: Boolean(params.replaceCatalog),
         source: params.source || 'periodic_sync',
       }),
@@ -281,6 +331,7 @@ export async function fetchR2InventoryMirrorFromServer(
       products: [],
       categories: [],
       locations: [],
+      cashiers: [],
       error: 'Authentication required to fetch R2 mirror.',
     };
   }
@@ -312,6 +363,7 @@ export async function fetchR2InventoryMirrorFromServer(
         products: [],
         categories: [],
         locations: [],
+        cashiers: [],
         error: data?.error || `HTTP ${resp.status}`,
       };
     }
@@ -323,6 +375,7 @@ export async function fetchR2InventoryMirrorFromServer(
       products: Array.isArray(data.products) ? (data.products as Product[]) : [],
       categories: Array.isArray(data.categories) ? (data.categories as Category[]) : [],
       locations: Array.isArray(data.locations) ? (data.locations as Location[]) : [],
+      cashiers: Array.isArray(data.cashiers) ? (data.cashiers as Cashier[]) : [],
       quotaExhausted: Boolean(data.quotaExhausted),
       retryAfterSeconds: retryAfterSec,
     };
@@ -335,6 +388,7 @@ export async function fetchR2InventoryMirrorFromServer(
       products: [],
       categories: [],
       locations: [],
+      cashiers: [],
       error: err?.message || 'Network error reading R2 mirror.',
     };
   }
@@ -371,7 +425,10 @@ export async function commitAtomicSaleOnServer(
         transaction: data.transaction as Transaction,
         updatedProducts: Array.isArray(data.updatedProducts) ? (data.updatedProducts as Product[]) : [],
         updatedCustomer: (data.updatedCustomer as Customer) || null,
+        customerDelta: (data.customerDelta as CustomerCheckoutDelta) || null,
+        createdLedgerEntry: (data.createdLedgerEntry as CustomerCreditLedgerEntry) || null,
         updatedRollup: data.updatedRollup || null,
+        rollupDelta: (data.rollupDelta as BufferedRollupDelta) || null,
         updatedC2BReceipt: data.updatedC2BReceipt || null,
       };
     }
@@ -450,6 +507,248 @@ export async function fetchCustomerLedgerOnServer(
       ok: false,
       entries: [],
       error: err?.message || 'Failed to load customer ledger.',
+    };
+  }
+}
+
+export interface TenantBootstrapResponse {
+  success: boolean;
+  status?: number;
+  businessId?: string;
+  business?: Business;
+  locations?: Location[];
+  products?: Product[];
+  categories?: Category[];
+  cashiers?: Cashier[];
+  transactions?: Transaction[];
+  productsMode?: 'r2_mirror' | 'firestore';
+  mirrorUpdatedAt?: string | null;
+  dirtyVersion?: number;
+  lastChangeAt?: string | null;
+  scopes?: Record<string, string>;
+  error?: string;
+}
+
+export async function fetchTenantBootstrapFromServer(
+  businessId: string,
+  options?: { skipTransactions?: boolean }
+): Promise<TenantBootstrapResponse> {
+  const token = await resolvePosCallerBearerToken();
+  if (!token || !businessId) {
+    return { success: false, error: 'Missing authentication or businessId.' };
+  }
+
+  try {
+    const qs = new URLSearchParams({ businessId });
+    if (options?.skipTransactions) qs.set('skipTransactions', '1');
+    const resp = await fetch(resolveApiUrl(`/api/tenant/bootstrap?${qs.toString()}`), {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${token}`,
+      },
+    });
+    const data: any = await resp.json().catch(() => ({}));
+    if (!resp.ok || !data?.success) {
+      return {
+        success: false,
+        status: resp.status,
+        error: data?.error || `Tenant bootstrap failed (HTTP ${resp.status}).`,
+      };
+    }
+    return {
+      success: true,
+      businessId: data.businessId,
+      business: data.business as Business | undefined,
+      locations: Array.isArray(data.locations) ? (data.locations as Location[]) : [],
+      products: Array.isArray(data.products) ? (data.products as Product[]) : [],
+      categories: Array.isArray(data.categories) ? (data.categories as Category[]) : [],
+      cashiers: Array.isArray(data.cashiers) ? (data.cashiers as Cashier[]) : [],
+      transactions: Array.isArray(data.transactions) ? (data.transactions as Transaction[]) : [],
+      productsMode: data.productsMode,
+      mirrorUpdatedAt: typeof data.mirrorUpdatedAt === 'string' ? data.mirrorUpdatedAt : null,
+      dirtyVersion:
+        typeof data.dirtyVersion === 'number' && data.dirtyVersion > 0 ? data.dirtyVersion : undefined,
+      lastChangeAt: typeof data.lastChangeAt === 'string' ? data.lastChangeAt : null,
+      scopes: data.scopes && typeof data.scopes === 'object' ? data.scopes : undefined,
+    };
+  } catch (err: any) {
+    return {
+      success: false,
+      error: err?.message || 'Unable to reach tenant bootstrap server.',
+    };
+  }
+}
+
+export interface TenantSyncPullRequest {
+  businessId: string;
+  includeOps?: boolean;
+  includeCustomers?: boolean;
+  includeSuppliers?: boolean;
+  txSince?: string | null;
+  productSince?: string | null;
+  mirrorUpdatedAt?: string | null;
+  dirtyVersion?: number | null;
+  lastChangeAt?: string | null;
+  scopes?: string[];
+}
+
+export interface TenantSyncPullResponse {
+  success: boolean;
+  unchanged?: boolean;
+  dirtyVersion?: number;
+  lastChangeAt?: string | null;
+  scopes?: Record<string, string>;
+  businessId?: string;
+  business?: Business;
+  businessUnchanged?: boolean;
+  locations?: Location[];
+  locationsUnchanged?: boolean;
+  categories?: Category[];
+  cashiers?: Cashier[];
+  cashiersUnchanged?: boolean;
+  products?: Product[];
+  deletedProductIds?: string[];
+  productsUnchanged?: boolean;
+  productsMode?: 'r2_mirror' | 'r2_delta' | 'firestore';
+  mirrorUpdatedAt?: string | null;
+  transactions?: Transaction[];
+  transactionsUnchanged?: boolean;
+  customers?: Customer[];
+  suppliers?: Supplier[];
+  purchaseOrders?: PurchaseOrder[];
+  goodsReceivedNotes?: GoodsReceivedNote[];
+  stocktakeAudits?: StocktakeAudit[];
+  shiftSummaryDispatches?: ShiftSummaryDispatch[];
+  syncedAt?: string;
+}
+
+export async function fetchTenantSyncPullFromServer(
+  params: TenantSyncPullRequest
+): Promise<TenantSyncPullResponse> {
+  const token = await resolvePosCallerBearerToken();
+  if (!token || !params.businessId) return { success: false };
+
+  try {
+    const qs = new URLSearchParams({ businessId: params.businessId });
+    if (params.includeOps) qs.set('includeOps', '1');
+    if (params.includeCustomers) qs.set('includeCustomers', '1');
+    if (params.includeSuppliers) qs.set('includeSuppliers', '1');
+    if (params.txSince) qs.set('txSince', params.txSince);
+    if (params.productSince) qs.set('productSince', params.productSince);
+    if (params.mirrorUpdatedAt) qs.set('mirrorUpdatedAt', params.mirrorUpdatedAt);
+    if (params.lastChangeAt) qs.set('lastChangeAt', params.lastChangeAt);
+    if (Array.isArray(params.scopes) && params.scopes.length > 0) {
+      qs.set('scopes', params.scopes.join(','));
+    }
+    if (typeof params.dirtyVersion === 'number' && params.dirtyVersion > 0) {
+      qs.set('dirtyVersion', String(Math.floor(params.dirtyVersion)));
+    }
+
+    const resp = await fetch(resolveApiUrl(`/api/tenant/sync-pull?${qs.toString()}`), {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (!resp.ok) return { success: false };
+    const data: any = await resp.json().catch(() => ({}));
+    if (!data?.success) return { success: false };
+
+    const resolvedDirtyVersion =
+      typeof data.dirtyVersion === 'number' && data.dirtyVersion > 0 ? data.dirtyVersion : undefined;
+
+    if (data.unchanged === true) {
+      return {
+        success: true,
+        unchanged: true,
+        businessId: data.businessId,
+        dirtyVersion: resolvedDirtyVersion,
+        lastChangeAt: typeof data.lastChangeAt === 'string' ? data.lastChangeAt : null,
+        scopes: data.scopes && typeof data.scopes === 'object' ? data.scopes : undefined,
+        syncedAt: typeof data.syncedAt === 'string' ? data.syncedAt : undefined,
+      };
+    }
+
+    return {
+      success: true,
+      unchanged: false,
+      dirtyVersion: resolvedDirtyVersion,
+      lastChangeAt: typeof data.lastChangeAt === 'string' ? data.lastChangeAt : null,
+      scopes: data.scopes && typeof data.scopes === 'object' ? data.scopes : undefined,
+      businessId: data.businessId,
+      business: data.business as Business | undefined,
+      businessUnchanged: Boolean(data.businessUnchanged),
+      locations: Array.isArray(data.locations) ? (data.locations as Location[]) : [],
+      locationsUnchanged: Boolean(data.locationsUnchanged),
+      categories: Array.isArray(data.categories) ? (data.categories as Category[]) : [],
+      cashiers: Array.isArray(data.cashiers) ? (data.cashiers as Cashier[]) : [],
+      cashiersUnchanged: Boolean(data.cashiersUnchanged),
+      products: Array.isArray(data.products) ? (data.products as Product[]) : [],
+      deletedProductIds: Array.isArray(data.deletedProductIds)
+        ? data.deletedProductIds.map((id: unknown) => String(id))
+        : [],
+      productsUnchanged: Boolean(data.productsUnchanged),
+      productsMode: data.productsMode,
+      mirrorUpdatedAt: typeof data.mirrorUpdatedAt === 'string' ? data.mirrorUpdatedAt : null,
+      transactions: Array.isArray(data.transactions) ? (data.transactions as Transaction[]) : [],
+      transactionsUnchanged: Boolean(data.transactionsUnchanged),
+      ...(Array.isArray(data.customers) ? { customers: data.customers as Customer[] } : {}),
+      ...(Array.isArray(data.suppliers) ? { suppliers: data.suppliers as Supplier[] } : {}),
+      ...(Array.isArray(data.purchaseOrders)
+        ? { purchaseOrders: data.purchaseOrders as PurchaseOrder[] }
+        : {}),
+      ...(Array.isArray(data.goodsReceivedNotes)
+        ? { goodsReceivedNotes: data.goodsReceivedNotes as GoodsReceivedNote[] }
+        : {}),
+      ...(Array.isArray(data.stocktakeAudits)
+        ? { stocktakeAudits: data.stocktakeAudits as StocktakeAudit[] }
+        : {}),
+      ...(Array.isArray(data.shiftSummaryDispatches)
+        ? { shiftSummaryDispatches: data.shiftSummaryDispatches as ShiftSummaryDispatch[] }
+        : {}),
+      syncedAt: typeof data.syncedAt === 'string' ? data.syncedAt : undefined,
+    };
+  } catch {
+    return { success: false };
+  }
+}
+
+export async function fetchLiveBiRollupsOnServer(
+  businessId: string,
+  startDateKey: string
+): Promise<{
+  ok: boolean;
+  rollups: AnalyticsDailyRollup[];
+  flushedDocs?: number;
+  error?: string;
+}> {
+  const token = await resolvePosCallerBearerToken();
+  if (!token || !businessId) {
+    return { ok: false, rollups: [], error: 'Missing session or businessId.' };
+  }
+
+  try {
+    const qs = new URLSearchParams({ businessId, startDateKey });
+    const resp = await fetch(resolveApiUrl(`/api/analytics/rollups/live?${qs.toString()}`), {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    const data: any = await resp.json().catch(() => ({}));
+    if (!resp.ok || !data?.ok) {
+      return {
+        ok: false,
+        rollups: [],
+        error: data?.error || `HTTP ${resp.status}`,
+      };
+    }
+    return {
+      ok: true,
+      rollups: Array.isArray(data.rollups) ? (data.rollups as AnalyticsDailyRollup[]) : [],
+      flushedDocs: Number(data.flushedDocs || 0),
+    };
+  } catch (err: any) {
+    return {
+      ok: false,
+      rollups: [],
+      error: err?.message || 'Unable to load live BI rollups.',
     };
   }
 }

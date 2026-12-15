@@ -12,6 +12,10 @@ import {
   roundCurrency2,
   sanitizeEtimsDataPinsForFirestore,
 } from '../utils/etimsFiscalMapper';
+import {
+  BufferedRollupDelta,
+  recordRollupDelta,
+} from './analyticsRollupBuffer';
 import { getCachedBusinessStatus } from './businessStatusCache';
 import {
   CloudBatchWriteItem,
@@ -19,7 +23,11 @@ import {
   getCloudDocWithMeta,
   getServerFirestoreQuotaStatus,
 } from './cloudStateStore';
-import { patchR2InventoryMirrorProducts } from './r2InventoryMirror';
+import { warmR2MirrorOnceFromFirestore } from './productSearchServer';
+import {
+  applyR2StockDeductions,
+  readR2InventoryMirror,
+} from './r2InventoryMirror';
 import { sanitizeBusinessIdForR2 } from './r2Storage';
 import { bumpTenantDirtyStamp } from './tenantSyncStamp';
 
@@ -30,6 +38,16 @@ export interface StockConflictDetail {
   requestedQty: number;
   availableStock: number;
   reason: 'missing_or_deleted' | 'out_of_stock' | 'insufficient_stock';
+}
+
+export interface CustomerCheckoutDelta {
+  id: string;
+  businessId: string;
+  totalSpentDelta: number;
+  visitCountDelta: number;
+  loyaltyPointsDelta: number;
+  lastVisitAt: string;
+  updatedAt: string;
 }
 
 export interface AtomicSaleCommitInput {
@@ -79,8 +97,10 @@ export interface AtomicSaleCommitResult {
   transaction?: Transaction;
   updatedProducts?: Record<string, any>[];
   updatedCustomer?: Customer | null;
+  customerDelta?: CustomerCheckoutDelta | null;
   createdLedgerEntry?: (CustomerCreditLedgerEntry & { businessId?: string; customerId?: string }) | null;
   updatedRollup?: Record<string, any> | null;
+  rollupDelta?: BufferedRollupDelta | null;
   updatedC2BReceipt?: Record<string, any> | null;
   code?:
     | 'INVALID_PAYLOAD'
@@ -227,6 +247,14 @@ function computeSaleFinancialsForRollup(
   };
 }
 
+/**
+ * Zero-contention server checkout commit:
+ * - Zero unconditional pre-reads for transactions/{txId}, products/*, analytics_daily_rollups/*, or cash customers
+ * - Validates SKU metadata & stock against the Cloudflare R2 catalog mirror (warming once on cold miss)
+ * - Deducts stock via Firestore FieldTransform increment(-qty) with currentDocument: { exists: true }
+ * - Creates transactions/{txId} with exists: false (falling back to single tx read only on ALREADY_EXISTS conflict)
+ * - Buffers BI daily rollup increments in RAM + R2 for batched background flushing
+ */
 export async function commitAtomicSaleServer(
   input: AtomicSaleCommitInput
 ): Promise<AtomicSaleCommitResult> {
@@ -302,28 +330,67 @@ export async function commitAtomicSaleServer(
   const dateKey = toDateKey(txTimestamp);
   const rollupDocId = makeRollupDocId(businessId, locationId, dateKey);
 
+  // Pre-compute tender & redemption amounts so cash/card/M-Pesa checkouts skip reading customers/*
+  const paymentDetails = { ...(input.paymentDetails || {}) };
+  const payableAmount = roundCurrency2(Number(input.total || 0));
+  const loyaltyRate =
+    input.loyaltySettings?.pointsPerCurrencyUnit && input.loyaltySettings.pointsPerCurrencyUnit > 0
+      ? input.loyaltySettings.pointsPerCurrencyUnit
+      : 10;
+  const splitBreakdown = Array.isArray(paymentDetails.splitBreakdown)
+    ? (paymentDetails.splitBreakdown as SplitPaymentTender[])
+    : undefined;
+
+  const loyaltyCurrencyAmount =
+    input.paymentMethod === 'loyalty_points'
+      ? payableAmount
+      : input.paymentMethod === 'split' && splitBreakdown
+      ? splitBreakdown
+          .filter((b) => b.method === 'loyalty_points')
+          .reduce((sum, b) => sum + (Number(b.amount) || 0), 0)
+      : 0;
+  let loyaltyPointsRedeemed = Number(paymentDetails.loyaltyPointsRedeemed || 0);
+  if (loyaltyCurrencyAmount > 0) {
+    loyaltyPointsRedeemed = Math.max(Math.ceil(loyaltyCurrencyAmount * loyaltyRate), loyaltyPointsRedeemed);
+  }
+
+  const splitStoreCreditAmount =
+    input.paymentMethod === 'split'
+      ? splitBreakdown?.find((b) => b.method === 'store_credit')?.amount ||
+        Number(paymentDetails.storeCreditUsed || 0)
+      : 0;
+  const storeCreditUsed = roundCurrency2(
+    input.paymentMethod === 'store_credit' ? payableAmount : Number(splitStoreCreditAmount || 0)
+  );
+
+  const needsCustomerRead = Boolean(
+    customerId && (storeCreditUsed > 0 || loyaltyPointsRedeemed > 0)
+  );
+  if (!customerId && (loyaltyPointsRedeemed > 0 || storeCreditUsed > 0)) {
+    return {
+      ok: false,
+      status: 400,
+      code: 'INVALID_PAYLOAD',
+      error: 'Assigned customer profile is required for loyalty or store credit redemption.',
+    };
+  }
+
   const MAX_CONCURRENCY_RETRIES = 3;
 
   for (let attempt = 0; attempt < MAX_CONCURRENCY_RETRIES; attempt += 1) {
     const nowIso = new Date().toISOString();
 
-    const [bizStatusRes, existingTxMeta, customerMeta, c2bMeta, rollupMeta, ...productMetas] =
-      await Promise.all([
-        getCachedBusinessStatus(businessId, { fallbackBearerToken: bearer }),
-        getCloudDocWithMeta('transactions', txId, bearer),
-        customerId ? getCloudDocWithMeta('customers', customerId, bearer) : Promise.resolve(null),
-        c2bDocId ? getCloudDocWithMeta('daraja_c2b_receipts', c2bDocId, bearer) : Promise.resolve(null),
-        getCloudDocWithMeta('analytics_daily_rollups', rollupDocId, bearer),
-        ...uniqueProductIds.map((pid) => getCloudDocWithMeta('products', pid, bearer)),
-      ]);
+    const [bizStatusRes, mirrorInitial, customerMeta, c2bMeta] = await Promise.all([
+      getCachedBusinessStatus(businessId, { fallbackBearerToken: bearer }),
+      readR2InventoryMirror(businessId, attempt > 0 ? { bypassCache: true } : undefined),
+      needsCustomerRead ? getCloudDocWithMeta('customers', customerId!, bearer) : Promise.resolve(null),
+      c2bDocId ? getCloudDocWithMeta('daraja_c2b_receipts', c2bDocId, bearer) : Promise.resolve(null),
+    ]);
 
     if (
       !bizStatusRes.ok ||
-      existingTxMeta === null ||
-      (customerId && customerMeta === null) ||
-      (c2bDocId && c2bMeta === null) ||
-      rollupMeta === null ||
-      productMetas.some((m) => m === null)
+      (needsCustomerRead && customerMeta === null) ||
+      (c2bDocId && c2bMeta === null)
     ) {
       const readQuotaStatus = getServerFirestoreQuotaStatus();
       if (readQuotaStatus.active || bizStatusRes.quotaExhausted) {
@@ -353,57 +420,63 @@ export async function commitAtomicSaleServer(
       };
     }
 
-    // Idempotent replay check: if transaction already committed cleanly earlier, return 200 OK without re-deducting stock
-    if (existingTxMeta.exists && existingTxMeta.data) {
-      if (existingTxMeta.data.businessId === businessId) {
-        const latestProducts = productMetas
-          .filter((m) => m?.exists && m.data && m.data.businessId === businessId)
-          .map((m) => ({ ...(m!.data as Record<string, any>), isPendingCloudSync: false }));
-        return {
-          ok: true,
-          status: 200,
-          idempotentReplay: true,
-          transaction: existingTxMeta.data as Transaction,
-          updatedProducts: latestProducts,
-          updatedCustomer:
-            customerMeta?.exists && customerMeta.data?.businessId === businessId
-              ? (customerMeta.data as Customer)
-              : null,
-          updatedRollup:
-            rollupMeta?.exists && rollupMeta.data?.businessId === businessId ? rollupMeta.data : null,
-          updatedC2BReceipt:
-            c2bMeta?.exists && c2bMeta.data?.businessId === businessId ? c2bMeta.data : null,
-        };
-      }
-      return {
-        ok: false,
-        status: 409,
-        code: 'CONCURRENCY_CONFLICT',
-        error: 'Transaction ID already claimed by another tenant.',
-      };
-    }
-
-    // Strict stock availability verification against authoritative Firestore product documents
-    const conflicts: StockConflictDetail[] = [];
-    const authProdMap = new Map<string, { data: Record<string, any>; updateTime?: string }>();
-    const authoritativeProductsSnapshot: Record<string, any>[] = [];
-
-    for (let i = 0; i < uniqueProductIds.length; i += 1) {
-      const pid = uniqueProductIds[i];
-      const meta = productMetas[i];
-      const requestedQty = requiredQtyByProductId.get(pid) || 0;
-      const lineTemplate = input.items.find((it) => it.productId === pid);
-
-      if (!meta) {
+    // Warm R2 mirror once on cold store miss
+    let mirror = mirrorInitial;
+    if (!mirror) {
+      const warmRes = await warmR2MirrorOnceFromFirestore(businessId, bearer);
+      mirror = await readR2InventoryMirror(businessId);
+      if (!mirror && !warmRes.ok) {
+        const quota = getServerFirestoreQuotaStatus();
+        if (warmRes.quotaExhausted || quota.active) {
+          const retrySec = warmRes.retryAfterSeconds ?? quota.retryAfterSeconds;
+          return {
+            ok: false,
+            status: 503,
+            code: 'FIRESTORE_QUOTA_EXCEEDED',
+            retryAfterSeconds: retrySec,
+            error: warmRes.error || 'Firestore quota exceeded while warming catalog mirror.',
+          };
+        }
         return {
           ok: false,
           status: 503,
           code: 'COMMIT_FAILED',
-          error: 'Could not read live product inventory from Firestore.',
+          error: warmRes.error || 'Catalog inventory mirror unavailable. Please retry.',
         };
       }
+    }
 
-      if (!meta.exists || !meta.data || meta.data.businessId !== businessId || meta.data.isDeleted) {
+    const buildMirrorProductIndex = (prods: Record<string, any>[]) => {
+      const map = new Map<string, Record<string, any>>();
+      for (const p of prods) {
+        if (p?.id && p.businessId === businessId && !p.isDeleted) {
+          map.set(String(p.id), p);
+        }
+      }
+      return map;
+    };
+
+    let mirrorProdById = buildMirrorProductIndex(mirror?.products || []);
+    if (uniqueProductIds.some((pid) => !mirrorProdById.has(pid))) {
+      // Bypass 2m RAM cache once if any SKU is missing from memory snapshot (e.g., recently saved on another node)
+      const freshR2 = await readR2InventoryMirror(businessId, { bypassCache: true }).catch(() => null);
+      if (freshR2?.products) {
+        mirror = freshR2;
+        mirrorProdById = buildMirrorProductIndex(freshR2.products);
+      }
+    }
+
+    // Verify SKU ownership & stock availability against the Cloudflare R2 catalog mirror
+    const conflicts: StockConflictDetail[] = [];
+    const authProdMap = new Map<string, Record<string, any>>();
+    const authoritativeProductsSnapshot: Record<string, any>[] = [];
+
+    for (const pid of uniqueProductIds) {
+      const prod = mirrorProdById.get(pid);
+      const requestedQty = requiredQtyByProductId.get(pid) || 0;
+      const lineTemplate = input.items.find((it) => it.productId === pid);
+
+      if (!prod || prod.businessId !== businessId || prod.isDeleted) {
         conflicts.push({
           productId: pid,
           productName: lineTemplate?.productName || pid,
@@ -415,9 +488,8 @@ export async function commitAtomicSaleServer(
         continue;
       }
 
-      const prod = meta.data;
       authoritativeProductsSnapshot.push({ ...prod, isPendingCloudSync: false });
-      authProdMap.set(pid, { data: prod, updateTime: meta.updateTime });
+      authProdMap.set(pid, prod);
 
       const availableStock = Number(prod.stockByLocation?.[locationId] ?? 0);
       if (availableStock <= 0) {
@@ -486,40 +558,8 @@ export async function commitAtomicSaleServer(
       };
     }
 
-    // Validate customer loyalty & store credit atomically
-    const paymentDetails = { ...(input.paymentDetails || {}) };
-    const payableAmount = roundCurrency2(Number(input.total || 0));
-    const loyaltyRate =
-      input.loyaltySettings?.pointsPerCurrencyUnit && input.loyaltySettings.pointsPerCurrencyUnit > 0
-        ? input.loyaltySettings.pointsPerCurrencyUnit
-        : 10;
-    const splitBreakdown = Array.isArray(paymentDetails.splitBreakdown)
-      ? (paymentDetails.splitBreakdown as SplitPaymentTender[])
-      : undefined;
-
-    const loyaltyCurrencyAmount =
-      input.paymentMethod === 'loyalty_points'
-        ? payableAmount
-        : input.paymentMethod === 'split' && splitBreakdown
-        ? splitBreakdown
-            .filter((b) => b.method === 'loyalty_points')
-            .reduce((sum, b) => sum + (Number(b.amount) || 0), 0)
-        : 0;
-    let loyaltyPointsRedeemed = Number(paymentDetails.loyaltyPointsRedeemed || 0);
-    if (loyaltyCurrencyAmount > 0) {
-      loyaltyPointsRedeemed = Math.max(Math.ceil(loyaltyCurrencyAmount * loyaltyRate), loyaltyPointsRedeemed);
-    }
-
-    const splitStoreCreditAmount =
-      input.paymentMethod === 'split'
-        ? splitBreakdown?.find((b) => b.method === 'store_credit')?.amount ||
-          Number(paymentDetails.storeCreditUsed || 0)
-        : 0;
-    const storeCreditUsed = roundCurrency2(
-      input.paymentMethod === 'store_credit' ? payableAmount : Number(splitStoreCreditAmount || 0)
-    );
-
     let updatedCustomer: Customer | null = null;
+    let customerDelta: CustomerCheckoutDelta | null = null;
     let createdLedgerEntry:
       | (CustomerCreditLedgerEntry & { businessId: string; customerId: string })
       | null = null;
@@ -528,7 +568,25 @@ export async function commitAtomicSaleServer(
     let customerCurrentPoints: number | undefined;
     let newStoreCreditBalance: number | undefined;
 
-    if (customerId && customerMeta?.exists && customerMeta.data && customerMeta.data.businessId === businessId) {
+    const eligibleEarnAmount = Math.max(0, payableAmount - loyaltyCurrencyAmount);
+    if (customerId && input.loyaltySettings?.enabled && eligibleEarnAmount > 0) {
+      const spendPerPt =
+        input.loyaltySettings.spendPerPoint && input.loyaltySettings.spendPerPoint > 0
+          ? input.loyaltySettings.spendPerPoint
+          : 100;
+      loyaltyPointsEarned = Math.floor(eligibleEarnAmount / spendPerPt);
+    }
+
+    if (needsCustomerRead) {
+      if (!customerMeta?.exists || !customerMeta.data || customerMeta.data.businessId !== businessId) {
+        return {
+          ok: false,
+          status: 400,
+          code: 'INVALID_PAYLOAD',
+          error: 'Assigned customer profile not found for loyalty or store credit redemption.',
+        };
+      }
+
       const cust = customerMeta.data as Customer;
       customerPreviousPoints = Number(cust.loyaltyPoints || 0);
 
@@ -562,14 +620,6 @@ export async function commitAtomicSaleServer(
         newStoreCreditBalance = roundCurrency2((cust.storeCreditBalance || 0) - storeCreditUsed);
       }
 
-      const eligibleEarnAmount = Math.max(0, payableAmount - loyaltyCurrencyAmount);
-      if (input.loyaltySettings?.enabled && eligibleEarnAmount > 0) {
-        const spendPerPt =
-          input.loyaltySettings.spendPerPoint && input.loyaltySettings.spendPerPoint > 0
-            ? input.loyaltySettings.spendPerPoint
-            : 100;
-        loyaltyPointsEarned = Math.floor(eligibleEarnAmount / spendPerPt);
-      }
       customerCurrentPoints = Math.max(
         0,
         customerPreviousPoints + loyaltyPointsEarned - loyaltyPointsRedeemed
@@ -607,18 +657,22 @@ export async function commitAtomicSaleServer(
         ledger: nextLocalLedger,
         updatedAt: nowIso,
       };
-    } else if (loyaltyPointsRedeemed > 0 || storeCreditUsed > 0) {
-      return {
-        ok: false,
-        status: 400,
-        code: 'INVALID_PAYLOAD',
-        error: 'Assigned customer profile not found for loyalty or store credit redemption.',
+    } else if (customerId) {
+      // Cash/M-Pesa/card customer without credit or redemption: use zero-read FieldTransform increments
+      customerDelta = {
+        id: customerId,
+        businessId,
+        totalSpentDelta: payableAmount,
+        visitCountDelta: 1,
+        loyaltyPointsDelta: loyaltyPointsEarned,
+        lastVisitAt: nowIso,
+        updatedAt: nowIso,
       };
     }
 
-    // Build authoritative line items & transaction document
+    // Build authoritative line items & transaction document from R2 metadata
     const mappedItems: CartItem[] = input.items.map((item) => {
-      const authProd = authProdMap.get(item.productId)?.data;
+      const authProd = authProdMap.get(item.productId);
       const resolvedRate =
         typeof item.taxRate === 'number'
           ? item.taxRate
@@ -659,11 +713,11 @@ export async function commitAtomicSaleServer(
       terminalName: String(input.terminalName || 'POS Terminal'),
       cashierId: String(input.cashierId || ''),
       cashierName: String(input.cashierName || 'Cashier'),
-      customerId: updatedCustomer ? updatedCustomer.id : input.customerId ?? null,
+      customerId: updatedCustomer ? updatedCustomer.id : customerId ?? null,
       customerName: updatedCustomer ? updatedCustomer.name : input.customerName ?? null,
       customerPhone: updatedCustomer ? updatedCustomer.phone : input.customerPhone ?? null,
-      ...(updatedCustomer ? { loyaltyPointsEarned } : {}),
-      ...(updatedCustomer && loyaltyPointsRedeemed > 0 ? { loyaltyPointsRedeemed } : {}),
+      ...(customerId ? { loyaltyPointsEarned } : {}),
+      ...(customerId && loyaltyPointsRedeemed > 0 ? { loyaltyPointsRedeemed } : {}),
       ...(customerPreviousPoints !== undefined ? { customerPreviousPoints } : {}),
       ...(customerCurrentPoints !== undefined ? { customerCurrentPoints } : {}),
       ...(storeCreditUsed > 0 ? { storeCreditUsed } : {}),
@@ -691,8 +745,6 @@ export async function commitAtomicSaleServer(
         : {}),
     };
 
-    // Build targeted field-mask stock updates for products (no search arrays or full-doc rewrites)
-    const updatedProducts: Record<string, any>[] = [];
     const writes: CloudBatchWriteItem[] = [
       {
         collection: 'transactions',
@@ -702,13 +754,14 @@ export async function commitAtomicSaleServer(
       },
     ];
 
+    // Atomic FieldTransform increment stock deductions (zero product pre-reads & zero hot-doc write contention)
+    const fallbackUpdatedProducts: Record<string, any>[] = [];
     for (const [pid, qtyToDeduct] of requiredQtyByProductId.entries()) {
-      const entry = authProdMap.get(pid)!;
-      const prod = entry.data;
+      const prod = authProdMap.get(pid)!;
       const prevStock = Number(prod.stockByLocation?.[locationId] ?? 0);
       const nextStock = Math.max(0, roundQty(prevStock - qtyToDeduct));
       const { searchTokens: _omitTokens, searchPrefixes: _omitPrefixes, ...prodWithoutSearchArrays } = prod;
-      const updatedProd: Record<string, any> = {
+      fallbackUpdatedProducts.push({
         ...prodWithoutSearchArrays,
         stockByLocation: {
           ...(prod.stockByLocation || {}),
@@ -716,24 +769,23 @@ export async function commitAtomicSaleServer(
         },
         updatedAt: nowIso,
         isPendingCloudSync: false,
-      };
-      updatedProducts.push(updatedProd);
+      });
+
       writes.push({
         collection: 'products',
         docId: pid,
         data: {
-          stockByLocation: {
-            [locationId]: nextStock,
-          },
           updatedAt: nowIso,
           isPendingCloudSync: false,
         },
-        updateMask: [
-          `stockByLocation.${locationId}`,
-          'updatedAt',
-          'isPendingCloudSync',
+        updateMask: ['updatedAt', 'isPendingCloudSync'],
+        updateTransforms: [
+          {
+            fieldPath: `stockByLocation.${locationId}`,
+            increment: -roundQty(qtyToDeduct),
+          },
         ],
-        precondition: entry.updateTime ? { updateTime: entry.updateTime } : { exists: true },
+        precondition: { exists: true },
       });
     }
 
@@ -767,6 +819,25 @@ export async function commitAtomicSaleServer(
           precondition: { exists: false },
         });
       }
+    } else if (customerDelta && customerId) {
+      const customerTransforms: Array<{ fieldPath: string; increment: number }> = [
+        { fieldPath: 'totalSpent', increment: payableAmount },
+        { fieldPath: 'visitCount', increment: 1 },
+      ];
+      if (loyaltyPointsEarned > 0) {
+        customerTransforms.push({ fieldPath: 'loyaltyPoints', increment: loyaltyPointsEarned });
+      }
+      writes.push({
+        collection: 'customers',
+        docId: customerId,
+        data: {
+          lastVisitAt: nowIso,
+          updatedAt: nowIso,
+        },
+        updateMask: ['lastVisitAt', 'updatedAt'],
+        updateTransforms: customerTransforms,
+        precondition: { exists: true },
+      });
     }
 
     if (nextC2BReceipt && c2bDocId && c2bMeta?.exists) {
@@ -778,62 +849,64 @@ export async function commitAtomicSaleServer(
       });
     }
 
-    // Daily BI Rollup atomic increment
-    const prodDataMap = new Map<string, Record<string, any>>();
-    for (const [pid, entry] of authProdMap.entries()) prodDataMap.set(pid, entry.data);
-    const fin = computeSaleFinancialsForRollup(newTx, prodDataMap);
-    const prevRollup = rollupMeta?.exists && rollupMeta.data ? rollupMeta.data : null;
-    const nextRollup: Record<string, any> = {
-      id: rollupDocId,
-      businessId,
-      locationId,
-      locationName: String(prevRollup?.locationName || input.locationName || 'Main Branch'),
-      dateKey,
-      grossSales: roundCurrency2(Number(prevRollup?.grossSales || 0) + fin.grossSales),
-      refundsTotal: roundCurrency2(Number(prevRollup?.refundsTotal || 0)),
-      discountsTotal: roundCurrency2(Number(prevRollup?.discountsTotal || 0) + fin.discountsTotal),
-      netSales: roundCurrency2(Number(prevRollup?.netSales || 0) + fin.netSales),
-      taxTotal: roundCurrency2(Number(prevRollup?.taxTotal || 0) + fin.taxTotal),
-      cogsTotal: roundCurrency2(Number(prevRollup?.cogsTotal || 0) + fin.cogsTotal),
-      grossProfit: roundCurrency2(Number(prevRollup?.grossProfit || 0) + fin.grossProfit),
-      operatingExpenses: roundCurrency2(Number(prevRollup?.operatingExpenses || 0)),
-      transactionCount: Number(prevRollup?.transactionCount || 0) + 1,
-      unitsSold: roundQty(Number(prevRollup?.unitsSold || 0) + fin.unitsSold),
-      mpesaTotal: roundCurrency2(Number(prevRollup?.mpesaTotal || 0) + fin.mpesa),
-      cashTotal: roundCurrency2(Number(prevRollup?.cashTotal || 0) + fin.cash),
-      cardTotal: roundCurrency2(Number(prevRollup?.cardTotal || 0) + fin.card),
-      storeCreditTotal: roundCurrency2(Number(prevRollup?.storeCreditTotal || 0) + fin.storeCredit),
-      loyaltyPointsTotal: roundCurrency2(Number(prevRollup?.loyaltyPointsTotal || 0) + fin.loyaltyPoints),
-      uncostedRevenue: roundCurrency2(Number(prevRollup?.uncostedRevenue || 0) + fin.uncostedRevenue),
-      updatedAt: nowIso,
-    };
-
-    writes.push({
-      collection: 'analytics_daily_rollups',
-      docId: rollupDocId,
-      data: nextRollup,
-      precondition:
-        rollupMeta?.exists && rollupMeta.updateTime
-          ? { updateTime: rollupMeta.updateTime }
-          : { exists: false },
-    });
-
     const commitRes = await commitCloudBatch(writes, bearer);
     if (commitRes.ok) {
-      void patchR2InventoryMirrorProducts(businessId, updatedProducts, 'atomic_sale_patch').catch(() => {});
+      // Serialized relative R2 stock patch so concurrent checkouts stay accurate in RAM & R2
+      const r2PatchedProducts = await applyR2StockDeductions(
+        businessId,
+        locationId,
+        requiredQtyByProductId,
+        nowIso
+      ).catch(() => []);
+      const updatedProducts =
+        r2PatchedProducts.length > 0 ? r2PatchedProducts : fallbackUpdatedProducts;
+
+      // Buffer daily BI rollup delta in RAM + R2 instead of hot-doc writes on every receipt
+      const fin = computeSaleFinancialsForRollup(newTx, authProdMap);
+      const rollupDelta = await recordRollupDelta(
+        {
+          id: rollupDocId,
+          businessId,
+          locationId,
+          locationName: String(input.locationName || 'Main Branch'),
+          dateKey,
+          updatedAt: nowIso,
+          grossSales: fin.grossSales,
+          refundsTotal: 0,
+          discountsTotal: fin.discountsTotal,
+          netSales: fin.netSales,
+          taxTotal: fin.taxTotal,
+          cogsTotal: fin.cogsTotal,
+          grossProfit: fin.grossProfit,
+          operatingExpenses: 0,
+          transactionCount: 1,
+          unitsSold: fin.unitsSold,
+          mpesaTotal: fin.mpesa,
+          cashTotal: fin.cash,
+          cardTotal: fin.card,
+          storeCreditTotal: fin.storeCredit,
+          loyaltyPointsTotal: fin.loyaltyPoints,
+          uncostedRevenue: fin.uncostedRevenue,
+        },
+        { fallbackBearerToken: bearer }
+      ).catch(() => null);
+
       void bumpTenantDirtyStamp({
         businessId,
         scopes: ['transactions', 'catalog'],
         reason: 'atomic_sale',
       }).catch(() => {});
+
       return {
         ok: true,
         status: 200,
         transaction: newTx,
         updatedProducts,
         updatedCustomer,
+        customerDelta,
         createdLedgerEntry,
-        updatedRollup: nextRollup,
+        updatedRollup: null,
+        rollupDelta,
         updatedC2BReceipt: nextC2BReceipt,
       };
     }
@@ -850,10 +923,38 @@ export async function commitAtomicSaleServer(
       };
     }
 
-    if (commitRes.conflict && attempt < MAX_CONCURRENCY_RETRIES - 1) {
-      // Brief jitter before reloading fresh updateTimes (or catching stock depletion on next iteration)
-      await new Promise((r) => setTimeout(r, 35 + Math.floor(Math.random() * 55)));
-      continue;
+    if (commitRes.conflict) {
+      // Lazy fallback read of transactions/{txId} ONLY when commit reports ALREADY_EXISTS / precondition failure
+      const existingTxMeta = await getCloudDocWithMeta('transactions', txId, bearer).catch(() => null);
+      if (existingTxMeta?.exists && existingTxMeta.data) {
+        if (existingTxMeta.data.businessId === businessId) {
+          return {
+            ok: true,
+            status: 200,
+            idempotentReplay: true,
+            transaction: existingTxMeta.data as Transaction,
+            updatedProducts: authoritativeProductsSnapshot,
+            updatedCustomer:
+              customerMeta?.exists && customerMeta.data?.businessId === businessId
+                ? (customerMeta.data as Customer)
+                : null,
+            updatedRollup: null,
+            updatedC2BReceipt:
+              c2bMeta?.exists && c2bMeta.data?.businessId === businessId ? c2bMeta.data : null,
+          };
+        }
+        return {
+          ok: false,
+          status: 409,
+          code: 'CONCURRENCY_CONFLICT',
+          error: 'Transaction ID already claimed by another tenant.',
+        };
+      }
+
+      if (attempt < MAX_CONCURRENCY_RETRIES - 1) {
+        await new Promise((r) => setTimeout(r, 35 + Math.floor(Math.random() * 55)));
+        continue;
+      }
     }
 
     return {

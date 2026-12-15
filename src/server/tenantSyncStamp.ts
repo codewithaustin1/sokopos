@@ -10,6 +10,7 @@ export type TenantDirtyScope =
   | 'transactions'
   | 'business'
   | 'locations'
+  | 'staff'
   | 'ops'
   | 'all';
 
@@ -100,7 +101,7 @@ function normalizeStampFromRaw(
   const rawScopes =
     raw.scopes && typeof raw.scopes === 'object' ? (raw.scopes as Record<string, any>) : {};
   const scopes: TenantDirtyStamp['scopes'] = {};
-  for (const key of ['catalog', 'transactions', 'business', 'locations', 'ops'] as const) {
+  for (const key of ['catalog', 'transactions', 'business', 'locations', 'staff', 'ops'] as const) {
     if (typeof rawScopes[key] === 'string' && rawScopes[key].trim()) {
       scopes[key] = rawScopes[key].trim();
     }
@@ -208,6 +209,7 @@ export async function bumpTenantDirtyStamp(params: {
     'transactions',
     'business',
     'locations',
+    'staff',
     'ops',
     'all',
   ]);
@@ -230,6 +232,7 @@ export async function bumpTenantDirtyStamp(params: {
         nextScopes.transactions = nowIso;
         nextScopes.business = nowIso;
         nextScopes.locations = nowIso;
+        nextScopes.staff = nowIso;
         nextScopes.ops = nowIso;
       } else {
         nextScopes[s] = nowIso;

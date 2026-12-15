@@ -72,6 +72,7 @@ export interface StaffTerminalBootstrapResult {
   mirrorUpdatedAt?: string | null;
   dirtyVersion?: number;
   lastChangeAt?: string | null;
+  scopes?: Record<string, string>;
   crmDeferred?: boolean;
   error?: string;
 }
@@ -461,6 +462,7 @@ export async function fetchStaffTerminalBootstrap(
           ? data.dirtyVersion
           : undefined,
       lastChangeAt: typeof data.lastChangeAt === 'string' ? data.lastChangeAt : null,
+      scopes: data.scopes && typeof data.scopes === 'object' ? data.scopes : undefined,
       crmDeferred: Boolean(data.crmDeferred),
     };
   } catch {
@@ -566,21 +568,30 @@ export async function pullStaffSyncViaServer(
         productSince?: string | null;
         mirrorUpdatedAt?: string | null;
         dirtyVersion?: number | null;
+        lastChangeAt?: string | null;
+        scopes?: string[];
       }
 ): Promise<{
   success: boolean;
   unchanged?: boolean;
   dirtyVersion?: number;
   lastChangeAt?: string | null;
+  scopes?: Record<string, string>;
   businessId?: string;
   business?: Business;
+  businessUnchanged?: boolean;
   locations?: Location[];
   locationsUnchanged?: boolean;
+  categories?: Category[];
+  cashiers?: Cashier[];
+  cashiersUnchanged?: boolean;
   products?: Product[];
+  deletedProductIds?: string[];
   productsUnchanged?: boolean;
   productsMode?: 'r2_mirror' | 'r2_delta' | 'firestore';
   mirrorUpdatedAt?: string | null;
   transactions?: Transaction[];
+  transactionsUnchanged?: boolean;
   customers?: Customer[];
   suppliers?: Supplier[];
   purchaseOrders?: PurchaseOrder[];
@@ -598,6 +609,8 @@ export async function pullStaffSyncViaServer(
     productSince?: string | null;
     mirrorUpdatedAt?: string | null;
     dirtyVersion?: number | null;
+    lastChangeAt?: string | null;
+    scopes?: string[];
   } =
     typeof options === 'object' && options !== null
       ? options
@@ -612,6 +625,10 @@ export async function pullStaffSyncViaServer(
     if (opts.txSince) qs.set('txSince', opts.txSince);
     if (opts.productSince) qs.set('productSince', opts.productSince);
     if (opts.mirrorUpdatedAt) qs.set('mirrorUpdatedAt', opts.mirrorUpdatedAt);
+    if (opts.lastChangeAt) qs.set('lastChangeAt', opts.lastChangeAt);
+    if (Array.isArray(opts.scopes) && opts.scopes.length > 0) {
+      qs.set('scopes', opts.scopes.join(','));
+    }
     if (typeof opts.dirtyVersion === 'number' && opts.dirtyVersion > 0) {
       qs.set('dirtyVersion', String(Math.floor(opts.dirtyVersion)));
     }
@@ -635,6 +652,7 @@ export async function pullStaffSyncViaServer(
         businessId: data.businessId,
         dirtyVersion: resolvedDirtyVersion,
         lastChangeAt: typeof data.lastChangeAt === 'string' ? data.lastChangeAt : null,
+        scopes: data.scopes && typeof data.scopes === 'object' ? data.scopes : undefined,
         syncedAt: typeof data.syncedAt === 'string' ? data.syncedAt : undefined,
       };
     }
@@ -643,15 +661,24 @@ export async function pullStaffSyncViaServer(
       unchanged: false,
       dirtyVersion: resolvedDirtyVersion,
       lastChangeAt: typeof data.lastChangeAt === 'string' ? data.lastChangeAt : null,
+      scopes: data.scopes && typeof data.scopes === 'object' ? data.scopes : undefined,
       businessId: data.businessId,
       business: data.business,
+      businessUnchanged: Boolean(data.businessUnchanged),
       locations: Array.isArray(data.locations) ? data.locations : [],
       locationsUnchanged: Boolean(data.locationsUnchanged),
+      categories: Array.isArray(data.categories) ? data.categories : [],
+      cashiers: Array.isArray(data.cashiers) ? data.cashiers : [],
+      cashiersUnchanged: Boolean(data.cashiersUnchanged),
       products: Array.isArray(data.products) ? data.products : [],
+      deletedProductIds: Array.isArray(data.deletedProductIds)
+        ? data.deletedProductIds.map((id: unknown) => String(id))
+        : [],
       productsUnchanged: Boolean(data.productsUnchanged),
       productsMode: data.productsMode,
       mirrorUpdatedAt: typeof data.mirrorUpdatedAt === 'string' ? data.mirrorUpdatedAt : null,
       transactions: Array.isArray(data.transactions) ? data.transactions : [],
+      transactionsUnchanged: Boolean(data.transactionsUnchanged),
       ...(Array.isArray(data.customers) ? { customers: data.customers } : {}),
       ...(Array.isArray(data.suppliers) ? { suppliers: data.suppliers } : {}),
       ...(Array.isArray(data.purchaseOrders) ? { purchaseOrders: data.purchaseOrders } : {}),

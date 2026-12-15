@@ -182,9 +182,6 @@ import {
   lookupTenantProductByCodeFromFirestore,
   searchTenantProductsFromFirestore,
   ProductPageResult,
-  subscribeToTenantProductsDelta,
-  subscribeToTenantLocations,
-  subscribeToTenantTransactions,
   getTenantTransactionsRangeFromFirestore,
   getTenantTransactionsPageFromFirestore,
   streamTenantTransactionsForExport,
@@ -203,9 +200,7 @@ import {
   savePricingTiersToFirestore,
   getTenantCustomersFromFirestore,
   getTenantSuppliersFromFirestore,
-  subscribeToBusinessDocument,
   subscribeToPaymentRecord,
-  subscribeToC2BReceipts,
   PaymentRecordSnapshot,
   getTenantAnalyticsRollupsFromFirestore,
   upsertAnalyticsDailyRollupsBatch,
@@ -302,8 +297,13 @@ import {
 } from '../lib/syncOutboxWorker';
 import {
   AtomicSaleCommitRequest,
+  BufferedRollupDelta,
   commitAtomicSaleOnServer,
+  CustomerCheckoutDelta,
+  fetchLiveBiRollupsOnServer,
   fetchR2InventoryMirrorFromServer,
+  fetchTenantBootstrapFromServer,
+  fetchTenantSyncPullFromServer,
   SaleStockConflict,
   searchProductsOnServer,
   ServerProductSearchRequest,
@@ -1354,6 +1354,85 @@ async function verifyOfflineOwnerPassword(
   }
 }
 
+function applyCustomerCheckoutDeltaList(
+  prev: Customer[],
+  delta?: CustomerCheckoutDelta | null
+): Customer[] {
+  if (!delta?.id) return prev;
+  return prev.map((c) => {
+    if (c.id !== delta.id) return c;
+    return {
+      ...c,
+      totalSpent: Number(((c.totalSpent || 0) + (delta.totalSpentDelta || 0)).toFixed(2)),
+      visitCount: (c.visitCount || 0) + (delta.visitCountDelta || 0),
+      loyaltyPoints: Math.max(0, (c.loyaltyPoints || 0) + (delta.loyaltyPointsDelta || 0)),
+      lastVisitAt: delta.lastVisitAt || c.lastVisitAt,
+      updatedAt: delta.updatedAt || c.updatedAt,
+    };
+  });
+}
+
+function applyRollupDeltaList(
+  prev: AnalyticsDailyRollup[],
+  delta?: BufferedRollupDelta | null
+): AnalyticsDailyRollup[] {
+  if (!delta?.id) return prev;
+  const idx = prev.findIndex((r) => r.id === delta.id);
+  const round2 = (n: number) => Math.round((n + Number.EPSILON) * 100) / 100;
+  if (idx === -1) {
+    const fresh: AnalyticsDailyRollup = {
+      id: delta.id,
+      businessId: delta.businessId,
+      locationId: delta.locationId,
+      locationName: delta.locationName || 'Branch',
+      dateKey: delta.dateKey,
+      grossSales: round2(delta.grossSales || 0),
+      refundsTotal: round2(delta.refundsTotal || 0),
+      discountsTotal: round2(delta.discountsTotal || 0),
+      netSales: round2(delta.netSales || 0),
+      taxTotal: round2(delta.taxTotal || 0),
+      cogsTotal: round2(delta.cogsTotal || 0),
+      grossProfit: round2(delta.grossProfit || 0),
+      operatingExpenses: round2(delta.operatingExpenses || 0),
+      transactionCount: Math.round(delta.transactionCount || 0),
+      unitsSold: round2(delta.unitsSold || 0),
+      mpesaTotal: round2(delta.mpesaTotal || 0),
+      cashTotal: round2(delta.cashTotal || 0),
+      cardTotal: round2(delta.cardTotal || 0),
+      storeCreditTotal: round2(delta.storeCreditTotal || 0),
+      loyaltyPointsTotal: Math.round(delta.loyaltyPointsTotal || 0),
+      uncostedRevenue: round2(delta.uncostedRevenue || 0),
+      updatedAt: delta.updatedAt || new Date().toISOString(),
+    };
+    return [fresh, ...prev];
+  }
+  const existing = prev[idx];
+  const updated: AnalyticsDailyRollup = {
+    ...existing,
+    locationName: delta.locationName || existing.locationName,
+    grossSales: round2((existing.grossSales || 0) + (delta.grossSales || 0)),
+    refundsTotal: round2((existing.refundsTotal || 0) + (delta.refundsTotal || 0)),
+    discountsTotal: round2((existing.discountsTotal || 0) + (delta.discountsTotal || 0)),
+    netSales: round2((existing.netSales || 0) + (delta.netSales || 0)),
+    taxTotal: round2((existing.taxTotal || 0) + (delta.taxTotal || 0)),
+    cogsTotal: round2((existing.cogsTotal || 0) + (delta.cogsTotal || 0)),
+    grossProfit: round2((existing.grossProfit || 0) + (delta.grossProfit || 0)),
+    operatingExpenses: round2((existing.operatingExpenses || 0) + (delta.operatingExpenses || 0)),
+    transactionCount: Math.round((existing.transactionCount || 0) + (delta.transactionCount || 0)),
+    unitsSold: round2((existing.unitsSold || 0) + (delta.unitsSold || 0)),
+    mpesaTotal: round2((existing.mpesaTotal || 0) + (delta.mpesaTotal || 0)),
+    cashTotal: round2((existing.cashTotal || 0) + (delta.cashTotal || 0)),
+    cardTotal: round2((existing.cardTotal || 0) + (delta.cardTotal || 0)),
+    storeCreditTotal: round2((existing.storeCreditTotal || 0) + (delta.storeCreditTotal || 0)),
+    loyaltyPointsTotal: Math.round((existing.loyaltyPointsTotal || 0) + (delta.loyaltyPointsTotal || 0)),
+    uncostedRevenue: round2((existing.uncostedRevenue || 0) + (delta.uncostedRevenue || 0)),
+    updatedAt: delta.updatedAt || new Date().toISOString(),
+  };
+  const copy = [...prev];
+  copy[idx] = updated;
+  return copy;
+}
+
 export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => {
   // Localization
   const t = useCallback((key: string, fallback?: string) => {
@@ -1404,6 +1483,22 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     }) => Promise<void>
   >(async () => {});
   const checkoutBridgeRef = useRef<CheckoutBridgeHandle | null>(null);
+  const flushR2MirrorSyncRef = useRef<
+    | ((
+        targetBizId: string,
+        options?: {
+          products?: Product[];
+          deletedIds?: string[];
+          categories?: Category[];
+          locations?: Location[];
+          cashiers?: Cashier[];
+          replaceCatalog?: boolean;
+          bumpStamp?: boolean;
+          source?: 'catalog_mutation' | 'csv_import' | 'periodic_sync';
+        }
+      ) => Promise<boolean>)
+    | null
+  >(null);
   const [isAuthTransitioning, setIsAuthTransitioning] = useState<boolean>(false);
   const [lastStaffLoginError, setLastStaffLoginError] = useState<string | null>(null);
   const [sessionEpoch, setSessionEpoch] = useState<number>(0);
@@ -1525,6 +1620,8 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
           if (commitRes.updatedCustomer) {
             const cust = commitRes.updatedCustomer;
             setAllCustomers((prev) => prev.map((c) => (c.id === cust.id ? cust : c)));
+          } else if (commitRes.customerDelta) {
+            setAllCustomers((prev) => applyCustomerCheckoutDeltaList(prev, commitRes.customerDelta));
           }
           if (commitRes.updatedRollup) {
             const rollup = commitRes.updatedRollup as AnalyticsDailyRollup;
@@ -1535,6 +1632,8 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
               copy[idx] = rollup;
               return copy;
             });
+          } else if (commitRes.rollupDelta) {
+            setAllAnalyticsRollups((prev) => applyRollupDeltaList(prev, commitRes.rollupDelta));
           }
         } else if (!commitRes.networkError) {
           if (commitRes.updatedProducts && commitRes.updatedProducts.length > 0) {
@@ -4241,6 +4340,18 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         beforeValue: null,
         afterValue: newLoc,
       });
+      if (isOnline && !isDemoBusinessId(activeBusinessId)) {
+        const nextLocs = [
+          ...allLocations.filter((l) => l.businessId === activeBusinessId && l.id !== newLoc.id),
+          newLoc,
+        ];
+        void flushR2MirrorSyncRef.current?.(activeBusinessId, {
+          products: [],
+          locations: nextLocs,
+          bumpStamp: true,
+          source: 'catalog_mutation',
+        });
+      }
       showToast(`Branch ${newLoc.name} registered`, 'success');
     };
 
@@ -4376,6 +4487,18 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       afterValue: updatedLoc,
     });
     showToast(`Branch ${updates.name || oldLoc.name} updated`, 'success');
+    if (isOnline && !isDemoBusinessId(oldLoc.businessId || activeBusinessId)) {
+      const targetBiz = oldLoc.businessId || activeBusinessId;
+      const nextLocs = allLocations
+        .filter((l) => l.businessId === targetBiz)
+        .map((l) => (l.id === id ? updatedLoc : l));
+      void flushR2MirrorSyncRef.current?.(targetBiz, {
+        products: [],
+        locations: nextLocs,
+        bumpStamp: true,
+        source: 'catalog_mutation',
+      });
+    }
   };
 
   const deleteLocation = (id: string) => {
@@ -4436,6 +4559,15 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
           afterValue: null,
         });
         showToast(`Store branch ${targetLoc.name} removed successfully`, 'success');
+        if (isOnline && !isDemoBusinessId(targetLoc.businessId || activeBusinessId)) {
+          const targetBiz = targetLoc.businessId || activeBusinessId;
+          void flushR2MirrorSyncRef.current?.(targetBiz, {
+            products: [],
+            locations: bizLocations.filter((l) => l.id !== id),
+            bumpStamp: true,
+            source: 'catalog_mutation',
+          });
+        }
       },
     });
   };
@@ -4797,6 +4929,18 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     });
 
     showToast(`System user ${newUser.name} created (individual account attribution enforced)`, 'success');
+    if (isOnline && !isDemoBusinessId(activeBusinessId)) {
+      const nextStaff = [
+        ...allSystemUsers.filter((u) => u.businessId === activeBusinessId && u.id !== newUser.id),
+        newUser,
+      ];
+      void flushR2MirrorSyncRef.current?.(activeBusinessId, {
+        products: [],
+        cashiers: nextStaff,
+        bumpStamp: true,
+        source: 'catalog_mutation',
+      });
+    }
     return true;
   };
 
@@ -4966,6 +5110,18 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     });
 
     showToast(`User ${oldUser.name} updated`, 'success');
+    if (isOnline && !isDemoBusinessId(oldUser.businessId || activeBusinessId)) {
+      const targetBiz = oldUser.businessId || activeBusinessId;
+      const nextStaff = allSystemUsers
+        .filter((u) => u.businessId === targetBiz)
+        .map((u) => (u.id === id ? updatedUser : u));
+      void flushR2MirrorSyncRef.current?.(targetBiz, {
+        products: [],
+        cashiers: nextStaff,
+        bumpStamp: true,
+        source: 'catalog_mutation',
+      });
+    }
     return true;
   };
 
@@ -5011,6 +5167,18 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
           afterValue: null,
         });
         showToast(`User ${targetUser.name} deleted`, 'info');
+        if (isOnline && !isDemoBusinessId(targetUser.businessId || activeBusinessId)) {
+          const targetBiz = targetUser.businessId || activeBusinessId;
+          const nextStaff = allSystemUsers.filter(
+            (u) => u.businessId === targetBiz && u.id !== id
+          );
+          void flushR2MirrorSyncRef.current?.(targetBiz, {
+            products: [],
+            cashiers: nextStaff,
+            bumpStamp: true,
+            source: 'catalog_mutation',
+          });
+        }
       },
     });
   };
@@ -5253,6 +5421,18 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     });
 
     showToast(`Category "${newCat.name}" created`, 'success');
+    if (isOnline && !isDemoBusinessId(activeBusinessId)) {
+      const nextCats = [
+        newCat,
+        ...allCategories.filter((c) => c.businessId === activeBusinessId && c.id !== newCat.id),
+      ];
+      void flushR2MirrorSyncRef.current?.(activeBusinessId, {
+        products: [],
+        categories: nextCats,
+        bumpStamp: true,
+        source: 'catalog_mutation',
+      });
+    }
     return newCat;
   };
 
@@ -5316,6 +5496,24 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     });
 
     showToast(`Category "${trimmedName}" updated`, 'success');
+    if (isOnline && !isDemoBusinessId(oldCat.businessId || activeBusinessId)) {
+      const targetBiz = oldCat.businessId || activeBusinessId;
+      const nextCats = allCategories
+        .filter((c) => c.businessId === targetBiz)
+        .map((c) => (c.id === id ? updated : c));
+      const renamedProds =
+        oldCat.name !== trimmedName
+          ? allProducts
+              .filter((p) => p.businessId === targetBiz && p.category === oldCat.name)
+              .map((p) => ({ ...p, category: trimmedName }))
+          : [];
+      void flushR2MirrorSyncRef.current?.(targetBiz, {
+        products: renamedProds,
+        categories: nextCats,
+        bumpStamp: true,
+        source: 'catalog_mutation',
+      });
+    }
   };
 
   const deleteCategory = async (id: string): Promise<boolean> => {
@@ -5372,6 +5570,16 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     });
 
     showToast(`Category "${target.name}" removed. Assigned affected products to "All".`, 'info');
+    if (isOnline && !isDemoBusinessId(target.businessId || activeBusinessId)) {
+      const targetBiz = target.businessId || activeBusinessId;
+      const nextCats = allCategories.filter((c) => c.businessId === targetBiz && c.id !== id);
+      void flushR2MirrorSyncRef.current?.(targetBiz, {
+        products: affectedProducts,
+        categories: nextCats,
+        bumpStamp: true,
+        source: 'catalog_mutation',
+      });
+    }
     return true;
   };
 
@@ -5466,7 +5674,11 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       options: {
         products?: Product[];
         deletedIds?: string[];
+        categories?: Category[];
+        locations?: Location[];
+        cashiers?: Cashier[];
         replaceCatalog?: boolean;
+        bumpStamp?: boolean;
         source?: 'catalog_mutation' | 'csv_import' | 'periodic_sync';
       } = {}
     ): Promise<boolean> => {
@@ -5477,8 +5689,16 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       const tenantProducts =
         options.products ??
         allProducts.filter((p) => p.businessId === targetBizId && !p.isDeleted);
-      const tenantCategories = allCategories.filter((c) => c.businessId === targetBizId);
-      const tenantLocations = allLocations.filter((l) => l.businessId === targetBizId);
+      const tenantCategories =
+        options.categories ?? allCategories.filter((c) => c.businessId === targetBizId);
+      const tenantLocations =
+        options.locations ?? allLocations.filter((l) => l.businessId === targetBizId);
+      const tenantCashiers = (
+        options.cashiers ?? allSystemUsers.filter((u) => u.businessId === targetBizId)
+      ).map((u) => ({
+        ...u,
+        pin: PROTECTED_PIN_MASK,
+      }));
 
       const res = await syncR2InventoryMirrorOnServer({
         businessId: targetBizId,
@@ -5486,7 +5706,9 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         deletedIds: options.deletedIds,
         categories: tenantCategories,
         locations: tenantLocations,
+        cashiers: tenantCashiers,
         replaceCatalog: Boolean(options.replaceCatalog),
+        bumpStamp: Boolean(options.bumpStamp),
         source: options.source || 'periodic_sync',
       });
       if (res.ok && res.updatedAt) {
@@ -5496,8 +5718,10 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       }
       return false;
     },
-    [allProducts, allCategories, allLocations]
+    [allProducts, allCategories, allLocations, allSystemUsers]
   );
+
+  flushR2MirrorSyncRef.current = flushR2MirrorSync;
 
   const scheduleR2MirrorPatch = useCallback(
     (
@@ -5586,6 +5810,16 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
           const hasTenantLocs = prev.some((l) => l.businessId === targetBizId);
           if (hasTenantLocs) return prev;
           return [...mirror.locations, ...prev];
+        });
+      }
+      if (mirror.cashiers && mirror.cashiers.length > 0) {
+        setAllSystemUsers((prev) => {
+          const hasTenantUsers = prev.some((u) => u.businessId === targetBizId);
+          if (hasTenantUsers) return prev;
+          return [
+            ...mirror.cashiers!.map((u) => ({ ...u, pin: PROTECTED_PIN_MASK })),
+            ...prev,
+          ];
         });
       }
       return mirror.products;
@@ -8434,7 +8668,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
   ]);
 
   const syncRollupForTransactions = useCallback(
-    (nextTxs: Transaction[], nextShifts?: ShiftSession[]) => {
+    (nextTxs: Transaction[], nextShifts?: ShiftSession[], affectedDateKeys?: string[]) => {
       if (!activeBusinessId) return;
       const tenantTxs = nextTxs.filter((t) => t.businessId === activeBusinessId);
       const tenantProds = allProducts.filter((p) => p.businessId === activeBusinessId);
@@ -8462,7 +8696,14 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       setBiLastSyncedAt(new Date().toISOString());
 
       const cutoff30d = getBiLiveCutoffDateKey();
-      const latestSlice = computed.filter((r) => r.dateKey >= cutoff30d).slice(0, 7);
+      const targetDateKeys = new Set(
+        affectedDateKeys && affectedDateKeys.length > 0
+          ? affectedDateKeys.map((d) => String(d).slice(0, 10)).filter(Boolean)
+          : [new Date().toISOString().slice(0, 10)]
+      );
+      const latestSlice = computed.filter(
+        (r) => r.dateKey >= cutoff30d && targetDateKeys.has(r.dateKey)
+      );
       if (isDemoBusinessId(activeBusinessId) || latestSlice.length === 0) return;
 
       const queueLatestRollups = () => {
@@ -8484,7 +8725,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       };
 
       if (isOnline && auth.currentUser && !isFirestoreQuotaCooldownActive()) {
-        // Persist latest 7 active daily rollups (within trailing 30d window) silently in background
+        // Persist only the affected active daily rollup document(s) silently in background
         upsertAnalyticsDailyRollupsBatch(latestSlice).catch(() => {
           queueLatestRollups();
         });
@@ -11587,8 +11828,14 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
             copy[idx] = rollup;
             return copy;
           });
+        } else if (commitRes.rollupDelta) {
+          setAllAnalyticsRollups((prev) => applyRollupDeltaList(prev, commitRes.rollupDelta));
         } else {
-          syncRollupForTransactions([committedTx, ...allTransactions]);
+          syncRollupForTransactions(
+            [committedTx, ...allTransactions],
+            undefined,
+            [String(committedTx.timestamp || nowIso).slice(0, 10)]
+          );
         }
         if (commitRes.updatedCustomer) {
           const committedCust = commitRes.updatedCustomer;
@@ -11611,6 +11858,9 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
               };
             })
           );
+          checkoutBridgeRef.current?.setSelectedCustomer(null);
+        } else if (commitRes.customerDelta) {
+          setAllCustomers((prev) => applyCustomerCheckoutDeltaList(prev, commitRes.customerDelta));
           checkoutBridgeRef.current?.setSelectedCustomer(null);
         } else if (customer) {
           checkoutBridgeRef.current?.setSelectedCustomer(null);
@@ -11791,7 +12041,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
 
     const nextTxsAfterSale = [newTx, ...allTransactions];
     setAllTransactions((prev) => [newTx, ...prev]);
-    syncRollupForTransactions(nextTxsAfterSale);
+    syncRollupForTransactions(nextTxsAfterSale, undefined, [nowIso.slice(0, 10)]);
 
     // Enqueue single atomic_sales outbox job + persist local receipt in one IndexedDB transaction
     if (!isDemoBusinessId(activeBusinessId)) {
@@ -12035,7 +12285,9 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
   const initialC2BLoadedRef = useRef<boolean>(false);
   const seenC2BTransIdsRef = useRef<Set<string>>(new Set());
   const staffDirtyVersionRef = useRef<Record<string, number>>({});
-  const triggerStaffPullRef = useRef<((forceBypass?: boolean) => void) | null>(null);
+  const tenantLastChangeAtRef = useRef<Record<string, string>>({});
+  const ownerR2BootstrappedRef = useRef<Set<string>>(new Set());
+  const triggerStaffPullRef = useRef<((forceBypass?: boolean, scopes?: string[]) => void) | null>(null);
 
   useEffect(() => {
     initialC2BLoadedRef.current = false;
@@ -12047,12 +12299,16 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         getStaffTerminalToken() &&
         currentUserBusinessId === activeBusinessId
     );
+    const isOwnerAuthorizedSession = Boolean(
+      auth.currentUser && firebaseUid && isActiveTenantSubscriptionAuthorized
+    );
 
     if (
+      !isOnline ||
       !currentUser ||
       !activeBusinessId ||
       isDemoBusinessId(activeBusinessId) ||
-      (!hasVerifiedDarajaForTenant && !isStaffRelaySession)
+      (!isOwnerAuthorizedSession && !isStaffRelaySession)
     ) {
       setC2bReceipts([]);
       setC2bStreamStatus('idle');
@@ -12070,18 +12326,27 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
 
     let cancelled = false;
     let unsubAuth: (() => void) | undefined;
-    let unsubSnapshot: (() => void) | undefined;
     let unsubSse: (() => void) | undefined;
     let pollTimer: ReturnType<typeof setInterval> | null = null;
     let sseDirtyDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+    const pendingSseScopes = new Set<string>();
 
-    const scheduleSseDirtyPull = () => {
-      if (cancelled || !isStaffRelaySession) return;
+    const scheduleSseDirtyPull = (scopes?: string[]) => {
+      if (cancelled) return;
+      if (Array.isArray(scopes)) {
+        for (const sc of scopes) {
+          if (typeof sc === 'string' && sc.trim()) {
+            pendingSseScopes.add(sc.trim());
+          }
+        }
+      }
       if (sseDirtyDebounceTimer) clearTimeout(sseDirtyDebounceTimer);
       sseDirtyDebounceTimer = setTimeout(() => {
         sseDirtyDebounceTimer = null;
         if (!cancelled) {
-          triggerStaffPullRef.current?.(false);
+          const drainedScopes = Array.from(pendingSseScopes);
+          pendingSseScopes.clear();
+          triggerStaffPullRef.current?.(false, drainedScopes.length > 0 ? drainedScopes : undefined);
         }
       }, 320);
     };
@@ -12173,7 +12438,13 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
           handleIncomingReceiptsSnapshot(receipts);
         },
         onSnapshotMeta: (meta) => {
-          if (cancelled || !isStaffRelaySession) return;
+          if (cancelled) return;
+          if (meta?.lastChangeAt) {
+            const prevChangeAt = tenantLastChangeAtRef.current[activeBusinessId] || '';
+            if (!prevChangeAt || meta.lastChangeAt > prevChangeAt) {
+              tenantLastChangeAtRef.current[activeBusinessId] = meta.lastChangeAt;
+            }
+          }
           if (typeof meta?.dirtyVersion === 'number' && meta.dirtyVersion > 0) {
             const knownVer = staffDirtyVersionRef.current[activeBusinessId] || 0;
             if (knownVer === 0) {
@@ -12185,11 +12456,11 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
           }
         },
         onTenantDirty: (event) => {
-          if (cancelled || !isStaffRelaySession) return;
+          if (cancelled) return;
           if (event?.businessId && event.businessId !== activeBusinessId) return;
           const knownVer = staffDirtyVersionRef.current[activeBusinessId] || 0;
           if (typeof event?.dirtyVersion === 'number' && event.dirtyVersion > knownVer) {
-            scheduleSseDirtyPull();
+            scheduleSseDirtyPull(event.scopes);
           }
         },
         onEvent: (_event, receipt) => {
@@ -12213,44 +12484,11 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       });
     };
 
-    const attachFirestoreOrFallback = () => {
-      if (cancelled) return;
-      if (hasVerifiedDarajaForTenant && auth.currentUser && !isFirestoreQuotaCooldownActive()) {
-        stopPolling();
-        stopSse();
-        if (unsubSnapshot) {
-          unsubSnapshot();
-          unsubSnapshot = undefined;
-        }
-        setC2bStreamStatus('connecting');
-
-        unsubSnapshot = subscribeToC2BReceipts(
-          activeBusinessId,
-          currentLocation.id,
-          (receipts) => {
-            if (cancelled) return;
-            setC2bStreamStatus('connected');
-            handleIncomingReceiptsSnapshot(receipts);
-          },
-          () => {
-            if (cancelled) return;
-            if (unsubSnapshot) {
-              unsubSnapshot();
-              unsubSnapshot = undefined;
-            }
-            startAuthenticatedSse();
-          }
-        );
-      } else if (isStaffRelaySession || hasVerifiedDarajaForTenant) {
-        startAuthenticatedSse();
-      }
-    };
-
-    attachFirestoreOrFallback();
+    startAuthenticatedSse();
     unsubAuth = onAuthStateChanged(auth, (fbUser) => {
       if (cancelled) return;
-      if (fbUser && hasVerifiedDarajaForTenant && !unsubSnapshot && !isFirestoreQuotaCooldownActive()) {
-        attachFirestoreOrFallback();
+      if (fbUser && !unsubSse) {
+        startAuthenticatedSse();
       }
     });
 
@@ -12262,10 +12500,12 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       }
       stopPolling();
       stopSse();
-      if (unsubSnapshot) unsubSnapshot();
       if (unsubAuth) unsubAuth();
     };
   }, [
+    isOnline,
+    firebaseUid,
+    isActiveTenantSubscriptionAuthorized,
     currentUser?.id,
     currentUserProvider,
     currentUserBusinessId,
@@ -12743,7 +12983,10 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
           prev.map((t) => (t.id === targetTx.id ? updatedTx : t))
         );
       }
-      syncRollupForTransactions(nextTxsAfterRefund);
+      syncRollupForTransactions(nextTxsAfterRefund, undefined, [
+        String(targetTx.timestamp || timestamp).slice(0, 10),
+        timestamp.slice(0, 10),
+      ]);
 
       // Restock products to inventory if restockToInventory is enabled
       const restockedProducts: { name: string; qty: number }[] = [];
@@ -13097,7 +13340,9 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       setAllShifts((prev) =>
         prev.map((s) => (s.id === activeShift.id ? { ...s, expenses: [expense, ...s.expenses] } : s))
       );
-      syncRollupForTransactions(allTransactions, nextShiftsWithExpense);
+      syncRollupForTransactions(allTransactions, nextShiftsWithExpense, [
+        expense.timestamp.slice(0, 10),
+      ]);
       soundFx.playBarcodeBeep();
       showToast(
         `Petty cash expense of ${currentLocation.currency} ${expense.amount.toLocaleString()} recorded`,
@@ -14066,13 +14311,21 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         );
         const reconciledProdMap = new Map<string, Product>();
         const reconciledCustMap = new Map<string, Customer>();
+        const reconciledCustDeltas: CustomerCheckoutDelta[] = [];
         const reconciledRollupMap = new Map<string, AnalyticsDailyRollup>();
+        const reconciledRollupDeltas: BufferedRollupDelta[] = [];
         for (const s of report.reconciledSales) {
           s.updatedProducts.forEach((p) => reconciledProdMap.set(p.id, p));
-          if (s.updatedCustomer) reconciledCustMap.set(s.updatedCustomer.id, s.updatedCustomer);
+          if (s.updatedCustomer) {
+            reconciledCustMap.set(s.updatedCustomer.id, s.updatedCustomer);
+          } else if (s.customerDelta) {
+            reconciledCustDeltas.push(s.customerDelta);
+          }
           if (s.updatedRollup) {
             const r = s.updatedRollup as AnalyticsDailyRollup;
             reconciledRollupMap.set(r.id, r);
+          } else if (s.rollupDelta) {
+            reconciledRollupDeltas.push(s.rollupDelta);
           }
         }
         if (reconciledProdMap.size > 0) {
@@ -14084,16 +14337,30 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
             )
           );
         }
-        if (reconciledCustMap.size > 0) {
-          setAllCustomers((prev) =>
-            prev.map((c) => reconciledCustMap.get(c.id) || c)
-          );
+        if (reconciledCustMap.size > 0 || reconciledCustDeltas.length > 0) {
+          setAllCustomers((prev) => {
+            let next =
+              reconciledCustMap.size > 0
+                ? prev.map((c) => reconciledCustMap.get(c.id) || c)
+                : prev;
+            for (const cd of reconciledCustDeltas) {
+              next = applyCustomerCheckoutDeltaList(next, cd);
+            }
+            return next;
+          });
         }
-        if (reconciledRollupMap.size > 0) {
+        if (reconciledRollupMap.size > 0 || reconciledRollupDeltas.length > 0) {
           setAllAnalyticsRollups((prev) => {
-            const map = new Map(prev.map((r) => [r.id, r]));
-            reconciledRollupMap.forEach((r, id) => map.set(id, r));
-            return Array.from(map.values());
+            let next = prev;
+            if (reconciledRollupMap.size > 0) {
+              const map = new Map(next.map((r) => [r.id, r]));
+              reconciledRollupMap.forEach((r, id) => map.set(id, r));
+              next = Array.from(map.values());
+            }
+            for (const rd of reconciledRollupDeltas) {
+              next = applyRollupDeltaList(next, rd);
+            }
+            return next;
           });
         }
       }
@@ -14433,17 +14700,27 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
   >({});
   const lastStaffPullAtRef = useRef<number>(0);
 
-  // Delta pull loop for Staff PIN relay sessions when Firebase custom tokens are unavailable
+  // Scoped SSE + dirtyVersion delta pull loop for both Staff PIN terminals and Firebase owners/managers
   useEffect(() => {
+    const isStaffRelaySession = Boolean(
+      !auth.currentUser &&
+        currentUserProvider === 'credentials' &&
+        currentUserBusinessId === activeBusinessId &&
+        getStaffTerminalToken()
+    );
+    const isOwnerAuthorized = Boolean(
+      !isFirebaseAuthLoading &&
+        firebaseUid &&
+        auth.currentUser &&
+        isActiveTenantSubscriptionAuthorized
+    );
+
     if (
       !isOnline ||
       !isStorageHydrated ||
-      auth.currentUser ||
-      currentUserProvider !== 'credentials' ||
       !activeBusinessId ||
       isDemoBusinessId(activeBusinessId) ||
-      currentUserBusinessId !== activeBusinessId ||
-      !getStaffTerminalToken()
+      (!isStaffRelaySession && !isOwnerAuthorized)
     ) {
       return;
     }
@@ -14451,11 +14728,17 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     let cancelled = false;
     let pullInFlight = false;
     let pullQueued = false;
+    const queuedScopes = new Set<string>();
 
-    const runStaffPull = async (forceBypassDirtyCheck = false) => {
+    const runTenantSyncPull = async (forceBypassDirtyCheck = false, scopes?: string[]) => {
       if (cancelled) return;
       if (pullInFlight) {
         pullQueued = true;
+        if (Array.isArray(scopes)) {
+          scopes.forEach((sc) => {
+            if (typeof sc === 'string' && sc.trim()) queuedScopes.add(sc.trim());
+          });
+        }
         return;
       }
       pullInFlight = true;
@@ -14465,25 +14748,47 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         const knownDirtyVersion = !forceBypassDirtyCheck
           ? staffDirtyVersionRef.current[activeBusinessId] || null
           : null;
-        const pull = await pullStaffSyncViaServer({
-          txSince: prevCursor.txSince,
-          productSince: prevCursor.productSince,
+        const knownLastChangeAt = !forceBypassDirtyCheck
+          ? tenantLastChangeAtRef.current[activeBusinessId] || null
+          : null;
+
+        const reqPayload = {
+          txSince: prevCursor.txSince || txDeltaCursorRef.current[activeBusinessId] || null,
+          productSince: prevCursor.productSince || null,
           mirrorUpdatedAt: prevCursor.mirrorUpdatedAt || r2MirrorLastSyncedAt,
           dirtyVersion: knownDirtyVersion,
-        });
-        if (cancelled || !pull.success || pull.businessId !== activeBusinessId) return;
+          lastChangeAt: knownLastChangeAt,
+          ...(Array.isArray(scopes) && scopes.length > 0 ? { scopes } : {}),
+        };
+
+        const pull = isStaffRelaySession
+          ? await pullStaffSyncViaServer(reqPayload)
+          : await fetchTenantSyncPullFromServer({
+              businessId: activeBusinessId,
+              ...reqPayload,
+            });
+
+        if (cancelled || !pull.success || (pull.businessId && pull.businessId !== activeBusinessId)) {
+          return;
+        }
 
         if (typeof pull.dirtyVersion === 'number' && pull.dirtyVersion > 0) {
           staffDirtyVersionRef.current[activeBusinessId] = pull.dirtyVersion;
           void setTerminalMeta(`staffDirtyVersion:${activeBusinessId}`, pull.dirtyVersion).catch(() => {});
+        }
+        if (pull.lastChangeAt) {
+          const prevAt = tenantLastChangeAtRef.current[activeBusinessId] || '';
+          if (!prevAt || pull.lastChangeAt > prevAt) {
+            tenantLastChangeAtRef.current[activeBusinessId] = pull.lastChangeAt;
+          }
         }
 
         if (pull.unchanged) {
           return;
         }
 
-        let nextTxSince = prevCursor.txSince;
-        if (Array.isArray(pull.transactions) && pull.transactions.length > 0) {
+        let nextTxSince = prevCursor.txSince || txDeltaCursorRef.current[activeBusinessId];
+        if (!pull.transactionsUnchanged && Array.isArray(pull.transactions) && pull.transactions.length > 0) {
           for (const rt of pull.transactions) {
             if (rt?.timestamp && (!nextTxSince || rt.timestamp > nextTxSince)) {
               nextTxSince = rt.timestamp;
@@ -14498,14 +14803,19 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         }
 
         let nextProductSince = prevCursor.productSince;
-        if (Array.isArray(pull.products) && pull.products.length > 0) {
-          for (const rp of pull.products) {
-            if (rp?.updatedAt && (!nextProductSince || rp.updatedAt > nextProductSince)) {
-              nextProductSince = rp.updatedAt;
-            }
+        if (!pull.productsUnchanged) {
+          if (pull.mirrorUpdatedAt && (!nextProductSince || pull.mirrorUpdatedAt > nextProductSince)) {
+            nextProductSince = pull.mirrorUpdatedAt;
           }
-        } else if (!nextProductSince && pull.syncedAt) {
-          nextProductSince = pull.syncedAt;
+          if (Array.isArray(pull.products) && pull.products.length > 0) {
+            for (const rp of pull.products) {
+              if (rp?.updatedAt && (!nextProductSince || rp.updatedAt > nextProductSince)) {
+                nextProductSince = rp.updatedAt;
+              }
+            }
+          } else if (!nextProductSince && pull.syncedAt) {
+            nextProductSince = pull.syncedAt;
+          }
         }
 
         const nextMirrorAt = pull.mirrorUpdatedAt ?? prevCursor.mirrorUpdatedAt;
@@ -14518,12 +14828,25 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
           setR2MirrorLastSyncedAt(nextMirrorAt);
         }
 
-        if (pull.business && pull.business.id === activeBusinessId) {
+        if (!pull.businessUnchanged && pull.business && pull.business.id === activeBusinessId) {
+          const remoteBiz = pull.business;
           setBusinesses((prev) =>
-            prev.map((b) => (b.id === activeBusinessId ? { ...b, ...pull.business } : b))
+            prev.map((b) =>
+              b.id === activeBusinessId
+                ? {
+                    ...b,
+                    ...remoteBiz,
+                    subscription: {
+                      ...(b.subscription || {}),
+                      ...(remoteBiz.subscription || {}),
+                    },
+                  }
+                : b
+            )
           );
         }
-        if (pull.locations && pull.locations.length > 0) {
+
+        if (!pull.locationsUnchanged && pull.locations && pull.locations.length > 0) {
           setAllLocations((prev) => {
             const otherTenants = prev.filter((l) => l.businessId !== activeBusinessId);
             const localPending = prev.filter((l) => l.businessId === activeBusinessId && l.isPendingCloudSync);
@@ -14533,16 +14856,53 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
             return [...Array.from(map.values()), ...otherTenants];
           });
         }
-        if (pull.products && pull.products.length > 0) {
+
+        if (pull.categories && pull.categories.length > 0) {
+          lastCategoriesFetchRef.current[activeBusinessId] = Date.now();
+          setAllCategories((prev) => {
+            const otherTenants = prev.filter((c) => c.businessId !== activeBusinessId);
+            const localPending = prev.filter((c) => c.businessId === activeBusinessId && c.isPendingCloudSync);
+            const map = new Map<string, Category>();
+            pull.categories!.forEach((c) => map.set(c.id, { ...c, isPendingCloudSync: false }));
+            localPending.forEach((c) => map.set(c.id, c));
+            return [...Array.from(map.values()), ...otherTenants];
+          });
+        }
+
+        if (!pull.cashiersUnchanged && pull.cashiers && pull.cashiers.length > 0) {
+          lastStaffFetchRef.current[activeBusinessId] = Date.now();
+          setAllSystemUsers((prev) => {
+            const otherTenants = prev.filter((u) => u.businessId !== activeBusinessId);
+            const localPending = prev.filter((u) => u.businessId === activeBusinessId && u.isPendingCloudSync);
+            const map = new Map<string, Cashier>();
+            pull.cashiers!.forEach((u) =>
+              map.set(u.id, { ...u, pin: PROTECTED_PIN_MASK, isPendingCloudSync: false })
+            );
+            localPending.forEach((u) => map.set(u.id, u));
+            return [...Array.from(map.values()), ...otherTenants];
+          });
+        }
+
+        if (
+          !pull.productsUnchanged &&
+          ((pull.products && pull.products.length > 0) ||
+            (pull.deletedProductIds && pull.deletedProductIds.length > 0))
+        ) {
           if (pull.productsMode === 'r2_mirror') {
             setInventorySource('r2_mirror');
           }
+          setInventoryLastFetchedAt(nextMirrorAt || new Date().toISOString());
           setAllProducts((prev) => {
             const otherTenants = prev.filter((p) => p.businessId !== activeBusinessId);
             const localTenant = prev.filter((p) => p.businessId === activeBusinessId);
             const map = new Map<string, Product>();
             localTenant.forEach((p) => map.set(p.id, p));
-            pull.products!.forEach((remoteProd) => {
+            (pull.deletedProductIds || []).forEach((deletedId) => {
+              const existing = map.get(deletedId);
+              if (existing?.isPendingCloudSync) return;
+              map.delete(deletedId);
+            });
+            (pull.products || []).forEach((remoteProd) => {
               const existing = map.get(remoteProd.id);
               if (existing?.isPendingCloudSync) return;
               if (remoteProd.isDeleted) {
@@ -14554,7 +14914,8 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
             return [...Array.from(map.values()), ...otherTenants];
           });
         }
-        if (pull.transactions && pull.transactions.length > 0) {
+
+        if (!pull.transactionsUnchanged && pull.transactions && pull.transactions.length > 0) {
           setAllTransactions((prev) => {
             const otherTenants = prev.filter((t) => t.businessId !== activeBusinessId);
             const map = new Map<string, Transaction>();
@@ -14572,26 +14933,28 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         pullInFlight = false;
         if (pullQueued && !cancelled) {
           pullQueued = false;
-          void runStaffPull(false);
+          const nextScopes = Array.from(queuedScopes);
+          queuedScopes.clear();
+          void runTenantSyncPull(false, nextScopes.length > 0 ? nextScopes : undefined);
         }
       }
     };
 
-    triggerStaffPullRef.current = (forceBypass = false) => {
-      void runStaffPull(forceBypass);
+    triggerStaffPullRef.current = (forceBypass = false, scopes?: string[]) => {
+      void runTenantSyncPull(forceBypass, scopes);
     };
 
     const intervalId = setInterval(() => {
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
         return;
       }
-      void runStaffPull(false);
-    }, 30_000);
+      void runTenantSyncPull(false);
+    }, isOwnerAuthorized ? 45_000 : 30_000);
 
     const handleVisibilityChange = () => {
       if (typeof document === 'undefined' || document.visibilityState !== 'visible') return;
       if (Date.now() - lastStaffPullAtRef.current >= 15_000) {
-        void runStaffPull(false);
+        void runTenantSyncPull(false);
       }
     };
 
@@ -14610,6 +14973,9 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
   }, [
     isOnline,
     isStorageHydrated,
+    isFirebaseAuthLoading,
+    firebaseUid,
+    isActiveTenantSubscriptionAuthorized,
     activeBusinessId,
     currentUserProvider,
     currentUserBusinessId,
@@ -15075,13 +15441,10 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         const cutoff30d = getBiLiveCutoffDateKey();
         const quotaPaused = isFirestoreQuotaCooldownActive();
 
-        const [remoteLiveRollups, r2ArchiveRes, remoteTargets, remoteViews] = await Promise.all([
+        const [liveRes, r2ArchiveRes, remoteTargets, remoteViews] = await Promise.all([
           quotaPaused
-            ? Promise.resolve([] as AnalyticsDailyRollup[])
-            : getTenantAnalyticsRollupsFromFirestore(activeBusinessId, {
-                startDateKey: cutoff30d,
-                maxDocs: 500,
-              }),
+            ? Promise.resolve({ ok: false as const, rollups: [] as AnalyticsDailyRollup[] })
+            : fetchLiveBiRollupsOnServer(activeBusinessId, cutoff30d),
           fetchTenantBiArchiveFromR2(activeBusinessId),
           quotaPaused
             ? Promise.resolve([] as AnalyticsTarget[])
@@ -15090,6 +15453,15 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
             ? Promise.resolve([] as AnalyticsSavedView[])
             : getTenantAnalyticsSavedViewsFromFirestore(activeBusinessId),
         ]);
+
+        const remoteLiveRollups = liveRes.ok
+          ? liveRes.rollups
+          : quotaPaused
+          ? []
+          : await getTenantAnalyticsRollupsFromFirestore(activeBusinessId, {
+              startDateKey: cutoff30d,
+              maxDocs: 500,
+            });
 
         lastBiFetchRef.current[activeBusinessId] = Date.now();
         setBiR2ConfiguredByBiz((prev) => ({
@@ -15298,8 +15670,8 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     };
   }, [firebaseUid, firebaseEmail, firebaseEmailVerified]);
 
-  // Real-time Firestore Tenant Subscriptions (3 core live streams: products, locations, 7-day transactions)
-  // Categories, staff, customers, suppliers, and BI rollups/targets/views load on demand with 15-min TTL caching.
+  // R2-First Web Owner Bootstrap + Strict Zero-Overlap Cursors (replaces persistent Firestore onSnapshot streams)
+  // Subsequent live updates arrive via unified SSE dirtyVersion invalidation + /api/tenant/sync-pull.
   useEffect(() => {
     if (
       !isOnline ||
@@ -15313,257 +15685,249 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       return;
     }
 
+    const bootKey = `${activeBusinessId}:${sessionEpoch}`;
+    if (ownerR2BootstrappedRef.current.has(bootKey)) {
+      return;
+    }
+
     let isDisposed = false;
-    let releaseProducts: (() => void) | undefined;
-    let releaseLocations: (() => void) | undefined;
-    let releaseTransactions: (() => void) | undefined;
 
-    // Session-cached 1x fetches for static metadata (categories & staff)
-    refreshTenantCategories(false).catch(() => {});
-    refreshTenantStaff(false).catch(() => {});
-
-    try {
-      const cursorKey = `productDeltaCursor:${activeBusinessId}`;
-
-      // Load only the initial page (25 items) from Firestore if this session has not initialized paging yet
-      if (!productsPageCursorRef.current[activeBusinessId]?.initialized) {
-        if (isFirestoreQuotaCooldownActive()) {
-          void hydrateFromR2MirrorFallback(activeBusinessId);
-        } else {
-          void getTenantProductsPageFromFirestore(activeBusinessId, { pageSize: PRODUCT_PAGE_SIZE })
-            .then((pageRes) => {
-              if (isDisposed || !auth.currentUser) return;
-              productsPageCursorRef.current[activeBusinessId] = {
-                lastDoc: pageRes.lastDoc,
-                hasMore: pageRes.hasMore,
-                initialized: true,
-              };
-              setHasMoreCloudProductsByBiz((prev) => ({
-                ...prev,
-                [activeBusinessId]: pageRes.hasMore,
-              }));
-              if (pageRes.products.length > 0) {
-                setInventorySource('firestore');
-                mergeCloudProductsIntoTenantCache(activeBusinessId, pageRes.products);
-                setInventoryLastFetchedAt(new Date().toISOString());
-              } else {
-                void hydrateFromR2MirrorFallback(activeBusinessId);
-              }
-            })
-            .catch(() => {
-              if (!isDisposed) {
-                void hydrateFromR2MirrorFallback(activeBusinessId);
-              }
-            });
-        }
-      }
-
-      void getTerminalMeta<string>(cursorKey)
-        .then((storedCursor) => {
-          if (isDisposed || !auth.currentUser) return;
-          const effectiveDeltaStart = storedCursor || new Date().toISOString();
-          if (!storedCursor) {
-            void setTerminalMeta(cursorKey, effectiveDeltaStart);
-          }
-          const rawUnsub = subscribeToTenantProductsDelta(
-            activeBusinessId,
-            effectiveDeltaStart,
-            (delta) => {
-              if (isDisposed || !auth.currentUser) return;
-              if (!delta.isFromCache) {
-                setInventorySource('firestore');
-                setInventoryLastFetchedAt(new Date().toISOString());
-              }
-              if (delta.maxUpdatedAt) {
-                void setTerminalMeta(cursorKey, delta.maxUpdatedAt);
-              }
-
-              setAllProducts((prev) => {
-                const currentTenantLocal = prev.filter((p) => p.businessId === activeBusinessId);
-                const otherTenants = prev.filter((p) => p.businessId !== activeBusinessId);
-
-                const pendingOffline = currentTenantLocal.filter((p) => p.isPendingCloudSync);
-                if (pendingOffline.length > 0) {
-                  flushPendingDocsBatch(
-                    pendingOffline.map((p) => ({
-                      collectionName: 'products' as const,
-                      id: p.id,
-                      data: { ...p, isPendingCloudSync: false },
-                    }))
-                  ).catch((err) => console.warn('Auto-sync offline products batch:', err));
-                }
-
-                const map = new Map<string, Product>();
-                currentTenantLocal.forEach((p) => map.set(p.id, p));
-                delta.upserts.forEach((r) => map.set(r.id, { ...r, isPendingCloudSync: false }));
-                delta.deletedIds.forEach((id) => map.delete(id));
-                pendingOffline.forEach((p) => {
-                  if (!map.has(p.id)) {
-                    map.set(p.id, p);
-                  }
-                });
-
-                const tenantResult = (map.size > 0 || pendingOffline.length > 0)
-                  ? Array.from(map.values())
-                  : currentTenantLocal;
-
-                return [...tenantResult, ...otherTenants];
-              });
-            }
-          );
-          if (isDisposed) {
-            rawUnsub();
-          } else {
-            releaseProducts = registerActiveListener(rawUnsub);
-          }
-        })
-        .catch(() => {});
-
-      const rawUnsubLocations = subscribeToTenantLocations(activeBusinessId, (remoteLocs) => {
+    const runOwnerR2Bootstrap = async () => {
+      try {
+        const bootRes = await fetchTenantBootstrapFromServer(activeBusinessId);
         if (isDisposed || !auth.currentUser) return;
-        if (Array.isArray(remoteLocs)) {
-          setAllLocations((prev) => {
-            const currentTenantLocal = prev.filter((l) => l.businessId === activeBusinessId);
-            const otherTenants = prev.filter((l) => l.businessId !== activeBusinessId);
 
-            const pendingOffline = currentTenantLocal.filter((l) => l.isPendingCloudSync);
+        if (bootRes.success) {
+          ownerR2BootstrappedRef.current.add(bootKey);
+
+          if (bootRes.business && bootRes.business.id === activeBusinessId) {
+            const remoteBiz = bootRes.business;
+            setBusinesses((prev) =>
+              prev.map((b) =>
+                b.id === activeBusinessId
+                  ? {
+                      ...b,
+                      ...remoteBiz,
+                      subscription: {
+                        ...(b.subscription || {}),
+                        ...(remoteBiz.subscription || {}),
+                      },
+                    }
+                  : b
+              )
+            );
+          }
+
+          if (Array.isArray(bootRes.locations) && bootRes.locations.length > 0) {
+            setAllLocations((prev) => {
+              const currentTenantLocal = prev.filter((l) => l.businessId === activeBusinessId);
+              const otherTenants = prev.filter((l) => l.businessId !== activeBusinessId);
+              const pendingOffline = currentTenantLocal.filter((l) => l.isPendingCloudSync);
+              if (pendingOffline.length > 0) {
+                flushPendingDocsBatch(
+                  pendingOffline.map((l) => ({
+                    collectionName: 'locations' as const,
+                    id: l.id,
+                    data: { ...l, isPendingCloudSync: false },
+                  }))
+                ).catch((err) => console.warn('Auto-sync offline locations batch:', err));
+              }
+              const map = new Map<string, Location>();
+              bootRes.locations!.forEach((r) => map.set(r.id, { ...r, isPendingCloudSync: false }));
+              pendingOffline.forEach((l) => map.set(l.id, l));
+              return [...Array.from(map.values()), ...otherTenants];
+            });
+          }
+
+          if (Array.isArray(bootRes.categories) && bootRes.categories.length > 0) {
+            lastCategoriesFetchRef.current[activeBusinessId] = Date.now();
+            setAllCategories((prev) => {
+              const currentTenantLocal = prev.filter((c) => c.businessId === activeBusinessId);
+              const otherTenants = prev.filter((c) => c.businessId !== activeBusinessId);
+              const pendingOffline = currentTenantLocal.filter((c) => c.isPendingCloudSync);
+              const map = new Map<string, Category>();
+              bootRes.categories!.forEach((r) => map.set(r.id, { ...r, isPendingCloudSync: false }));
+              pendingOffline.forEach((c) => map.set(c.id, c));
+              return [...Array.from(map.values()), ...otherTenants];
+            });
+          }
+
+          if (Array.isArray(bootRes.cashiers) && bootRes.cashiers.length > 0) {
+            lastStaffFetchRef.current[activeBusinessId] = Date.now();
+            setAllSystemUsers((prev) => {
+              const currentTenantLocal = prev.filter((u) => u.businessId === activeBusinessId);
+              const otherTenants = prev.filter((u) => u.businessId !== activeBusinessId);
+              const pendingOffline = currentTenantLocal.filter((u) => u.isPendingCloudSync);
+              const map = new Map<string, Cashier>();
+              bootRes.cashiers!.forEach((r) =>
+                map.set(r.id, { ...r, pin: PROTECTED_PIN_MASK, isPendingCloudSync: false })
+              );
+              pendingOffline.forEach((u) => map.set(u.id, u));
+              return [...Array.from(map.values()), ...otherTenants];
+            });
+          }
+
+          const bootProducts = Array.isArray(bootRes.products) ? bootRes.products : [];
+          setInventorySource(bootRes.productsMode === 'r2_mirror' ? 'r2_mirror' : 'firestore');
+          if (bootRes.mirrorUpdatedAt) {
+            setR2MirrorLastSyncedAt(bootRes.mirrorUpdatedAt);
+          }
+          setInventoryLastFetchedAt(bootRes.mirrorUpdatedAt || new Date().toISOString());
+          productsPageCursorRef.current[activeBusinessId] = {
+            lastDoc: null,
+            hasMore: false,
+            initialized: true,
+          };
+          setHasMoreCloudProductsByBiz((prev) => ({
+            ...prev,
+            [activeBusinessId]: false,
+          }));
+
+          setAllProducts((prev) => {
+            const currentTenantLocal = prev.filter((p) => p.businessId === activeBusinessId);
+            const otherTenants = prev.filter((p) => p.businessId !== activeBusinessId);
+            const pendingOffline = currentTenantLocal.filter((p) => p.isPendingCloudSync);
             if (pendingOffline.length > 0) {
               flushPendingDocsBatch(
-                pendingOffline.map((l) => ({
-                  collectionName: 'locations' as const,
-                  id: l.id,
-                  data: { ...l, isPendingCloudSync: false },
+                pendingOffline.map((p) => ({
+                  collectionName: 'products' as const,
+                  id: p.id,
+                  data: { ...p, isPendingCloudSync: false },
                 }))
-              ).catch((err) => console.warn('Auto-sync offline locations batch:', err));
+              ).catch((err) => console.warn('Auto-sync offline products batch:', err));
             }
-
-            const map = new Map<string, Location>();
-            remoteLocs.forEach((r) => map.set(r.id, { ...r, isPendingCloudSync: false }));
-            pendingOffline.forEach((l) => {
-              if (!map.has(l.id)) {
-                map.set(l.id, l);
-              }
-            });
-
-            const tenantResult = (remoteLocs.length > 0 || pendingOffline.length > 0)
-              ? Array.from(map.values())
-              : currentTenantLocal;
-
+            const map = new Map<string, Product>();
+            bootProducts.forEach((r) => map.set(r.id, { ...r, isPendingCloudSync: false }));
+            pendingOffline.forEach((p) => map.set(p.id, p));
+            const tenantResult =
+              map.size > 0 || pendingOffline.length > 0 ? Array.from(map.values()) : currentTenantLocal;
             return [...tenantResult, ...otherTenants];
           });
+
+          const bootTxs = Array.isArray(bootRes.transactions) ? bootRes.transactions : [];
+          setAllTransactions((prev) => {
+            const currentTenantLocal = prev.filter((t) => t.businessId === activeBusinessId);
+            const otherTenants = prev.filter((t) => t.businessId !== activeBusinessId);
+            const map = new Map<string, Transaction>();
+            currentTenantLocal.forEach((t) => map.set(t.id, t));
+            bootTxs.forEach((r) => map.set(r.id, { ...r, syncedToCloud: true }));
+
+            const queuedTxOrAtomicIds = new Set(
+              outboxItemsRef.current
+                .filter((e) => e.collectionName === 'atomic_sales' || e.collectionName === 'transactions')
+                .map((e) => e.docId)
+            );
+            const pendingOffline = Array.from(map.values()).filter(
+              (t) => !t.syncedToCloud && !queuedTxOrAtomicIds.has(t.id)
+            );
+            if (pendingOffline.length > 0) {
+              flushPendingDocsBatch(
+                pendingOffline.map((tx) => ({
+                  collectionName: 'transactions' as const,
+                  id: tx.id,
+                  data: { ...tx, syncedToCloud: true },
+                }))
+              ).catch((err) => console.warn('Auto-sync offline transactions batch:', err));
+            }
+
+            const localCutoffMs = Date.now() - LOCAL_TX_RETENTION_DAYS * 24 * 60 * 60 * 1000;
+            const mergedTenantTxs = Array.from(map.values())
+              .filter((tx) => {
+                if (!tx.syncedToCloud) return true;
+                const ts = tx.timestamp ? new Date(tx.timestamp).getTime() : NaN;
+                return Number.isNaN(ts) || ts >= localCutoffMs;
+              })
+              .sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
+
+            return [...mergedTenantTxs, ...otherTenants];
+          });
+
+          // Strict zero-overlap cursors seeded directly from R2 snapshot & max synced timestamps
+          let maxTxTs = '';
+          for (const bt of bootTxs) {
+            if (bt?.timestamp && bt.timestamp > maxTxTs) {
+              maxTxTs = bt.timestamp;
+            }
+          }
+          if (!maxTxTs) {
+            maxTxTs = bootRes.lastChangeAt || new Date().toISOString();
+          }
+
+          let maxProdUpdatedAt = '';
+          for (const bp of bootProducts) {
+            if (bp?.updatedAt && bp.updatedAt > maxProdUpdatedAt) {
+              maxProdUpdatedAt = bp.updatedAt;
+            }
+          }
+          const productSince =
+            bootRes.mirrorUpdatedAt || maxProdUpdatedAt || bootRes.lastChangeAt || new Date().toISOString();
+
+          staffSyncCursorRef.current[activeBusinessId] = {
+            txSince: maxTxTs,
+            productSince,
+            ...(bootRes.mirrorUpdatedAt ? { mirrorUpdatedAt: bootRes.mirrorUpdatedAt } : {}),
+          };
+          txDeltaCursorRef.current[activeBusinessId] = maxTxTs;
+          void setTerminalMeta(`txDeltaCursor:${activeBusinessId}`, maxTxTs).catch(() => {});
+
+          if (typeof bootRes.dirtyVersion === 'number' && bootRes.dirtyVersion > 0) {
+            staffDirtyVersionRef.current[activeBusinessId] = bootRes.dirtyVersion;
+            void setTerminalMeta(`staffDirtyVersion:${activeBusinessId}`, bootRes.dirtyVersion).catch(() => {});
+          }
+          if (bootRes.lastChangeAt) {
+            tenantLastChangeAtRef.current[activeBusinessId] = bootRes.lastChangeAt;
+          }
+          return;
         }
-      });
-      releaseLocations = registerActiveListener(rawUnsubLocations);
 
-      const txCursorKey = `txDeltaCursor:${activeBusinessId}`;
-      void getTerminalMeta<string>(txCursorKey)
-        .then((storedTxCursor) => {
-          if (isDisposed || !auth.currentUser) return;
-          let resolvedTxCursor = storedTxCursor || txDeltaCursorRef.current[activeBusinessId] || null;
-          if (!resolvedTxCursor) {
-            let newestSyncedLocal = '';
-            for (const tx of allTransactionsRef.current) {
-              if (
-                tx.businessId === activeBusinessId &&
-                tx.syncedToCloud &&
-                tx.timestamp &&
-                tx.timestamp > newestSyncedLocal
-              ) {
-                newestSyncedLocal = tx.timestamp;
-              }
+        // Fallback if server bootstrap failed (offline / transient error)
+        ownerR2BootstrappedRef.current.add(bootKey);
+        void refreshTenantCategories(false).catch(() => {});
+        void refreshTenantStaff(false).catch(() => {});
+        const r2Products = await hydrateFromR2MirrorFallback(activeBusinessId);
+        if (isDisposed || !auth.currentUser) return;
+        if (r2Products.length === 0 && !isFirestoreQuotaCooldownActive()) {
+          const pageRes = await getTenantProductsPageFromFirestore(activeBusinessId, {
+            pageSize: PRODUCT_PAGE_SIZE,
+          }).catch(() => null);
+          if (!isDisposed && pageRes) {
+            productsPageCursorRef.current[activeBusinessId] = {
+              lastDoc: pageRes.lastDoc,
+              hasMore: pageRes.hasMore,
+              initialized: true,
+            };
+            setHasMoreCloudProductsByBiz((prev) => ({
+              ...prev,
+              [activeBusinessId]: pageRes.hasMore,
+            }));
+            if (pageRes.products.length > 0) {
+              setInventorySource('firestore');
+              mergeCloudProductsIntoTenantCache(activeBusinessId, pageRes.products);
+              setInventoryLastFetchedAt(new Date().toISOString());
             }
-            if (newestSyncedLocal) {
-              resolvedTxCursor = newestSyncedLocal;
-              txDeltaCursorRef.current[activeBusinessId] = newestSyncedLocal;
-              void setTerminalMeta(txCursorKey, newestSyncedLocal).catch(() => {});
-            }
-          } else {
-            txDeltaCursorRef.current[activeBusinessId] = resolvedTxCursor;
           }
+        }
+      } catch (bootErr) {
+        console.warn('Owner R2 bootstrap fallback notice:', bootErr);
+      }
+    };
 
-          const rawUnsubTransactions = subscribeToTenantTransactions(
-            activeBusinessId,
-            (remoteTxs, meta) => {
-              if (isDisposed || !auth.currentUser) return;
-              if (!meta?.isFromCache && meta?.maxSyncedTimestamp) {
-                const prevCursor = txDeltaCursorRef.current[activeBusinessId] || '';
-                if (!prevCursor || meta.maxSyncedTimestamp > prevCursor) {
-                  txDeltaCursorRef.current[activeBusinessId] = meta.maxSyncedTimestamp;
-                  void setTerminalMeta(txCursorKey, meta.maxSyncedTimestamp).catch(() => {});
-                }
-              }
-              if (Array.isArray(remoteTxs)) {
-                setAllTransactions((prev) => {
-                  const currentTenantLocal = prev.filter((t) => t.businessId === activeBusinessId);
-                  const otherTenants = prev.filter((t) => t.businessId !== activeBusinessId);
-
-                  const map = new Map<string, Transaction>();
-                  currentTenantLocal.forEach((t) => map.set(t.id, t));
-                  remoteTxs.forEach((r) => map.set(r.id, { ...r, syncedToCloud: true }));
-
-                  const queuedTxOrAtomicIds = new Set(
-                    outboxItemsRef.current
-                      .filter(
-                        (e) => e.collectionName === 'atomic_sales' || e.collectionName === 'transactions'
-                      )
-                      .map((e) => e.docId)
-                  );
-                  const pendingOffline = Array.from(map.values()).filter(
-                    (t) => !t.syncedToCloud && !queuedTxOrAtomicIds.has(t.id)
-                  );
-                  if (pendingOffline.length > 0) {
-                    flushPendingDocsBatch(
-                      pendingOffline.map((tx) => ({
-                        collectionName: 'transactions' as const,
-                        id: tx.id,
-                        data: { ...tx, syncedToCloud: true },
-                      }))
-                    ).catch((err) => console.warn('Auto-sync offline transactions batch:', err));
-                  }
-
-                  const localCutoffMs = Date.now() - LOCAL_TX_RETENTION_DAYS * 24 * 60 * 60 * 1000;
-                  const mergedTenantTxs = Array.from(map.values())
-                    .filter((tx) => {
-                      if (!tx.syncedToCloud) return true;
-                      const ts = tx.timestamp ? new Date(tx.timestamp).getTime() : NaN;
-                      return Number.isNaN(ts) || ts >= localCutoffMs;
-                    })
-                    .sort(
-                      (a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime()
-                    );
-
-                  return [...mergedTenantTxs, ...otherTenants];
-                });
-              }
-            },
-            { windowDays: 7, maxDocs: 500, sinceIso: resolvedTxCursor, overlapMs: 15 * 60 * 1000 }
-          );
-          if (isDisposed) {
-            rawUnsubTransactions();
-          } else {
-            releaseTransactions = registerActiveListener(rawUnsubTransactions);
-          }
-        })
-        .catch(() => {});
-    } catch (subErr) {
-      console.warn('Firestore subscription notice:', subErr);
-    }
+    void runOwnerR2Bootstrap();
 
     return () => {
       isDisposed = true;
-      if (releaseProducts) releaseProducts();
-      if (releaseLocations) releaseLocations();
-      if (releaseTransactions) releaseTransactions();
     };
   }, [
     activeBusinessId,
+    sessionEpoch,
     isOnline,
     isFirebaseAuthLoading,
     firebaseUid,
     isActiveTenantSubscriptionAuthorized,
     refreshTenantCategories,
     refreshTenantStaff,
-    registerActiveListener,
+    hydrateFromR2MirrorFallback,
+    mergeCloudProductsIntoTenantCache,
   ]);
 
   const seedTenantDataToFirestoreAction = async () => {
@@ -16952,9 +17316,10 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
                     maxBootstrapProdAt = bp.updatedAt;
                   }
                 }
+                const strictProductCursor = bootstrapRes.mirrorUpdatedAt || maxBootstrapProdAt;
                 staffSyncCursorRef.current[targetBizId] = {
                   ...(maxBootstrapTxTs ? { txSince: maxBootstrapTxTs } : {}),
-                  ...(maxBootstrapProdAt ? { productSince: maxBootstrapProdAt } : {}),
+                  ...(strictProductCursor ? { productSince: strictProductCursor } : {}),
                   ...(bootstrapRes.mirrorUpdatedAt ? { mirrorUpdatedAt: bootstrapRes.mirrorUpdatedAt } : {}),
                 };
                 if (maxBootstrapTxTs) {
@@ -16965,8 +17330,19 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
                   staffDirtyVersionRef.current[targetBizId] = bootstrapRes.dirtyVersion;
                   void setTerminalMeta(`staffDirtyVersion:${targetBizId}`, bootstrapRes.dirtyVersion).catch(() => {});
                 }
+                if (bootstrapRes.lastChangeAt) {
+                  tenantLastChangeAtRef.current[targetBizId] = bootstrapRes.lastChangeAt;
+                }
+                if (bootstrapRes.categories && bootstrapRes.categories.length > 0) {
+                  lastCategoriesFetchRef.current[targetBizId] = Date.now();
+                }
 
-                const bootstrapStaff = (bootstrapRes.cashiers || []).filter((u) => u.businessId === targetBizId);
+                const bootstrapStaff = (bootstrapRes.cashiers || [])
+                  .filter((u) => u.businessId === targetBizId)
+                  .map((u) => ({ ...u, pin: PROTECTED_PIN_MASK }));
+                if (bootstrapStaff.length > 0) {
+                  lastStaffFetchRef.current[targetBizId] = Date.now();
+                }
                 const scopedCachedStaff = preResetUsers.filter((u) => u.businessId === targetBizId);
                 const mergedStaff = bootstrapStaff.length > 0 ? bootstrapStaff : scopedCachedStaff;
                 setAllSystemUsers(mergedStaff.some((u) => u.id === matchedUser.id) ? mergedStaff : [matchedUser, ...mergedStaff]);
@@ -19006,69 +19382,6 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     pendingTargetOwnerEmail,
   ]);
 
-  // Real-time Firestore listener on active business document so backend webhook/poller/callback
-  // subscription updates (and late M-Pesa receipt codes) push straight into client UI immediately.
-  useEffect(() => {
-    if (
-      !isOnline ||
-      isFirebaseAuthLoading ||
-      !firebaseUid ||
-      !auth.currentUser ||
-      !activeBusinessId ||
-      isDemoBusinessId(activeBusinessId) ||
-      !hasActiveTargetBusiness ||
-      !isActiveTenantSubscriptionAuthorized
-    ) {
-      return;
-    }
-
-    const bizId = activeBusinessId;
-    const rawUnsub = subscribeToBusinessDocument(bizId, (remoteBiz) => {
-      setBusinesses((prev) => {
-        let changed = false;
-        const next = prev.map((b) => {
-          if (b.id !== bizId) return b;
-          const prevSub = b.subscription || {};
-          const remSub = remoteBiz.subscription || {};
-          const legalChanged =
-            JSON.stringify(b.legalConsent || null) !== JSON.stringify(remoteBiz.legalConsent || null);
-          const subChanged =
-            prevSub.status !== remSub.status ||
-            prevSub.expiresAt !== remSub.expiresAt ||
-            prevSub.lastPaymentReference !== remSub.lastPaymentReference ||
-            prevSub.mpesaReceiptNumber !== remSub.mpesaReceiptNumber ||
-            prevSub.lastMpesaReceipt !== remSub.lastMpesaReceipt ||
-            prevSub.planId !== remSub.planId ||
-            b.plan !== remoteBiz.plan ||
-            b.status !== remoteBiz.status;
-          if (!subChanged && !legalChanged) return b;
-          changed = true;
-          return {
-            ...b,
-            plan: remoteBiz.plan || b.plan,
-            status: remoteBiz.status || b.status,
-            ...(remoteBiz.legalConsent !== undefined ? { legalConsent: remoteBiz.legalConsent } : {}),
-            subscription: {
-              ...prevSub,
-              ...remSub,
-            },
-          };
-        });
-        return changed ? next : prev;
-      });
-    });
-    const release = registerActiveListener(rawUnsub);
-    return () => release();
-  }, [
-    isOnline,
-    isFirebaseAuthLoading,
-    firebaseUid,
-    activeBusinessId,
-    hasActiveTargetBusiness,
-    isActiveTenantSubscriptionAuthorized,
-    registerActiveListener,
-  ]);
-
   // Reconcile verified subscription state from server vault once per store session
   // so verified M-Pesa upgrades remain intact across refreshes even if Firestore Admin IAM is absent.
   const reconciledServerSubBizRef = useRef<Set<string>>(new Set());
@@ -19477,6 +19790,10 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
 
         // Clear cached IndexedDB tenant stores while preserving business-scoped sync_outbox
         staffDirtyVersionRef.current = {};
+        tenantLastChangeAtRef.current = {};
+        staffSyncCursorRef.current = {};
+        txDeltaCursorRef.current = {};
+        ownerR2BootstrappedRef.current.clear();
         await clearTenantTerminalCacheKeepOutbox().catch((err) => {
           console.warn('IndexedDB tenant cache teardown notice:', err);
         });

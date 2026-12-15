@@ -36,11 +36,18 @@ export interface CloudCommitResult {
   error?: string;
 }
 
+export interface CloudFieldTransform {
+  fieldPath: string;
+  increment?: number;
+  setToServerValue?: 'REQUEST_TIME';
+}
+
 export interface CloudBatchWriteItem {
   collection: string;
   docId: string;
   data: Record<string, any>;
   updateMask?: string[];
+  updateTransforms?: CloudFieldTransform[];
   precondition?: { exists: boolean } | { updateTime: string };
 }
 
@@ -735,6 +742,92 @@ export async function deleteCloudDoc(collection: string, docId: string): Promise
   }
 }
 
+export function buildCloudBatchWritePayload(item: CloudBatchWriteItem): Record<string, any> {
+  const resourceName = cloudDocResourceName(item.collection, item.docId);
+  const rawTransforms = Array.isArray(item.updateTransforms) ? item.updateTransforms : [];
+  const transformedRawPaths = new Set<string>();
+  const transformedTopFields = new Set<string>();
+
+  const fieldTransforms: Record<string, any>[] = [];
+  for (const t of rawTransforms) {
+    const cleanPath = String(t?.fieldPath || '').trim();
+    if (!cleanPath) continue;
+    transformedRawPaths.add(cleanPath);
+    const rootSeg = cleanPath.split('.')[0];
+    if (rootSeg) transformedTopFields.add(rootSeg);
+    const encodedPath = formatFirestoreFieldMaskPath(cleanPath);
+    if (typeof t.increment === 'number' && Number.isFinite(t.increment)) {
+      fieldTransforms.push({
+        fieldPath: encodedPath,
+        increment: toCloudFirestoreValue(t.increment),
+      });
+    } else if (t.setToServerValue === 'REQUEST_TIME') {
+      fieldTransforms.push({
+        fieldPath: encodedPath,
+        setToServerValue: 'REQUEST_TIME',
+      });
+    }
+  }
+
+  // Strip transformed paths from update.fields / updateMask so Firestore REST API never sees duplicate/conflicting paths.
+  const cleanData: Record<string, any> = {};
+  for (const [k, v] of Object.entries(item.data || {})) {
+    if (v === undefined) continue;
+    if (transformedRawPaths.has(k) || transformedTopFields.has(k)) continue;
+    cleanData[k] = v;
+  }
+
+  const filteredMaskPaths = Array.isArray(item.updateMask)
+    ? item.updateMask
+        .map((p) => String(p || '').trim())
+        .filter((p) => {
+          if (!p) return false;
+          if (transformedRawPaths.has(p)) return false;
+          for (const tPath of transformedRawPaths) {
+            if (p === tPath || p.startsWith(`${tPath}.`) || tPath.startsWith(`${p}.`)) {
+              return false;
+            }
+          }
+          return true;
+        })
+    : [];
+
+  const hasDataFields = Object.keys(cleanData).length > 0;
+  const hasMask = filteredMaskPaths.length > 0;
+
+  if (!hasDataFields && !hasMask && fieldTransforms.length > 0) {
+    const write: Record<string, any> = {
+      transform: {
+        document: resourceName,
+        fieldTransforms,
+      },
+    };
+    if (item.precondition) {
+      write.currentDocument = item.precondition;
+    }
+    return write;
+  }
+
+  const write: Record<string, any> = {
+    update: {
+      name: resourceName,
+      fields: toCloudFirestoreFields(cleanData),
+    },
+  };
+  if (hasMask) {
+    write.updateMask = {
+      fieldPaths: filteredMaskPaths.map((p) => formatFirestoreFieldMaskPath(p)),
+    };
+  }
+  if (fieldTransforms.length > 0) {
+    write.updateTransforms = fieldTransforms;
+  }
+  if (item.precondition) {
+    write.currentDocument = item.precondition;
+  }
+  return write;
+}
+
 export async function commitCloudBatch(
   writesInput: CloudBatchWriteItem[],
   fallbackBearerToken?: string
@@ -758,23 +851,7 @@ export async function commitCloudBatch(
   }
 
   const commitUrl = `${getDocumentsBaseUrl()}:commit`;
-  const writes = writesInput.map((item) => {
-    const write: Record<string, any> = {
-      update: {
-        name: cloudDocResourceName(item.collection, item.docId),
-        fields: toCloudFirestoreFields(item.data),
-      },
-    };
-    if (Array.isArray(item.updateMask) && item.updateMask.length > 0) {
-      write.updateMask = {
-        fieldPaths: item.updateMask.map((p) => formatFirestoreFieldMaskPath(p)),
-      };
-    }
-    if (item.precondition) {
-      write.currentDocument = item.precondition;
-    }
-    return write;
-  });
+  const writes = writesInput.map((item) => buildCloudBatchWritePayload(item));
 
   try {
     const resp = await fetch(commitUrl, {

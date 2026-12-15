@@ -90,7 +90,7 @@ export async function ensureTenantProductSearchIndexBackfill(
  * Warms a cold store's R2 inventory mirror once from Firestore when R2 has not been populated yet.
  * Coalesces concurrent requests per tenant via single-flight locking.
  */
-async function warmR2MirrorOnceFromFirestore(
+export async function warmR2MirrorOnceFromFirestore(
   businessId: string,
   fallbackBearerToken?: string
 ): Promise<{

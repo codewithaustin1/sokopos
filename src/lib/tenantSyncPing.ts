@@ -6,6 +6,7 @@ export type TenantPingScope =
   | 'transactions'
   | 'business'
   | 'locations'
+  | 'staff'
   | 'ops'
   | 'all';
 

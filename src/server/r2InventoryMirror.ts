@@ -28,6 +28,8 @@ export interface InventoryMirrorSnapshot {
   products: Record<string, any>[];
   categories?: Record<string, any>[];
   locations?: Record<string, any>[];
+  cashiers?: Record<string, any>[];
+  recentDeletedIds?: Array<{ id: string; deletedAt: string }>;
 }
 
 const MIRROR_MEMORY_TTL_MS = 2 * 60 * 1000;
@@ -134,6 +136,37 @@ function sanitizeMirrorMetaList(
   return out;
 }
 
+function sanitizeMirrorCashiers(
+  list: unknown,
+  businessId: string,
+  maxItems: number
+): Record<string, any>[] | undefined {
+  if (!Array.isArray(list)) return undefined;
+  const out: Record<string, any>[] = [];
+  for (const item of list) {
+    if (!item || typeof item !== 'object') continue;
+    const rec = item as Record<string, any>;
+    if (rec.businessId && String(rec.businessId).trim() !== businessId) continue;
+    if (!rec.id) continue;
+    const {
+      pinHash: _omitPinHash,
+      pinSalt: _omitPinSalt,
+      password: _omitPassword,
+      passwordHash: _omitPasswordHash,
+      ...rest
+    } = rec;
+    out.push({
+      ...rest,
+      id: String(rec.id),
+      businessId,
+      pin: '••••••••',
+      isPendingCloudSync: false,
+    });
+    if (out.length >= maxItems) break;
+  }
+  return out;
+}
+
 export async function readR2InventoryMirror(
   businessId: string,
   options: { bypassCache?: boolean } = {}
@@ -162,6 +195,9 @@ export async function readR2InventoryMirror(
       if (!doc || !Array.isArray(doc.products)) {
         return mirrorMemoryCache.get(cleanBizId)?.snapshot || null;
       }
+      const sanitizedCashiers = Array.isArray(doc.cashiers)
+        ? sanitizeMirrorCashiers(doc.cashiers, cleanBizId, 250)
+        : undefined;
       const normalized: InventoryMirrorSnapshot = {
         version: 1,
         businessId: cleanBizId,
@@ -171,6 +207,8 @@ export async function readR2InventoryMirror(
         products: doc.products,
         ...(Array.isArray(doc.categories) ? { categories: doc.categories } : {}),
         ...(Array.isArray(doc.locations) ? { locations: doc.locations } : {}),
+        ...(sanitizedCashiers ? { cashiers: sanitizedCashiers } : {}),
+        ...(Array.isArray(doc.recentDeletedIds) ? { recentDeletedIds: doc.recentDeletedIds } : {}),
       };
       setMemoryCachedMirror(cleanBizId, normalized);
       return normalized;
@@ -200,6 +238,7 @@ export async function upsertR2InventoryMirrorSnapshot(params: {
   deletedIds?: string[];
   categories?: Record<string, any>[];
   locations?: Record<string, any>[];
+  cashiers?: Record<string, any>[];
   replaceCatalog?: boolean;
   source?: InventoryMirrorSource;
 }): Promise<{
@@ -250,8 +289,38 @@ export async function upsertR2InventoryMirrorSnapshot(params: {
 
     const categories = sanitizeMirrorMetaList(params.categories, cleanBizId, 500) ?? existing?.categories;
     const locations = sanitizeMirrorMetaList(params.locations, cleanBizId, 200) ?? existing?.locations;
+    const cashiers = sanitizeMirrorCashiers(params.cashiers, cleanBizId, 250) ?? existing?.cashiers;
 
-    const updatedAt = new Date().toISOString();
+    const nowIso = new Date().toISOString();
+    const deletedMap = new Map<string, string>();
+    if (Array.isArray(existing?.recentDeletedIds)) {
+      for (const entry of existing.recentDeletedIds) {
+        if (entry?.id && entry?.deletedAt && !productMap.has(String(entry.id))) {
+          deletedMap.set(String(entry.id), String(entry.deletedAt));
+        }
+      }
+    }
+    for (const rawProd of params.products || []) {
+      const clean = sanitizeMirrorProduct(rawProd, cleanBizId);
+      if (!clean) continue;
+      if (clean.isDeleted) {
+        deletedMap.set(clean.id, nowIso);
+      } else {
+        deletedMap.delete(clean.id);
+      }
+    }
+    if (Array.isArray(params.deletedIds)) {
+      for (const delId of params.deletedIds) {
+        const cleanDel = String(delId || '').trim();
+        if (cleanDel) deletedMap.set(cleanDel, nowIso);
+      }
+    }
+    const recentDeletedIds = Array.from(deletedMap.entries())
+      .map(([id, deletedAt]) => ({ id, deletedAt }))
+      .sort((a, b) => b.deletedAt.localeCompare(a.deletedAt))
+      .slice(0, 200);
+
+    const updatedAt = nowIso;
     const snapshot: InventoryMirrorSnapshot = {
       version: 1,
       businessId: cleanBizId,
@@ -261,6 +330,8 @@ export async function upsertR2InventoryMirrorSnapshot(params: {
       products: mergedProducts,
       ...(categories ? { categories } : {}),
       ...(locations ? { locations } : {}),
+      ...(cashiers ? { cashiers } : {}),
+      ...(recentDeletedIds.length > 0 ? { recentDeletedIds } : {}),
     };
 
     setMemoryCachedMirror(cleanBizId, snapshot);
@@ -315,6 +386,74 @@ export async function patchR2InventoryMirrorProducts(
     businessId,
     products: updatedProducts,
     source,
+  });
+}
+
+/**
+ * Serialized relative stock deduction in the RAM + R2 catalog mirror.
+ * Prevents concurrent checkouts from overwriting each other's branch stock counts.
+ */
+export async function applyR2StockDeductions(
+  businessId: string,
+  locationId: string,
+  deductionsByProductId: Map<string, number>,
+  updatedAtIso = new Date().toISOString()
+): Promise<Record<string, any>[]> {
+  const cleanBizId = String(businessId || '').trim();
+  if (!cleanBizId || !locationId || deductionsByProductId.size === 0) return [];
+
+  return serializeMirrorWrite(cleanBizId, async () => {
+    const existing = await readR2InventoryMirror(cleanBizId).catch(() => null);
+    if (!existing || !Array.isArray(existing.products)) return [];
+
+    const updatedProductsList: Record<string, any>[] = [];
+    const nextProducts = existing.products.map((prod) => {
+      const pid = String(prod?.id || '');
+      const qtyToDeduct = deductionsByProductId.get(pid);
+      if (!qtyToDeduct || qtyToDeduct <= 0) return prod;
+
+      const prevStock = Number(prod.stockByLocation?.[locationId] ?? 0);
+      const nextStock = Math.max(0, Math.round((prevStock - qtyToDeduct + Number.EPSILON) * 1000) / 1000);
+      const patched = {
+        ...prod,
+        stockByLocation: {
+          ...(prod.stockByLocation || {}),
+          [locationId]: nextStock,
+        },
+        updatedAt: updatedAtIso,
+        isPendingCloudSync: false,
+      };
+      updatedProductsList.push(patched);
+      return patched;
+    });
+
+    if (updatedProductsList.length === 0) return [];
+
+    const nextSnapshot: InventoryMirrorSnapshot = {
+      ...existing,
+      updatedAt: updatedAtIso,
+      source: 'atomic_sale_patch',
+      productCount: nextProducts.length,
+      products: nextProducts,
+    };
+    setMemoryCachedMirror(cleanBizId, nextSnapshot);
+
+    if (getR2ConfigStatus().configured) {
+      await putJsonToR2({
+        objectKey: buildInventoryMirrorObjectKey(cleanBizId),
+        data: nextSnapshot,
+        cacheControl: 'private, no-store, max-age=0',
+        metadata: {
+          scope: 'inventory_mirror',
+          businessid: sanitizeBusinessIdForR2(cleanBizId),
+          productcount: String(nextProducts.length),
+        },
+      }).catch((err) => {
+        console.warn('[R2InventoryMirror] Failed persisting atomic stock patch to R2:', err);
+      });
+    }
+
+    return updatedProductsList;
   });
 }
 
