@@ -7,12 +7,12 @@ import {
   TaxBreakdownEntry,
   Transaction,
 } from '../types';
-import { buildProductSearchIndexFields } from '../utils/productSearchIndex';
 import {
   resolveKraTaxTypeCode,
   roundCurrency2,
   sanitizeEtimsDataPinsForFirestore,
 } from '../utils/etimsFiscalMapper';
+import { getCachedBusinessStatus } from './businessStatusCache';
 import {
   CloudBatchWriteItem,
   commitCloudBatch,
@@ -21,6 +21,7 @@ import {
 } from './cloudStateStore';
 import { patchR2InventoryMirrorProducts } from './r2InventoryMirror';
 import { sanitizeBusinessIdForR2 } from './r2Storage';
+import { bumpTenantDirtyStamp } from './tenantSyncStamp';
 
 export interface StockConflictDetail {
   productId: string;
@@ -78,6 +79,7 @@ export interface AtomicSaleCommitResult {
   transaction?: Transaction;
   updatedProducts?: Record<string, any>[];
   updatedCustomer?: Customer | null;
+  createdLedgerEntry?: (CustomerCreditLedgerEntry & { businessId?: string; customerId?: string }) | null;
   updatedRollup?: Record<string, any> | null;
   updatedC2BReceipt?: Record<string, any> | null;
   code?:
@@ -305,9 +307,9 @@ export async function commitAtomicSaleServer(
   for (let attempt = 0; attempt < MAX_CONCURRENCY_RETRIES; attempt += 1) {
     const nowIso = new Date().toISOString();
 
-    const [bizMeta, existingTxMeta, customerMeta, c2bMeta, rollupMeta, ...productMetas] =
+    const [bizStatusRes, existingTxMeta, customerMeta, c2bMeta, rollupMeta, ...productMetas] =
       await Promise.all([
-        getCloudDocWithMeta('businesses', businessId, bearer),
+        getCachedBusinessStatus(businessId, { fallbackBearerToken: bearer }),
         getCloudDocWithMeta('transactions', txId, bearer),
         customerId ? getCloudDocWithMeta('customers', customerId, bearer) : Promise.resolve(null),
         c2bDocId ? getCloudDocWithMeta('daraja_c2b_receipts', c2bDocId, bearer) : Promise.resolve(null),
@@ -316,7 +318,7 @@ export async function commitAtomicSaleServer(
       ]);
 
     if (
-      bizMeta === null ||
+      !bizStatusRes.ok ||
       existingTxMeta === null ||
       (customerId && customerMeta === null) ||
       (c2bDocId && c2bMeta === null) ||
@@ -324,13 +326,14 @@ export async function commitAtomicSaleServer(
       productMetas.some((m) => m === null)
     ) {
       const readQuotaStatus = getServerFirestoreQuotaStatus();
-      if (readQuotaStatus.active) {
+      if (readQuotaStatus.active || bizStatusRes.quotaExhausted) {
+        const retrySec = bizStatusRes.retryAfterSeconds ?? readQuotaStatus.retryAfterSeconds;
         return {
           ok: false,
           status: 503,
           code: 'FIRESTORE_QUOTA_EXCEEDED',
-          retryAfterSeconds: readQuotaStatus.retryAfterSeconds,
-          error: `Firestore quota exhausted (RESOURCE_EXHAUSTED). Sale queued locally and will auto-resume in ${readQuotaStatus.retryAfterSeconds}s.`,
+          retryAfterSeconds: retrySec,
+          error: `Firestore quota exhausted (RESOURCE_EXHAUSTED). Sale queued locally and will auto-resume in ${retrySec}s.`,
         };
       }
       return {
@@ -341,7 +344,7 @@ export async function commitAtomicSaleServer(
       };
     }
 
-    if (bizMeta.exists && bizMeta.data?.status === 'suspended') {
+    if (bizStatusRes.exists && bizStatusRes.status === 'suspended') {
       return {
         ok: false,
         status: 403,
@@ -517,6 +520,9 @@ export async function commitAtomicSaleServer(
     );
 
     let updatedCustomer: Customer | null = null;
+    let createdLedgerEntry:
+      | (CustomerCreditLedgerEntry & { businessId: string; customerId: string })
+      | null = null;
     let loyaltyPointsEarned = 0;
     let customerPreviousPoints: number | undefined;
     let customerCurrentPoints: number | undefined;
@@ -569,10 +575,11 @@ export async function commitAtomicSaleServer(
         customerPreviousPoints + loyaltyPointsEarned - loyaltyPointsRedeemed
       );
 
-      const nextLedger: CustomerCreditLedgerEntry[] = Array.isArray(cust.ledger) ? [...cust.ledger] : [];
       if (storeCreditUsed > 0) {
-        nextLedger.unshift({
+        createdLedgerEntry = {
           id: `ledg-${Date.now()}-${Math.floor(100 + Math.random() * 900)}`,
+          businessId,
+          customerId: cust.id,
           timestamp: nowIso,
           type: 'sale_credit',
           amount: -storeCreditUsed,
@@ -581,8 +588,14 @@ export async function commitAtomicSaleServer(
           notes: `Sale #${receiptNumber} (${input.paymentMethod === 'split' ? 'Split payment (Store Credit tab)' : 'Charged to credit tab'}, ${input.items.length} item${input.items.length > 1 ? 's' : ''})`,
           recordedByCashierId: input.cashierId,
           recordedByCashierName: input.cashierName,
-        });
+        };
       }
+
+      const nextLocalLedger: CustomerCreditLedgerEntry[] = createdLedgerEntry
+        ? [createdLedgerEntry, ...(Array.isArray(cust.ledger) ? cust.ledger : [])].slice(0, 120)
+        : Array.isArray(cust.ledger)
+        ? [...cust.ledger]
+        : [];
 
       updatedCustomer = {
         ...cust,
@@ -591,7 +604,7 @@ export async function commitAtomicSaleServer(
         lastVisitAt: nowIso,
         loyaltyPoints: customerCurrentPoints,
         storeCreditBalance: newStoreCreditBalance ?? cust.storeCreditBalance,
-        ledger: nextLedger.slice(0, 120),
+        ledger: nextLocalLedger,
         updatedAt: nowIso,
       };
     } else if (loyaltyPointsRedeemed > 0 || storeCreditUsed > 0) {
@@ -678,7 +691,7 @@ export async function commitAtomicSaleServer(
         : {}),
     };
 
-    // Build updated product documents & search indexes
+    // Build targeted field-mask stock updates for products (no search arrays or full-doc rewrites)
     const updatedProducts: Record<string, any>[] = [];
     const writes: CloudBatchWriteItem[] = [
       {
@@ -694,16 +707,9 @@ export async function commitAtomicSaleServer(
       const prod = entry.data;
       const prevStock = Number(prod.stockByLocation?.[locationId] ?? 0);
       const nextStock = Math.max(0, roundQty(prevStock - qtyToDeduct));
-      const indexFields = buildProductSearchIndexFields({
-        name: prod.name,
-        sku: prod.sku,
-        barcode: prod.barcode,
-        category: prod.category,
-        isDeleted: Boolean(prod.isDeleted),
-      });
+      const { searchTokens: _omitTokens, searchPrefixes: _omitPrefixes, ...prodWithoutSearchArrays } = prod;
       const updatedProd: Record<string, any> = {
-        ...prod,
-        ...indexFields,
+        ...prodWithoutSearchArrays,
         stockByLocation: {
           ...(prod.stockByLocation || {}),
           [locationId]: nextStock,
@@ -715,7 +721,18 @@ export async function commitAtomicSaleServer(
       writes.push({
         collection: 'products',
         docId: pid,
-        data: updatedProd,
+        data: {
+          stockByLocation: {
+            [locationId]: nextStock,
+          },
+          updatedAt: nowIso,
+          isPendingCloudSync: false,
+        },
+        updateMask: [
+          `stockByLocation.${locationId}`,
+          'updatedAt',
+          'isPendingCloudSync',
+        ],
         precondition: entry.updateTime ? { updateTime: entry.updateTime } : { exists: true },
       });
     }
@@ -724,9 +741,32 @@ export async function commitAtomicSaleServer(
       writes.push({
         collection: 'customers',
         docId: updatedCustomer.id,
-        data: updatedCustomer,
+        data: {
+          totalSpent: updatedCustomer.totalSpent,
+          visitCount: updatedCustomer.visitCount,
+          lastVisitAt: updatedCustomer.lastVisitAt,
+          loyaltyPoints: updatedCustomer.loyaltyPoints,
+          storeCreditBalance: updatedCustomer.storeCreditBalance,
+          updatedAt: nowIso,
+        },
+        updateMask: [
+          'totalSpent',
+          'visitCount',
+          'lastVisitAt',
+          'loyaltyPoints',
+          'storeCreditBalance',
+          'updatedAt',
+        ],
         precondition: customerMeta.updateTime ? { updateTime: customerMeta.updateTime } : { exists: true },
       });
+      if (createdLedgerEntry) {
+        writes.push({
+          collection: `customers/${updatedCustomer.id}/ledger`,
+          docId: createdLedgerEntry.id,
+          data: createdLedgerEntry,
+          precondition: { exists: false },
+        });
+      }
     }
 
     if (nextC2BReceipt && c2bDocId && c2bMeta?.exists) {
@@ -781,12 +821,18 @@ export async function commitAtomicSaleServer(
     const commitRes = await commitCloudBatch(writes, bearer);
     if (commitRes.ok) {
       void patchR2InventoryMirrorProducts(businessId, updatedProducts, 'atomic_sale_patch').catch(() => {});
+      void bumpTenantDirtyStamp({
+        businessId,
+        scopes: ['transactions', 'catalog'],
+        reason: 'atomic_sale',
+      }).catch(() => {});
       return {
         ok: true,
         status: 200,
         transaction: newTx,
         updatedProducts,
         updatedCustomer,
+        createdLedgerEntry,
         updatedRollup: nextRollup,
         updatedC2BReceipt: nextC2BReceipt,
       };

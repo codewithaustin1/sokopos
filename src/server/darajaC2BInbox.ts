@@ -31,11 +31,20 @@ const MAX_C2B_RECEIPTS_PER_BUSINESS = 300;
 
 export type C2BSseEventType = 'c2b_received' | 'c2b_claimed' | 'c2b_released';
 
+export interface TenantDirtySsePayload {
+  businessId: string;
+  dirtyVersion: number;
+  lastChangeAt: string;
+  scopes: string[];
+  reason: string;
+}
+
 export interface C2BSseListener {
   id: string;
   businessId: string;
   locationId?: string;
   send: (event: C2BSseEventType, receipt: DarajaC2BReceipt) => void;
+  sendTenantDirty?: (payload: TenantDirtySsePayload) => void;
 }
 
 const listenersByBusiness = new Map<string, Map<string, C2BSseListener>>();
@@ -358,6 +367,20 @@ function broadcastLocalC2BEvent(event: C2BSseEventType, receipt: DarajaC2BReceip
     }
     try {
       listener.send(event, receipt);
+    } catch {
+      // handled on socket close
+    }
+  }
+}
+
+export function broadcastTenantDirtyEvent(payload: TenantDirtySsePayload): void {
+  const bizListeners = listenersByBusiness.get(payload.businessId);
+  if (!bizListeners || bizListeners.size === 0) return;
+
+  for (const listener of bizListeners.values()) {
+    if (!listener.sendTenantDirty) continue;
+    try {
+      listener.sendTenantDirty(payload);
     } catch {
       // handled on socket close
     }

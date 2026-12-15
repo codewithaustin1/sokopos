@@ -1012,11 +1012,22 @@ export async function fetchDarajaC2BInbox(
   }
 }
 
+export interface TenantDirtySseEvent {
+  businessId: string;
+  dirtyVersion: number;
+  lastChangeAt?: string;
+  scopes?: string[];
+  reason?: string;
+}
+
 export function subscribeToDarajaC2BStream(params: {
   businessId: string;
   locationId?: string;
+  includeC2B?: boolean;
   getToken: () => Promise<string | null>;
   onSnapshot: (receipts: import('../types').DarajaC2BReceipt[]) => void;
+  onSnapshotMeta?: (meta: { dirtyVersion?: number; lastChangeAt?: string }) => void;
+  onTenantDirty?: (event: TenantDirtySseEvent) => void;
   onEvent: (
     event: 'c2b_received' | 'c2b_claimed' | 'c2b_released',
     receipt: import('../types').DarajaC2BReceipt
@@ -1052,6 +1063,7 @@ export function subscribeToDarajaC2BStream(params: {
 
     const qs = new URLSearchParams({ businessId: params.businessId });
     if (params.locationId) qs.set('locationId', params.locationId);
+    if (params.includeC2B === false) qs.set('includeC2B', '0');
 
     const controller = new AbortController();
     activeAbort = controller;
@@ -1107,8 +1119,24 @@ export function subscribeToDarajaC2BStream(params: {
         if (dataLines.length === 0) return;
         try {
           const parsed = JSON.parse(dataLines.join('\n'));
-          if (eventName === 'snapshot' && Array.isArray(parsed?.receipts)) {
-            params.onSnapshot(parsed.receipts);
+          if (eventName === 'snapshot') {
+            if (Array.isArray(parsed?.receipts)) {
+              params.onSnapshot(parsed.receipts);
+            }
+            if (typeof parsed?.dirtyVersion === 'number' && parsed.dirtyVersion > 0) {
+              params.onSnapshotMeta?.({
+                dirtyVersion: parsed.dirtyVersion,
+                lastChangeAt: typeof parsed.lastChangeAt === 'string' ? parsed.lastChangeAt : undefined,
+              });
+            }
+          } else if (eventName === 'tenant_dirty' && typeof parsed?.dirtyVersion === 'number') {
+            params.onTenantDirty?.({
+              businessId: String(parsed.businessId || params.businessId),
+              dirtyVersion: parsed.dirtyVersion,
+              lastChangeAt: typeof parsed.lastChangeAt === 'string' ? parsed.lastChangeAt : undefined,
+              scopes: Array.isArray(parsed.scopes) ? parsed.scopes : undefined,
+              reason: typeof parsed.reason === 'string' ? parsed.reason : undefined,
+            });
           } else if (
             (eventName === 'c2b_received' ||
               eventName === 'c2b_claimed' ||

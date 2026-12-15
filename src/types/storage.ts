@@ -53,6 +53,7 @@ export type OutboxCollectionName =
   | 'cashiers'
   | 'categories'
   | 'customers'
+  | 'customer_ledger'
   | 'suppliers'
   | 'purchase_orders'
   | 'stocktake_audits'

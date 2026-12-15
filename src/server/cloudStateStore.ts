@@ -421,12 +421,72 @@ function getDocumentsBaseUrl(): string {
   return `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/databases/${encodeURIComponent(databaseId)}/documents`;
 }
 
+function encodeCollectionPathSegments(collection: string): string {
+  return String(collection || '')
+    .split('/')
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .map((s) => encodeURIComponent(s))
+    .join('/');
+}
+
+/**
+ * Escapes Firestore FieldPath segments in updateMask.fieldPaths (e.g. `stockByLocation.loc-main` -> `stockByLocation.`loc-main``).
+ */
+export function formatFirestoreFieldMaskPath(fieldPath: string): string {
+  const raw = String(fieldPath || '').trim();
+  if (!raw) return raw;
+  const segments: string[] = [];
+  let current = '';
+  let inBackticks = false;
+  let escaped = false;
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i];
+    if (escaped) {
+      current += ch;
+      escaped = false;
+      continue;
+    }
+    if (ch === '\\' && inBackticks) {
+      escaped = true;
+      continue;
+    }
+    if (ch === '`') {
+      inBackticks = !inBackticks;
+      continue;
+    }
+    if (ch === '.' && !inBackticks) {
+      segments.push(current);
+      current = '';
+      continue;
+    }
+    current += ch;
+  }
+  segments.push(current);
+
+  return segments
+    .filter((seg) => seg.length > 0)
+    .map((seg) => {
+      if (/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(seg)) {
+        return seg;
+      }
+      const safe = seg.replace(/\\/g, '\\\\').replace(/`/g, '\\`');
+      return `\`${safe}\``;
+    })
+    .join('.');
+}
+
 export function cloudCollectionUrl(collection: string): string {
-  return `${getDocumentsBaseUrl()}/${collection}`;
+  return `${getDocumentsBaseUrl()}/${encodeCollectionPathSegments(collection)}`;
 }
 
 export function cloudDocResourceName(collection: string, docId: string): string {
-  return `${getDocumentsRootPath()}/${collection}/${docId}`;
+  const cleanCol = String(collection || '')
+    .split('/')
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .join('/');
+  return `${getDocumentsRootPath()}/${cleanCol}/${docId}`;
 }
 
 export function toCloudFirestoreValue(val: any): any {
@@ -561,7 +621,7 @@ export async function patchCloudDoc(
   if (!admin) return false;
 
   const fields = toCloudFirestoreFields(data);
-  const paths = fieldPaths || Object.keys(fields);
+  const paths = (fieldPaths || Object.keys(fields)).map((p) => formatFirestoreFieldMaskPath(p));
   const maskQuery = paths
     .map((p) => `updateMask.fieldPaths=${encodeURIComponent(p)}`)
     .join('&');
@@ -706,7 +766,9 @@ export async function commitCloudBatch(
       },
     };
     if (Array.isArray(item.updateMask) && item.updateMask.length > 0) {
-      write.updateMask = { fieldPaths: item.updateMask };
+      write.updateMask = {
+        fieldPaths: item.updateMask.map((p) => formatFirestoreFieldMaskPath(p)),
+      };
     }
     if (item.precondition) {
       write.currentDocument = item.precondition;
@@ -774,7 +836,8 @@ export async function commitCloudWrite(
 
 export async function runCloudStructuredQuery(
   structuredQuery: Record<string, any>,
-  fallbackBearerToken?: string
+  fallbackBearerToken?: string,
+  parentDocument?: { collection: string; docId: string }
 ): Promise<CloudStructuredQueryResult> {
   const quotaStatus = getServerFirestoreQuotaStatus();
   if (quotaStatus.active) {
@@ -791,7 +854,9 @@ export async function runCloudStructuredQuery(
     return { ok: false, docs: [], error: 'Firestore credentials unavailable.' };
   }
 
-  const runQueryUrl = `${getDocumentsBaseUrl()}:runQuery`;
+  const runQueryUrl = parentDocument
+    ? `${cloudCollectionUrl(parentDocument.collection)}/${encodeURIComponent(parentDocument.docId)}:runQuery`
+    : `${getDocumentsBaseUrl()}:runQuery`;
   try {
     const resp = await fetch(runQueryUrl, {
       method: 'POST',

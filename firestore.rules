@@ -544,6 +544,44 @@ service cloud.firestore {
              (!('isAnonymized' in data) || data.isAnonymized is bool);
     }
 
+    function isValidCustomerCreditLedgerEntry(data, customerId) {
+      return data.keys().hasAll([
+               'id',
+               'businessId',
+               'customerId',
+               'timestamp',
+               'type',
+               'amount',
+               'balanceAfter'
+             ]) &&
+             data.keys().hasOnly([
+               'id',
+               'businessId',
+               'customerId',
+               'timestamp',
+               'type',
+               'amount',
+               'balanceAfter',
+               'referenceId',
+               'notes',
+               'recordedByCashierId',
+               'recordedByCashierName'
+             ]) &&
+             isValidId(data.id) &&
+             isValidId(data.businessId) &&
+             data.businessId != 'biz-demo' &&
+             isValidId(data.customerId) &&
+             data.customerId == customerId &&
+             data.timestamp is string && data.timestamp.size() > 0 && data.timestamp.size() <= 64 &&
+             data.type in ['sale_credit', 'payment_received', 'adjustment', 'refund_credit'] &&
+             data.amount is number &&
+             data.balanceAfter is number &&
+             (!('referenceId' in data) || data.referenceId == null || (data.referenceId is string && data.referenceId.size() <= 128)) &&
+             (!('notes' in data) || data.notes == null || (data.notes is string && data.notes.size() <= 500)) &&
+             (!('recordedByCashierId' in data) || data.recordedByCashierId == null || (data.recordedByCashierId is string && data.recordedByCashierId.size() <= 128)) &&
+             (!('recordedByCashierName' in data) || data.recordedByCashierName == null || (data.recordedByCashierName is string && data.recordedByCashierName.size() <= 160));
+    }
+
     function isValidSupplier(data) {
       return data.id is string && data.id.size() > 0 && data.id.size() <= 128 &&
              data.businessId is string && data.businessId.size() > 0 && data.businessId.size() <= 128 &&
@@ -677,6 +715,8 @@ service cloud.firestore {
         request.resource.data.businessId is string &&
         request.resource.data.businessId.size() > 0 &&
         request.resource.data.businessId.size() <= 128 &&
+        !('searchTokens' in request.resource.data) &&
+        !('searchPrefixes' in request.resource.data) &&
         isValidProductImages(request.resource.data, request.resource.data.businessId) &&
         isValidProductSearchIndex(request.resource.data) && (
           isSuperAdmin() ||
@@ -915,6 +955,39 @@ service cloud.firestore {
         isSuperAdmin() ||
         (resource != null && resource.data.businessId is string && hasTenantAccess(resource.data.businessId))
       );
+
+      // Customer Credit ("Daftari") Ledger Subcollection - append-only tenant-scoped entries
+      match /ledger/{entryId} {
+        allow get: if isSignedIn() && isValidId(customerId) && isValidId(entryId) && (
+          isSuperAdmin() ||
+          (
+            exists(/databases/$(database)/documents/customers/$(customerId)) &&
+            hasTenantAccess(get(/databases/$(database)/documents/customers/$(customerId)).data.businessId) &&
+            (resource == null || resource.data.businessId == get(/databases/$(database)/documents/customers/$(customerId)).data.businessId)
+          )
+        );
+        allow list: if isSignedIn() && isValidId(customerId) && (
+          isSuperAdmin() ||
+          (
+            exists(/databases/$(database)/documents/customers/$(customerId)) &&
+            hasTenantAccess(get(/databases/$(database)/documents/customers/$(customerId)).data.businessId)
+          )
+        );
+        allow create: if isSignedIn() && isValidId(customerId) && isValidId(entryId) &&
+          isValidCustomerCreditLedgerEntry(request.resource.data, customerId) &&
+          request.resource.data.id == entryId && (
+            isSuperAdmin() ||
+            (
+              exists(/databases/$(database)/documents/customers/$(customerId)) &&
+              get(/databases/$(database)/documents/customers/$(customerId)).data.businessId == request.resource.data.businessId &&
+              hasTenantAccess(request.resource.data.businessId)
+            )
+          );
+        allow update: if isSignedIn() && isValidId(customerId) && isValidId(entryId) &&
+          isValidCustomerCreditLedgerEntry(request.resource.data, customerId) &&
+          isSuperAdmin();
+        allow delete: if isEmailVerified() && isValidId(customerId) && isValidId(entryId) && isSuperAdmin();
+      }
     }
 
     // Suppliers Collection (Tenant vendor directory & purchasing)

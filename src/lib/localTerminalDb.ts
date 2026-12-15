@@ -330,6 +330,7 @@ export async function clearTenantTerminalCacheKeepOutbox(): Promise<void> {
       if (
         key.startsWith('meta:productDeltaCursor:') ||
         key.startsWith('meta:txDeltaCursor:') ||
+        key.startsWith('meta:staffDirtyVersion:') ||
         key.startsWith('meta:retailOpsCache:') ||
         key.startsWith('meta:customersLastFetched:') ||
         key.startsWith('meta:suppliersLastFetched:')
@@ -360,6 +361,7 @@ export async function clearTenantTerminalCacheKeepOutbox(): Promise<void> {
       typeof metaKey === 'string' &&
       (metaKey.startsWith('productDeltaCursor:') ||
         metaKey.startsWith('txDeltaCursor:') ||
+        metaKey.startsWith('staffDirtyVersion:') ||
         metaKey.startsWith('retailOpsCache:') ||
         metaKey.startsWith('customersLastFetched:') ||
         metaKey.startsWith('suppliersLastFetched:'))

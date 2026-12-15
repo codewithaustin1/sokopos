@@ -21,6 +21,7 @@ import {
   DocumentData,
 } from 'firebase/firestore';
 import { db, auth } from './firebase';
+import { scheduleOwnerTenantDirtyPing } from './tenantSyncPing';
 import {
   Business,
   BusinessLegalConsent,
@@ -29,6 +30,7 @@ import {
   Location,
   Cashier,
   Customer,
+  CustomerCreditLedgerEntry,
   Supplier,
   Transaction,
   SyncLogEvent,
@@ -67,7 +69,6 @@ import {
   sanitizeBrandingUrlForRead,
   syncCachedBrandingFromPlatformSettings,
 } from './r2StorageService';
-import { buildProductSearchIndexFields } from '../utils/productSearchIndex';
 import {
   sanitizeEtimsDataPinsForFirestore,
   sanitizeKraPinForFirestore,
@@ -662,6 +663,11 @@ export async function saveBusinessToFirestore(biz: Business): Promise<void> {
   };
   try {
     await setDoc(doc(db, 'businesses', biz.id), sanitizeForFirestore(normalizedBiz));
+    scheduleOwnerTenantDirtyPing({
+      businessId: biz.id,
+      scopes: ['business'],
+      reason: 'owner_business_save',
+    });
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
   }
@@ -694,6 +700,15 @@ export async function updateBusinessInFirestore(
   if (!cleaned || Object.keys(cleaned).length === 0) return;
   try {
     await setDoc(doc(db, 'businesses', businessId), cleaned, { merge: true });
+    const updatedKeys = Object.keys(cleaned);
+    const isOnlyLoginHeartbeat = updatedKeys.length === 1 && updatedKeys[0] === 'lastLoginAt';
+    if (!isOnlyLoginHeartbeat) {
+      scheduleOwnerTenantDirtyPing({
+        businessId,
+        scopes: ['business'],
+        reason: 'owner_business_update',
+      });
+    }
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, path);
   }
@@ -1484,15 +1499,19 @@ export function subscribeToTenantProductsDelta(
   };
 }
 
+function stripFirestoreProductSearchArrays<T extends Record<string, any>>(product: T): T {
+  const { searchTokens: _tokens, searchPrefixes: _prefixes, ...rest } = product;
+  return rest as T;
+}
+
 export async function saveProductToFirestore(product: Product): Promise<void> {
   if (!db || !auth.currentUser || product.businessId === 'biz-demo' || product.id.startsWith('prod-demo-')) return;
   const path = `products/${product.id}`;
-  const payload: Product = {
+  const payload: Product = stripFirestoreProductSearchArrays({
     ...product,
-    ...buildProductSearchIndexFields({ ...product, isDeleted: false }),
     updatedAt: product.updatedAt || new Date().toISOString(),
     isDeleted: false,
-  };
+  });
   try {
     await setDoc(doc(db, 'products', product.id), sanitizeForFirestore(payload));
   } catch (error) {
@@ -1512,12 +1531,13 @@ export async function batchSaveProductsToFirestore(products: Product[]): Promise
     chunk.forEach((product) => {
       batch.set(
         doc(db, 'products', product.id),
-        sanitizeForFirestore({
-          ...product,
-          ...buildProductSearchIndexFields({ ...product, isDeleted: false }),
-          updatedAt: product.updatedAt || nowIso,
-          isDeleted: false,
-        })
+        sanitizeForFirestore(
+          stripFirestoreProductSearchArrays({
+            ...product,
+            updatedAt: product.updatedAt || nowIso,
+            isDeleted: false,
+          })
+        )
       );
     });
     try {
@@ -1685,6 +1705,11 @@ export async function saveLocationToFirestore(loc: Location): Promise<void> {
         : {}),
     };
     await setDoc(doc(db, 'locations', loc.id), sanitizeForFirestore(safeLocation), { merge: true });
+    scheduleOwnerTenantDirtyPing({
+      businessId: loc.businessId,
+      scopes: ['locations'],
+      reason: 'owner_location_save',
+    });
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
   }
@@ -1726,6 +1751,11 @@ export async function saveCashierToFirestore(cashier: Cashier): Promise<void> {
       pin: '••••••••',
     };
     await setDoc(doc(db, 'cashiers', cashier.id), sanitizeForFirestore(publicDoc));
+    scheduleOwnerTenantDirtyPing({
+      businessId: cashier.businessId,
+      scopes: ['business'],
+      reason: 'owner_cashier_save',
+    });
 
     // Only Super Admin can write directly to private credentials subcollection; staff PINs use server vault
     if (
@@ -2317,10 +2347,7 @@ export async function seedInitialTenantDataToFirestore(params: {
         .forEach((p) => {
           ops.push({
             ref: doc(db, 'products', p.id),
-            data: sanitizeForFirestore({
-              ...p,
-              ...buildProductSearchIndexFields(p),
-            }),
+            data: sanitizeForFirestore(stripFirestoreProductSearchArrays(p)),
           });
           counts.products++;
         });
@@ -3341,6 +3368,61 @@ export async function getTenantCustomersFromFirestore(
   }
 }
 
+export function mergeCustomerCreditLedgerEntries(
+  subcollectionEntries: CustomerCreditLedgerEntry[] | undefined | null,
+  legacyEntries: CustomerCreditLedgerEntry[] | undefined | null
+): CustomerCreditLedgerEntry[] {
+  const mergedMap = new Map<string, CustomerCreditLedgerEntry>();
+  if (Array.isArray(legacyEntries)) {
+    for (const row of legacyEntries) {
+      if (!row || !row.id) continue;
+      mergedMap.set(String(row.id), row);
+    }
+  }
+  if (Array.isArray(subcollectionEntries)) {
+    for (const row of subcollectionEntries) {
+      if (!row || !row.id) continue;
+      mergedMap.set(String(row.id), row);
+    }
+  }
+  return Array.from(mergedMap.values()).sort((a, b) => {
+    const aMs = Date.parse(a.timestamp || '') || 0;
+    const bMs = Date.parse(b.timestamp || '') || 0;
+    if (bMs !== aMs) return bMs - aMs;
+    return String(b.id).localeCompare(String(a.id));
+  });
+}
+
+export async function getCustomerCreditLedgerFromFirestore(
+  customerId: string,
+  maxDocs = 120
+): Promise<CustomerCreditLedgerEntry[]> {
+  if (!db || !customerId || isDemoRecordId(customerId) || !auth.currentUser || isFirestoreQuotaCooldownActive()) {
+    return [];
+  }
+  const cleanCustomerId = String(customerId).trim();
+  const cappedLimit = Math.max(1, Math.min(250, Math.floor(maxDocs)));
+  try {
+    const q = query(
+      collection(db, 'customers', cleanCustomerId, 'ledger'),
+      orderBy('timestamp', 'desc'),
+      limit(cappedLimit)
+    );
+    const snap = await getDocs(q);
+    return snap.docs.map((d) => ({
+      ...(d.data() as CustomerCreditLedgerEntry),
+      id: (d.data() as any)?.id || d.id,
+    }));
+  } catch (error) {
+    if (!auth.currentUser || isFirestoreQuotaError(error)) {
+      if (isFirestoreQuotaError(error)) markFirestoreQuotaExceeded();
+      return [];
+    }
+    console.warn(`Firestore customer ledger fetch notice for customers/${cleanCustomerId}/ledger:`, error);
+    return [];
+  }
+}
+
 // -------------------------------------------------------------
 // Suppliers Management (Tenant Scoped)
 // -------------------------------------------------------------
@@ -3831,6 +3913,21 @@ async function executeOutboxWriteToFirestore(entry: {
     }
   }
 
+  if (entry.collectionName === 'customer_ledger') {
+    const rawLedger: Record<string, any> = {
+      ...entry.payload,
+      id: entry.docId,
+      businessId: String(entry.payload?.businessId || entry.businessId || '').trim(),
+    };
+    const customerId = String(rawLedger.customerId || '').trim();
+    if (!customerId) {
+      throw new Error('customer_ledger outbox entry is missing customerId.');
+    }
+    const cleanLedger = sanitizeForFirestore(rawLedger);
+    await setDoc(doc(db, 'customers', customerId, 'ledger', entry.docId), cleanLedger, { merge: true });
+    return;
+  }
+
   const rawPayload: Record<string, any> = { ...entry.payload };
   if (entry.collectionName === 'transactions') {
     rawPayload.businessId = rawPayload.businessId || entry.businessId;
@@ -3852,8 +3949,11 @@ async function executeOutboxWriteToFirestore(entry: {
     if (entry.collectionName === 'products') {
       rawPayload.updatedAt = rawPayload.updatedAt || new Date().toISOString();
       rawPayload.isDeleted = Boolean(rawPayload.isDeleted);
-      Object.assign(rawPayload, buildProductSearchIndexFields(rawPayload));
+      delete rawPayload.searchTokens;
+      delete rawPayload.searchPrefixes;
     }
+  } else if (entry.collectionName === 'customers') {
+    delete rawPayload.ledger;
   }
 
   if (entry.collectionName === 'cashiers') {

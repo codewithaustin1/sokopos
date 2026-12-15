@@ -310,6 +310,7 @@ import {
   ServerProductSearchResponse,
   syncR2InventoryMirrorOnServer,
 } from '../lib/posServerApi';
+import { scheduleOwnerTenantDirtyPing } from '../lib/tenantSyncPing';
 import {
   createOpfsBinarySnapshot,
   verifyOpfsSnapshot,
@@ -7162,6 +7163,23 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     }
 
     const openingBalance = data.storeCreditBalance || 0;
+    const nowIso = new Date().toISOString();
+    const custId = `cust-${Date.now()}-${Math.floor(100 + Math.random() * 900)}`;
+    const openingLedgerEntry: CustomerCreditLedgerEntry | null =
+      openingBalance !== 0
+        ? {
+            id: `ledg-${Date.now()}`,
+            businessId: activeBusinessId,
+            customerId: custId,
+            timestamp: nowIso,
+            type: openingBalance > 0 ? 'payment_received' : 'sale_credit',
+            amount: openingBalance,
+            balanceAfter: openingBalance,
+            notes: 'Opening store credit balance',
+            recordedByCashierId: currentCashier?.id,
+            recordedByCashierName: currentCashier?.name,
+          }
+        : null;
     const newCust: Customer = {
       ...data,
       name: trimmedName,
@@ -7170,7 +7188,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       address: clampStringField(data.address, 250),
       notes: clampStringField(data.notes, 500),
       kraPin: pinCheck.normalized,
-      id: `cust-${Date.now()}-${Math.floor(100 + Math.random() * 900)}`,
+      id: custId,
       businessId: activeBusinessId,
       totalSpent: 0,
       visitCount: 0,
@@ -7178,21 +7196,10 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       storeCreditBalance: openingBalance,
       creditLimit: data.creditLimit || 0,
       isCreditAllowed: data.isCreditAllowed ?? true,
-      firstVisitAt: new Date().toISOString(),
-      lastVisitAt: new Date().toISOString(),
-      createdAt: new Date().toISOString(),
-      ledger: openingBalance !== 0 ? [
-        {
-          id: `ledg-${Date.now()}`,
-          timestamp: new Date().toISOString(),
-          type: openingBalance > 0 ? 'payment_received' : 'sale_credit',
-          amount: openingBalance,
-          balanceAfter: openingBalance,
-          notes: 'Opening store credit balance',
-          recordedByCashierId: currentCashier?.id,
-          recordedByCashierName: currentCashier?.name,
-        }
-      ] : [],
+      firstVisitAt: nowIso,
+      lastVisitAt: nowIso,
+      createdAt: nowIso,
+      ledger: openingLedgerEntry ? [openingLedgerEntry] : [],
     };
 
     setAllCustomers((prev) => [newCust, ...prev]);
@@ -7204,6 +7211,16 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       payload: newCust,
       label: `Customer ${newCust.name}`,
     });
+    if (openingLedgerEntry) {
+      void queueMutationToOutbox({
+        businessId: activeBusinessId,
+        collectionName: 'customer_ledger',
+        docId: openingLedgerEntry.id,
+        operation: 'upsert',
+        payload: openingLedgerEntry,
+        label: `Opening ledger ${newCust.name}`,
+      });
+    }
 
     logAdminActivity({
       category: 'customer',
@@ -7444,10 +7461,14 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     const cust = allCustomers.find((c) => c.id === customerId);
     if (!cust) return;
 
+    const nowIso = new Date().toISOString();
+    const targetBizId = cust.businessId || activeBusinessId;
     const newBalance = Number(((cust.storeCreditBalance || 0) + amountChange).toFixed(2));
     const ledgerEntry: CustomerCreditLedgerEntry = {
       id: `ledg-${Date.now()}-${Math.floor(100 + Math.random() * 900)}`,
-      timestamp: new Date().toISOString(),
+      businessId: targetBizId,
+      customerId,
+      timestamp: nowIso,
       type: amountChange >= 0 ? 'payment_received' : 'adjustment',
       amount: amountChange,
       balanceAfter: newBalance,
@@ -7461,7 +7482,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       ...cust,
       storeCreditBalance: newBalance,
       ledger: [ledgerEntry, ...(cust.ledger || [])],
-      updatedAt: new Date().toISOString(),
+      updatedAt: nowIso,
     };
 
     setAllCustomers((prev) => prev.map((c) => (c.id === customerId ? updatedCust : c)));
@@ -7471,12 +7492,24 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     }
 
     void queueMutationToOutbox({
-      businessId: cust.businessId || activeBusinessId,
+      businessId: targetBizId,
       collectionName: 'customers',
       docId: customerId,
       operation: 'upsert',
       payload: updatedCust,
+      scopedFields: {
+        storeCreditBalance: newBalance,
+        updatedAt: nowIso,
+      },
       label: `Credit adjust ${cust.name}`,
+    });
+    void queueMutationToOutbox({
+      businessId: targetBizId,
+      collectionName: 'customer_ledger',
+      docId: ledgerEntry.id,
+      operation: 'upsert',
+      payload: ledgerEntry,
+      label: `Ledger entry ${cust.name}`,
     });
 
     logAdminActivity({
@@ -11560,7 +11593,23 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         if (commitRes.updatedCustomer) {
           const committedCust = commitRes.updatedCustomer;
           setAllCustomers((prev) =>
-            prev.map((c) => (c.id === committedCust.id ? committedCust : c))
+            prev.map((c) => {
+              if (c.id !== committedCust.id) return c;
+              const baseLedger = Array.isArray(committedCust.ledger)
+                ? committedCust.ledger
+                : Array.isArray(c.ledger)
+                ? c.ledger
+                : [];
+              const mergedLocalLedger =
+                commitRes.createdLedgerEntry &&
+                !baseLedger.some((entry) => entry.id === commitRes.createdLedgerEntry!.id)
+                  ? [commitRes.createdLedgerEntry, ...baseLedger]
+                  : baseLedger;
+              return {
+                ...committedCust,
+                ...(mergedLocalLedger.length > 0 ? { ledger: mergedLocalLedger } : {}),
+              };
+            })
           );
           checkoutBridgeRef.current?.setSelectedCustomer(null);
         } else if (customer) {
@@ -11985,12 +12034,26 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
 
   const initialC2BLoadedRef = useRef<boolean>(false);
   const seenC2BTransIdsRef = useRef<Set<string>>(new Set());
+  const staffDirtyVersionRef = useRef<Record<string, number>>({});
+  const triggerStaffPullRef = useRef<((forceBypass?: boolean) => void) | null>(null);
 
   useEffect(() => {
     initialC2BLoadedRef.current = false;
     seenC2BTransIdsRef.current.clear();
 
-    if (!currentUser || !activeBusinessId || isDemoBusinessId(activeBusinessId) || !hasVerifiedDarajaForTenant) {
+    const isStaffRelaySession = Boolean(
+      !auth.currentUser &&
+        currentUserProvider === 'credentials' &&
+        getStaffTerminalToken() &&
+        currentUserBusinessId === activeBusinessId
+    );
+
+    if (
+      !currentUser ||
+      !activeBusinessId ||
+      isDemoBusinessId(activeBusinessId) ||
+      (!hasVerifiedDarajaForTenant && !isStaffRelaySession)
+    ) {
       setC2bReceipts([]);
       setC2bStreamStatus('idle');
       setDismissedC2BIds([]);
@@ -11998,14 +12061,33 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       return;
     }
 
+    if (!hasVerifiedDarajaForTenant) {
+      setC2bReceipts([]);
+      setC2bStreamStatus('idle');
+      setDismissedC2BIds([]);
+      setPendingCheckoutC2BReceipt(null);
+    }
+
     let cancelled = false;
     let unsubAuth: (() => void) | undefined;
     let unsubSnapshot: (() => void) | undefined;
     let unsubSse: (() => void) | undefined;
     let pollTimer: ReturnType<typeof setInterval> | null = null;
+    let sseDirtyDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const scheduleSseDirtyPull = () => {
+      if (cancelled || !isStaffRelaySession) return;
+      if (sseDirtyDebounceTimer) clearTimeout(sseDirtyDebounceTimer);
+      sseDirtyDebounceTimer = setTimeout(() => {
+        sseDirtyDebounceTimer = null;
+        if (!cancelled) {
+          triggerStaffPullRef.current?.(false);
+        }
+      }, 320);
+    };
 
     const handleIncomingReceiptsSnapshot = (incoming: DarajaC2BReceipt[]) => {
-      if (cancelled) return;
+      if (cancelled || !hasVerifiedDarajaForTenant) return;
       const list = Array.isArray(incoming) ? incoming.slice(0, 120) : [];
       const seen = seenC2BTransIdsRef.current;
 
@@ -12047,7 +12129,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     };
 
     const pollInboxOnce = async () => {
-      if (cancelled) return;
+      if (cancelled || !hasVerifiedDarajaForTenant) return;
       const token = await getC2BAuthToken();
       if (cancelled) return;
       if (!token) {
@@ -12067,7 +12149,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     };
 
     const startSlowPollingFallback = () => {
-      if (cancelled || pollTimer) return;
+      if (cancelled || pollTimer || !hasVerifiedDarajaForTenant) return;
       setC2bStreamStatus('connecting');
       void pollInboxOnce();
       pollTimer = setInterval(() => {
@@ -12082,15 +12164,36 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       unsubSse = subscribeToDarajaC2BStream({
         businessId: activeBusinessId,
         locationId: currentLocation.id,
+        includeC2B: hasVerifiedDarajaForTenant,
         getToken: getC2BAuthToken,
         onStatusChange: (status) => {
-          if (!cancelled) setC2bStreamStatus(status);
+          if (!cancelled && hasVerifiedDarajaForTenant) setC2bStreamStatus(status);
         },
         onSnapshot: (receipts) => {
           handleIncomingReceiptsSnapshot(receipts);
         },
+        onSnapshotMeta: (meta) => {
+          if (cancelled || !isStaffRelaySession) return;
+          if (typeof meta?.dirtyVersion === 'number' && meta.dirtyVersion > 0) {
+            const knownVer = staffDirtyVersionRef.current[activeBusinessId] || 0;
+            if (knownVer === 0) {
+              staffDirtyVersionRef.current[activeBusinessId] = meta.dirtyVersion;
+              void setTerminalMeta(`staffDirtyVersion:${activeBusinessId}`, meta.dirtyVersion).catch(() => {});
+            } else if (meta.dirtyVersion > knownVer) {
+              scheduleSseDirtyPull();
+            }
+          }
+        },
+        onTenantDirty: (event) => {
+          if (cancelled || !isStaffRelaySession) return;
+          if (event?.businessId && event.businessId !== activeBusinessId) return;
+          const knownVer = staffDirtyVersionRef.current[activeBusinessId] || 0;
+          if (typeof event?.dirtyVersion === 'number' && event.dirtyVersion > knownVer) {
+            scheduleSseDirtyPull();
+          }
+        },
         onEvent: (_event, receipt) => {
-          if (cancelled || !receipt?.transId) return;
+          if (cancelled || !hasVerifiedDarajaForTenant || !receipt?.transId) return;
           const seen = seenC2BTransIdsRef.current;
           const isNewAvailable = !seen.has(receipt.transId) && receipt.status === 'available';
           seen.add(receipt.transId);
@@ -12103,7 +12206,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         onFatalFallback: (reason) => {
           if (cancelled) return;
           stopSse();
-          if (reason === 'unsupported') {
+          if (reason === 'unsupported' && hasVerifiedDarajaForTenant) {
             startSlowPollingFallback();
           }
         },
@@ -12112,7 +12215,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
 
     const attachFirestoreOrFallback = () => {
       if (cancelled) return;
-      if (auth.currentUser && !isFirestoreQuotaCooldownActive()) {
+      if (hasVerifiedDarajaForTenant && auth.currentUser && !isFirestoreQuotaCooldownActive()) {
         stopPolling();
         stopSse();
         if (unsubSnapshot) {
@@ -12138,7 +12241,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
             startAuthenticatedSse();
           }
         );
-      } else {
+      } else if (isStaffRelaySession || hasVerifiedDarajaForTenant) {
         startAuthenticatedSse();
       }
     };
@@ -12146,13 +12249,17 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     attachFirestoreOrFallback();
     unsubAuth = onAuthStateChanged(auth, (fbUser) => {
       if (cancelled) return;
-      if (fbUser && !unsubSnapshot && !isFirestoreQuotaCooldownActive()) {
+      if (fbUser && hasVerifiedDarajaForTenant && !unsubSnapshot && !isFirestoreQuotaCooldownActive()) {
         attachFirestoreOrFallback();
       }
     });
 
     return () => {
       cancelled = true;
+      if (sseDirtyDebounceTimer) {
+        clearTimeout(sseDirtyDebounceTimer);
+        sseDirtyDebounceTimer = null;
+      }
       stopPolling();
       stopSse();
       if (unsubSnapshot) unsubSnapshot();
@@ -12160,6 +12267,8 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     };
   }, [
     currentUser?.id,
+    currentUserProvider,
+    currentUserBusinessId,
     activeBusinessId,
     currentLocation.id,
     hasVerifiedDarajaForTenant,
@@ -12688,9 +12797,12 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         const custId = targetTx.customerId;
         const matchingCust = allCustomers.find((c) => (custId && c.id === custId) || (customerPhone && c.phone === customerPhone));
         if (matchingCust) {
+          const targetCustBizId = matchingCust.businessId || activeBusinessId;
           const newCreditBalance = Number(((matchingCust.storeCreditBalance || 0) + newRefundRecord.totalRefund).toFixed(2));
           const ledgerEntry: CustomerCreditLedgerEntry = {
             id: `ledg-${Date.now()}-${Math.floor(100 + Math.random() * 900)}`,
+            businessId: targetCustBizId,
+            customerId: matchingCust.id,
             timestamp,
             type: 'refund_credit',
             amount: newRefundRecord.totalRefund,
@@ -12711,12 +12823,24 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
             checkoutBridgeRef.current.setSelectedCustomer(updatedCust);
           }
           void queueMutationToOutbox({
-            businessId: matchingCust.businessId || activeBusinessId,
+            businessId: targetCustBizId,
             collectionName: 'customers',
             docId: matchingCust.id,
             operation: 'upsert',
             payload: updatedCust,
+            scopedFields: {
+              storeCreditBalance: newCreditBalance,
+              updatedAt: timestamp,
+            },
             label: `Refund store credit ${matchingCust.name}`,
+          });
+          void queueMutationToOutbox({
+            businessId: targetCustBizId,
+            collectionName: 'customer_ledger',
+            docId: ledgerEntry.id,
+            operation: 'upsert',
+            payload: ledgerEntry,
+            label: `Refund ledger ${matchingCust.name}`,
           });
         }
       }
@@ -13992,6 +14116,13 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
 
       const nowIso = new Date().toISOString();
       if (report.ackedCount > 0) {
+        if (auth.currentUser) {
+          scheduleOwnerTenantDirtyPing({
+            businessId: activeBusinessId,
+            scopes: ['catalog', 'transactions', 'ops'],
+            reason: 'owner_outbox_flush',
+          });
+        }
         setAllTransactions((prev) =>
           prev.map((t) =>
             t.businessId === activeBusinessId && !t.syncedToCloud && !stillPendingDocIds.has(`transactions:${t.id}`) && !stillPendingDocIds.has(`atomic_sales:${t.id}`)
@@ -14319,19 +14450,37 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
 
     let cancelled = false;
     let pullInFlight = false;
+    let pullQueued = false;
 
-    const runStaffPull = async () => {
-      if (cancelled || pullInFlight) return;
+    const runStaffPull = async (forceBypassDirtyCheck = false) => {
+      if (cancelled) return;
+      if (pullInFlight) {
+        pullQueued = true;
+        return;
+      }
       pullInFlight = true;
       lastStaffPullAtRef.current = Date.now();
       try {
         const prevCursor = staffSyncCursorRef.current[activeBusinessId] || {};
+        const knownDirtyVersion = !forceBypassDirtyCheck
+          ? staffDirtyVersionRef.current[activeBusinessId] || null
+          : null;
         const pull = await pullStaffSyncViaServer({
           txSince: prevCursor.txSince,
           productSince: prevCursor.productSince,
           mirrorUpdatedAt: prevCursor.mirrorUpdatedAt || r2MirrorLastSyncedAt,
+          dirtyVersion: knownDirtyVersion,
         });
         if (cancelled || !pull.success || pull.businessId !== activeBusinessId) return;
+
+        if (typeof pull.dirtyVersion === 'number' && pull.dirtyVersion > 0) {
+          staffDirtyVersionRef.current[activeBusinessId] = pull.dirtyVersion;
+          void setTerminalMeta(`staffDirtyVersion:${activeBusinessId}`, pull.dirtyVersion).catch(() => {});
+        }
+
+        if (pull.unchanged) {
+          return;
+        }
 
         let nextTxSince = prevCursor.txSince;
         if (Array.isArray(pull.transactions) && pull.transactions.length > 0) {
@@ -14421,20 +14570,28 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         }
       } finally {
         pullInFlight = false;
+        if (pullQueued && !cancelled) {
+          pullQueued = false;
+          void runStaffPull(false);
+        }
       }
+    };
+
+    triggerStaffPullRef.current = (forceBypass = false) => {
+      void runStaffPull(forceBypass);
     };
 
     const intervalId = setInterval(() => {
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
         return;
       }
-      void runStaffPull();
+      void runStaffPull(false);
     }, 30_000);
 
     const handleVisibilityChange = () => {
       if (typeof document === 'undefined' || document.visibilityState !== 'visible') return;
       if (Date.now() - lastStaffPullAtRef.current >= 15_000) {
-        void runStaffPull();
+        void runStaffPull(false);
       }
     };
 
@@ -14444,6 +14601,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
 
     return () => {
       cancelled = true;
+      triggerStaffPullRef.current = null;
       clearInterval(intervalId);
       if (typeof document !== 'undefined') {
         document.removeEventListener('visibilitychange', handleVisibilityChange);
@@ -16802,6 +16960,10 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
                 if (maxBootstrapTxTs) {
                   txDeltaCursorRef.current[targetBizId] = maxBootstrapTxTs;
                   void setTerminalMeta(`txDeltaCursor:${targetBizId}`, maxBootstrapTxTs).catch(() => {});
+                }
+                if (typeof bootstrapRes.dirtyVersion === 'number' && bootstrapRes.dirtyVersion > 0) {
+                  staffDirtyVersionRef.current[targetBizId] = bootstrapRes.dirtyVersion;
+                  void setTerminalMeta(`staffDirtyVersion:${targetBizId}`, bootstrapRes.dirtyVersion).catch(() => {});
                 }
 
                 const bootstrapStaff = (bootstrapRes.cashiers || []).filter((u) => u.businessId === targetBizId);
@@ -19314,6 +19476,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         } catch {}
 
         // Clear cached IndexedDB tenant stores while preserving business-scoped sync_outbox
+        staffDirtyVersionRef.current = {};
         await clearTenantTerminalCacheKeepOutbox().catch((err) => {
           console.warn('IndexedDB tenant cache teardown notice:', err);
         });

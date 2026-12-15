@@ -6,6 +6,7 @@ import type {
   CartItem,
   Category,
   Customer,
+  CustomerCreditLedgerEntry,
   Location,
   PaymentMethod,
   Product,
@@ -122,6 +123,7 @@ export interface AtomicSaleCommitResponse {
   transaction?: Transaction;
   updatedProducts?: Product[];
   updatedCustomer?: Customer | null;
+  createdLedgerEntry?: CustomerCreditLedgerEntry | null;
   updatedRollup?: Record<string, any> | null;
   updatedC2BReceipt?: Record<string, any> | null;
   conflicts?: SaleStockConflict[];
@@ -402,6 +404,52 @@ export async function commitAtomicSaleOnServer(
       code: 'NETWORK_UNREACHABLE',
       error: err?.message || 'Unable to reach checkout server.',
       networkError: true,
+    };
+  }
+}
+
+export async function fetchCustomerLedgerOnServer(
+  businessId: string,
+  customerId: string
+): Promise<{
+  ok: boolean;
+  entries: CustomerCreditLedgerEntry[];
+  error?: string;
+}> {
+  const token = await resolvePosCallerBearerToken();
+  if (!token || !businessId || !customerId) {
+    return { ok: false, entries: [], error: 'Missing session or customer identifier.' };
+  }
+
+  try {
+    const resp = await fetch(
+      resolveApiUrl(
+        `/api/customers/${encodeURIComponent(customerId)}/ledger?businessId=${encodeURIComponent(businessId)}`
+      ),
+      {
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${token}`,
+        },
+      }
+    );
+    const data: any = await resp.json().catch(() => ({}));
+    if (!resp.ok || !data?.success) {
+      return {
+        ok: false,
+        entries: [],
+        error: data?.error || `HTTP ${resp.status}`,
+      };
+    }
+    return {
+      ok: true,
+      entries: Array.isArray(data.entries) ? (data.entries as CustomerCreditLedgerEntry[]) : [],
+    };
+  } catch (err: any) {
+    return {
+      ok: false,
+      entries: [],
+      error: err?.message || 'Failed to load customer ledger.',
     };
   }
 }

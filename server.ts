@@ -82,6 +82,7 @@ import {
 } from './src/server/darajaMerchantVault';
 import {
   attachSaleToClaimedC2BReceipt,
+  broadcastTenantDirtyEvent,
   buildCleanDarajaC2BUrlsAsync,
   claimC2BReceipt,
   formatC2BPayerDetails,
@@ -94,9 +95,15 @@ import {
   type C2BSseEventType,
 } from './src/server/darajaC2BInbox';
 import {
+  getCachedBusinessStatus,
+  invalidateCachedBusinessStatus,
+  setCachedBusinessStatus,
+} from './src/server/businessStatusCache';
+import {
   commitCloudWrite,
   deleteCloudDoc,
   formatCloudErrorSummary,
+  formatFirestoreFieldMaskPath,
   getCloudDoc,
   getCloudDocWithMeta,
   getServerFirestoreQuotaStatus,
@@ -116,6 +123,12 @@ import {
   readR2InventoryMirror,
   upsertR2InventoryMirrorSnapshot,
 } from './src/server/r2InventoryMirror';
+import {
+  bumpTenantDirtyStamp,
+  getTenantDirtyStamp,
+  onTenantDirtyStampBump,
+  type TenantDirtyScope,
+} from './src/server/tenantSyncStamp';
 import {
   CANONICAL_ORIGIN,
   injectRouteSeoIntoHtml,
@@ -142,7 +155,6 @@ import {
   redactPiiInText,
   validateKraPinStrict,
 } from './src/utils/privacyAndKraSecurity';
-import { buildProductSearchIndexFields } from './src/utils/productSearchIndex';
 import { searchTenantProductsServer } from './src/server/productSearchServer';
 import { commitAtomicSaleServer } from './src/server/atomicSaleServer';
 import {
@@ -2727,10 +2739,11 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
         return queryFirestoreDocs('transactions', 'businessId', targetBizId, 100).catch(() => []);
       })();
 
-      const [catalogRes, transactions, rawCashiers] = await Promise.all([
+      const [catalogRes, transactions, rawCashiers, dirtyStamp] = await Promise.all([
         catalogLocationsCategoriesPromise,
         transactionsPromise,
         queryFirestoreDocs('cashiers', 'businessId', targetBizId, 100).catch(() => []),
+        getTenantDirtyStamp(targetBizId),
       ]);
 
       const maskedCashiers = (Array.isArray(rawCashiers) ? rawCashiers : [])
@@ -2753,6 +2766,8 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
         cashiers: maskedCashiers,
         productsMode: catalogRes.productsMode,
         mirrorUpdatedAt: catalogRes.mirrorUpdatedAt,
+        dirtyVersion: dirtyStamp.dirtyVersion,
+        lastChangeAt: dirtyStamp.lastChangeAt,
         crmDeferred: true,
       });
     } catch (err: any) {
@@ -2786,6 +2801,7 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
     'transactions',
     'products',
     'customers',
+    'customer_ledger',
     'suppliers',
     'categories',
     'stock_transfers',
@@ -2835,8 +2851,8 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
         });
       }
 
-      const bizDoc = await getFirestoreDoc('businesses', targetBizId).catch(() => null);
-      if (bizDoc && bizDoc.status === 'suspended') {
+      const bizStatus = await getCachedBusinessStatus(targetBizId);
+      if (bizStatus.exists && bizStatus.status === 'suspended') {
         return res.status(403).json({
           success: false,
           code: 'SUBSCRIPTION_SUSPENDED',
@@ -2851,6 +2867,15 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
 
       const ackedIds: string[] = [];
       const failed: Array<{ id: string; error: string; retryable: boolean }> = [];
+      const touchedScopes = new Set<TenantDirtyScope>();
+      const recordAck = (mutId: string, colName: string) => {
+        ackedIds.push(mutId);
+        if (colName === 'products' || colName === 'categories') touchedScopes.add('catalog');
+        else if (colName === 'transactions') touchedScopes.add('transactions');
+        else if (colName === 'locations') touchedScopes.add('locations');
+        else if (colName === 'cashiers') touchedScopes.add('business');
+        else touchedScopes.add('ops');
+      };
 
       for (const mut of rawMutations) {
         const mutId = String(mut?.id || '');
@@ -2896,7 +2921,7 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
               { isDeleted: true, updatedAt: new Date().toISOString() },
               ['isDeleted', 'updatedAt']
             );
-            if (ok) ackedIds.push(mutId);
+            if (ok) recordAck(mutId, col);
             else failed.push({ id: mutId, error: 'Failed to archive product in Firestore.', retryable: true });
             continue;
           }
@@ -2909,7 +2934,7 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
               }
             );
             if (delResp.ok || delResp.status === 404) {
-              ackedIds.push(mutId);
+              recordAck(mutId, col);
             } else {
               failed.push({ id: mutId, error: `Delete returned HTTP ${delResp.status}`, retryable: true });
             }
@@ -2919,12 +2944,44 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
           continue;
         }
 
-        if (scopedFields && Object.keys(scopedFields).length > 0 && col === 'products') {
+        if (scopedFields && Object.keys(scopedFields).length > 0 && (col === 'products' || col === 'customers')) {
           const fieldPaths = Object.keys(scopedFields);
           const nestedData = expandDottedFieldMap(scopedFields);
-          const ok = await patchFirestoreDoc('products', docId, nestedData, fieldPaths);
+          const ok = await patchFirestoreDoc(col, docId, nestedData, fieldPaths);
           if (ok) {
-            ackedIds.push(mutId);
+            recordAck(mutId, col);
+            continue;
+          }
+        }
+
+        if (col === 'customer_ledger') {
+          const customerId = String(payload?.customerId || '').trim();
+          if (!/^[a-zA-Z0-9_-]{1,128}$/.test(customerId) || !/^[a-zA-Z0-9_-]{1,128}$/.test(docId)) {
+            failed.push({
+              id: mutId,
+              error: 'Invalid customerId or ledger entry docId.',
+              retryable: false,
+            });
+            continue;
+          }
+          const parentCustomer = await getCloudDocWithMeta('customers', customerId).catch(() => null);
+          if (parentCustomer?.exists && parentCustomer.data?.businessId && parentCustomer.data.businessId !== targetBizId) {
+            failed.push({
+              id: mutId,
+              error: 'Cross-tenant customer ledger write blocked.',
+              retryable: false,
+            });
+            continue;
+          }
+          const cleanLedgerDoc: Record<string, any> = {
+            ...payload,
+            id: docId,
+            businessId: targetBizId,
+            customerId,
+          };
+          const ok = await patchFirestoreDoc(`customers/${encodeURIComponent(customerId)}/ledger`, docId, cleanLedgerDoc);
+          if (ok) {
+            recordAck(mutId, col);
             continue;
           }
         }
@@ -2942,7 +2999,8 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
           if (col === 'products') {
             cleanDoc.updatedAt = cleanDoc.updatedAt || new Date().toISOString();
             cleanDoc.isDeleted = Boolean(cleanDoc.isDeleted);
-            Object.assign(cleanDoc, buildProductSearchIndexFields(cleanDoc));
+            delete cleanDoc.searchTokens;
+            delete cleanDoc.searchPrefixes;
           }
           if (col === 'locations') {
             delete cleanDoc.darajaConfig;
@@ -2973,6 +3031,8 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
               cleanDoc.role = normalizeAllowedStaffRole(cleanDoc.role);
             }
           }
+        } else if (col === 'customers') {
+          delete cleanDoc.ledger;
         } else if (col === 'stocktake_audits' && cleanDoc.status === 'approved' && !isManagerRole) {
           failed.push({
             id: mutId,
@@ -2984,10 +3044,17 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
 
         const ok = await patchFirestoreDoc(col, docId, cleanDoc);
         if (ok) {
-          ackedIds.push(mutId);
+          recordAck(mutId, col);
         } else {
           const midQuotaStatus = getServerFirestoreQuotaStatus();
           if (midQuotaStatus.active) {
+            if (ackedIds.length > 0) {
+              void bumpTenantDirtyStamp({
+                businessId: targetBizId,
+                scopes: Array.from(touchedScopes),
+                reason: 'staff_sync_outbox_partial',
+              }).catch(() => {});
+            }
             return res.status(503).json({
               success: false,
               code: 'FIRESTORE_QUOTA_EXCEEDED',
@@ -2998,6 +3065,14 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
           }
           failed.push({ id: mutId, error: 'Firestore sync patch failed.', retryable: true });
         }
+      }
+
+      if (ackedIds.length > 0) {
+        void bumpTenantDirtyStamp({
+          businessId: targetBizId,
+          scopes: Array.from(touchedScopes),
+          reason: 'staff_sync_outbox',
+        }).catch(() => {});
       }
 
       return res.json({ success: true, ackedIds, failed });
@@ -3122,6 +3197,70 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
     }
   });
 
+  // Lazy-load customer credit ledger subcollection (`customers/{id}/ledger`) for Staff PIN & web clients
+  app.get('/api/customers/:customerId/ledger', async (req, res) => {
+    try {
+      const targetBizId = String(req.query.businessId || '').trim();
+      const customerId = String(req.params.customerId || '').trim();
+      const caller = await resolveTenantSearchOrPosCaller(req, res, targetBizId);
+      if (!caller) return;
+
+      if (!/^[a-zA-Z0-9_-]{1,128}$/.test(customerId)) {
+        return res.status(400).json({ success: false, entries: [], error: 'Invalid customerId.' });
+      }
+
+      const custMeta = await getCloudDocWithMeta('customers', customerId, caller.fallbackBearerToken);
+      if (!custMeta) {
+        return res.status(503).json({
+          success: false,
+          entries: [],
+          error: 'Cloud database temporarily unavailable.',
+        });
+      }
+      if (!custMeta.exists || !custMeta.data || custMeta.data.businessId !== caller.businessId) {
+        return res.status(404).json({
+          success: false,
+          entries: [],
+          error: 'Customer profile not found for this business.',
+        });
+      }
+
+      const qRes = await runCloudStructuredQuery(
+        {
+          from: [{ collectionId: 'ledger' }],
+          orderBy: [{ field: { fieldPath: 'timestamp' }, direction: 'DESCENDING' }],
+          limit: 120,
+        },
+        caller.fallbackBearerToken,
+        { collection: 'customers', docId: customerId }
+      );
+
+      if (!qRes.ok) {
+        if (qRes.quotaExhausted && qRes.retryAfterSeconds) {
+          res.setHeader('Retry-After', String(qRes.retryAfterSeconds));
+        }
+        return res.status(503).json({
+          success: false,
+          entries: [],
+          quotaExhausted: Boolean(qRes.quotaExhausted),
+          error: qRes.error || 'Failed to read customer ledger subcollection.',
+        });
+      }
+
+      return res.json({
+        success: true,
+        entries: qRes.docs.map((d) => d.data),
+      });
+    } catch (err: any) {
+      console.error('Error in /api/customers/:customerId/ledger:', err);
+      return res.status(500).json({
+        success: false,
+        entries: [],
+        error: 'Failed to load customer ledger entries.',
+      });
+    }
+  });
+
   // Sync & Warm Tenant Cloudflare R2 Inventory Fallback Mirror (Catalog mutations, CSV imports, periodic sync)
   app.post('/api/products/mirror/sync', async (req, res) => {
     try {
@@ -3155,6 +3294,22 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
         replaceCatalog: Boolean(body.replaceCatalog),
         source,
       });
+
+      const shouldBumpMirrorStamp =
+        syncRes.ok &&
+        (source === 'catalog_mutation' ||
+          source === 'csv_import' ||
+          source === 'atomic_sale_patch' ||
+          Boolean(body.bumpStamp));
+      if (shouldBumpMirrorStamp) {
+        const scopes: TenantDirtyScope[] = ['catalog'];
+        if (locations && locations.length > 0) scopes.push('locations');
+        void bumpTenantDirtyStamp({
+          businessId: caller.businessId,
+          scopes,
+          reason: source === 'csv_import' ? 'csv_import' : 'catalog_mutation',
+        }).catch(() => {});
+      }
 
       return res.json({
         success: syncRes.ok,
@@ -3521,8 +3676,15 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
         fallbackBearerToken: caller.fallbackBearerToken,
       });
 
-      if (result.ok && dispatchType === 'daily_eod') {
-        invalidateDailyShiftSummaryScheduleCache(caller.businessId);
+      if (result.ok) {
+        if (dispatchType === 'daily_eod') {
+          invalidateDailyShiftSummaryScheduleCache(caller.businessId);
+        }
+        void bumpTenantDirtyStamp({
+          businessId: caller.businessId,
+          scopes: ['ops'],
+          reason: 'shift_summary',
+        }).catch(() => {});
       }
 
       return res.status(result.ok ? 200 : result.status).json({
@@ -3574,6 +3736,19 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
 
   const staffBizDocCache = new Map<string, { doc: Record<string, any> | null; fetchedAtMs: number }>();
 
+  onTenantDirtyStampBump((event) => {
+    if (event.scopes.includes('business') || event.scopes.includes('all')) {
+      staffBizDocCache.delete(event.businessId);
+    }
+    broadcastTenantDirtyEvent({
+      businessId: event.businessId,
+      dirtyVersion: event.dirtyVersion,
+      lastChangeAt: event.lastChangeAt,
+      scopes: event.scopes,
+      reason: event.reason,
+    });
+  });
+
   function parseOptionalIsoCursor(raw: unknown): string | null {
     const clean = String(raw || '').trim();
     if (!clean || clean.length > 64) return null;
@@ -3604,12 +3779,35 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
       const includeSuppliers =
         req.query.includeSuppliers === '1' ||
         String(req.query.includeSuppliers || '').toLowerCase() === 'true';
+      const rawDirtyVersion = Number(req.query.dirtyVersion);
+      const clientDirtyVersion =
+        Number.isFinite(rawDirtyVersion) && rawDirtyVersion > 0 ? Math.floor(rawDirtyVersion) : null;
       const sinceFallback = parseOptionalIsoCursor(req.query.since);
       const txSince = parseOptionalIsoCursor(req.query.txSince) || sinceFallback;
       const productSince = parseOptionalIsoCursor(req.query.productSince) || sinceFallback;
       const clientMirrorUpdatedAt = parseOptionalIsoCursor(req.query.mirrorUpdatedAt);
       const nowMs = Date.now();
       const nowIso = new Date(nowMs).toISOString();
+
+      const stampSnapshot = await getTenantDirtyStamp(targetBizId);
+
+      // Zero-Firestore Short-Circuit: Idle periodic polls whose dirtyVersion matches the server stamp
+      if (
+        !includeOps &&
+        !includeCustomers &&
+        !includeSuppliers &&
+        clientDirtyVersion !== null &&
+        clientDirtyVersion === stampSnapshot.dirtyVersion
+      ) {
+        return res.json({
+          success: true,
+          businessId: targetBizId,
+          unchanged: true,
+          dirtyVersion: stampSnapshot.dirtyVersion,
+          lastChangeAt: stampSnapshot.lastChangeAt,
+          syncedAt: nowIso,
+        });
+      }
 
       // 1. Cached Business Profile (45s TTL for periodic polls; bypassed when includeOps=1)
       const cachedBiz = !includeOps ? staffBizDocCache.get(targetBizId) : undefined;
@@ -3815,6 +4013,9 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
       return res.json({
         success: true,
         businessId: targetBizId,
+        unchanged: false,
+        dirtyVersion: stampSnapshot.dirtyVersion,
+        lastChangeAt: stampSnapshot.lastChangeAt,
         business: sanitizeBusinessForStaffTerminal(bizDoc),
         locations: catalogRes.locations,
         locationsUnchanged: catalogRes.locationsUnchanged,
@@ -3855,6 +4056,56 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
     } catch (err: any) {
       console.error('Error in /api/staff/sync-pull:', err);
       return res.status(500).json({ success: false, error: 'Staff delta pull failed.' });
+    }
+  });
+
+  // Lightweight authenticated ping for direct Firebase owner/manager edits to notify connected Staff PIN terminals
+  app.post('/api/tenant/sync-stamp/ping', async (req, res) => {
+    try {
+      const body = req.body && typeof req.body === 'object' ? req.body : {};
+      const targetBizId = String(body.businessId || '').trim();
+      const caller = await resolveTenantSearchOrPosCaller(req, res, targetBizId);
+      if (!caller) return;
+
+      const allowedScopes = new Set<TenantDirtyScope>([
+        'catalog',
+        'transactions',
+        'business',
+        'locations',
+        'ops',
+        'all',
+      ]);
+      const rawScopes = Array.isArray(body.scopes) ? body.scopes : [];
+      const scopes = rawScopes
+        .map((s: unknown) => String(s || '').trim() as TenantDirtyScope)
+        .filter((s: TenantDirtyScope) => allowedScopes.has(s));
+
+      const reason =
+        typeof body.reason === 'string' && body.reason.trim()
+          ? body.reason.trim().slice(0, 80)
+          : 'owner_direct_save';
+
+      const stamp = await bumpTenantDirtyStamp({
+        businessId: caller.businessId,
+        scopes: scopes.length > 0 ? scopes : ['business'],
+        reason,
+      });
+      if (scopes.length === 0 || scopes.includes('business') || scopes.includes('all')) {
+        await invalidateCachedBusinessStatus(caller.businessId);
+      }
+
+      return res.json({
+        success: true,
+        businessId: caller.businessId,
+        dirtyVersion: stamp.dirtyVersion,
+        lastChangeAt: stamp.lastChangeAt,
+      });
+    } catch (err: any) {
+      console.error('Error in /api/tenant/sync-stamp/ping:', err);
+      return res.status(500).json({
+        success: false,
+        error: 'Failed to bump tenant sync stamp.',
+      });
     }
   });
 
@@ -8942,6 +9193,13 @@ Extract:
       });
     }
 
+    await setCachedBusinessStatus(params.businessId, 'active', true);
+    void bumpTenantDirtyStamp({
+      businessId: params.businessId,
+      scopes: ['business'],
+      reason: 'subscription_activated',
+    }).catch(() => {});
+
     return activatedSubscription;
   }
 
@@ -11084,11 +11342,19 @@ Extract:
       }
     };
 
-    const initialReceipts = await listC2BReceiptsForBusiness(businessId, locationId, 60);
+    const includeC2B = req.query.includeC2B !== '0';
+    const [initialReceipts, currentStamp] = await Promise.all([
+      includeC2B
+        ? listC2BReceiptsForBusiness(businessId, locationId, 60)
+        : Promise.resolve([]),
+      getTenantDirtyStamp(businessId),
+    ]);
     writeSse('snapshot', {
       businessId,
       locationId: locationId || null,
       receipts: initialReceipts,
+      dirtyVersion: currentStamp.dirtyVersion,
+      lastChangeAt: currentStamp.lastChangeAt,
       serverTime: new Date().toISOString(),
     });
 
@@ -11099,6 +11365,9 @@ Extract:
       locationId,
       send: (eventType: C2BSseEventType, receipt) => {
         writeSse(eventType, { receipt });
+      },
+      sendTenantDirty: (payload) => {
+        writeSse('tenant_dirty', payload);
       },
     });
 
@@ -13056,7 +13325,7 @@ Extract:
     if (candidates.length === 0) return false;
 
     const fields: Record<string, any> = {};
-    const paths = fieldPaths || Object.keys(data);
+    const paths = (fieldPaths || Object.keys(data)).map((p) => formatFirestoreFieldMaskPath(p));
     for (const [k, v] of Object.entries(data)) {
       if (v !== undefined) fields[k] = toFirestoreValue(v);
     }

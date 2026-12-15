@@ -20,9 +20,20 @@ import {
   EyeOff,
   ShieldCheck,
   FileCheck,
+  Loader2,
+  RefreshCw,
 } from 'lucide-react';
-import { Customer } from '../types';
+import { Customer, CustomerCreditLedgerEntry } from '../types';
 import { usePos } from '../context/PosContext';
+import { auth } from '../lib/firebase';
+import {
+  getCustomerCreditLedgerFromFirestore,
+  isDemoBusinessId,
+  isDemoRecordId,
+  mergeCustomerCreditLedgerEntries,
+} from '../lib/firestoreService';
+import { fetchCustomerLedgerOnServer } from '../lib/posServerApi';
+import { getStaffTerminalToken } from '../lib/pinSecurityService';
 import {
   canViewUnmaskedCustomerPii,
   isCustomerAnonymized,
@@ -71,6 +82,12 @@ export const CustomerDetailModal: React.FC<CustomerDetailModalProps> = ({
   const [isConfirmingDelete, setIsConfirmingDelete] = useState(false);
   const [isPiiRevealed, setIsPiiRevealed] = useState(false);
   const [isAnonymizing, setIsAnonymizing] = useState(false);
+  const [fetchedLedgerState, setFetchedLedgerState] = useState<{
+    customerId: string;
+    entries: CustomerCreditLedgerEntry[];
+  }>({ customerId: '', entries: [] });
+  const [isLoadingLedger, setIsLoadingLedger] = useState(false);
+  const [ledgerRefreshNonce, setLedgerRefreshNonce] = useState(0);
 
   useEffect(() => {
     setIsPiiRevealed(false);
@@ -82,6 +99,57 @@ export const CustomerDetailModal: React.FC<CustomerDetailModalProps> = ({
     lastCustomerRef.current = customer;
   }
   const activeCustomer = customer ?? lastCustomerRef.current;
+
+  useEffect(() => {
+    const targetCustomer = customer;
+    if (!isOpen || !targetCustomer?.id) return;
+    if (isDemoRecordId(targetCustomer.id) || isDemoBusinessId(targetCustomer.businessId)) {
+      setFetchedLedgerState({ customerId: targetCustomer.id, entries: [] });
+      setIsLoadingLedger(false);
+      return;
+    }
+
+    let cancelled = false;
+    setIsLoadingLedger(true);
+
+    const loadSubcollectionLedger = async () => {
+      try {
+        let entries: CustomerCreditLedgerEntry[] = [];
+        if (auth.currentUser) {
+          entries = await getCustomerCreditLedgerFromFirestore(targetCustomer.id, 120);
+        } else if (getStaffTerminalToken() && targetCustomer.businessId) {
+          const res = await fetchCustomerLedgerOnServer(
+            targetCustomer.businessId,
+            targetCustomer.id
+          );
+          if (res.ok) {
+            entries = res.entries;
+          }
+        }
+        if (!cancelled) {
+          setFetchedLedgerState({ customerId: targetCustomer.id, entries });
+        }
+      } catch (err) {
+        console.warn('Customer ledger lazy-load notice:', err);
+      } finally {
+        if (!cancelled) {
+          setIsLoadingLedger(false);
+        }
+      }
+    };
+
+    void loadSubcollectionLedger();
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen, customer?.id, customer?.businessId, customer?.storeCreditBalance, ledgerRefreshNonce]);
+
+  const mergedLedger = useMemo(() => {
+    if (!activeCustomer) return [];
+    const subEntries =
+      fetchedLedgerState.customerId === activeCustomer.id ? fetchedLedgerState.entries : [];
+    return mergeCustomerCreditLedgerEntries(subEntries, activeCustomer.ledger);
+  }, [activeCustomer, fetchedLedgerState]);
 
   // Filter transactions for this customer
   const customerTransactions = useMemo(() => {
@@ -105,7 +173,7 @@ export const CustomerDetailModal: React.FC<CustomerDetailModalProps> = ({
   const hasProtectedHistory =
     (activeCustomer.visitCount || 0) > 0 ||
     (activeCustomer.totalSpent || 0) > 0 ||
-    (activeCustomer.ledger?.length || 0) > 0 ||
+    mergedLedger.length > 0 ||
     customerTransactions.length > 0;
 
   const displayPhone = anonymized
@@ -347,7 +415,7 @@ export const CustomerDetailModal: React.FC<CustomerDetailModalProps> = ({
             <CreditCard className="w-3.5 h-3.5" />
             <span>Store Credit ("Daftari") Ledger</span>
             <span className="text-[10px] bg-slate-200 text-slate-700 px-1.5 py-0.2 rounded-full font-mono">
-              {activeCustomer.ledger?.length || 0}
+              {isLoadingLedger && mergedLedger.length === 0 ? '...' : mergedLedger.length}
             </span>
           </button>
         </div>
@@ -755,7 +823,7 @@ export const CustomerDetailModal: React.FC<CustomerDetailModalProps> = ({
           {/* Tab 3: Store Credit / Daftari Ledger */}
           {activeTab === 'ledger' && (
             <div className="space-y-4">
-              <div className="flex items-center justify-between pb-2 border-b border-slate-100">
+              <div className="flex items-center justify-between gap-2 pb-2 border-b border-slate-100">
                 <div>
                   <h3 className="text-xs font-bold text-slate-900">
                     Chronological Credit & Repayment Ledger
@@ -764,17 +832,39 @@ export const CustomerDetailModal: React.FC<CustomerDetailModalProps> = ({
                     Audited record of all tab sales, M-Pesa/cash repayments, and manual adjustments
                   </p>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => onOpenCreditAdjustment(activeCustomer)}
-                  className="px-3 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs rounded-xl shadow-xs transition flex items-center gap-1 cursor-pointer"
-                >
-                  <Plus className="w-3.5 h-3.5" />
-                  <span>Record Entry</span>
-                </button>
+                <div className="flex items-center gap-2 shrink-0">
+                  {!isDemoRecordId(activeCustomer.id) && !isDemoBusinessId(activeCustomer.businessId) && (
+                    <button
+                      type="button"
+                      onClick={() => setLedgerRefreshNonce((n) => n + 1)}
+                      disabled={isLoadingLedger}
+                      className="px-2.5 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-xs rounded-xl transition flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                      title="Refresh ledger entries"
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 ${isLoadingLedger ? 'animate-spin' : ''}`} />
+                      <span className="hidden sm:inline">Refresh</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => onOpenCreditAdjustment(activeCustomer)}
+                    className="px-3 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs rounded-xl shadow-xs transition flex items-center gap-1 cursor-pointer"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    <span>Record Entry</span>
+                  </button>
+                </div>
               </div>
 
-              {!activeCustomer.ledger || activeCustomer.ledger.length === 0 ? (
+              {isLoadingLedger && mergedLedger.length === 0 ? (
+                <div className="text-center py-12 text-slate-400 space-y-2">
+                  <Loader2 className="w-8 h-8 mx-auto text-indigo-500 animate-spin" />
+                  <div className="text-xs font-bold text-slate-600">Loading store credit ledger...</div>
+                  <p className="text-[11px] max-w-xs mx-auto">
+                    Fetching chronological tab sales and repayment history.
+                  </p>
+                </div>
+              ) : mergedLedger.length === 0 ? (
                 <div className="text-center py-12 text-slate-400 space-y-2">
                   <CreditCard className="w-10 h-10 mx-auto text-slate-300" />
                   <div className="text-xs font-bold text-slate-600">Ledger is Empty</div>
@@ -797,7 +887,7 @@ export const CustomerDetailModal: React.FC<CustomerDetailModalProps> = ({
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100">
-                      {activeCustomer.ledger.map((entry) => {
+                      {mergedLedger.map((entry) => {
                         const isCreditInflow = entry.amount >= 0;
                         return (
                           <tr key={entry.id} className="hover:bg-slate-50/80 transition">

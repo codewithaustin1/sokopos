@@ -4,6 +4,8 @@ export type PaymentMethod = 'mpesa' | 'cash' | 'card' | 'split' | 'store_credit'
 
 export interface CustomerCreditLedgerEntry {
   id: string;
+  businessId?: string;
+  customerId?: string;
   timestamp: string;
   type: 'sale_credit' | 'payment_received' | 'adjustment' | 'refund_credit';
   amount: number; // positive = credit added / payment received; negative = charged to credit tab

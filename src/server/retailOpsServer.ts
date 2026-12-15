@@ -7,12 +7,14 @@ import {
   StocktakeLineItem,
 } from '../types';
 import { roundCurrency2 } from '../utils/etimsFiscalMapper';
-import { buildProductSearchIndexFields } from '../utils/productSearchIndex';
+import { getCachedBusinessStatus } from './businessStatusCache';
 import {
   CloudBatchWriteItem,
   commitCloudBatch,
   getCloudDocWithMeta,
 } from './cloudStateStore';
+import { patchR2InventoryMirrorProducts } from './r2InventoryMirror';
+import { bumpTenantDirtyStamp } from './tenantSyncStamp';
 
 const VALID_DOC_ID_RE = /^[a-zA-Z0-9_.-]{1,128}$/;
 
@@ -115,13 +117,13 @@ export async function receiveGrnServer(input: ReceiveGrnInput): Promise<ReceiveG
   for (let attempt = 0; attempt < MAX_RETRIES; attempt += 1) {
     const nowIso = new Date().toISOString();
 
-    const [bizMeta, existingGrnMeta, poMeta] = await Promise.all([
-      getCloudDocWithMeta('businesses', businessId, bearer),
+    const [bizStatusRes, existingGrnMeta, poMeta] = await Promise.all([
+      getCachedBusinessStatus(businessId, { fallbackBearerToken: bearer }),
       getCloudDocWithMeta('goods_received_notes', grnId, bearer),
       getCloudDocWithMeta('purchase_orders', purchaseOrderId, bearer),
     ]);
 
-    if (!bizMeta || !existingGrnMeta || !poMeta) {
+    if (!bizStatusRes.ok || !existingGrnMeta || !poMeta) {
       return {
         ok: false,
         status: 503,
@@ -130,7 +132,7 @@ export async function receiveGrnServer(input: ReceiveGrnInput): Promise<ReceiveG
       };
     }
 
-    if (bizMeta.exists && bizMeta.data?.status === 'suspended') {
+    if (bizStatusRes.exists && bizStatusRes.status === 'suspended') {
       return {
         ok: false,
         status: 403,
@@ -251,17 +253,10 @@ export async function receiveGrnServer(input: ReceiveGrnInput): Promise<ReceiveG
       const lineTotal = roundCurrency2(reqLine.receivedQty * reqLine.unitCost);
 
       stockMap[locationId] = newBranchStock;
-      const indexFields = buildProductSearchIndexFields({
-        name: prod.name,
-        sku: prod.sku,
-        barcode: prod.barcode,
-        category: prod.category,
-        isDeleted: Boolean(prod.isDeleted),
-      });
+      const { searchTokens: _omitTokens, searchPrefixes: _omitPrefixes, ...prodWithoutSearch } = prod;
 
       const updatedProd: Record<string, any> = {
-        ...prod,
-        ...indexFields,
+        ...prodWithoutSearch,
         buyingPrice: newWeightedBuyingPrice,
         stockByLocation: stockMap,
         updatedAt: nowIso,
@@ -271,7 +266,20 @@ export async function receiveGrnServer(input: ReceiveGrnInput): Promise<ReceiveG
       writes.push({
         collection: 'products',
         docId: reqLine.productId,
-        data: updatedProd,
+        data: {
+          buyingPrice: newWeightedBuyingPrice,
+          stockByLocation: {
+            [locationId]: newBranchStock,
+          },
+          updatedAt: nowIso,
+          isPendingCloudSync: false,
+        },
+        updateMask: [
+          'buyingPrice',
+          `stockByLocation.${locationId}`,
+          'updatedAt',
+          'isPendingCloudSync',
+        ],
         precondition: prodMeta.updateTime ? { updateTime: prodMeta.updateTime } : { exists: true },
       });
 
@@ -401,6 +409,14 @@ export async function receiveGrnServer(input: ReceiveGrnInput): Promise<ReceiveG
 
     const commitRes = await commitCloudBatch(writes, bearer);
     if (commitRes.ok) {
+      if (updatedProducts.length > 0) {
+        void patchR2InventoryMirrorProducts(businessId, updatedProducts, 'catalog_mutation').catch(() => {});
+      }
+      void bumpTenantDirtyStamp({
+        businessId,
+        scopes: updatedProducts.length > 0 ? ['catalog', 'ops'] : ['ops'],
+        reason: 'grn_receive',
+      }).catch(() => {});
       return {
         ok: true,
         status: 200,
@@ -532,6 +548,11 @@ export async function reviewStocktakeAuditServer(
         bearer
       );
       if (commitRes.ok) {
+        void bumpTenantDirtyStamp({
+          businessId,
+          scopes: ['ops'],
+          reason: 'stocktake_reject',
+        }).catch(() => {});
         return {
           ok: true,
           status: 200,
@@ -596,16 +617,9 @@ export async function reviewStocktakeAuditServer(
       totalVarianceValue = roundCurrency2(totalVarianceValue + varianceValue);
 
       if (meta && liveProd && Math.abs(varianceQty) > 0.0001) {
-        const indexFields = buildProductSearchIndexFields({
-          name: liveProd.name,
-          sku: liveProd.sku,
-          barcode: liveProd.barcode,
-          category: liveProd.category,
-          isDeleted: Boolean(liveProd.isDeleted),
-        });
+        const { searchTokens: _omitTokens, searchPrefixes: _omitPrefixes, ...liveWithoutSearch } = liveProd;
         const updatedProd: Record<string, any> = {
-          ...liveProd,
-          ...indexFields,
+          ...liveWithoutSearch,
           stockByLocation: {
             ...(liveProd.stockByLocation || {}),
             [audit.locationId]: counted,
@@ -617,7 +631,18 @@ export async function reviewStocktakeAuditServer(
         writes.push({
           collection: 'products',
           docId: line.productId,
-          data: updatedProd,
+          data: {
+            stockByLocation: {
+              [audit.locationId]: counted,
+            },
+            updatedAt: nowIso,
+            isPendingCloudSync: false,
+          },
+          updateMask: [
+            `stockByLocation.${audit.locationId}`,
+            'updatedAt',
+            'isPendingCloudSync',
+          ],
           precondition: meta.updateTime ? { updateTime: meta.updateTime } : { exists: true },
         });
       }
@@ -673,6 +698,14 @@ export async function reviewStocktakeAuditServer(
 
     const commitRes = await commitCloudBatch(writes, bearer);
     if (commitRes.ok) {
+      if (updatedProducts.length > 0) {
+        void patchR2InventoryMirrorProducts(businessId, updatedProducts, 'catalog_mutation').catch(() => {});
+      }
+      void bumpTenantDirtyStamp({
+        businessId,
+        scopes: updatedProducts.length > 0 ? ['catalog', 'ops'] : ['ops'],
+        reason: 'stocktake_approve',
+      }).catch(() => {});
       return {
         ok: true,
         status: 200,

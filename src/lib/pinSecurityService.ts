@@ -70,6 +70,8 @@ export interface StaffTerminalBootstrapResult {
   cashiers?: Cashier[];
   productsMode?: 'r2_mirror' | 'firestore';
   mirrorUpdatedAt?: string | null;
+  dirtyVersion?: number;
+  lastChangeAt?: string | null;
   crmDeferred?: boolean;
   error?: string;
 }
@@ -454,6 +456,11 @@ export async function fetchStaffTerminalBootstrap(
       cashiers: Array.isArray(data.cashiers) ? data.cashiers : [],
       productsMode: data.productsMode,
       mirrorUpdatedAt: typeof data.mirrorUpdatedAt === 'string' ? data.mirrorUpdatedAt : null,
+      dirtyVersion:
+        typeof data.dirtyVersion === 'number' && data.dirtyVersion > 0
+          ? data.dirtyVersion
+          : undefined,
+      lastChangeAt: typeof data.lastChangeAt === 'string' ? data.lastChangeAt : null,
       crmDeferred: Boolean(data.crmDeferred),
     };
   } catch {
@@ -558,9 +565,13 @@ export async function pullStaffSyncViaServer(
         txSince?: string | null;
         productSince?: string | null;
         mirrorUpdatedAt?: string | null;
+        dirtyVersion?: number | null;
       }
 ): Promise<{
   success: boolean;
+  unchanged?: boolean;
+  dirtyVersion?: number;
+  lastChangeAt?: string | null;
   businessId?: string;
   business?: Business;
   locations?: Location[];
@@ -586,6 +597,7 @@ export async function pullStaffSyncViaServer(
     txSince?: string | null;
     productSince?: string | null;
     mirrorUpdatedAt?: string | null;
+    dirtyVersion?: number | null;
   } =
     typeof options === 'object' && options !== null
       ? options
@@ -600,6 +612,9 @@ export async function pullStaffSyncViaServer(
     if (opts.txSince) qs.set('txSince', opts.txSince);
     if (opts.productSince) qs.set('productSince', opts.productSince);
     if (opts.mirrorUpdatedAt) qs.set('mirrorUpdatedAt', opts.mirrorUpdatedAt);
+    if (typeof opts.dirtyVersion === 'number' && opts.dirtyVersion > 0) {
+      qs.set('dirtyVersion', String(Math.floor(opts.dirtyVersion)));
+    }
     const queryStr = qs.toString();
     const url = resolveApiUrl(`/api/staff/sync-pull${queryStr ? `?${queryStr}` : ''}`);
     const response = await fetch(url, {
@@ -609,8 +624,25 @@ export async function pullStaffSyncViaServer(
     if (!response.ok) return { success: false };
     const data = await response.json().catch(() => ({}));
     if (!data?.success) return { success: false };
+    const resolvedDirtyVersion =
+      typeof data.dirtyVersion === 'number' && data.dirtyVersion > 0
+        ? data.dirtyVersion
+        : undefined;
+    if (data.unchanged === true) {
+      return {
+        success: true,
+        unchanged: true,
+        businessId: data.businessId,
+        dirtyVersion: resolvedDirtyVersion,
+        lastChangeAt: typeof data.lastChangeAt === 'string' ? data.lastChangeAt : null,
+        syncedAt: typeof data.syncedAt === 'string' ? data.syncedAt : undefined,
+      };
+    }
     return {
       success: true,
+      unchanged: false,
+      dirtyVersion: resolvedDirtyVersion,
+      lastChangeAt: typeof data.lastChangeAt === 'string' ? data.lastChangeAt : null,
       businessId: data.businessId,
       business: data.business,
       locations: Array.isArray(data.locations) ? data.locations : [],

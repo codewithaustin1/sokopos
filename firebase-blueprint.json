@@ -210,7 +210,6 @@
         "nameLower": { "type": "string", "maxLength": 240 },
         "skuLower": { "type": "string", "maxLength": 120 },
         "barcodeNormalized": { "type": "string", "maxLength": 120 },
-        "searchTokens": { "type": "array", "description": "Bounded lowercase keyword/prefix tokens (max 40) for indexed server-side search" },
         "updatedAt": { "type": "string" },
         "isDeleted": { "type": "boolean" }
       },
@@ -521,6 +520,25 @@
         "createdAt": { "type": "string", "maxLength": 64 }
       },
       "required": ["id", "businessId", "name", "phone"]
+    },
+    "CustomerCreditLedgerEntry": {
+      "title": "CustomerCreditLedgerEntry",
+      "description": "Append-only customer store credit (Daftari) and repayment ledger entry stored in customers/{customerId}/ledger subcollection",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "businessId": { "type": "string", "maxLength": 128 },
+        "customerId": { "type": "string", "maxLength": 128 },
+        "timestamp": { "type": "string", "maxLength": 64 },
+        "type": { "type": "string", "enum": ["sale_credit", "payment_received", "adjustment", "refund_credit"] },
+        "amount": { "type": "number" },
+        "balanceAfter": { "type": "number" },
+        "referenceId": { "type": "string", "maxLength": 128 },
+        "notes": { "type": "string", "maxLength": 500 },
+        "recordedByCashierId": { "type": "string", "maxLength": 128 },
+        "recordedByCashierName": { "type": "string", "maxLength": 160 }
+      },
+      "required": ["id", "businessId", "customerId", "timestamp", "type", "amount", "balanceAfter"]
     },
     "Supplier": {
       "title": "Supplier",
@@ -1007,6 +1025,10 @@
     "/customers/{customerId}": {
       "schema": "Customer",
       "description": "Tenant customer profiles and credit directories scoped by businessId"
+    },
+    "/customers/{customerId}/ledger/{entryId}": {
+      "schema": "CustomerCreditLedgerEntry",
+      "description": "Immutable customer store-credit (Daftari) and repayment ledger entries nested under customer profile"
     },
     "/suppliers/{supplierId}": {
       "schema": "Supplier",
