@@ -81,6 +81,15 @@ import {
   writeDarajaSecretEnvelope,
 } from './src/server/darajaMerchantVault';
 import {
+  decryptIntaSendEnvelopeCredentialsAsync,
+  deleteIntaSendSecretEnvelope,
+  inferIntaSendEnvironmentFromKeys,
+  readIntaSendSecretEnvelope,
+  resolveMerchantIntaSendCredentials,
+  toPublicIntaSendMetadata,
+  writeIntaSendSecretEnvelope,
+} from './src/server/intasendMerchantVault';
+import {
   attachSaleToClaimedC2BReceipt,
   broadcastTenantDirtyEvent,
   buildCleanDarajaC2BUrlsAsync,
@@ -11161,6 +11170,510 @@ Extract:
   });
 
   // ---------------------------------------------------------------------------
+  // Per-Tenant & Multi-Branch IntaSend Merchant Configuration & Prompt Routing
+  // ---------------------------------------------------------------------------
+  const resolveWebhookOriginForTenant = (req: express.Request): string => {
+    const parseOrigin = (raw?: string): string => {
+      const trimmed = String(raw || '').trim();
+      if (!trimmed || /^MY_/i.test(trimmed)) return '';
+      const withScheme = /^https?:\/\//i.test(trimmed)
+        ? trimmed
+        : /^[a-z0-9.-]+\.[a-z]{2,}(?::\d+)?(?:\/.*)?$/i.test(trimmed)
+        ? `https://${trimmed}`
+        : '';
+      if (!withScheme) return '';
+      try {
+        return new URL(withScheme).origin;
+      } catch {
+        return '';
+      }
+    };
+    const envOrigin =
+      parseOrigin(process.env.APP_URL) ||
+      parseOrigin(process.env.RAILWAY_STATIC_URL || process.env.RAILWAY_PUBLIC_DOMAIN);
+    if (envOrigin) return envOrigin;
+    const forwardedProto = String(req.headers['x-forwarded-proto'] || req.protocol || 'https')
+      .split(',')[0]
+      .trim();
+    const forwardedHost = String(req.headers['x-forwarded-host'] || '')
+      .split(',')[0]
+      .trim();
+    const reqHost = forwardedHost || req.get('host') || 'localhost:3000';
+    const isLocalHost = reqHost.startsWith('localhost') || reqHost.startsWith('127.0.0.1');
+    const computedProto = isLocalHost ? forwardedProto : 'https';
+    return `${computedProto}://${reqHost}`.replace(/\/+$/, '');
+  };
+
+  app.get('/api/merchants/intasend/config', async (req, res) => {
+    try {
+      const caller = await requireVerifiedCaller(req, res);
+      if (!caller) return;
+
+      const businessId = String(req.query.businessId || '').trim();
+      if (!businessId || businessId === 'biz-demo') {
+        return res.status(400).json({ success: false, error: 'Valid businessId is required.' });
+      }
+      try {
+        sanitizeBusinessIdForR2(businessId);
+      } catch {
+        return res.status(400).json({ success: false, error: 'Invalid businessId format.' });
+      }
+
+      const access = await verifyTenantCallerAccess(caller, businessId, false);
+      if (!access.allowed) {
+        return res.status(403).json({
+          success: false,
+          code: 'TENANT_ACCESS_DENIED',
+          error: 'Access denied for this store IntaSend configuration.',
+        });
+      }
+
+      const defaultEnv = await readIntaSendSecretEnvelope(businessId).catch(() => null);
+      const defaultConfig = defaultEnv
+        ? toPublicIntaSendMetadata(defaultEnv)
+        : access.bizDoc?.intasendConfig || null;
+
+      const locations = await queryFirestoreDocsWithToken(
+        'locations',
+        'businessId',
+        businessId,
+        100,
+        caller.bearerToken
+      ).catch(() => []);
+      const extraIds = String(req.query.locationIds || '')
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const allLocationIds = new Set<string>([
+        ...locations.map((l: any) => String(l?.id || '').trim()).filter(Boolean),
+        ...extraIds,
+      ]);
+
+      const branchOverrides: Record<string, any> = {};
+      const branchRoutingOverrides: Record<string, any> = {};
+      await Promise.all(
+        Array.from(allLocationIds).map(async (locId) => {
+          try {
+            sanitizeLocationIdForDaraja(locId);
+            const branchEnv = await readIntaSendSecretEnvelope(businessId, locId);
+            const locDoc = locations.find((l: any) => String(l?.id || '') === locId);
+            if (branchEnv) {
+              branchOverrides[locId] = toPublicIntaSendMetadata(branchEnv);
+            } else if (locDoc?.intasendConfig) {
+              branchOverrides[locId] = locDoc.intasendConfig;
+            }
+            if (locDoc?.posStkSettings) {
+              branchRoutingOverrides[locId] = locDoc.posStkSettings;
+            }
+          } catch {
+            // Skip invalid location IDs
+          }
+        })
+      );
+
+      const baseOrigin = resolveWebhookOriginForTenant(req);
+      const webhookUrls: { default: string; branches: Record<string, string> } = {
+        default: `${baseOrigin}/api/payments/intasend/webhook?biz=${encodeURIComponent(businessId)}`,
+        branches: {},
+      };
+      for (const locId of allLocationIds) {
+        try {
+          sanitizeLocationIdForDaraja(locId);
+          webhookUrls.branches[locId] = `${baseOrigin}/api/payments/intasend/webhook?biz=${encodeURIComponent(businessId)}&loc=${encodeURIComponent(locId)}`;
+        } catch {
+          // skip
+        }
+      }
+
+      return res.json({
+        success: true,
+        businessId,
+        defaultConfig,
+        branchOverrides,
+        posStkSettings: access.bizDoc?.posStkSettings || null,
+        branchRoutingOverrides,
+        webhookUrls,
+        r2VaultConfigured: getR2ConfigStatus().configured,
+      });
+    } catch (err: any) {
+      console.error('Error in GET /api/merchants/intasend/config:', redactPiiInText(String(err?.message || err)));
+      return res.status(500).json({
+        success: false,
+        error: 'Failed to load store IntaSend configuration.',
+      });
+    }
+  });
+
+  app.post('/api/merchants/intasend/test', async (req, res) => {
+    try {
+      const caller = await requireVerifiedCaller(req, res);
+      if (!caller) return;
+
+      const body = req.body || {};
+      const businessId = String(body.businessId || '').trim();
+      const rawLocId = body.locationId ? String(body.locationId).trim() : undefined;
+
+      if (!businessId || businessId === 'biz-demo') {
+        return res.status(400).json({ success: false, error: 'Valid live store businessId is required.' });
+      }
+      try {
+        sanitizeBusinessIdForR2(businessId);
+        if (rawLocId) sanitizeLocationIdForDaraja(rawLocId);
+      } catch (idErr: any) {
+        return res.status(400).json({ success: false, error: idErr?.message || 'Invalid tenant or branch identifier.' });
+      }
+
+      const ownerCheck = await verifyTenantOwnerAccess(caller, businessId);
+      if (!ownerCheck.allowed) {
+        return res.status(403).json({
+          success: false,
+          code: 'TENANT_OWNER_REQUIRED',
+          error: 'Only the Business Owner or Super Admin can test IntaSend API credentials.',
+        });
+      }
+
+      const existing = await readIntaSendSecretEnvelope(businessId, rawLocId).catch(() => null);
+      const existingDecrypted = await decryptIntaSendEnvelopeCredentialsAsync(existing);
+
+      const secretKey = String(body.secretKey || '').trim() || existingDecrypted?.secretKey || '';
+      const publicKey = String(body.publicKey || '').trim() || existingDecrypted?.publicKey || '';
+      const webhookChallenge =
+        String(body.webhookChallenge || '').trim() || existingDecrypted?.webhookChallenge || '';
+
+      if (!secretKey) {
+        return res.status(422).json({
+          success: false,
+          error: 'IntaSend Secret Key (ISSecretKey_test_... or ISSecretKey_live_...) is required.',
+        });
+      }
+
+      const testAdapter = new IntaSendAdapter({
+        secretKey,
+        ...(publicKey ? { publicKey } : {}),
+        ...(webhookChallenge ? { webhookChallenge } : {}),
+      });
+
+      const testResult = await testAdapter.testConnection();
+      if (!testResult.success) {
+        return res.status(422).json({
+          success: false,
+          environment: testResult.environment,
+          error: testResult.error || 'IntaSend API key verification failed.',
+        });
+      }
+
+      return res.json({
+        success: true,
+        environment: testResult.environment,
+        walletCount: testResult.walletCount,
+        message: `Connected to IntaSend (${testResult.environment === 'production' ? 'Production Live' : 'Sandbox'}).`,
+      });
+    } catch (err: any) {
+      console.error('Error in POST /api/merchants/intasend/test:', redactPiiInText(String(err?.message || err)));
+      return res.status(500).json({
+        success: false,
+        error: err?.message || 'Failed to test IntaSend connection.',
+      });
+    }
+  });
+
+  app.post('/api/merchants/intasend/config', async (req, res) => {
+    try {
+      const caller = await requireVerifiedCaller(req, res);
+      if (!caller) return;
+
+      const body = req.body || {};
+      const action = String(body.action || 'save').trim();
+      const businessId = String(body.businessId || '').trim();
+      const rawLocId = body.locationId ? String(body.locationId).trim() : undefined;
+      const scope: 'business' | 'branch' = rawLocId ? 'branch' : 'business';
+
+      if (!businessId || businessId === 'biz-demo') {
+        return res.status(400).json({ success: false, error: 'Demo stores cannot save live IntaSend credentials.' });
+      }
+      try {
+        sanitizeBusinessIdForR2(businessId);
+        if (rawLocId) sanitizeLocationIdForDaraja(rawLocId);
+      } catch (idErr: any) {
+        return res.status(400).json({ success: false, error: idErr?.message || 'Invalid tenant or branch identifier.' });
+      }
+
+      const ownerCheck = await verifyTenantOwnerAccess(caller, businessId);
+      if (!ownerCheck.allowed) {
+        return res.status(403).json({
+          success: false,
+          code: 'TENANT_OWNER_REQUIRED',
+          error: 'Only the verified Business Owner or Super Admin can modify IntaSend settings.',
+        });
+      }
+
+      const nowIso = new Date().toISOString();
+
+      if (action === 'disconnect' || action === 'remove_override') {
+        await deleteIntaSendSecretEnvelope(businessId, rawLocId);
+        const unconfiguredMeta = {
+          status: 'unconfigured' as const,
+          environment: 'sandbox' as const,
+          hasCredentials: false,
+          ...(scope === 'branch' ? { overrideEnabled: false } : {}),
+          updatedAt: nowIso,
+          updatedBy: caller.email,
+        };
+
+        const persistedToFirestore =
+          scope === 'branch' && rawLocId
+            ? await patchFirestoreDoc(
+                'locations',
+                rawLocId,
+                { intasendConfig: null },
+                ['intasendConfig'],
+                caller.bearerToken
+              ).catch(() => false)
+            : await patchFirestoreDoc(
+                'businesses',
+                businessId,
+                { intasendConfig: unconfiguredMeta },
+                ['intasendConfig'],
+                caller.bearerToken
+              ).catch(() => false);
+
+        return res.json({
+          success: true,
+          disconnected: true,
+          scope,
+          businessId,
+          locationId: rawLocId,
+          persistedToFirestore,
+          intasendConfig: scope === 'branch' ? null : unconfiguredMeta,
+        });
+      }
+
+      const existing = await readIntaSendSecretEnvelope(businessId, rawLocId).catch(() => null);
+      const existingDecrypted = await decryptIntaSendEnvelopeCredentialsAsync(existing);
+
+      if (action === 'toggle_override' && scope === 'branch' && rawLocId) {
+        if (!existing || !existingDecrypted) {
+          return res.status(400).json({
+            success: false,
+            error: 'No saved branch IntaSend credentials to toggle. Save branch credentials first.',
+          });
+        }
+        const overrideEnabled = body.overrideEnabled !== false;
+        const saved = await writeIntaSendSecretEnvelope({
+          businessId,
+          locationId: rawLocId,
+          status: existing.status,
+          environment: existing.environment,
+          overrideEnabled,
+          secretKey: existingDecrypted.secretKey,
+          publicKey: existingDecrypted.publicKey,
+          webhookChallenge: existingDecrypted.webhookChallenge,
+          verifiedAt: existing.verifiedAt,
+          updatedBy: caller.email,
+          lastError: existing.lastError,
+        });
+
+        const persistedToFirestore = await patchFirestoreDoc(
+          'locations',
+          rawLocId,
+          { intasendConfig: saved.metadata },
+          ['intasendConfig'],
+          caller.bearerToken
+        ).catch(() => false);
+
+        return res.json({
+          success: true,
+          scope,
+          businessId,
+          locationId: rawLocId,
+          persistedToFirestore,
+          storageBackend: saved.storageBackend,
+          intasendConfig: saved.metadata,
+        });
+      }
+
+      const secretKey = String(body.secretKey || '').trim() || existingDecrypted?.secretKey || '';
+      const publicKey = String(body.publicKey || '').trim() || existingDecrypted?.publicKey || '';
+      const webhookChallenge =
+        String(body.webhookChallenge || '').trim() || existingDecrypted?.webhookChallenge || '';
+      const overrideEnabled = scope === 'branch' ? body.overrideEnabled !== false : undefined;
+
+      if (!secretKey) {
+        return res.status(422).json({
+          success: false,
+          error: 'IntaSend Secret Key (ISSecretKey_test_... or ISSecretKey_live_...) is required.',
+        });
+      }
+
+      const verifyAdapter = new IntaSendAdapter({
+        secretKey,
+        ...(publicKey ? { publicKey } : {}),
+        ...(webhookChallenge ? { webhookChallenge } : {}),
+      });
+
+      const authCheck = await verifyAdapter.testConnection();
+      if (!authCheck.success) {
+        return res.status(422).json({
+          success: false,
+          code: 'INTASEND_AUTH_FAILED',
+          environment: authCheck.environment,
+          error:
+            authCheck.error ||
+            'IntaSend API key verification failed. Check your Secret Key and Publishable Key.',
+        });
+      }
+
+      const environment = inferIntaSendEnvironmentFromKeys(secretKey, publicKey);
+      const saved = await writeIntaSendSecretEnvelope({
+        businessId,
+        locationId: rawLocId,
+        status: 'verified',
+        environment,
+        overrideEnabled,
+        secretKey,
+        publicKey: publicKey || undefined,
+        webhookChallenge: webhookChallenge || undefined,
+        verifiedAt: nowIso,
+        updatedBy: caller.email,
+      });
+
+      const persistedToFirestore =
+        scope === 'branch' && rawLocId
+          ? await patchFirestoreDoc(
+              'locations',
+              rawLocId,
+              { intasendConfig: saved.metadata },
+              ['intasendConfig'],
+              caller.bearerToken
+            ).catch(() => false)
+          : await patchFirestoreDoc(
+              'businesses',
+              businessId,
+              { intasendConfig: saved.metadata },
+              ['intasendConfig'],
+              caller.bearerToken
+            ).catch(() => false);
+
+      recordTelemetryEventOnServer({
+        eventType: 'intasend_merchant_verified',
+        sessionId: `srv-intasend-${businessId}${rawLocId ? `-${rawLocId}` : ''}`,
+        businessId,
+        businessName: String(ownerCheck.bizDoc?.name || businessId).trim(),
+        channel: `intasend_${environment}`,
+        deviceType: 'desktop',
+      });
+
+      return res.json({
+        success: true,
+        scope,
+        businessId,
+        locationId: rawLocId,
+        persistedToFirestore,
+        storageBackend: saved.storageBackend,
+        environment,
+        walletCount: authCheck.walletCount,
+        intasendConfig: saved.metadata,
+      });
+    } catch (err: any) {
+      console.error('Error in POST /api/merchants/intasend/config:', redactPiiInText(String(err?.message || err)));
+      return res.status(500).json({
+        success: false,
+        error: err?.message || 'Failed to save merchant IntaSend configuration.',
+      });
+    }
+  });
+
+  app.post('/api/merchants/pos-stk-routing', async (req, res) => {
+    try {
+      const caller = await requireVerifiedCaller(req, res);
+      if (!caller) return;
+
+      const body = req.body || {};
+      const businessId = String(body.businessId || '').trim();
+      const rawLocId = body.locationId ? String(body.locationId).trim() : undefined;
+      const scope: 'business' | 'branch' = rawLocId ? 'branch' : 'business';
+
+      if (!businessId || businessId === 'biz-demo') {
+        return res.status(400).json({ success: false, error: 'Valid live store businessId is required.' });
+      }
+      try {
+        sanitizeBusinessIdForR2(businessId);
+        if (rawLocId) sanitizeLocationIdForDaraja(rawLocId);
+      } catch (idErr: any) {
+        return res.status(400).json({ success: false, error: idErr?.message || 'Invalid tenant or branch identifier.' });
+      }
+
+      const ownerCheck = await verifyTenantOwnerAccess(caller, businessId);
+      if (!ownerCheck.allowed) {
+        return res.status(403).json({
+          success: false,
+          code: 'TENANT_OWNER_REQUIRED',
+          error: 'Only the verified Business Owner or Super Admin can update POS prompt routing.',
+        });
+      }
+
+      if (body.clearBranchRouting && scope === 'branch' && rawLocId) {
+        const cleared = await patchFirestoreDoc(
+          'locations',
+          rawLocId,
+          { posStkSettings: null },
+          ['posStkSettings'],
+          caller.bearerToken
+        ).catch(() => false);
+        return res.json({
+          success: true,
+          scope,
+          businessId,
+          locationId: rawLocId,
+          persistedToFirestore: cleared,
+          posStkSettings: null,
+        });
+      }
+
+      const defaultProvider = body.defaultProvider === 'intasend' ? 'intasend' : 'daraja';
+      const allowCashierSwitch = body.allowCashierSwitch !== false;
+      const posStkSettings = {
+        defaultProvider,
+        allowCashierSwitch,
+        updatedAt: new Date().toISOString(),
+        updatedBy: caller.email,
+      };
+
+      const persistedToFirestore =
+        scope === 'branch' && rawLocId
+          ? await patchFirestoreDoc(
+              'locations',
+              rawLocId,
+              { posStkSettings },
+              ['posStkSettings'],
+              caller.bearerToken
+            ).catch(() => false)
+          : await patchFirestoreDoc(
+              'businesses',
+              businessId,
+              { posStkSettings },
+              ['posStkSettings'],
+              caller.bearerToken
+            ).catch(() => false);
+
+      return res.json({
+        success: true,
+        scope,
+        businessId,
+        locationId: rawLocId,
+        persistedToFirestore,
+        posStkSettings,
+      });
+    } catch (err: any) {
+      console.error('Error in POST /api/merchants/pos-stk-routing:', redactPiiInText(String(err?.message || err)));
+      return res.status(500).json({
+        success: false,
+        error: err?.message || 'Failed to update Register prompt routing settings.',
+      });
+    }
+  });
+
+  // ---------------------------------------------------------------------------
   // Daraja C2B v2 Counter UX: Webhooks, SSE Stream, Claim Lock, Register & Simulate
   // ---------------------------------------------------------------------------
   const resolveServerBaseOrigin = (req: express.Request): string => {
@@ -11843,12 +12356,11 @@ Extract:
               'Card payments on the POS register use your external bank PDQ terminal. Complete the sale directly at the register.',
           });
         }
-        if (provider === 'intasend') {
-          return res.status(422).json({
+        if (provider !== undefined && provider !== 'daraja' && provider !== 'intasend') {
+          return res.status(400).json({
             success: false,
-            code: 'INTASEND_SUBSCRIPTION_ONLY',
-            error:
-              'IntaSend is reserved for platform subscription billing. POS register sales use your store Safaricom Daraja credentials.',
+            code: 'INVALID_PAYMENT_PROVIDER',
+            error: 'Register M-Pesa prompt provider must be either daraja or intasend.',
           });
         }
       }
@@ -11931,19 +12443,72 @@ Extract:
           });
         }
 
-        const resolvedMerchant = await resolveMerchantDarajaCredentials(cleanBizId, rawLocId);
-        if (!resolvedMerchant) {
+        const [resolvedDaraja, resolvedIntaSend, bizDoc, locDoc] = await Promise.all([
+          resolveMerchantDarajaCredentials(cleanBizId, rawLocId),
+          resolveMerchantIntaSendCredentials(cleanBizId, rawLocId),
+          getFirestoreDoc('businesses', cleanBizId, bearerToken).catch(() => null),
+          rawLocId ? getFirestoreDoc('locations', rawLocId, bearerToken).catch(() => null) : Promise.resolve(null),
+        ]);
+
+        const routingSettings = locDoc?.posStkSettings || bizDoc?.posStkSettings;
+        const ownerDefault: 'daraja' | 'intasend' =
+          routingSettings?.defaultProvider === 'intasend' ? 'intasend' : 'daraja';
+        const allowCashierSwitch = routingSettings?.allowCashierSwitch !== false;
+        const requestedProvider: 'daraja' | 'intasend' | undefined =
+          provider === 'intasend' || provider === 'daraja' ? provider : undefined;
+
+        let chosenProvider: 'daraja' | 'intasend';
+        if (requestedProvider) {
+          if (
+            !allowCashierSwitch &&
+            requestedProvider !== ownerDefault &&
+            ((ownerDefault === 'daraja' && resolvedDaraja) ||
+              (ownerDefault === 'intasend' && resolvedIntaSend))
+          ) {
+            chosenProvider = ownerDefault;
+          } else {
+            chosenProvider = requestedProvider;
+          }
+        } else if (ownerDefault === 'intasend') {
+          chosenProvider = resolvedIntaSend ? 'intasend' : 'daraja';
+        } else {
+          chosenProvider = resolvedDaraja ? 'daraja' : 'intasend';
+        }
+
+        if (!resolvedDaraja && !resolvedIntaSend) {
           return res.status(422).json({
             success: false,
             code: 'DARAJA_NOT_CONFIGURED',
             error:
-              'Safaricom Daraja is not connected for this store or branch yet. Configure it in Store Settings → M-Pesa Live Checkout, or switch to Dynamic QR Scan.',
+              'Neither Safaricom Daraja nor IntaSend is connected for this store or branch yet. Configure a gateway in Store Settings → M-Pesa Live Checkout, or switch to Dynamic QR Scan.',
           });
         }
 
-        adapter = new DarajaAdapter(resolvedMerchant.credentials);
-        resolvedPosLocationId = resolvedMerchant.locationId || rawLocId;
-        resolvedPosDarajaEnv = resolvedMerchant.credentials.environment;
+        if (chosenProvider === 'intasend') {
+          if (!resolvedIntaSend) {
+            return res.status(422).json({
+              success: false,
+              code: 'INTASEND_NOT_CONFIGURED',
+              error:
+                'IntaSend is not connected for this store or branch yet. Configure it in Store Settings → M-Pesa Live Checkout → IntaSend.',
+            });
+          }
+          adapter = new IntaSendAdapter(resolvedIntaSend.credentials);
+          resolvedPosLocationId = resolvedIntaSend.locationId || rawLocId;
+          resolvedPosDarajaEnv = resolvedIntaSend.metadata.environment;
+        } else {
+          if (!resolvedDaraja) {
+            return res.status(422).json({
+              success: false,
+              code: 'DARAJA_NOT_CONFIGURED',
+              error:
+                'Safaricom Daraja is not connected for this store or branch yet. Configure it in Store Settings → M-Pesa Live Checkout, or switch to IntaSend / Dynamic QR Scan.',
+            });
+          }
+          adapter = new DarajaAdapter(resolvedDaraja.credentials);
+          resolvedPosLocationId = resolvedDaraja.locationId || rawLocId;
+          resolvedPosDarajaEnv = resolvedDaraja.credentials.environment;
+        }
       } else {
         if (provider !== undefined && provider !== 'daraja' && provider !== 'intasend') {
           return res.status(400).json({
@@ -12414,6 +12979,7 @@ Extract:
           reference: result.reference,
           businessId,
           locationId: resolvedPosLocationId,
+          provider: result.provider === 'intasend' ? 'intasend' : 'daraja',
           darajaEnv: resolvedPosDarajaEnv || 'sandbox',
           checkoutRequestId: result.checkoutRequestId,
           merchantRequestId: result.merchantRequestId,
@@ -12487,10 +13053,6 @@ Extract:
   app.post('/api/payments/intasend/webhook', async (req, res) => {
     try {
       const providedChallenge = String(req.body?.challenge || req.headers['x-intasend-challenge'] || '').trim();
-      if (!intasendAdapter.verifyWebhookChallenge(providedChallenge)) {
-        return res.status(401).json({ success: false, error: 'Invalid or missing IntaSend webhook challenge.' });
-      }
-
       const apiRef = String(req.body?.api_ref || '').trim();
       const invoiceId = String(req.body?.invoice_id || '').trim();
       const checkoutId = String(req.body?.checkout_id || req.body?.id || '').trim();
@@ -12510,12 +13072,64 @@ Extract:
         }
       }
 
+      if (!intent && ref) {
+        const posByRef = await getPosStkIntentByRef(ref).catch(() => null);
+        if (posByRef) {
+          intent = {
+            reference: posByRef.reference,
+            provider: posByRef.provider === 'intasend' ? 'intasend' : 'daraja',
+            flowType: 'pos_sale',
+            channel: 'mpesa_stk',
+            amountKes: posByRef.amountKes,
+            status: posByRef.status,
+            businessId: posByRef.businessId,
+            locationId: posByRef.locationId,
+            darajaEnv: posByRef.darajaEnv,
+            checkoutRequestId: posByRef.checkoutRequestId,
+            merchantRequestId: posByRef.merchantRequestId,
+            mpesaReceiptNumber: posByRef.mpesaReceiptNumber,
+            phone: posByRef.phone,
+            resolvedBy: posByRef.resolvedBy,
+            gatewayResponse: posByRef.gatewayResponse,
+            paidAt: posByRef.paidAt,
+            createdAt: posByRef.createdAt,
+          };
+          paymentIntents.set(ref, intent);
+        }
+      }
+
       for (const lookupId of [invoiceId, checkoutId]) {
         if (!intent && lookupId) {
           const diskSub = await getSubscriptionIntentByCheckoutRequestId(lookupId).catch(() => null);
           if (diskSub) {
             ref = diskSub.reference;
             intent = { ...diskSub };
+            checkoutRequestToRef.set(lookupId, ref);
+            paymentIntents.set(ref, intent);
+            break;
+          }
+          const diskPos = await getPosStkIntentByCheckoutRequestId(lookupId).catch(() => null);
+          if (diskPos) {
+            ref = diskPos.reference;
+            intent = {
+              reference: diskPos.reference,
+              provider: diskPos.provider === 'intasend' ? 'intasend' : 'daraja',
+              flowType: 'pos_sale',
+              channel: 'mpesa_stk',
+              amountKes: diskPos.amountKes,
+              status: diskPos.status,
+              businessId: diskPos.businessId,
+              locationId: diskPos.locationId,
+              darajaEnv: diskPos.darajaEnv,
+              checkoutRequestId: diskPos.checkoutRequestId,
+              merchantRequestId: diskPos.merchantRequestId,
+              mpesaReceiptNumber: diskPos.mpesaReceiptNumber,
+              phone: diskPos.phone,
+              resolvedBy: diskPos.resolvedBy,
+              gatewayResponse: diskPos.gatewayResponse,
+              paidAt: diskPos.paidAt,
+              createdAt: diskPos.createdAt,
+            };
             checkoutRequestToRef.set(lookupId, ref);
             paymentIntents.set(ref, intent);
             break;
@@ -12534,6 +13148,11 @@ Extract:
             amountKes: Number(dbDoc.amountKes || 0),
             status: (dbDoc.status as StoredPaymentIntent['status']) || 'pending',
             businessId: dbDoc.businessId ? String(dbDoc.businessId) : undefined,
+            locationId: dbDoc.locationId ? String(dbDoc.locationId) : undefined,
+            darajaEnv:
+              dbDoc.darajaEnv === 'production' || dbDoc.darajaEnv === 'sandbox'
+                ? dbDoc.darajaEnv
+                : undefined,
             planId: dbDoc.planId ? String(dbDoc.planId) : undefined,
             billingCycle: dbDoc.billingCycle === 'annual' ? 'annual' : 'monthly',
             durationDays: dbDoc.durationDays ? Number(dbDoc.durationDays) : undefined,
@@ -12544,6 +13163,116 @@ Extract:
           };
           paymentIntents.set(ref, intent);
         }
+      }
+
+      // Per-Tenant POS STK Sale Webhook Handling
+      if (intent && intent.flowType === 'pos_sale' && intent.provider === 'intasend' && intent.businessId) {
+        const resolvedTenant = await resolveMerchantIntaSendCredentials(
+          intent.businessId,
+          intent.locationId
+        );
+        if (!resolvedTenant) {
+          return res.status(200).json({ received: true, ignored: true });
+        }
+        const tenantAdapter = new IntaSendAdapter(resolvedTenant.credentials);
+        if (tenantAdapter.isWebhookConfigured() && !tenantAdapter.verifyWebhookChallenge(providedChallenge)) {
+          return res.status(401).json({ success: false, error: 'Invalid or missing IntaSend webhook challenge.' });
+        }
+
+        const verifyKey = invoiceId || intent.checkoutRequestId || ref;
+        const liveCheck = await tenantAdapter.verifyTransaction(verifyKey, { isCheckoutId: false });
+        const nowIso = liveCheck.paidAt || new Date().toISOString();
+
+        if (liveCheck.verified && liveCheck.status === 'success') {
+          const resolvedReceipt =
+            liveCheck.mpesaReceiptNumber ||
+            (req.body?.mpesa_reference ? String(req.body.mpesa_reference).trim() : undefined) ||
+            intent.mpesaReceiptNumber;
+          intent.status = 'success';
+          intent.resolvedBy = 'intasend_webhook';
+          intent.gatewayResponse = liveCheck.gatewayResponse || 'Approved via IntaSend webhook';
+          intent.paidAt = nowIso;
+          intent.updatedAt = nowIso;
+          if (resolvedReceipt) intent.mpesaReceiptNumber = resolvedReceipt;
+
+          paymentIntents.set(intent.reference, intent);
+          await savePosStkIntent({
+            reference: intent.reference,
+            businessId: intent.businessId,
+            locationId: intent.locationId,
+            provider: 'intasend',
+            darajaEnv: resolvedTenant.metadata.environment,
+            checkoutRequestId: intent.checkoutRequestId,
+            merchantRequestId: intent.merchantRequestId,
+            amountKes: intent.amountKes,
+            phone: intent.phone,
+            status: 'success',
+            mpesaReceiptNumber: resolvedReceipt,
+            resolvedBy: 'intasend_webhook',
+            gatewayResponse: intent.gatewayResponse,
+            paidAt: nowIso,
+            createdAt: intent.createdAt,
+          });
+          await patchFirestoreDoc('payment_records', intent.reference, {
+            reference: intent.reference,
+            provider: 'intasend',
+            status: 'success',
+            resolvedBy: 'intasend_webhook',
+            ...(resolvedReceipt ? { mpesaReceiptNumber: resolvedReceipt } : {}),
+            gatewayResponse: intent.gatewayResponse,
+            paidAt: nowIso,
+            updatedAt: nowIso,
+          }).catch(() => {});
+          return res.status(200).json({ received: true, status: 'success' });
+        }
+
+        if (liveCheck.status === 'failed' || liveCheck.status === 'abandoned') {
+          intent.status = liveCheck.status;
+          intent.resolvedBy = 'intasend_webhook';
+          intent.gatewayResponse = liveCheck.error || liveCheck.gatewayResponse || 'IntaSend payment failed';
+          intent.updatedAt = nowIso;
+          paymentIntents.set(intent.reference, intent);
+          await savePosStkIntent({
+            reference: intent.reference,
+            businessId: intent.businessId,
+            locationId: intent.locationId,
+            provider: 'intasend',
+            darajaEnv: resolvedTenant.metadata.environment,
+            checkoutRequestId: intent.checkoutRequestId,
+            merchantRequestId: intent.merchantRequestId,
+            amountKes: intent.amountKes,
+            phone: intent.phone,
+            status: liveCheck.status,
+            resolvedBy: 'intasend_webhook',
+            gatewayResponse: intent.gatewayResponse,
+            createdAt: intent.createdAt,
+          });
+          await patchFirestoreDoc('payment_records', intent.reference, {
+            reference: intent.reference,
+            provider: 'intasend',
+            status: liveCheck.status,
+            resolvedBy: 'intasend_webhook',
+            gatewayResponse: intent.gatewayResponse,
+            updatedAt: nowIso,
+          }).catch(() => {});
+          return res.status(200).json({ received: true, status: liveCheck.status });
+        }
+
+        return res.status(200).json({ received: true, status: 'pending' });
+      }
+
+      // Platform Subscription Webhook Handling
+      if (!intasendAdapter.verifyWebhookChallenge(providedChallenge)) {
+        const queryBiz = typeof req.query.biz === 'string' ? req.query.biz.trim() : '';
+        const queryLoc = typeof req.query.loc === 'string' ? req.query.loc.trim() : undefined;
+        if (queryBiz) {
+          const tenantProbe = await resolveMerchantIntaSendCredentials(queryBiz, queryLoc).catch(() => null);
+          const tenantProbeAdapter = tenantProbe ? new IntaSendAdapter(tenantProbe.credentials) : null;
+          if (tenantProbeAdapter?.isWebhookConfigured() && tenantProbeAdapter.verifyWebhookChallenge(providedChallenge)) {
+            return res.status(200).json({ received: true, ignored: true });
+          }
+        }
+        return res.status(401).json({ success: false, error: 'Invalid or missing IntaSend webhook challenge.' });
       }
 
       if (!intent || intent.flowType !== 'subscription' || intent.provider !== 'intasend') {
@@ -12989,7 +13718,7 @@ Extract:
         if (diskPosIntent) {
           cached = {
             reference: diskPosIntent.reference,
-            provider: 'daraja',
+            provider: diskPosIntent.provider === 'intasend' ? 'intasend' : 'daraja',
             flowType: 'pos_sale',
             channel: 'mpesa_stk',
             amountKes: diskPosIntent.amountKes,
@@ -13204,6 +13933,19 @@ Extract:
           });
         }
         verifyAdapter = new DarajaAdapter(resolvedMerchant.credentials);
+      } else if (cached?.flowType === 'pos_sale' && cached.provider === 'intasend' && cached.businessId) {
+        const resolvedTenantIntaSend = await resolveMerchantIntaSendCredentials(cached.businessId, cached.locationId);
+        if (!resolvedTenantIntaSend) {
+          return res.status(422).json({
+            verified: false,
+            provider: 'intasend',
+            reference: cached.reference,
+            status: 'failed',
+            code: 'INTASEND_NOT_CONFIGURED',
+            error: 'Merchant IntaSend credentials could not be resolved to verify this STK Push.',
+          });
+        }
+        verifyAdapter = new IntaSendAdapter(resolvedTenantIntaSend.credentials);
       } else if (cached?.provider === 'intasend') {
         verifyAdapter = intasendAdapter;
       } else {
@@ -13213,8 +13955,8 @@ Extract:
       const verifyLookupKey = cached?.checkoutRequestId || reference;
 
       const verification =
-        verifyAdapter.providerName === 'intasend'
-          ? await intasendAdapter.verifyTransaction(verifyLookupKey, {
+        verifyAdapter instanceof IntaSendAdapter
+          ? await verifyAdapter.verifyTransaction(verifyLookupKey, {
               isCheckoutId: cached?.channel === 'card',
               signature: cached?.checkoutSignature,
             })
@@ -13316,11 +14058,13 @@ Extract:
         ).catch(() => {});
         darajaPoller.markResolved(clientReference);
       } else if (verification.verified && verification.status === 'success' && resolvedFlowType === 'pos_sale') {
+        const resolvedReceipt = verification.mpesaReceiptNumber || cached?.mpesaReceiptNumber;
         await patchFirestoreDoc('payment_records', clientReference, {
           reference: clientReference,
           provider: verification.provider || verifyAdapter.providerName,
           status: 'success',
           resolvedBy: resolvedByTag,
+          ...(resolvedReceipt ? { mpesaReceiptNumber: resolvedReceipt } : {}),
           gatewayResponse: verification.gatewayResponse || 'Approved',
           paidAt: verification.paidAt || new Date().toISOString(),
           updatedAt: new Date().toISOString(),
@@ -13361,6 +14105,7 @@ Extract:
             reference: clientReference,
             businessId: cached.businessId,
             locationId: cached.locationId,
+            provider: cached.provider === 'intasend' ? 'intasend' : 'daraja',
             darajaEnv: cached.darajaEnv || 'sandbox',
             checkoutRequestId: cached.checkoutRequestId,
             merchantRequestId: cached.merchantRequestId,

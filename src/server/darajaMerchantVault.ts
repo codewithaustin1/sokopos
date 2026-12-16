@@ -78,6 +78,7 @@ export interface PersistedPosStkIntent {
   reference: string;
   businessId: string;
   locationId?: string;
+  provider?: 'daraja' | 'intasend';
   darajaEnv: DarajaEnvironment;
   checkoutRequestId?: string;
   merchantRequestId?: string;

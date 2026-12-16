@@ -741,6 +741,207 @@ export interface MerchantDarajaSaveRequest extends MerchantDarajaTestRequest {
   overrideEnabled?: boolean;
 }
 
+export interface MerchantIntaSendConfigFetchResponse {
+  success: boolean;
+  businessId?: string;
+  defaultConfig?: import('../types').IntaSendMerchantConfig | null;
+  branchOverrides?: Record<string, import('../types').IntaSendMerchantConfig>;
+  posStkSettings?: import('../types').PosStkRoutingSettings | null;
+  branchRoutingOverrides?: Record<string, import('../types').PosStkRoutingSettings>;
+  webhookUrls?: {
+    default: string;
+    branches: Record<string, string>;
+  };
+  r2VaultConfigured?: boolean;
+  error?: string;
+}
+
+export interface MerchantIntaSendTestRequest {
+  businessId: string;
+  locationId?: string;
+  secretKey?: string;
+  publicKey?: string;
+  webhookChallenge?: string;
+}
+
+export interface MerchantIntaSendSaveRequest extends MerchantIntaSendTestRequest {
+  action?: 'save' | 'disconnect' | 'remove_override' | 'toggle_override';
+  overrideEnabled?: boolean;
+}
+
+export interface PosStkRoutingSaveRequest {
+  businessId: string;
+  locationId?: string;
+  defaultProvider: import('../types').PosStkProvider;
+  allowCashierSwitch: boolean;
+  clearBranchRouting?: boolean;
+}
+
+export async function fetchMerchantIntaSendConfig(
+  businessId: string,
+  idToken: string,
+  locationIds?: string[]
+): Promise<MerchantIntaSendConfigFetchResponse> {
+  try {
+    const qs = new URLSearchParams({ businessId });
+    if (locationIds && locationIds.length > 0) {
+      qs.set('locationIds', locationIds.join(','));
+    }
+    const resp = await fetch(resolveApiUrl(`/api/merchants/intasend/config?${qs.toString()}`), {
+      headers: {
+        Accept: 'application/json',
+        Authorization: `Bearer ${idToken}`,
+      },
+    });
+    const data = await readJsonSafe(resp);
+    if (!resp.ok || !data?.success) {
+      return {
+        success: false,
+        error: data?.error || `Failed to load store IntaSend config (${resp.status})`,
+      };
+    }
+    return data as MerchantIntaSendConfigFetchResponse;
+  } catch (err: any) {
+    return {
+      success: false,
+      error: err?.message || 'Unable to reach IntaSend settings server.',
+    };
+  }
+}
+
+export async function testMerchantIntaSendConnection(
+  payload: MerchantIntaSendTestRequest,
+  idToken: string
+): Promise<{
+  success: boolean;
+  environment?: 'sandbox' | 'production';
+  walletCount?: number;
+  message?: string;
+  error?: string;
+}> {
+  try {
+    const resp = await fetch(resolveApiUrl('/api/merchants/intasend/test'), {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${idToken}`,
+      },
+      body: JSON.stringify(payload),
+    });
+    const data = await readJsonSafe(resp);
+    if (!resp.ok || !data?.success) {
+      return {
+        success: false,
+        environment: data?.environment,
+        error: data?.error || `IntaSend connection test failed (${resp.status})`,
+      };
+    }
+    return data as {
+      success: boolean;
+      environment?: 'sandbox' | 'production';
+      walletCount?: number;
+      message?: string;
+    };
+  } catch (err: any) {
+    return {
+      success: false,
+      error: err?.message || 'Unable to reach IntaSend connection test endpoint.',
+    };
+  }
+}
+
+export async function saveMerchantIntaSendConfig(
+  payload: MerchantIntaSendSaveRequest,
+  idToken: string
+): Promise<{
+  success: boolean;
+  code?: string;
+  disconnected?: boolean;
+  persistedToFirestore?: boolean;
+  storageBackend?: 'r2_and_firestore' | 'firestore_only';
+  environment?: 'sandbox' | 'production';
+  walletCount?: number;
+  intasendConfig?: import('../types').IntaSendMerchantConfig | null;
+  error?: string;
+}> {
+  try {
+    const resp = await fetch(resolveApiUrl('/api/merchants/intasend/config'), {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${idToken}`,
+      },
+      body: JSON.stringify(payload),
+    });
+    const data = await readJsonSafe(resp);
+    if (!resp.ok || !data?.success) {
+      return {
+        success: false,
+        code: data?.code,
+        error:
+          data?.error ||
+          (resp.status === 401 || resp.status === 403
+            ? 'Authorization failed. Sign in as the verified Business Owner and try again.'
+            : `Could not save IntaSend configuration (${resp.status})`),
+      };
+    }
+    return {
+      success: true,
+      code: data.code,
+      disconnected: data.disconnected,
+      persistedToFirestore: data.persistedToFirestore,
+      storageBackend: data.storageBackend,
+      environment: data.environment,
+      walletCount: data.walletCount,
+      intasendConfig: data.intasendConfig,
+      error: data.error,
+    };
+  } catch (err: any) {
+    return {
+      success: false,
+      error: err?.message || 'Unable to reach IntaSend settings server.',
+    };
+  }
+}
+
+export async function saveMerchantPosStkRouting(
+  payload: PosStkRoutingSaveRequest,
+  idToken: string
+): Promise<{
+  success: boolean;
+  persistedToFirestore?: boolean;
+  posStkSettings?: import('../types').PosStkRoutingSettings | null;
+  error?: string;
+}> {
+  try {
+    const resp = await fetch(resolveApiUrl('/api/merchants/pos-stk-routing'), {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${idToken}`,
+      },
+      body: JSON.stringify(payload),
+    });
+    const data = await readJsonSafe(resp);
+    if (!resp.ok || !data?.success) {
+      return {
+        success: false,
+        error: data?.error || `Failed to save prompt routing settings (${resp.status})`,
+      };
+    }
+    return {
+      success: true,
+      persistedToFirestore: data.persistedToFirestore,
+      posStkSettings: data.posStkSettings,
+    };
+  } catch (err: any) {
+    return {
+      success: false,
+      error: err?.message || 'Unable to reach prompt routing settings endpoint.',
+    };
+  }
+}
+
 export async function fetchMerchantDarajaConfig(
   businessId: string,
   idToken: string,

@@ -366,6 +366,8 @@ const PROTECTED_BUSINESS_FIELD_KEYS = [
   'paystackSubaccountVerifiedAt',
   'paystackFeeBearer',
   'darajaConfig',
+  'intasendConfig',
+  'posStkSettings',
 ] as const;
 
 export function stripProtectedBusinessFields<T extends Record<string, any>>(payload: T): Partial<T> {
@@ -1688,7 +1690,12 @@ export async function saveLocationToFirestore(loc: Location): Promise<void> {
   if (!db || !auth.currentUser || isDemoBusinessId(loc.businessId) || isDemoRecordId(loc.id)) return;
   const path = `locations/${loc.id}`;
   try {
-    const { darajaConfig: _omitDarajaConfig, ...restLocation } = loc;
+    const {
+      darajaConfig: _omitDarajaConfig,
+      intasendConfig: _omitIntaSendConfig,
+      posStkSettings: _omitPosStkSettings,
+      ...restLocation
+    } = loc;
     const safeLocation: Partial<Location> = {
       ...restLocation,
       ...(restLocation.mpesaTill !== undefined ? { mpesaTill: sanitizeManualMpesaNumber(restLocation.mpesaTill) } : {}),

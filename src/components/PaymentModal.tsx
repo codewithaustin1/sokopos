@@ -29,7 +29,13 @@ import {
 import { safeConfetti } from '../utils/confetti';
 import { AnimatePresence } from 'framer-motion';
 import QRCode from 'qrcode';
-import { DarajaC2BReceipt, PaymentMethod, SplitPaymentTender, Transaction } from '../types';
+import {
+  DarajaC2BReceipt,
+  PaymentMethod,
+  PosStkProvider,
+  SplitPaymentTender,
+  Transaction,
+} from '../types';
 import { SaleStockConflictError, usePos } from '../context/PosContext';
 import { useCheckout } from '../context/CheckoutContext';
 import type { SaleStockConflict } from '../lib/posServerApi';
@@ -121,6 +127,37 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
   const isUsingBranchDarajaOverride = Boolean(
     branchDarajaOverride?.status === 'verified' && effectiveDarajaConfig === branchDarajaOverride
   );
+
+  const branchIntaSendOverride =
+    currentLocation?.intasendConfig && currentLocation.intasendConfig.overrideEnabled !== false
+      ? currentLocation.intasendConfig
+      : undefined;
+  const effectiveIntaSendConfig =
+    branchIntaSendOverride?.status === 'verified'
+      ? branchIntaSendOverride
+      : currentBusiness?.intasendConfig;
+  const isIntaSendVerified = effectiveIntaSendConfig?.status === 'verified';
+  const isUsingBranchIntaSendOverride = Boolean(
+    branchIntaSendOverride?.status === 'verified' &&
+      effectiveIntaSendConfig === branchIntaSendOverride
+  );
+
+  const isAnyStkGatewayVerified = isDarajaVerified || isIntaSendVerified;
+  const effectiveStkRouting =
+    currentLocation?.posStkSettings || currentBusiness?.posStkSettings;
+  const canCashierSwitchGateway = Boolean(
+    !isDemoMode &&
+      isDarajaVerified &&
+      isIntaSendVerified &&
+      effectiveStkRouting?.allowCashierSwitch !== false
+  );
+  const ownerDefaultStkProvider: PosStkProvider = useMemo(() => {
+    const preferred = effectiveStkRouting?.defaultProvider || 'daraja';
+    if (preferred === 'intasend') {
+      return isIntaSendVerified ? 'intasend' : 'daraja';
+    }
+    return isDarajaVerified ? 'daraja' : isIntaSendVerified ? 'intasend' : 'daraja';
+  }, [effectiveStkRouting?.defaultProvider, isDarajaVerified, isIntaSendVerified]);
 
   const canConfigureSettlement =
     !isSellingMode &&
@@ -485,8 +522,10 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
 
   // Live M-Pesa STK Gateway & Countdown Ring state (30 poll attempts x 3s = 90s)
   const STK_POLL_WINDOW_MS = 90_000;
+  const [selectedStkProvider, setSelectedStkProvider] =
+    useState<PosStkProvider>(ownerDefaultStkProvider);
   const [gatewayStkRef, setGatewayStkRef] = useState<string | null>(null);
-  const [gatewayStkProvider, setGatewayStkProvider] = useState<'daraja' | null>(null);
+  const [gatewayStkProvider, setGatewayStkProvider] = useState<PosStkProvider | null>(null);
   const [gatewayStkReceipt, setGatewayStkReceipt] = useState<string | null>(null);
   const [gatewayStkStatus, setGatewayStkStatus] = useState<'idle' | 'pending' | 'verified' | 'failed'>('idle');
   const [gatewayStkError, setGatewayStkError] = useState<string | null>(null);
@@ -501,6 +540,7 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
       stkFinalizedRef.current = false;
       appliedC2BOnOpenRef.current = false;
       setSelectedC2BReceipt(null);
+      setSelectedStkProvider(ownerDefaultStkProvider);
       setGatewayStkRef(null);
       setGatewayStkProvider(null);
       setGatewayStkReceipt(null);
@@ -513,8 +553,10 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
       setManualMpesaCode('');
       setCardLast4('');
       setCardAuthCode('');
+    } else if (!mpesaPromptSent && gatewayStkStatus === 'idle') {
+      setSelectedStkProvider(ownerDefaultStkProvider);
     }
-  }, [isOpen]);
+  }, [isOpen, ownerDefaultStkProvider, mpesaPromptSent, gatewayStkStatus]);
 
   // Smoothly update STK countdown ring across the 90-second Daraja polling window
   useEffect(() => {
@@ -572,7 +614,7 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
   }, [cashPayable, roundedUp100, roundedUp500, roundedUp1000]);
 
   const finalizeConfirmedStkTransaction = useCallback(
-    async (confirmedRef: string, mpesaReceipt?: string, provider?: 'daraja') => {
+    async (confirmedRef: string, mpesaReceipt?: string, provider?: PosStkProvider) => {
       if (stkFinalizedRef.current) return;
       stkFinalizedRef.current = true;
 
@@ -598,7 +640,7 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
               mpesaQrType === 'buy_goods'
                 ? `Till ${tillNumber}`
                 : `Paybill ${paybillNumber} / Acc ${accountNumber}`,
-            paymentProvider: provider || gatewayStkProvider || 'daraja',
+            paymentProvider: provider || gatewayStkProvider || ownerDefaultStkProvider,
             paymentReference: confirmedRef,
             roundingDifference: 0,
             deferReceiptModal: true,
@@ -644,6 +686,7 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
       paybillNumber,
       accountNumber,
       gatewayStkProvider,
+      ownerDefaultStkProvider,
       onClose,
     ]
   );
@@ -660,10 +703,16 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
           : undefined;
         const check = await verifyServerPayment(ref, idToken);
         if (check.verified && check.status === 'success') {
+          const resolvedProvider: PosStkProvider | undefined =
+            check.provider === 'intasend'
+              ? 'intasend'
+              : check.provider === 'daraja'
+              ? 'daraja'
+              : undefined;
           finalizeConfirmedStkTransaction(
             check.reference || ref,
             check.mpesaReceiptNumber,
-            check.provider === 'daraja' ? 'daraja' : undefined
+            resolvedProvider
           );
         } else if (check.status === 'failed' || check.status === 'abandoned') {
           setGatewayStkStatus('failed');
@@ -678,6 +727,20 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
     [gatewayStkRef, finalizeConfirmedStkTransaction, showToast]
   );
 
+  const effectiveActiveStkProvider: PosStkProvider = useMemo(() => {
+    if (canCashierSwitchGateway) {
+      if (selectedStkProvider === 'intasend' && isIntaSendVerified) return 'intasend';
+      if (selectedStkProvider === 'daraja' && isDarajaVerified) return 'daraja';
+    }
+    return ownerDefaultStkProvider;
+  }, [
+    canCashierSwitchGateway,
+    selectedStkProvider,
+    isIntaSendVerified,
+    isDarajaVerified,
+    ownerDefaultStkProvider,
+  ]);
+
   const handleMpesaStkPush = async () => {
     setGatewayStkError(null);
     stkFinalizedRef.current = false;
@@ -689,6 +752,7 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
       await new Promise((res) => setTimeout(res, 650));
       setIsSendingMpesaPrompt(false);
       setGatewayStkRef(`SIM-${Date.now().toString().slice(-6)}`);
+      setGatewayStkProvider('daraja');
       setStkStartedAtMs(Date.now());
       setStkElapsedMs(0);
       setMpesaPromptSent(true);
@@ -696,22 +760,25 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
       return;
     }
 
-    if (!isDarajaVerified) {
+    if (!isAnyStkGatewayVerified) {
       setGatewayStkStatus('failed');
       setGatewayStkError(
-        'Live M-Pesa STK Push requires verified Safaricom Daraja credentials. Configure them in Store Settings → M-Pesa Live Checkout.'
+        'Live M-Pesa STK Push requires verified Safaricom Daraja or IntaSend credentials. Configure them in Store Settings → M-Pesa Live Checkout.'
       );
       return;
     }
 
+    const dispatchProvider = effectiveActiveStkProvider;
     setIsSendingMpesaPrompt(true);
     setGatewayStkStatus('pending');
+    setGatewayStkProvider(dispatchProvider);
     try {
       const idToken = auth.currentUser ? await auth.currentUser.getIdToken().catch(() => undefined) : undefined;
       const res = await initiateServerPayment(
         {
           flowType: 'pos_sale',
           channel: 'mpesa_stk',
+          provider: dispatchProvider,
           amountKes: cartTotal,
           phone: mpesaPhone.startsWith('+') || mpesaPhone.startsWith('254') ? mpesaPhone : `+254 ${mpesaPhone}`,
           email: selectedCustomer?.email || currentUser?.email || `receipts+${currentBusiness?.id || 'pos'}@sokopos.co.ke`,
@@ -733,18 +800,16 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
         return;
       }
 
+      const confirmedProvider: PosStkProvider =
+        res.provider === 'intasend' ? 'intasend' : 'daraja';
       setGatewayStkRef(res.reference);
-      if (res.provider === 'daraja') setGatewayStkProvider('daraja');
+      setGatewayStkProvider(confirmedProvider);
       setStkStartedAtMs(Date.now());
       setStkElapsedMs(0);
       setMpesaPromptSent(true);
 
       if (res.status === 'success') {
-        finalizeConfirmedStkTransaction(
-          res.reference,
-          undefined,
-          res.provider === 'daraja' ? 'daraja' : undefined
-        );
+        finalizeConfirmedStkTransaction(res.reference, undefined, confirmedProvider);
       } else {
         showToast(res.displayText || `STK prompt sent to +254 ${mpesaPhone}`, 'info');
       }
@@ -1906,7 +1971,7 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
                   ) : (
                     /* SUB-VIEW 2: STK PUSH */
                     <div className="space-y-3">
-                      <div className="flex justify-between items-center">
+                      <div className="flex justify-between items-center gap-2">
                         <div className="flex items-center gap-2">
                           <Smartphone className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
                           <h4 className="font-bold text-xs text-slate-800 dark:text-slate-100">
@@ -1916,6 +1981,11 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
                         <div className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
                           {isDemoMode
                             ? `Sandbox${tillNumber ? ` · Till ${tillNumber}` : ''}`
+                            : (gatewayStkProvider || effectiveActiveStkProvider) === 'intasend' &&
+                              effectiveIntaSendConfig
+                            ? `IntaSend ${
+                                effectiveIntaSendConfig.environment === 'production' ? 'Live' : 'Sandbox'
+                              }`
                             : effectiveDarajaConfig
                             ? `${effectiveDarajaConfig.environment === 'production' ? 'Daraja Live' : 'Daraja Sandbox'} · ${
                                 effectiveDarajaConfig.transactionType === 'CustomerPayBillOnline' ? 'Paybill' : 'Till'
@@ -1924,9 +1994,51 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
                             ? `Till ${tillNumber}`
                             : paybillNumber
                             ? `Paybill ${paybillNumber}`
-                            : 'Daraja Required'}
+                            : 'Gateway Required'}
                         </div>
                       </div>
+
+                      {canCashierSwitchGateway && (
+                        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-2.5 py-2">
+                          <span className="text-[11px] font-semibold text-slate-600 dark:text-slate-300 whitespace-nowrap">
+                            Prompt Gateway
+                          </span>
+                          <div className="grid grid-cols-2 p-0.5 rounded-md bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 w-full sm:w-auto sm:min-w-[240px]">
+                            <button
+                              type="button"
+                              disabled={
+                                isSendingMpesaPrompt ||
+                                mpesaPromptSent ||
+                                Boolean(stkConfirmedTx)
+                              }
+                              onClick={() => setSelectedStkProvider('daraja')}
+                              className={`px-2.5 py-1 rounded text-[11px] font-semibold transition cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-60 disabled:cursor-not-allowed ${
+                                effectiveActiveStkProvider === 'daraja'
+                                  ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
+                                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                              }`}
+                            >
+                              Safaricom Daraja
+                            </button>
+                            <button
+                              type="button"
+                              disabled={
+                                isSendingMpesaPrompt ||
+                                mpesaPromptSent ||
+                                Boolean(stkConfirmedTx)
+                              }
+                              onClick={() => setSelectedStkProvider('intasend')}
+                              className={`px-2.5 py-1 rounded text-[11px] font-semibold transition cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-60 disabled:cursor-not-allowed ${
+                                effectiveActiveStkProvider === 'intasend'
+                                  ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
+                                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                              }`}
+                            >
+                              IntaSend
+                            </button>
+                          </div>
+                        </div>
+                      )}
 
                       <div>
                         <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">
@@ -1950,14 +2062,14 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
                         />
                       </div>
 
-                      {!isDemoMode && !isDarajaVerified && (
+                      {!isDemoMode && !isAnyStkGatewayVerified && (
                         <div className="p-3 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-900/70 rounded-lg space-y-2 text-xs text-amber-950 dark:text-amber-100">
                           <div className="flex items-start gap-2">
                             <Smartphone className="w-4 h-4 text-amber-700 dark:text-amber-400 shrink-0 mt-0.5" />
                             <div className="space-y-0.5">
-                              <div className="font-bold">M-Pesa Daraja Not Configured</div>
+                              <div className="font-bold">M-Pesa STK Gateway Not Configured</div>
                               <p className="text-[11px] text-amber-800 dark:text-amber-200 leading-snug">
-                                Direct Safaricom STK Push is disabled until this store or branch links verified Daraja API credentials. Dynamic QR Scan and Cash remain active.
+                                Direct M-Pesa STK Push is disabled until this store or branch links verified Safaricom Daraja or IntaSend API credentials. Dynamic QR Scan and Cash remain active.
                               </p>
                             </div>
                           </div>
@@ -1970,33 +2082,61 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
                               }}
                               className="px-2.5 py-1 rounded-md bg-white dark:bg-slate-900 hover:bg-amber-100 dark:hover:bg-amber-900/50 border border-amber-300 dark:border-amber-800 text-amber-900 dark:text-amber-200 font-semibold text-[11px] transition cursor-pointer"
                             >
-                              Configure M-Pesa Daraja
+                              Configure M-Pesa Gateway
                             </button>
                           )}
                         </div>
                       )}
 
-                      {!isDemoMode && isDarajaVerified && effectiveDarajaConfig && (
-                        <div className="text-[11px] text-slate-600 dark:text-slate-300 flex items-center justify-between bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg px-2.5 py-1.5">
-                          <span className="flex items-center gap-1.5">
-                            <Smartphone className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
-                            <span>
-                              Safaricom Daraja{' '}
-                              <strong className="text-slate-900 dark:text-slate-100">
-                                {effectiveDarajaConfig.environment === 'production' ? 'Live' : 'Sandbox'}
-                              </strong>
-                              {' · '}
-                              <span className="font-mono font-semibold text-slate-800 dark:text-slate-200">
-                                {effectiveDarajaConfig.transactionType === 'CustomerPayBillOnline' ? 'Paybill' : 'Till'}{' '}
-                                {effectiveDarajaConfig.partyB || effectiveDarajaConfig.shortCode}
+                      {!isDemoMode && isAnyStkGatewayVerified && (() => {
+                        const displayProvider = gatewayStkProvider || effectiveActiveStkProvider;
+                        if (displayProvider === 'intasend' && effectiveIntaSendConfig) {
+                          return (
+                            <div className="text-[11px] text-slate-600 dark:text-slate-300 flex items-center justify-between bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg px-2.5 py-1.5">
+                              <span className="flex items-center gap-1.5">
+                                <Smartphone className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                                <span>
+                                  IntaSend STK{' '}
+                                  <strong className="text-slate-900 dark:text-slate-100">
+                                    {effectiveIntaSendConfig.environment === 'production' ? 'Live' : 'Sandbox'}
+                                  </strong>
+                                  {' · '}
+                                  <span className="font-mono text-slate-500 dark:text-slate-400">
+                                    Merchant Wallet
+                                  </span>
+                                </span>
                               </span>
-                            </span>
-                          </span>
-                          <span className="text-slate-500 dark:text-slate-400 truncate max-w-[140px]">
-                            {isUsingBranchDarajaOverride ? 'Branch Override' : 'Store Default'}
-                          </span>
-                        </div>
-                      )}
+                              <span className="text-slate-500 dark:text-slate-400 truncate max-w-[140px]">
+                                {isUsingBranchIntaSendOverride ? 'Branch Override' : 'Store Default'}
+                              </span>
+                            </div>
+                          );
+                        }
+                        if (effectiveDarajaConfig) {
+                          return (
+                            <div className="text-[11px] text-slate-600 dark:text-slate-300 flex items-center justify-between bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg px-2.5 py-1.5">
+                              <span className="flex items-center gap-1.5">
+                                <Smartphone className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                                <span>
+                                  Safaricom Daraja{' '}
+                                  <strong className="text-slate-900 dark:text-slate-100">
+                                    {effectiveDarajaConfig.environment === 'production' ? 'Live' : 'Sandbox'}
+                                  </strong>
+                                  {' · '}
+                                  <span className="font-mono font-semibold text-slate-800 dark:text-slate-200">
+                                    {effectiveDarajaConfig.transactionType === 'CustomerPayBillOnline' ? 'Paybill' : 'Till'}{' '}
+                                    {effectiveDarajaConfig.partyB || effectiveDarajaConfig.shortCode}
+                                  </span>
+                                </span>
+                              </span>
+                              <span className="text-slate-500 dark:text-slate-400 truncate max-w-[140px]">
+                                {isUsingBranchDarajaOverride ? 'Branch Override' : 'Store Default'}
+                              </span>
+                            </div>
+                          );
+                        }
+                        return null;
+                      })()}
 
                       {/* Animated STK Dispatch -> 90s Countdown Ring -> Morph Check -> Slide-Up Receipt Preview */}
                       {(() => {
@@ -2006,17 +2146,25 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
                           Boolean(stkConfirmedTx) ||
                           gatewayStkStatus === 'failed';
 
+                        const activeGatewayLabel =
+                          (gatewayStkProvider || effectiveActiveStkProvider) === 'intasend'
+                            ? 'IntaSend'
+                            : 'Safaricom Daraja';
+
                         if (!showStkTransition) {
                           return (
                             <button
                               type="button"
                               onClick={handleMpesaStkPush}
-                              disabled={isSendingMpesaPrompt || (!isDemoMode && !isDarajaVerified)}
+                              disabled={isSendingMpesaPrompt || (!isDemoMode && !isAnyStkGatewayVerified)}
                               className="w-full min-h-[44px] bg-emerald-600 hover:bg-emerald-700 text-white font-semibold py-2.5 rounded-lg text-xs transition flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                             >
                               <Zap className="w-3.5 h-3.5" />
                               <span>
-                                {isDemoMode ? 'Trigger Sandbox STK Push' : 'Trigger STK Push Prompt'} ({currentLocation.currency} {cartTotal.toFixed(2)})
+                                {isDemoMode
+                                  ? 'Trigger Sandbox STK Push'
+                                  : `Send STK Push via ${activeGatewayLabel}`}{' '}
+                                ({currentLocation.currency} {cartTotal.toFixed(2)})
                               </span>
                             </button>
                           );
@@ -2066,7 +2214,7 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
                                   : ringPhase === 'dispatching'
                                   ? isDemoMode
                                     ? 'Dispatching Sandbox STK Prompt...'
-                                    : 'Sending STK Push via Safaricom Daraja...'
+                                    : `Sending STK Push via ${activeGatewayLabel}...`
                                   : ringPhase === 'committing'
                                   ? 'Payment Verified · Committing Sale...'
                                   : ringPhase === 'error'
@@ -2084,7 +2232,7 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
                                   ? gatewayStkError || 'The customer declined, cancelled, or the 90s prompt window elapsed.'
                                   : isDemoMode
                                   ? 'Tap Simulate PIN Confirmed or Complete Sale below to preview the confirmation receipt.'
-                                  : 'Auto-checking Daraja STK Query every 3s while customer enters their PIN.'
+                                  : `Auto-checking ${activeGatewayLabel} STK status every 3s while customer enters their PIN.`
                               }
                               amountLabel={`${currentLocation.currency} ${displayAmount.toFixed(2)}`}
                               receiptCode={ringPhase === 'confirmed' ? confirmedCode : undefined}
@@ -2125,7 +2273,7 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
                                       onClick: () => {
                                         void handleMpesaStkPush();
                                       },
-                                      disabled: !isDemoMode && !isDarajaVerified,
+                                      disabled: !isDemoMode && !isAnyStkGatewayVerified,
                                     }
                                   : undefined
                               }

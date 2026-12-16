@@ -313,6 +313,29 @@ export interface DarajaMerchantConfig {
   c2bLastError?: string;
 }
 
+export type PosStkProvider = 'daraja' | 'intasend';
+
+export interface IntaSendMerchantConfig {
+  status: DarajaConfigStatus;
+  environment: DarajaEnvironment;
+  secretKeyMasked?: string;
+  publicKeyMasked?: string;
+  webhookChallengeMasked?: string;
+  hasCredentials: boolean;
+  overrideEnabled?: boolean;
+  verifiedAt?: string;
+  updatedAt?: string;
+  updatedBy?: string;
+  lastError?: string;
+}
+
+export interface PosStkRoutingSettings {
+  defaultProvider: PosStkProvider;
+  allowCashierSwitch: boolean;
+  updatedAt?: string;
+  updatedBy?: string;
+}
+
 export interface Business {
   id: string;
   name: string;
@@ -340,6 +363,8 @@ export interface Business {
   referredByCode?: string; // Affiliate referral code captured on signup
   referredAt?: string; // ISO timestamp of referral attribution
   darajaConfig?: DarajaMerchantConfig;
+  intasendConfig?: IntaSendMerchantConfig;
+  posStkSettings?: PosStkRoutingSettings;
   manualMpesaSettings?: ManualMpesaConfig;
   subscription?: {
     status?: 'active' | 'expired' | 'trial' | 'grace_period';
@@ -434,6 +459,8 @@ export interface Location {
   digitaxKeyUpdatedAt?: string;
   digitaxOverrideEnabled?: boolean;
   darajaConfig?: DarajaMerchantConfig;
+  intasendConfig?: IntaSendMerchantConfig;
+  posStkSettings?: PosStkRoutingSettings;
   manualMpesaSettings?: ManualMpesaConfig;
 }
 

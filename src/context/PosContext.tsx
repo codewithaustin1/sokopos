@@ -4438,6 +4438,8 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
             mpesaPaybill: _omitPaybill,
             mpesaAccount: _omitAccount,
             darajaConfig: _omitDaraja,
+            intasendConfig: _omitIntaSend,
+            posStkSettings: _omitPosStk,
             digitaxBranchId: _omitDigitaxBranch,
             digitaxEnvironment: _omitDigitaxEnv,
             digitaxKraPin: _omitDigitaxPin,

@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AlertCircle,
+  ArrowLeftRight,
   Building2,
   Check,
   CheckCircle2,
@@ -18,6 +19,7 @@ import {
   ShieldCheck,
   Smartphone,
   Trash2,
+  Webhook,
 } from 'lucide-react';
 import {
   Business,
@@ -25,16 +27,23 @@ import {
   DarajaEnvironment,
   DarajaMerchantConfig,
   DarajaTransactionType,
+  IntaSendMerchantConfig,
   Location,
+  PosStkProvider,
+  PosStkRoutingSettings,
 } from '../../types';
 import { auth } from '../../lib/firebase';
 import { usePos } from '../../context/PosContext';
 import {
   fetchMerchantDarajaConfig,
+  fetchMerchantIntaSendConfig,
   registerMerchantDarajaC2BUrls,
   saveMerchantDarajaConfig,
+  saveMerchantIntaSendConfig,
+  saveMerchantPosStkRouting,
   simulateMerchantDarajaC2B,
   testMerchantDarajaConnection,
+  testMerchantIntaSendConnection,
 } from '../../lib/paymentService';
 import { SettingsSectionHeader } from './SettingsSectionHeader';
 
@@ -64,6 +73,9 @@ export const MerchantDarajaSettingsPanel: React.FC<MerchantDarajaSettingsPanelPr
     return (source || []).filter((loc) => loc.businessId === targetBusiness.id);
   }, [propLocations, locations, targetBusiness.id]);
 
+  // Provider tab ('daraja' | 'intasend')
+  const [activeProviderTab, setActiveProviderTab] = useState<PosStkProvider>('daraja');
+
   // 'business' edits store-wide default; any locationId edits that branch override
   const [selectedScope, setSelectedScope] = useState<'business' | string>('business');
   const [serverDefaultConfig, setServerDefaultConfig] = useState<DarajaMerchantConfig | null>(
@@ -79,10 +91,53 @@ export const MerchantDarajaSettingsPanel: React.FC<MerchantDarajaSettingsPanelPr
     return initial;
   });
 
+  // IntaSend metadata & overrides
+  const [serverDefaultIntaSendConfig, setServerDefaultIntaSendConfig] =
+    useState<IntaSendMerchantConfig | null>(targetBusiness.intasendConfig || null);
+  const [intasendBranchOverridesMap, setIntasendBranchOverridesMap] = useState<
+    Record<string, IntaSendMerchantConfig | null>
+  >(() => {
+    const initial: Record<string, IntaSendMerchantConfig | null> = {};
+    for (const loc of businessBranches) {
+      if (loc.intasendConfig) initial[loc.id] = loc.intasendConfig;
+    }
+    return initial;
+  });
+  const [intasendWebhookUrls, setIntasendWebhookUrls] = useState<{
+    default: string;
+    branches: Record<string, string>;
+  } | null>(null);
+
+  // POS Register STK Routing state (Business + Branch overrides)
+  const [businessRoutingSettings, setBusinessRoutingSettings] = useState<PosStkRoutingSettings>(
+    targetBusiness.posStkSettings || { defaultProvider: 'daraja', allowCashierSwitch: true }
+  );
+  const [branchRoutingOverridesMap, setBranchRoutingOverridesMap] = useState<
+    Record<string, PosStkRoutingSettings | null>
+  >(() => {
+    const initial: Record<string, PosStkRoutingSettings | null> = {};
+    for (const loc of businessBranches) {
+      if (loc.posStkSettings) initial[loc.id] = loc.posStkSettings;
+    }
+    return initial;
+  });
+  const [routingDefaultProvider, setRoutingDefaultProvider] = useState<PosStkProvider>(
+    targetBusiness.posStkSettings?.defaultProvider || 'daraja'
+  );
+  const [routingAllowSwitch, setRoutingAllowSwitch] = useState<boolean>(
+    targetBusiness.posStkSettings?.allowCashierSwitch !== false
+  );
+  const [isSavingRouting, setIsSavingRouting] = useState(false);
+  const [routingBanner, setRoutingBanner] = useState<{
+    tone: 'success' | 'error' | 'info';
+    title: string;
+    detail?: string;
+  } | null>(null);
+
   const [isLoadingServer, setIsLoadingServer] = useState(false);
   const [r2VaultConfigured, setR2VaultConfigured] = useState<boolean | null>(null);
 
-  // Form fields for the currently selected scope
+  // Daraja Form fields for the currently selected scope
   const [environment, setEnvironment] = useState<DarajaEnvironment>('sandbox');
   const [transactionType, setTransactionType] =
     useState<DarajaTransactionType>('CustomerBuyGoodsOnline');
@@ -103,6 +158,23 @@ export const MerchantDarajaSettingsPanel: React.FC<MerchantDarajaSettingsPanelPr
   const [confirmDisconnect, setConfirmDisconnect] = useState(false);
 
   const [statusBanner, setStatusBanner] = useState<{
+    tone: 'success' | 'error' | 'info';
+    title: string;
+    detail?: string;
+  } | null>(null);
+
+  // IntaSend Form fields for the currently selected scope
+  const [intaSendSecretKey, setIntaSendSecretKey] = useState('');
+  const [intaSendPublicKey, setIntaSendPublicKey] = useState('');
+  const [intaSendWebhookChallenge, setIntaSendWebhookChallenge] = useState('');
+  const [intaSendOverrideEnabled, setIntaSendOverrideEnabled] = useState(true);
+  const [showIntaSendSecret, setShowIntaSendSecret] = useState(false);
+  const [showIntaSendChallenge, setShowIntaSendChallenge] = useState(false);
+  const [isTestingIntaSend, setIsTestingIntaSend] = useState(false);
+  const [isSavingIntaSend, setIsSavingIntaSend] = useState(false);
+  const [confirmIntaSendDisconnect, setConfirmIntaSendDisconnect] = useState(false);
+  const [copiedIntaSendWebhook, setCopiedIntaSendWebhook] = useState(false);
+  const [intaSendStatusBanner, setIntaSendStatusBanner] = useState<{
     tone: 'success' | 'error' | 'info';
     title: string;
     detail?: string;
@@ -152,6 +224,37 @@ export const MerchantDarajaSettingsPanel: React.FC<MerchantDarajaSettingsPanelPr
     return branchOverridesMap[selectedScope] ?? locObj?.darajaConfig ?? null;
   }, [selectedScope, serverDefaultConfig, targetBusiness.darajaConfig, branchOverridesMap, businessBranches]);
 
+  const activeIntaSendConfigForScope: IntaSendMerchantConfig | null = useMemo(() => {
+    if (selectedScope === 'business') {
+      return serverDefaultIntaSendConfig || targetBusiness.intasendConfig || null;
+    }
+    const locObj = businessBranches.find((b) => b.id === selectedScope);
+    return intasendBranchOverridesMap[selectedScope] ?? locObj?.intasendConfig ?? null;
+  }, [
+    selectedScope,
+    serverDefaultIntaSendConfig,
+    targetBusiness.intasendConfig,
+    intasendBranchOverridesMap,
+    businessBranches,
+  ]);
+
+  const activeRoutingForScope: PosStkRoutingSettings = useMemo(() => {
+    if (selectedScope === 'business') {
+      return businessRoutingSettings;
+    }
+    return (
+      branchRoutingOverridesMap[selectedScope] ||
+      businessBranches.find((b) => b.id === selectedScope)?.posStkSettings ||
+      businessRoutingSettings
+    );
+  }, [selectedScope, businessRoutingSettings, branchRoutingOverridesMap, businessBranches]);
+
+  const hasBranchRoutingOverride = Boolean(
+    selectedScope !== 'business' &&
+      (branchRoutingOverridesMap[selectedScope] ||
+        businessBranches.find((b) => b.id === selectedScope)?.posStkSettings)
+  );
+
   const selectedBranchObj = useMemo(
     () => (selectedScope === 'business' ? null : businessBranches.find((b) => b.id === selectedScope) || null),
     [selectedScope, businessBranches]
@@ -188,6 +291,19 @@ export const MerchantDarajaSettingsPanel: React.FC<MerchantDarajaSettingsPanelPr
     [businessBranches]
   );
 
+  const populateIntaSendFormFromConfig = useCallback(
+    (cfg: IntaSendMerchantConfig | null, scope: 'business' | string) => {
+      setIntaSendSecretKey('');
+      setIntaSendPublicKey('');
+      setIntaSendWebhookChallenge('');
+      setIntaSendOverrideEnabled(scope === 'business' ? true : cfg?.overrideEnabled !== false);
+      setShowIntaSendSecret(false);
+      setShowIntaSendChallenge(false);
+      setConfirmIntaSendDisconnect(false);
+    },
+    []
+  );
+
   const loadConfigFromServer = useCallback(async () => {
     if (isDemoBiz) return;
     const token = await getBearerToken();
@@ -195,27 +311,68 @@ export const MerchantDarajaSettingsPanel: React.FC<MerchantDarajaSettingsPanelPr
     setIsLoadingServer(true);
     try {
       const locIds = businessBranches.map((b) => b.id);
-      const res = await fetchMerchantDarajaConfig(targetBusiness.id, token, locIds);
-      if (res.success) {
-        if (res.defaultConfig !== undefined) {
-          setServerDefaultConfig(res.defaultConfig);
+      const [darajaRes, intasendRes] = await Promise.all([
+        fetchMerchantDarajaConfig(targetBusiness.id, token, locIds),
+        fetchMerchantIntaSendConfig(targetBusiness.id, token, locIds),
+      ]);
+
+      if (darajaRes.success) {
+        if (darajaRes.defaultConfig !== undefined) {
+          setServerDefaultConfig(darajaRes.defaultConfig);
           applyBusinessLocalUpdate(
             targetBusiness.id,
-            { darajaConfig: res.defaultConfig || undefined },
+            { darajaConfig: darajaRes.defaultConfig || undefined },
             false
           );
         }
-        if (res.branchOverrides) {
-          setBranchOverridesMap((prev) => ({ ...prev, ...res.branchOverrides }));
-          for (const [locId, cfg] of Object.entries(res.branchOverrides)) {
+        if (darajaRes.branchOverrides) {
+          setBranchOverridesMap((prev) => ({ ...prev, ...darajaRes.branchOverrides }));
+          for (const [locId, cfg] of Object.entries(darajaRes.branchOverrides)) {
             applyLocationLocalUpdate(locId, { darajaConfig: cfg || undefined });
           }
         }
-        if (res.c2bUrls) {
-          setC2bUrls(res.c2bUrls);
+        if (darajaRes.c2bUrls) {
+          setC2bUrls(darajaRes.c2bUrls);
         }
-        if (typeof res.r2VaultConfigured === 'boolean') {
-          setR2VaultConfigured(res.r2VaultConfigured);
+        if (typeof darajaRes.r2VaultConfigured === 'boolean') {
+          setR2VaultConfigured(darajaRes.r2VaultConfigured);
+        }
+      }
+
+      if (intasendRes.success) {
+        if (intasendRes.defaultConfig !== undefined) {
+          setServerDefaultIntaSendConfig(intasendRes.defaultConfig);
+          applyBusinessLocalUpdate(
+            targetBusiness.id,
+            { intasendConfig: intasendRes.defaultConfig || undefined },
+            false
+          );
+        }
+        if (intasendRes.branchOverrides) {
+          setIntasendBranchOverridesMap((prev) => ({ ...prev, ...intasendRes.branchOverrides }));
+          for (const [locId, cfg] of Object.entries(intasendRes.branchOverrides)) {
+            applyLocationLocalUpdate(locId, { intasendConfig: cfg || undefined });
+          }
+        }
+        if (intasendRes.posStkSettings) {
+          setBusinessRoutingSettings(intasendRes.posStkSettings);
+          applyBusinessLocalUpdate(
+            targetBusiness.id,
+            { posStkSettings: intasendRes.posStkSettings },
+            false
+          );
+        }
+        if (intasendRes.branchRoutingOverrides) {
+          setBranchRoutingOverridesMap((prev) => ({ ...prev, ...intasendRes.branchRoutingOverrides }));
+          for (const [locId, rCfg] of Object.entries(intasendRes.branchRoutingOverrides)) {
+            applyLocationLocalUpdate(locId, { posStkSettings: rCfg || undefined });
+          }
+        }
+        if (intasendRes.webhookUrls) {
+          setIntasendWebhookUrls(intasendRes.webhookUrls);
+        }
+        if (typeof intasendRes.r2VaultConfigured === 'boolean') {
+          setR2VaultConfigured((prev) => prev ?? Boolean(intasendRes.r2VaultConfigured));
         }
       }
     } finally {
@@ -233,7 +390,13 @@ export const MerchantDarajaSettingsPanel: React.FC<MerchantDarajaSettingsPanelPr
   useEffect(() => {
     setSelectedScope('business');
     setServerDefaultConfig(targetBusiness.darajaConfig || null);
+    setServerDefaultIntaSendConfig(targetBusiness.intasendConfig || null);
+    setBusinessRoutingSettings(
+      targetBusiness.posStkSettings || { defaultProvider: 'daraja', allowCashierSwitch: true }
+    );
     setStatusBanner(null);
+    setIntaSendStatusBanner(null);
+    setRoutingBanner(null);
     setC2bStatusBanner(null);
     setSimResultBanner(null);
     void loadConfigFromServer();
@@ -241,11 +404,23 @@ export const MerchantDarajaSettingsPanel: React.FC<MerchantDarajaSettingsPanelPr
 
   useEffect(() => {
     populateFormFromConfig(activeConfigForScope, selectedScope);
+    populateIntaSendFormFromConfig(activeIntaSendConfigForScope, selectedScope);
+    setRoutingDefaultProvider(activeRoutingForScope.defaultProvider || 'daraja');
+    setRoutingAllowSwitch(activeRoutingForScope.allowCashierSwitch !== false);
     setC2bResponseType(activeConfigForScope?.c2bResponseType || 'Completed');
     setStatusBanner(null);
+    setIntaSendStatusBanner(null);
+    setRoutingBanner(null);
     setC2bStatusBanner(null);
     setSimResultBanner(null);
-  }, [selectedScope, activeConfigForScope, populateFormFromConfig]);
+  }, [
+    selectedScope,
+    activeConfigForScope,
+    activeIntaSendConfigForScope,
+    activeRoutingForScope,
+    populateFormFromConfig,
+    populateIntaSendFormFromConfig,
+  ]);
 
   const handleTestConnection = async () => {
     setStatusBanner(null);
@@ -455,9 +630,322 @@ export const MerchantDarajaSettingsPanel: React.FC<MerchantDarajaSettingsPanelPr
   };
 
   const effectiveDefaultMeta = serverDefaultConfig || targetBusiness.darajaConfig;
+  const effectiveDefaultIntaSendMeta = serverDefaultIntaSendConfig || targetBusiness.intasendConfig;
   const isScopeVerified = Boolean(
     activeConfigForScope?.status === 'verified' && activeConfigForScope?.hasCredentials
   );
+  const isIntaSendScopeVerified = Boolean(
+    activeIntaSendConfigForScope?.status === 'verified' &&
+      activeIntaSendConfigForScope?.hasCredentials
+  );
+
+  // Determine effective Daraja & IntaSend verification for current scope (including inheritance)
+  const effectiveScopeDarajaVerified = Boolean(
+    selectedScope === 'business'
+      ? effectiveDefaultMeta?.status === 'verified' && effectiveDefaultMeta?.hasCredentials
+      : (activeConfigForScope?.overrideEnabled !== false &&
+          activeConfigForScope?.status === 'verified' &&
+          activeConfigForScope?.hasCredentials) ||
+          (effectiveDefaultMeta?.status === 'verified' && effectiveDefaultMeta?.hasCredentials)
+  );
+  const effectiveScopeIntaSendVerified = Boolean(
+    selectedScope === 'business'
+      ? effectiveDefaultIntaSendMeta?.status === 'verified' &&
+          effectiveDefaultIntaSendMeta?.hasCredentials
+      : (activeIntaSendConfigForScope?.overrideEnabled !== false &&
+          activeIntaSendConfigForScope?.status === 'verified' &&
+          activeIntaSendConfigForScope?.hasCredentials) ||
+          (effectiveDefaultIntaSendMeta?.status === 'verified' &&
+            effectiveDefaultIntaSendMeta?.hasCredentials)
+  );
+
+  const detectedIntaSendEnv: DarajaEnvironment | null = useMemo(() => {
+    const trimmed = intaSendSecretKey.trim();
+    if (trimmed.startsWith('ISSecretKey_live_')) return 'production';
+    if (trimmed.startsWith('ISSecretKey_test_')) return 'sandbox';
+    return activeIntaSendConfigForScope?.environment || null;
+  }, [intaSendSecretKey, activeIntaSendConfigForScope?.environment]);
+
+  const effectiveIntaSendWebhookUrl = useMemo(() => {
+    if (selectedScope === 'business') {
+      return intasendWebhookUrls?.default || '';
+    }
+    return intasendWebhookUrls?.branches?.[selectedScope] || intasendWebhookUrls?.default || '';
+  }, [selectedScope, intasendWebhookUrls]);
+
+  const handleCopyIntaSendWebhook = () => {
+    if (!effectiveIntaSendWebhookUrl) return;
+    navigator.clipboard.writeText(effectiveIntaSendWebhookUrl);
+    setCopiedIntaSendWebhook(true);
+    setTimeout(() => setCopiedIntaSendWebhook(false), 1800);
+  };
+
+  const handleTestIntaSendConnection = async () => {
+    setIntaSendStatusBanner(null);
+    const token = await getBearerToken();
+    if (!token) {
+      setIntaSendStatusBanner({
+        tone: 'error',
+        title: 'Owner authentication required',
+        detail: 'Sign in with a verified Business Owner or Super Admin Google account to test IntaSend keys.',
+      });
+      return;
+    }
+
+    setIsTestingIntaSend(true);
+    try {
+      const res = await testMerchantIntaSendConnection(
+        {
+          businessId: targetBusiness.id,
+          ...(selectedScope !== 'business' ? { locationId: selectedScope } : {}),
+          secretKey: intaSendSecretKey.trim() || undefined,
+          publicKey: intaSendPublicKey.trim() || undefined,
+          webhookChallenge: intaSendWebhookChallenge.trim() || undefined,
+        },
+        token
+      );
+      if (res.success) {
+        setIntaSendStatusBanner({
+          tone: 'success',
+          title: `IntaSend ${res.environment === 'production' ? 'Production Live' : 'Sandbox'} verified`,
+          detail: `API key authenticated${
+            typeof res.walletCount === 'number' ? ` · ${res.walletCount} wallet(s) reachable` : ''
+          }. Click Save & Verify to store encrypted credentials.`,
+        });
+      } else {
+        setIntaSendStatusBanner({
+          tone: 'error',
+          title: 'IntaSend connection test failed',
+          detail: res.error || 'Check your ISSecretKey_... and optional ISPubKey_... values.',
+        });
+      }
+    } finally {
+      setIsTestingIntaSend(false);
+    }
+  };
+
+  const handleSaveIntaSend = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setIntaSendStatusBanner(null);
+
+    const token = await getBearerToken();
+    if (!token) {
+      setIntaSendStatusBanner({
+        tone: 'error',
+        title: 'Owner authentication required',
+        detail: 'Sign in with your verified Business Owner Google account to save IntaSend credentials.',
+      });
+      return;
+    }
+
+    setIsSavingIntaSend(true);
+    try {
+      const res = await saveMerchantIntaSendConfig(
+        {
+          action: 'save',
+          businessId: targetBusiness.id,
+          ...(selectedScope !== 'business' ? { locationId: selectedScope } : {}),
+          secretKey: intaSendSecretKey.trim() || undefined,
+          publicKey: intaSendPublicKey.trim() || undefined,
+          webhookChallenge: intaSendWebhookChallenge.trim() || undefined,
+          overrideEnabled: selectedScope !== 'business' ? intaSendOverrideEnabled : undefined,
+        },
+        token
+      );
+
+      if (!res.success || !res.intasendConfig) {
+        setIntaSendStatusBanner({
+          tone: 'error',
+          title: 'Could not activate IntaSend credentials',
+          detail: res.error || 'Please check your Secret Key and retry.',
+        });
+        return;
+      }
+
+      if (selectedScope === 'business') {
+        setServerDefaultIntaSendConfig(res.intasendConfig);
+        applyBusinessLocalUpdate(targetBusiness.id, { intasendConfig: res.intasendConfig }, false);
+      } else {
+        setIntasendBranchOverridesMap((prev) => ({ ...prev, [selectedScope]: res.intasendConfig! }));
+        applyLocationLocalUpdate(selectedScope, { intasendConfig: res.intasendConfig });
+      }
+
+      setIntaSendSecretKey('');
+      setIntaSendPublicKey('');
+      setIntaSendWebhookChallenge('');
+      setIntaSendStatusBanner({
+        tone: 'success',
+        title: `${selectedBranchObj ? `${selectedBranchObj.name} IntaSend override` : 'Store IntaSend Default'} verified & saved`,
+        detail: `Encrypted in ${
+          res.storageBackend === 'r2_and_firestore' ? 'private Cloudflare R2 vault' : 'server encrypted vault'
+        }${res.environment === 'production' ? ' · Production Live' : ' · Sandbox'}.`,
+      });
+      showToast('IntaSend credentials verified and saved.', 'success');
+      onUpdated?.();
+    } finally {
+      setIsSavingIntaSend(false);
+    }
+  };
+
+  const handleToggleIntaSendBranchOverride = async (nextEnabled: boolean) => {
+    if (selectedScope === 'business') return;
+    setIntaSendOverrideEnabled(nextEnabled);
+
+    if (!activeIntaSendConfigForScope?.hasCredentials) {
+      return;
+    }
+
+    const token = await getBearerToken();
+    if (!token) return;
+    setIsSavingIntaSend(true);
+    try {
+      const res = await saveMerchantIntaSendConfig(
+        {
+          action: 'toggle_override',
+          businessId: targetBusiness.id,
+          locationId: selectedScope,
+          overrideEnabled: nextEnabled,
+        },
+        token
+      );
+      if (res.success && res.intasendConfig) {
+        setIntasendBranchOverridesMap((prev) => ({ ...prev, [selectedScope]: res.intasendConfig! }));
+        applyLocationLocalUpdate(selectedScope, { intasendConfig: res.intasendConfig });
+        showToast(
+          nextEnabled
+            ? `${selectedBranchObj?.name || 'Branch'} IntaSend override enabled.`
+            : `${selectedBranchObj?.name || 'Branch'} now inherits Store Default IntaSend.`,
+          'success'
+        );
+      }
+    } finally {
+      setIsSavingIntaSend(false);
+    }
+  };
+
+  const handleDisconnectIntaSend = async () => {
+    const token = await getBearerToken();
+    if (!token) return;
+    setIsSavingIntaSend(true);
+    setIntaSendStatusBanner(null);
+    try {
+      const res = await saveMerchantIntaSendConfig(
+        {
+          action: selectedScope === 'business' ? 'disconnect' : 'remove_override',
+          businessId: targetBusiness.id,
+          ...(selectedScope !== 'business' ? { locationId: selectedScope } : {}),
+        },
+        token
+      );
+      if (!res.success) {
+        setIntaSendStatusBanner({
+          tone: 'error',
+          title: 'Could not remove IntaSend credentials',
+          detail: res.error,
+        });
+        return;
+      }
+
+      if (selectedScope === 'business') {
+        setServerDefaultIntaSendConfig(res.intasendConfig || null);
+        applyBusinessLocalUpdate(
+          targetBusiness.id,
+          { intasendConfig: res.intasendConfig || undefined },
+          false
+        );
+      } else {
+        setIntasendBranchOverridesMap((prev) => ({ ...prev, [selectedScope]: null }));
+        applyLocationLocalUpdate(selectedScope, { intasendConfig: undefined });
+      }
+      setConfirmIntaSendDisconnect(false);
+      setIntaSendStatusBanner({
+        tone: 'info',
+        title:
+          selectedScope === 'business'
+            ? 'Store IntaSend credentials cleared'
+            : 'Branch IntaSend override removed',
+        detail:
+          selectedScope === 'business'
+            ? 'Register checkouts use Safaricom Daraja (if verified), Dynamic QR, or PDQ Card.'
+            : 'This branch now inherits Store Default IntaSend credentials.',
+      });
+      showToast('IntaSend credentials removed.', 'info');
+      onUpdated?.();
+    } finally {
+      setIsSavingIntaSend(false);
+    }
+  };
+
+  const handleSavePosStkRouting = async (clearBranchRouting = false) => {
+    setRoutingBanner(null);
+    const token = await getBearerToken();
+    if (!token) {
+      setRoutingBanner({
+        tone: 'error',
+        title: 'Owner authentication required',
+        detail: 'Sign in with a verified Business Owner Google account to update prompt routing.',
+      });
+      return;
+    }
+
+    setIsSavingRouting(true);
+    try {
+      const res = await saveMerchantPosStkRouting(
+        {
+          businessId: targetBusiness.id,
+          ...(selectedScope !== 'business' ? { locationId: selectedScope } : {}),
+          defaultProvider: routingDefaultProvider,
+          allowCashierSwitch: routingAllowSwitch,
+          ...(clearBranchRouting && selectedScope !== 'business' ? { clearBranchRouting: true } : {}),
+        },
+        token
+      );
+
+      if (!res.success) {
+        setRoutingBanner({
+          tone: 'error',
+          title: 'Could not update Register prompt routing',
+          detail: res.error || 'Please retry.',
+        });
+        return;
+      }
+
+      if (selectedScope === 'business' && res.posStkSettings) {
+        setBusinessRoutingSettings(res.posStkSettings);
+        applyBusinessLocalUpdate(targetBusiness.id, { posStkSettings: res.posStkSettings }, false);
+        setRoutingBanner({
+          tone: 'success',
+          title: 'Store-wide prompt routing updated',
+          detail: `Default: ${
+            res.posStkSettings.defaultProvider === 'intasend' ? 'IntaSend' : 'Safaricom Daraja'
+          } · Cashier switcher ${res.posStkSettings.allowCashierSwitch ? 'enabled' : 'locked to default'}.`,
+        });
+      } else if (selectedScope !== 'business') {
+        if (clearBranchRouting || !res.posStkSettings) {
+          setBranchRoutingOverridesMap((prev) => ({ ...prev, [selectedScope]: null }));
+          applyLocationLocalUpdate(selectedScope, { posStkSettings: undefined });
+          setRoutingBanner({
+            tone: 'info',
+            title: `${selectedBranchObj?.name || 'Branch'} routing reset to Store Default`,
+          });
+        } else {
+          setBranchRoutingOverridesMap((prev) => ({ ...prev, [selectedScope]: res.posStkSettings! }));
+          applyLocationLocalUpdate(selectedScope, { posStkSettings: res.posStkSettings });
+          setRoutingBanner({
+            tone: 'success',
+            title: `${selectedBranchObj?.name || 'Branch'} prompt routing saved`,
+            detail: `Default: ${
+              res.posStkSettings.defaultProvider === 'intasend' ? 'IntaSend' : 'Safaricom Daraja'
+            } · Cashier switcher ${res.posStkSettings.allowCashierSwitch ? 'enabled' : 'locked'}.`,
+          });
+        }
+      }
+      showToast('Register STK prompt routing saved.', 'success');
+      onUpdated?.();
+    } finally {
+      setIsSavingRouting(false);
+    }
+  };
 
   const scopedDefaultUrls = useMemo(() => {
     if (selectedScope === 'business') {
@@ -632,34 +1120,52 @@ export const MerchantDarajaSettingsPanel: React.FC<MerchantDarajaSettingsPanelPr
     }
   };
 
+  const darajaHeaderVerified = effectiveDefaultMeta?.status === 'verified';
+  const intasendHeaderVerified = effectiveDefaultIntaSendMeta?.status === 'verified';
+  const anyHeaderVerified = darajaHeaderVerified || intasendHeaderVerified;
+
+  const headerStatusText = useMemo(() => {
+    if (!anyHeaderVerified) return 'Store Default Unconfigured';
+    const parts: string[] = [];
+    if (darajaHeaderVerified && effectiveDefaultMeta) {
+      parts.push(
+        `Daraja ${effectiveDefaultMeta.environment === 'production' ? 'Live' : 'Sandbox'} · ${
+          effectiveDefaultMeta.transactionType === 'CustomerBuyGoodsOnline'
+            ? `Till ${effectiveDefaultMeta.partyB || effectiveDefaultMeta.shortCode}`
+            : `Paybill ${effectiveDefaultMeta.shortCode}`
+        }`
+      );
+    }
+    if (intasendHeaderVerified && effectiveDefaultIntaSendMeta) {
+      parts.push(
+        `IntaSend ${effectiveDefaultIntaSendMeta.environment === 'production' ? 'Live' : 'Sandbox'}`
+      );
+    }
+    return parts.join(' · ');
+  }, [anyHeaderVerified, darajaHeaderVerified, intasendHeaderVerified, effectiveDefaultMeta, effectiveDefaultIntaSendMeta]);
+
   return (
     <div className="space-y-5">
       <SettingsSectionHeader
-        title="M-Pesa Live Checkout (Daraja API)"
-        description="Connect your Safaricom Developer Portal credentials so the POS register dispatches STK Push prompts straight to your Buy Goods Till or Paybill."
+        title="M-Pesa Live Checkout (Daraja & IntaSend)"
+        description="Connect your Safaricom Daraja or IntaSend merchant credentials so POS registers dispatch M-Pesa STK Push prompts straight to your store or branch account."
         meta={
           <span className="inline-flex items-center gap-1.5 font-mono text-xs">
             <span
               className={`w-2 h-2 rounded-full ${
-                effectiveDefaultMeta?.status === 'verified'
+                anyHeaderVerified
                   ? 'bg-emerald-500'
                   : 'bg-slate-400 dark:bg-slate-600'
               }`}
             />
             <span
               className={
-                effectiveDefaultMeta?.status === 'verified'
+                anyHeaderVerified
                   ? 'text-emerald-600 dark:text-emerald-400 font-semibold'
                   : 'text-slate-500 dark:text-slate-400'
               }
             >
-              {effectiveDefaultMeta?.status === 'verified'
-                ? `${effectiveDefaultMeta.environment === 'production' ? 'Live' : 'Sandbox'} · ${
-                    effectiveDefaultMeta.transactionType === 'CustomerBuyGoodsOnline'
-                      ? `Till ${effectiveDefaultMeta.partyB || effectiveDefaultMeta.shortCode}`
-                      : `Paybill ${effectiveDefaultMeta.shortCode}`
-                  }`
-                : 'Store Default Unconfigured'}
+              {headerStatusText}
             </span>
           </span>
         }
@@ -684,7 +1190,7 @@ export const MerchantDarajaSettingsPanel: React.FC<MerchantDarajaSettingsPanelPr
           <div>
             <p className="font-semibold">Demo Sandbox Store</p>
             <p className="text-amber-700 dark:text-amber-300/90 mt-0.5">
-              Live Safaricom Daraja credentials are disabled on demo accounts. Register M-Pesa operates in Dynamic QR & Cash demo mode here.
+              Live Safaricom Daraja and IntaSend credentials are disabled on demo accounts. Register M-Pesa operates in Dynamic QR &amp; Sandbox STK simulator mode here.
             </p>
           </div>
         </div>
@@ -700,7 +1206,7 @@ export const MerchantDarajaSettingsPanel: React.FC<MerchantDarajaSettingsPanelPr
                   Configuration Scope
                 </h4>
                 <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                  Configure one Store-Wide M-Pesa app by default, or override individual branches that settle into separate tills.
+                  Configure one Store-Wide gateway setup by default, or override individual branches that settle into separate tills or IntaSend wallets.
                 </p>
               </div>
               <div className="flex items-center gap-1.5 text-[11px] font-mono text-slate-500 dark:text-slate-400 shrink-0">
@@ -715,7 +1221,7 @@ export const MerchantDarajaSettingsPanel: React.FC<MerchantDarajaSettingsPanelPr
               <button
                 type="button"
                 onClick={() => setSelectedScope('business')}
-                className={`px-3 py-2 rounded-lg border text-xs font-semibold inline-flex items-center gap-2 transition cursor-pointer ${
+                className={`px-3 py-2 rounded-lg border text-xs font-semibold inline-flex items-center gap-2 transition cursor-pointer whitespace-nowrap shrink-0 ${
                   selectedScope === 'business'
                     ? 'border-blue-600 bg-blue-50/80 dark:bg-blue-950/30 text-blue-700 dark:text-blue-300'
                     : 'border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-slate-700 dark:text-slate-300 hover:border-slate-300 dark:hover:border-slate-700'
@@ -725,26 +1231,39 @@ export const MerchantDarajaSettingsPanel: React.FC<MerchantDarajaSettingsPanelPr
                 <span>Store Default</span>
                 <span
                   className={`w-1.5 h-1.5 rounded-full ${
-                    effectiveDefaultMeta?.status === 'verified'
-                      ? 'bg-emerald-500'
-                      : 'bg-slate-300 dark:bg-slate-600'
+                    anyHeaderVerified ? 'bg-emerald-500' : 'bg-slate-300 dark:bg-slate-600'
                   }`}
                 />
               </button>
 
               {businessBranches.map((branch) => {
-                const branchCfg = branchOverridesMap[branch.id] ?? branch.darajaConfig;
-                const hasActiveOverride = Boolean(
-                  branchCfg?.hasCredentials &&
-                    branchCfg?.status === 'verified' &&
-                    branchCfg?.overrideEnabled !== false
+                const branchDarajaCfg = branchOverridesMap[branch.id] ?? branch.darajaConfig;
+                const branchIntaSendCfg =
+                  intasendBranchOverridesMap[branch.id] ?? branch.intasendConfig;
+                const hasDarajaOverride = Boolean(
+                  branchDarajaCfg?.hasCredentials &&
+                    branchDarajaCfg?.status === 'verified' &&
+                    branchDarajaCfg?.overrideEnabled !== false
                 );
+                const hasIntaSendOverride = Boolean(
+                  branchIntaSendCfg?.hasCredentials &&
+                    branchIntaSendCfg?.status === 'verified' &&
+                    branchIntaSendCfg?.overrideEnabled !== false
+                );
+                const overrideLabel =
+                  hasDarajaOverride && hasIntaSendOverride
+                    ? 'Daraja + IntaSend'
+                    : hasDarajaOverride
+                    ? branchDarajaCfg?.partyB || branchDarajaCfg?.shortCode || 'Daraja'
+                    : hasIntaSendOverride
+                    ? 'IntaSend'
+                    : 'Inherits';
                 return (
                   <button
                     key={branch.id}
                     type="button"
                     onClick={() => setSelectedScope(branch.id)}
-                    className={`px-3 py-2 rounded-lg border text-xs font-medium inline-flex items-center gap-2 transition cursor-pointer ${
+                    className={`px-3 py-2 rounded-lg border text-xs font-medium inline-flex items-center gap-2 transition cursor-pointer whitespace-nowrap shrink-0 ${
                       selectedScope === branch.id
                         ? 'border-blue-600 bg-blue-50/80 dark:bg-blue-950/30 text-blue-700 dark:text-blue-300 font-semibold'
                         : 'border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-slate-700 dark:text-slate-300 hover:border-slate-300 dark:hover:border-slate-700'
@@ -753,9 +1272,7 @@ export const MerchantDarajaSettingsPanel: React.FC<MerchantDarajaSettingsPanelPr
                     <GitBranch className="w-3.5 h-3.5 shrink-0" />
                     <span>{branch.name}</span>
                     <span className="font-mono text-[10px] text-slate-400 dark:text-slate-500">
-                      {hasActiveOverride
-                        ? branchCfg?.partyB || branchCfg?.shortCode || 'Override'
-                        : 'Inherits'}
+                      {overrideLabel}
                     </span>
                   </button>
                 );
@@ -763,39 +1280,99 @@ export const MerchantDarajaSettingsPanel: React.FC<MerchantDarajaSettingsPanelPr
             </div>
           </div>
 
-          {/* Branch Override Activation Row */}
-          {selectedScope !== 'business' && selectedBranchObj && (
-            <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-              <div className="space-y-0.5">
-                <p className="text-xs font-semibold text-slate-900 dark:text-slate-100">
-                  Branch Override for {selectedBranchObj.name}
-                </p>
-                <p className="text-xs text-slate-500 dark:text-slate-400">
-                  {branchOverrideEnabled
-                    ? 'Enabled — register checkouts at this branch use these branch-specific Daraja credentials.'
-                    : `Inheriting Store Default (${
-                        effectiveDefaultMeta?.status === 'verified'
-                          ? `${effectiveDefaultMeta.environment} · ${
-                              effectiveDefaultMeta.partyB || effectiveDefaultMeta.shortCode
-                            }`
-                          : 'Unconfigured'
-                      }).`}
-                </p>
-              </div>
+          {/* Provider Switcher Tabs: Safaricom Daraja | IntaSend */}
+          <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 p-2 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+            <div className="grid grid-cols-2 p-1 rounded-lg bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 w-full sm:w-auto sm:min-w-[360px]">
               <button
                 type="button"
-                onClick={() => handleToggleBranchOverride(!branchOverrideEnabled)}
-                disabled={isSaving}
-                className={`px-3 py-1.5 rounded-lg border text-xs font-semibold transition cursor-pointer shrink-0 ${
-                  branchOverrideEnabled
-                    ? 'border-emerald-300 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/30 text-emerald-700 dark:text-emerald-300'
-                    : 'border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
+                onClick={() => setActiveProviderTab('daraja')}
+                className={`py-2 px-3 rounded-md text-xs font-semibold transition cursor-pointer whitespace-nowrap shrink-0 flex items-center justify-center gap-2 ${
+                  activeProviderTab === 'daraja'
+                    ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
+                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
                 }`}
               >
-                {branchOverrideEnabled ? 'Override Active' : 'Use Branch Override'}
+                <span>Safaricom Daraja</span>
+                <span
+                  className={`font-mono text-[10px] ${
+                    isScopeVerified
+                      ? 'text-emerald-600 dark:text-emerald-400'
+                      : 'text-slate-400 dark:text-slate-500'
+                  }`}
+                >
+                  {isScopeVerified
+                    ? activeConfigForScope?.environment === 'production'
+                      ? '· Live'
+                      : '· Sandbox'
+                    : '· Setup'}
+                </span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setActiveProviderTab('intasend')}
+                className={`py-2 px-3 rounded-md text-xs font-semibold transition cursor-pointer whitespace-nowrap shrink-0 flex items-center justify-center gap-2 ${
+                  activeProviderTab === 'intasend'
+                    ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
+                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                }`}
+              >
+                <span>IntaSend</span>
+                <span
+                  className={`font-mono text-[10px] ${
+                    isIntaSendScopeVerified
+                      ? 'text-emerald-600 dark:text-emerald-400'
+                      : 'text-slate-400 dark:text-slate-500'
+                  }`}
+                >
+                  {isIntaSendScopeVerified
+                    ? activeIntaSendConfigForScope?.environment === 'production'
+                      ? '· Live'
+                      : '· Sandbox'
+                    : '· Setup'}
+                </span>
               </button>
             </div>
-          )}
+
+            <div className="px-2 text-[11px] text-slate-500 dark:text-slate-400 font-mono tabular-nums">
+              {selectedBranchObj ? `Scope: ${selectedBranchObj.name}` : 'Scope: Store Default'}
+            </div>
+          </div>
+
+          {activeProviderTab === 'daraja' && (
+            <>
+              {/* Branch Override Activation Row (Daraja) */}
+              {selectedScope !== 'business' && selectedBranchObj && (
+                <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div className="space-y-0.5">
+                    <p className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                      Daraja Branch Override for {selectedBranchObj.name}
+                    </p>
+                    <p className="text-xs text-slate-500 dark:text-slate-400">
+                      {branchOverrideEnabled
+                        ? 'Enabled — Daraja STK Push & C2B alerts at this branch use these branch-specific credentials.'
+                        : `Inheriting Store Default (${
+                            effectiveDefaultMeta?.status === 'verified'
+                              ? `${effectiveDefaultMeta.environment} · ${
+                                  effectiveDefaultMeta.partyB || effectiveDefaultMeta.shortCode
+                                }`
+                              : 'Unconfigured'
+                          }).`}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => handleToggleBranchOverride(!branchOverrideEnabled)}
+                    disabled={isSaving}
+                    className={`px-3 py-1.5 rounded-lg border text-xs font-semibold transition cursor-pointer shrink-0 ${
+                      branchOverrideEnabled
+                        ? 'border-emerald-300 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/30 text-emerald-700 dark:text-emerald-300'
+                        : 'border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
+                    }`}
+                  >
+                    {branchOverrideEnabled ? 'Override Active' : 'Use Branch Override'}
+                  </button>
+                </div>
+              )}
 
           {/* Main Daraja Credential Form */}
           <form
@@ -1485,6 +2062,479 @@ export const MerchantDarajaSettingsPanel: React.FC<MerchantDarajaSettingsPanelPr
                 )}
               </div>
             )}
+          </div>
+            </>
+          )}
+
+          {activeProviderTab === 'intasend' && (
+            <>
+              {/* Branch Override Activation Row (IntaSend) */}
+              {selectedScope !== 'business' && selectedBranchObj && (
+                <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div className="space-y-0.5">
+                    <p className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                      IntaSend Branch Override for {selectedBranchObj.name}
+                    </p>
+                    <p className="text-xs text-slate-500 dark:text-slate-400">
+                      {intaSendOverrideEnabled
+                        ? 'Enabled — register M-Pesa prompts routed to IntaSend at this branch settle into this branch IntaSend wallet.'
+                        : `Inheriting Store Default (${
+                            effectiveDefaultIntaSendMeta?.status === 'verified'
+                              ? `IntaSend ${
+                                  effectiveDefaultIntaSendMeta.environment === 'production'
+                                    ? 'Live'
+                                    : 'Sandbox'
+                                }`
+                              : 'Unconfigured'
+                          }).`}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => handleToggleIntaSendBranchOverride(!intaSendOverrideEnabled)}
+                    disabled={isSavingIntaSend}
+                    className={`px-3 py-1.5 rounded-lg border text-xs font-semibold transition cursor-pointer shrink-0 ${
+                      intaSendOverrideEnabled
+                        ? 'border-emerald-300 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/30 text-emerald-700 dark:text-emerald-300'
+                        : 'border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
+                    }`}
+                  >
+                    {intaSendOverrideEnabled ? 'Override Active' : 'Use Branch Override'}
+                  </button>
+                </div>
+              )}
+
+              {/* IntaSend Credential Form */}
+              <form
+                onSubmit={handleSaveIntaSend}
+                className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 p-5 space-y-5"
+              >
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-3 border-b border-slate-200 dark:border-slate-800">
+                  <div className="space-y-0.5">
+                    <div className="flex items-center gap-2 text-xs font-semibold text-slate-800 dark:text-slate-200">
+                      <KeyRound className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                      <span>IntaSend Merchant API Credentials</span>
+                    </div>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                      Funds from Register M-Pesa STK Push prompts settle directly into your own IntaSend wallet.
+                    </p>
+                  </div>
+                  <div className="font-mono text-[11px] font-semibold shrink-0">
+                    {detectedIntaSendEnv === 'production' ? (
+                      <span className="text-emerald-600 dark:text-emerald-400">
+                        Environment · Production (Live)
+                      </span>
+                    ) : detectedIntaSendEnv === 'sandbox' ? (
+                      <span className="text-amber-600 dark:text-amber-400">
+                        Environment · Sandbox (Test)
+                      </span>
+                    ) : (
+                      <span className="text-slate-400 dark:text-slate-500">
+                        Auto-detected from ISSecretKey_...
+                      </span>
+                    )}
+                  </div>
+                </div>
+
+                <div className="space-y-4">
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <label className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                        IntaSend Secret Key
+                      </label>
+                      {activeIntaSendConfigForScope?.secretKeyMasked && (
+                        <span className="font-mono text-[11px] text-slate-400 dark:text-slate-500">
+                          Saved: {activeIntaSendConfigForScope.secretKeyMasked}
+                        </span>
+                      )}
+                    </div>
+                    <div className="relative">
+                      <input
+                        type={showIntaSendSecret ? 'text' : 'password'}
+                        value={intaSendSecretKey}
+                        onChange={(e) => setIntaSendSecretKey(e.target.value)}
+                        placeholder={
+                          activeIntaSendConfigForScope?.secretKeyMasked
+                            ? activeIntaSendConfigForScope.secretKeyMasked
+                            : 'Paste ISSecretKey_live_... or ISSecretKey_test_...'
+                        }
+                        autoComplete="off"
+                        required={!activeIntaSendConfigForScope?.hasCredentials}
+                        className="w-full pr-9 pl-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 font-mono text-xs text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-500/30 focus:border-blue-500"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowIntaSendSecret((v) => !v)}
+                        aria-label={showIntaSendSecret ? 'Hide Secret Key' : 'Show Secret Key'}
+                        className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-300 cursor-pointer"
+                      >
+                        {showIntaSendSecret ? (
+                          <EyeOff className="w-4 h-4" />
+                        ) : (
+                          <Eye className="w-4 h-4" />
+                        )}
+                      </button>
+                    </div>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                      Leave blank to retain your existing encrypted Secret Key when updating Webhook Challenge.
+                    </p>
+                  </div>
+
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                    <div className="space-y-1.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <label className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                          Publishable Key (Optional)
+                        </label>
+                        {activeIntaSendConfigForScope?.publicKeyMasked && (
+                          <span className="font-mono text-[11px] text-slate-400 dark:text-slate-500">
+                            Saved: {activeIntaSendConfigForScope.publicKeyMasked}
+                          </span>
+                        )}
+                      </div>
+                      <input
+                        type="text"
+                        value={intaSendPublicKey}
+                        onChange={(e) => setIntaSendPublicKey(e.target.value)}
+                        placeholder={
+                          activeIntaSendConfigForScope?.publicKeyMasked
+                            ? activeIntaSendConfigForScope.publicKeyMasked
+                            : 'ISPubKey_live_... or ISPubKey_test_...'
+                        }
+                        autoComplete="off"
+                        className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 font-mono text-xs text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-500/30 focus:border-blue-500"
+                      />
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <label className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                          Webhook Challenge Token (Optional)
+                        </label>
+                        {activeIntaSendConfigForScope?.webhookChallengeMasked && (
+                          <span className="font-mono text-[11px] text-slate-400 dark:text-slate-500">
+                            Saved: {activeIntaSendConfigForScope.webhookChallengeMasked}
+                          </span>
+                        )}
+                      </div>
+                      <div className="relative">
+                        <input
+                          type={showIntaSendChallenge ? 'text' : 'password'}
+                          value={intaSendWebhookChallenge}
+                          onChange={(e) => setIntaSendWebhookChallenge(e.target.value)}
+                          placeholder={
+                            activeIntaSendConfigForScope?.webhookChallengeMasked
+                              ? activeIntaSendConfigForScope.webhookChallengeMasked
+                              : 'Shared secret configured in IntaSend Webhooks'
+                          }
+                          autoComplete="off"
+                          className="w-full pr-9 pl-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 font-mono text-xs text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-500/30 focus:border-blue-500"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setShowIntaSendChallenge((v) => !v)}
+                          aria-label={
+                            showIntaSendChallenge
+                              ? 'Hide Webhook Challenge'
+                              : 'Show Webhook Challenge'
+                          }
+                          className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-300 cursor-pointer"
+                        >
+                          {showIntaSendChallenge ? (
+                            <EyeOff className="w-4 h-4" />
+                          ) : (
+                            <Eye className="w-4 h-4" />
+                          )}
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                {/* Tenant IntaSend Webhook Callback URL */}
+                <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-3.5 space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-700 dark:text-slate-300">
+                      <Webhook className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
+                      <span>Tenant IntaSend Webhook URL</span>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={!effectiveIntaSendWebhookUrl}
+                      onClick={handleCopyIntaSendWebhook}
+                      className="inline-flex items-center gap-1 text-[11px] font-medium text-blue-600 dark:text-blue-400 hover:underline cursor-pointer disabled:opacity-40 whitespace-nowrap"
+                    >
+                      {copiedIntaSendWebhook ? (
+                        <>
+                          <Check className="w-3 h-3" />
+                          <span>Copied</span>
+                        </>
+                      ) : (
+                        <>
+                          <Copy className="w-3 h-3" />
+                          <span>Copy URL</span>
+                        </>
+                      )}
+                    </button>
+                  </div>
+                  <div className="font-mono text-[11px] text-slate-800 dark:text-slate-200 break-all select-all">
+                    {effectiveIntaSendWebhookUrl ||
+                      'Sync Vault to view your dedicated IntaSend webhook URL'}
+                  </div>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-snug">
+                    Add this URL and your optional Challenge token in your IntaSend Dashboard under Settings → Webhooks so instant confirmation events verify immediately.
+                  </p>
+                </div>
+
+                {/* Channel Scope Note */}
+                <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
+                  Register Scope: IntaSend powers <strong className="text-slate-700 dark:text-slate-300">M-Pesa STK Push prompts</strong> only. Card checkout remains on your external bank PDQ terminal, and Shared C2B Live Counter Alerts apply to Safaricom Daraja Till/Paybill setups only.
+                </p>
+
+                {intaSendStatusBanner && (
+                  <div
+                    className={`rounded-lg border p-3.5 flex items-start gap-2.5 text-xs ${
+                      intaSendStatusBanner.tone === 'success'
+                        ? 'border-emerald-200 dark:border-emerald-900/60 bg-emerald-50 dark:bg-emerald-950/30 text-emerald-900 dark:text-emerald-200'
+                        : intaSendStatusBanner.tone === 'error'
+                        ? 'border-rose-200 dark:border-rose-900/60 bg-rose-50 dark:bg-rose-950/30 text-rose-900 dark:text-rose-200'
+                        : 'border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-800 dark:text-slate-200'
+                    }`}
+                  >
+                    {intaSendStatusBanner.tone === 'success' ? (
+                      <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
+                    ) : intaSendStatusBanner.tone === 'error' ? (
+                      <AlertCircle className="w-4 h-4 text-rose-600 dark:text-rose-400 shrink-0 mt-0.5" />
+                    ) : (
+                      <Smartphone className="w-4 h-4 text-slate-500 dark:text-slate-400 shrink-0 mt-0.5" />
+                    )}
+                    <div className="min-w-0">
+                      <p className="font-semibold">{intaSendStatusBanner.title}</p>
+                      {intaSendStatusBanner.detail && (
+                        <p className="mt-0.5 opacity-90">{intaSendStatusBanner.detail}</p>
+                      )}
+                    </div>
+                  </div>
+                )}
+
+                <div className="pt-2 flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={handleTestIntaSendConnection}
+                      disabled={isTestingIntaSend || isSavingIntaSend}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition cursor-pointer disabled:opacity-50"
+                    >
+                      {isTestingIntaSend ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <PlugZap className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />
+                      )}
+                      <span>{isTestingIntaSend ? 'Testing API...' : 'Test Connection'}</span>
+                    </button>
+
+                    <button
+                      type="submit"
+                      disabled={isSavingIntaSend || isTestingIntaSend}
+                      className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold transition cursor-pointer disabled:opacity-50"
+                    >
+                      {isSavingIntaSend ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <ShieldCheck className="w-3.5 h-3.5" />
+                      )}
+                      <span>{isSavingIntaSend ? 'Verifying & Saving...' : 'Save & Verify'}</span>
+                    </button>
+                  </div>
+
+                  {isIntaSendScopeVerified && (
+                    <div>
+                      {confirmIntaSendDisconnect ? (
+                        <div className="inline-flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={handleDisconnectIntaSend}
+                            disabled={isSavingIntaSend}
+                            className="px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold transition cursor-pointer disabled:opacity-50"
+                          >
+                            {selectedScope === 'business'
+                              ? 'Confirm Disconnect'
+                              : 'Confirm Remove Override'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setConfirmIntaSendDisconnect(false)}
+                            className="px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => setConfirmIntaSendDisconnect(true)}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/30 transition cursor-pointer"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                          <span>
+                            {selectedScope === 'business'
+                              ? 'Disconnect IntaSend'
+                              : 'Remove Override'}
+                          </span>
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </div>
+              </form>
+            </>
+          )}
+
+          {/* Register STK Prompt Routing Control (Store Default or Branch Override) */}
+          <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 p-5 space-y-4">
+            <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
+              <div className="space-y-1">
+                <div className="flex items-center gap-2">
+                  <ArrowLeftRight className="w-4 h-4 text-blue-600 dark:text-blue-400 shrink-0" />
+                  <h4 className="text-sm font-bold text-slate-900 dark:text-slate-100">
+                    Register STK Prompt Routing
+                    {selectedBranchObj ? ` · ${selectedBranchObj.name}` : ' · Store Default'}
+                  </h4>
+                </div>
+                <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed max-w-2xl">
+                  Choose the default M-Pesa STK Push gateway for cashiers at{' '}
+                  {selectedBranchObj ? selectedBranchObj.name : 'all counters'}, and control whether cashiers can switch providers inside the Register payment modal.
+                </p>
+              </div>
+              {selectedScope !== 'business' && hasBranchRoutingOverride && (
+                <button
+                  type="button"
+                  onClick={() => handleSavePosStkRouting(true)}
+                  disabled={isSavingRouting}
+                  className="px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-[11px] font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 transition cursor-pointer whitespace-nowrap shrink-0"
+                >
+                  Reset to Store Default
+                </button>
+              )}
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              <div className="space-y-1.5">
+                <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300">
+                  Default Prompt Gateway
+                </label>
+                <div className="grid grid-cols-2 p-1 rounded-lg bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700">
+                  <button
+                    type="button"
+                    onClick={() => setRoutingDefaultProvider('daraja')}
+                    className={`py-2 px-3 rounded-md text-xs font-semibold transition cursor-pointer whitespace-nowrap shrink-0 flex items-center justify-center gap-1.5 ${
+                      routingDefaultProvider === 'daraja'
+                        ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
+                        : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                    }`}
+                  >
+                    <span>Safaricom Daraja</span>
+                    <span
+                      className={`w-1.5 h-1.5 rounded-full ${
+                        effectiveScopeDarajaVerified
+                          ? 'bg-emerald-500'
+                          : 'bg-slate-300 dark:bg-slate-600'
+                      }`}
+                    />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setRoutingDefaultProvider('intasend')}
+                    className={`py-2 px-3 rounded-md text-xs font-semibold transition cursor-pointer whitespace-nowrap shrink-0 flex items-center justify-center gap-1.5 ${
+                      routingDefaultProvider === 'intasend'
+                        ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
+                        : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                    }`}
+                  >
+                    <span>IntaSend</span>
+                    <span
+                      className={`w-1.5 h-1.5 rounded-full ${
+                        effectiveScopeIntaSendVerified
+                          ? 'bg-emerald-500'
+                          : 'bg-slate-300 dark:bg-slate-600'
+                      }`}
+                    />
+                  </button>
+                </div>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                  If the chosen default is unverified for a branch, checkout falls back to the verified gateway automatically.
+                </p>
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300">
+                  Cashier Gateway Switcher
+                </label>
+                <button
+                  type="button"
+                  onClick={() => setRoutingAllowSwitch((v) => !v)}
+                  className={`w-full py-2.5 px-3.5 rounded-lg border text-left flex items-center justify-between gap-3 transition cursor-pointer ${
+                    routingAllowSwitch
+                      ? 'border-emerald-300 dark:border-emerald-800 bg-emerald-50/70 dark:bg-emerald-950/30 text-emerald-900 dark:text-emerald-200'
+                      : 'border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/70 text-slate-700 dark:text-slate-300'
+                  }`}
+                >
+                  <span className="text-xs font-semibold">
+                    {routingAllowSwitch
+                      ? 'Allow cashiers to switch between verified gateways'
+                      : 'Lock cashiers to owner default gateway'}
+                  </span>
+                  <span className="font-mono text-[11px] font-semibold shrink-0">
+                    {routingAllowSwitch ? 'ON' : 'LOCKED'}
+                  </span>
+                </button>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                  Cashier switcher only appears when both Safaricom Daraja and IntaSend are verified for the counter.
+                </p>
+              </div>
+            </div>
+
+            {routingBanner && (
+              <div
+                className={`rounded-lg border p-3 flex items-start gap-2.5 text-xs ${
+                  routingBanner.tone === 'success'
+                    ? 'border-emerald-200 dark:border-emerald-900/60 bg-emerald-50 dark:bg-emerald-950/30 text-emerald-900 dark:text-emerald-200'
+                    : routingBanner.tone === 'error'
+                    ? 'border-rose-200 dark:border-rose-900/60 bg-rose-50 dark:bg-rose-950/30 text-rose-900 dark:text-rose-200'
+                    : 'border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-800 dark:text-slate-200'
+                }`}
+              >
+                {routingBanner.tone === 'success' ? (
+                  <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
+                ) : routingBanner.tone === 'error' ? (
+                  <AlertCircle className="w-4 h-4 text-rose-600 dark:text-rose-400 shrink-0 mt-0.5" />
+                ) : (
+                  <ArrowLeftRight className="w-4 h-4 text-slate-500 dark:text-slate-400 shrink-0 mt-0.5" />
+                )}
+                <div className="min-w-0">
+                  <p className="font-semibold">{routingBanner.title}</p>
+                  {routingBanner.detail && (
+                    <p className="mt-0.5 opacity-90">{routingBanner.detail}</p>
+                  )}
+                </div>
+              </div>
+            )}
+
+            <div className="flex items-center justify-end pt-1">
+              <button
+                type="button"
+                onClick={() => handleSavePosStkRouting(false)}
+                disabled={isSavingRouting}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-slate-900 dark:bg-blue-600 hover:bg-slate-800 dark:hover:bg-blue-700 text-white text-xs font-semibold transition cursor-pointer disabled:opacity-50"
+              >
+                {isSavingRouting ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <ShieldCheck className="w-3.5 h-3.5" />
+                )}
+                <span>{isSavingRouting ? 'Saving Routing...' : 'Save Prompt Routing'}</span>
+              </button>
+            </div>
           </div>
         </>
       )}

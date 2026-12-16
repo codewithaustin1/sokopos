@@ -787,8 +787,11 @@ export const BusinessProfileSettingsModal: React.FC<BusinessProfileSettingsViewP
   const activeNavMeta = ALL_NAV_ITEMS.find((item) => item.id === activeTab) || ALL_NAV_ITEMS[0];
   const isDarajaVerified = Boolean(
     currentBusiness?.darajaConfig?.status === 'verified' ||
+      currentBusiness?.intasendConfig?.status === 'verified' ||
       locations.some(
-        (loc) => loc.darajaConfig?.status === 'verified' && loc.darajaConfig?.overrideEnabled !== false
+        (loc) =>
+          (loc.darajaConfig?.status === 'verified' && loc.darajaConfig?.overrideEnabled !== false) ||
+          (loc.intasendConfig?.status === 'verified' && loc.intasendConfig?.overrideEnabled !== false)
       )
   );
   const activeTaxRuleCount = currentBusiness?.taxSettings?.rules?.filter((r) => r.isActive).length ?? 3;

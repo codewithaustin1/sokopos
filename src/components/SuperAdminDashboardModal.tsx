@@ -884,21 +884,37 @@ export const SuperAdminDashboardModal: React.FC<SuperAdminDashboardModalProps> =
                           <div className="flex items-center justify-between pt-2.5 mt-1 border-t border-slate-100 dark:border-slate-800 gap-2">
                             <div className="text-xs text-slate-600 dark:text-slate-400 flex items-center gap-1.5 min-w-0">
                               <Smartphone className="w-3.5 h-3.5 text-slate-400 dark:text-slate-500 shrink-0" />
-                              {biz.darajaConfig?.status === 'verified' ? (
+                              {biz.darajaConfig?.status === 'verified' ||
+                              biz.intasendConfig?.status === 'verified' ? (
                                 <span className="truncate">
-                                  <span className="font-mono font-medium text-slate-800 dark:text-slate-200">
-                                    {biz.darajaConfig.transactionType === 'CustomerBuyGoodsOnline'
-                                      ? `Till ${biz.darajaConfig.partyB || biz.darajaConfig.shortCode}`
-                                      : `Paybill ${biz.darajaConfig.shortCode}`}
-                                  </span>
-                                  <span className="text-slate-300 dark:text-slate-700 mx-1">·</span>
-                                  <span className="text-emerald-600 dark:text-emerald-400 font-medium">
-                                    {biz.darajaConfig.environment === 'production' ? 'Daraja Live' : 'Daraja Sandbox'}
-                                  </span>
+                                  {biz.darajaConfig?.status === 'verified' && (
+                                    <>
+                                      <span className="font-mono font-medium text-slate-800 dark:text-slate-200">
+                                        {biz.darajaConfig.transactionType === 'CustomerBuyGoodsOnline'
+                                          ? `Till ${biz.darajaConfig.partyB || biz.darajaConfig.shortCode}`
+                                          : `Paybill ${biz.darajaConfig.shortCode}`}
+                                      </span>
+                                      <span className="text-slate-300 dark:text-slate-700 mx-1">·</span>
+                                      <span className="text-emerald-600 dark:text-emerald-400 font-medium">
+                                        {biz.darajaConfig.environment === 'production' ? 'Daraja Live' : 'Daraja Sandbox'}
+                                      </span>
+                                    </>
+                                  )}
+                                  {biz.darajaConfig?.status === 'verified' &&
+                                    biz.intasendConfig?.status === 'verified' && (
+                                      <span className="text-slate-300 dark:text-slate-700 mx-1">·</span>
+                                    )}
+                                  {biz.intasendConfig?.status === 'verified' && (
+                                    <span className="text-emerald-600 dark:text-emerald-400 font-medium">
+                                      {biz.intasendConfig.environment === 'production'
+                                        ? 'IntaSend Live'
+                                        : 'IntaSend Sandbox'}
+                                    </span>
+                                  )}
                                 </span>
                               ) : (
                                 <span className="text-slate-400 dark:text-slate-500">
-                                  Daraja M-Pesa not configured
+                                  M-Pesa checkout not configured
                                 </span>
                               )}
                             </div>

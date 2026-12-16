@@ -469,6 +469,54 @@ service cloud.firestore {
               isValidDarajaConfigMap(data.darajaConfig));
     }
 
+    function isValidIntaSendConfigMap(cfg) {
+      return cfg is map &&
+             !('secretKey' in cfg) &&
+             !('secret_key' in cfg) &&
+             !('webhookChallenge' in cfg) &&
+             !('webhook_challenge' in cfg) &&
+             cfg.keys().hasAll(['status', 'environment', 'hasCredentials']) &&
+             cfg.keys().hasOnly([
+               'status', 'environment', 'secretKeyMasked', 'publicKeyMasked', 'webhookChallengeMasked',
+               'hasCredentials', 'overrideEnabled', 'verifiedAt', 'updatedAt', 'updatedBy', 'lastError'
+             ]) &&
+             cfg.status in ['unconfigured', 'verified', 'error'] &&
+             cfg.environment in ['sandbox', 'production'] &&
+             (!('secretKeyMasked' in cfg) || cfg.secretKeyMasked == null || (cfg.secretKeyMasked is string && cfg.secretKeyMasked.size() <= 32)) &&
+             (!('publicKeyMasked' in cfg) || cfg.publicKeyMasked == null || (cfg.publicKeyMasked is string && cfg.publicKeyMasked.size() <= 32)) &&
+             (!('webhookChallengeMasked' in cfg) || cfg.webhookChallengeMasked == null || (cfg.webhookChallengeMasked is string && cfg.webhookChallengeMasked.size() <= 32)) &&
+             cfg.hasCredentials is bool &&
+             (!('overrideEnabled' in cfg) || cfg.overrideEnabled == null || cfg.overrideEnabled is bool) &&
+             (!('verifiedAt' in cfg) || cfg.verifiedAt == null || (cfg.verifiedAt is string && cfg.verifiedAt.size() <= 64)) &&
+             (!('updatedAt' in cfg) || cfg.updatedAt == null || (cfg.updatedAt is string && cfg.updatedAt.size() <= 64)) &&
+             (!('updatedBy' in cfg) || cfg.updatedBy == null || (cfg.updatedBy is string && cfg.updatedBy.size() <= 160)) &&
+             (!('lastError' in cfg) || cfg.lastError == null || (cfg.lastError is string && cfg.lastError.size() <= 300));
+    }
+
+    function isValidEntityIntaSendConfig(data) {
+      return !('intasendSecretKey' in data) &&
+             !('intasendWebhookChallenge' in data) &&
+             (!('intasendConfig' in data) ||
+              data.intasendConfig == null ||
+              isValidIntaSendConfigMap(data.intasendConfig));
+    }
+
+    function isValidPosStkSettingsMap(cfg) {
+      return cfg is map &&
+             cfg.keys().hasAll(['defaultProvider', 'allowCashierSwitch']) &&
+             cfg.keys().hasOnly(['defaultProvider', 'allowCashierSwitch', 'updatedAt', 'updatedBy']) &&
+             cfg.defaultProvider in ['daraja', 'intasend'] &&
+             cfg.allowCashierSwitch is bool &&
+             (!('updatedAt' in cfg) || cfg.updatedAt == null || (cfg.updatedAt is string && cfg.updatedAt.size() <= 64)) &&
+             (!('updatedBy' in cfg) || cfg.updatedBy == null || (cfg.updatedBy is string && cfg.updatedBy.size() <= 160));
+    }
+
+    function isValidEntityPosStkSettings(data) {
+      return !('posStkSettings' in data) ||
+             data.posStkSettings == null ||
+             isValidPosStkSettingsMap(data.posStkSettings);
+    }
+
     function isValidManualMpesaConfigMap(cfg, bizId) {
       return cfg is map &&
              !('stickerBase64' in cfg) &&
@@ -608,7 +656,7 @@ service cloud.firestore {
       );
       allow create: if isEmailVerified() && isValidId(businessId) && (
         !('legalConsent' in request.resource.data) || isValidLegalConsent(request.resource.data.legalConsent)
-      ) && isValidBusinessTaxFields(request.resource.data) && isValidBusinessBrandingSettings(request.resource.data, businessId) && isValidEntityDarajaConfig(request.resource.data) && isValidEntityManualMpesa(request.resource.data, businessId, false) && isValidReferralFields(request.resource.data) && (
+      ) && isValidBusinessTaxFields(request.resource.data) && isValidBusinessBrandingSettings(request.resource.data, businessId) && isValidEntityDarajaConfig(request.resource.data) && isValidEntityIntaSendConfig(request.resource.data) && isValidEntityPosStkSettings(request.resource.data) && isValidEntityManualMpesa(request.resource.data, businessId, false) && isValidReferralFields(request.resource.data) && (
         isSuperAdmin() ||
         (
           businessId != 'biz-demo' &&
@@ -620,7 +668,8 @@ service cloud.firestore {
           (!('status' in request.resource.data) || request.resource.data.status == 'active') &&
           !('subscription' in request.resource.data) &&
           (!('paystackSubaccountStatus' in request.resource.data) || request.resource.data.paystackSubaccountStatus != 'verified') &&
-          (!('darajaConfig' in request.resource.data) || request.resource.data.darajaConfig == null || !('status' in request.resource.data.darajaConfig) || request.resource.data.darajaConfig.status != 'verified')
+          (!('darajaConfig' in request.resource.data) || request.resource.data.darajaConfig == null || !('status' in request.resource.data.darajaConfig) || request.resource.data.darajaConfig.status != 'verified') &&
+          (!('intasendConfig' in request.resource.data) || request.resource.data.intasendConfig == null || !('status' in request.resource.data.intasendConfig) || request.resource.data.intasendConfig.status != 'verified')
         )
       );
       allow update: if isEmailVerified() && isValidId(businessId) && (
@@ -636,6 +685,12 @@ service cloud.firestore {
         !request.resource.data.diff(resource.data).affectedKeys().hasAny(['darajaConfig']) ||
         isValidEntityDarajaConfig(request.resource.data)
       ) && (
+        !request.resource.data.diff(resource.data).affectedKeys().hasAny(['intasendConfig']) ||
+        isValidEntityIntaSendConfig(request.resource.data)
+      ) && (
+        !request.resource.data.diff(resource.data).affectedKeys().hasAny(['posStkSettings']) ||
+        isValidEntityPosStkSettings(request.resource.data)
+      ) && (
         !request.resource.data.diff(resource.data).affectedKeys().hasAny(['manualMpesaSettings']) ||
         isValidEntityManualMpesa(request.resource.data, businessId, false)
       ) && isValidReferralFields(request.resource.data) && (
@@ -647,6 +702,8 @@ service cloud.firestore {
           ) &&
           (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['taxNumber', 'taxSettings']) || isOwnerOrBusinessOwnerRole(businessId)) &&
           (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['darajaConfig']) || isOwnerOrBusinessOwnerRole(businessId)) &&
+          (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['intasendConfig']) || isOwnerOrBusinessOwnerRole(businessId)) &&
+          (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['posStkSettings']) || isOwnerOrBusinessOwnerRole(businessId)) &&
           (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['manualMpesaSettings']) || isOwnerOrBusinessOwnerRole(businessId)) &&
           (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['referredByAffiliateId', 'referredByCode', 'referredAt']) ||
             (isOwnerOf(businessId) && hasUnsetReferralFields(resource.data))) &&
@@ -776,7 +833,7 @@ service cloud.firestore {
         (resource != null && resource.data.businessId is string && hasTenantAccess(resource.data.businessId))
       );
       allow list: if hasTenantListAccess(resource.data.businessId);
-      allow create: if isValidId(locationId) && isValidLocationDigitaxFields(request.resource.data) && isValidEntityDarajaConfig(request.resource.data) && isValidEntityManualMpesa(request.resource.data, request.resource.data.businessId, true) && (
+      allow create: if isValidId(locationId) && isValidLocationDigitaxFields(request.resource.data) && isValidEntityDarajaConfig(request.resource.data) && isValidEntityIntaSendConfig(request.resource.data) && isValidEntityPosStkSettings(request.resource.data) && isValidEntityManualMpesa(request.resource.data, request.resource.data.businessId, true) && (
         isSuperAdmin() ||
         (
           isEmailVerified() &&
@@ -785,10 +842,12 @@ service cloud.firestore {
           request.resource.data.businessId != 'biz-demo' &&
           hasTenantAccess(request.resource.data.businessId) &&
           (!('darajaConfig' in request.resource.data) || isOwnerOrBusinessOwnerRole(request.resource.data.businessId)) &&
+          (!('intasendConfig' in request.resource.data) || isOwnerOrBusinessOwnerRole(request.resource.data.businessId)) &&
+          (!('posStkSettings' in request.resource.data) || isOwnerOrBusinessOwnerRole(request.resource.data.businessId)) &&
           (!('manualMpesaSettings' in request.resource.data) || isOwnerOrBusinessOwnerRole(request.resource.data.businessId))
         )
       );
-      allow update: if isValidId(locationId) && isValidLocationDigitaxFields(request.resource.data) && isValidEntityDarajaConfig(request.resource.data) && isValidEntityManualMpesa(request.resource.data, request.resource.data.businessId, true) && (
+      allow update: if isValidId(locationId) && isValidLocationDigitaxFields(request.resource.data) && isValidEntityDarajaConfig(request.resource.data) && isValidEntityIntaSendConfig(request.resource.data) && isValidEntityPosStkSettings(request.resource.data) && isValidEntityManualMpesa(request.resource.data, request.resource.data.businessId, true) && (
         isSuperAdmin() ||
         (
           resource != null &&
@@ -806,6 +865,8 @@ service cloud.firestore {
               'digitaxKeyUpdatedAt',
               'digitaxOverrideEnabled',
               'darajaConfig',
+              'intasendConfig',
+              'posStkSettings',
               'manualMpesaSettings',
               'mpesaType',
               'mpesaTill',
@@ -1892,6 +1953,10 @@ service cloud.firestore {
     }
 
     match /tenant_daraja_configs/{docId} {
+      allow read, write: if false;
+    }
+
+    match /tenant_intasend_configs/{docId} {
       allow read, write: if false;
     }
   }

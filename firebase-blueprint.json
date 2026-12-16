@@ -89,6 +89,30 @@
             "c2bLastError": { "type": "string", "maxLength": 300 }
           }
         },
+        "intasendConfig": {
+          "type": "object",
+          "properties": {
+            "status": { "type": "string", "enum": ["unconfigured", "verified", "error"] },
+            "environment": { "type": "string", "enum": ["sandbox", "production"] },
+            "secretKeyMasked": { "type": "string", "maxLength": 32 },
+            "publicKeyMasked": { "type": "string", "maxLength": 32 },
+            "webhookChallengeMasked": { "type": "string", "maxLength": 32 },
+            "hasCredentials": { "type": "boolean" },
+            "verifiedAt": { "type": "string", "maxLength": 64 },
+            "updatedAt": { "type": "string", "maxLength": 64 },
+            "updatedBy": { "type": "string", "maxLength": 160 },
+            "lastError": { "type": "string", "maxLength": 300 }
+          }
+        },
+        "posStkSettings": {
+          "type": "object",
+          "properties": {
+            "defaultProvider": { "type": "string", "enum": ["daraja", "intasend"] },
+            "allowCashierSwitch": { "type": "boolean" },
+            "updatedAt": { "type": "string", "maxLength": 64 },
+            "updatedBy": { "type": "string", "maxLength": 160 }
+          }
+        },
         "retailTheme": { "type": "string", "enum": ["classic", "emerald", "amber", "burgundy", "industrial"] },
         "hardwareSettings": {
           "type": "object",
@@ -353,6 +377,31 @@
             "c2bValidationUrl": { "type": "string", "maxLength": 512 },
             "c2bConfirmationUrl": { "type": "string", "maxLength": 512 },
             "c2bLastError": { "type": "string", "maxLength": 300 }
+          }
+        },
+        "intasendConfig": {
+          "type": "object",
+          "properties": {
+            "status": { "type": "string", "enum": ["unconfigured", "verified", "error"] },
+            "environment": { "type": "string", "enum": ["sandbox", "production"] },
+            "secretKeyMasked": { "type": "string", "maxLength": 32 },
+            "publicKeyMasked": { "type": "string", "maxLength": 32 },
+            "webhookChallengeMasked": { "type": "string", "maxLength": 32 },
+            "hasCredentials": { "type": "boolean" },
+            "overrideEnabled": { "type": "boolean" },
+            "verifiedAt": { "type": "string", "maxLength": 64 },
+            "updatedAt": { "type": "string", "maxLength": 64 },
+            "updatedBy": { "type": "string", "maxLength": 160 },
+            "lastError": { "type": "string", "maxLength": 300 }
+          }
+        },
+        "posStkSettings": {
+          "type": "object",
+          "properties": {
+            "defaultProvider": { "type": "string", "enum": ["daraja", "intasend"] },
+            "allowCashierSwitch": { "type": "boolean" },
+            "updatedAt": { "type": "string", "maxLength": 64 },
+            "updatedBy": { "type": "string", "maxLength": 160 }
           }
         },
         "mpesaType": { "type": "string", "enum": ["buy_goods", "paybill"] },

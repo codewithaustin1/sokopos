@@ -995,6 +995,13 @@ export class DarajaAdapter implements PaymentProviderAdapter {
   }
 }
 
+export interface IntaSendCredentialsConfig {
+  secretKey: string;
+  publicKey?: string;
+  webhookChallenge?: string;
+  environment?: 'sandbox' | 'production';
+}
+
 export class IntaSendAdapter implements PaymentProviderAdapter {
   readonly providerName: PaymentProviderName = 'intasend';
   private static readonly BASE_URL = 'https://api.intasend.com/api/v1';
@@ -1003,16 +1010,30 @@ export class IntaSendAdapter implements PaymentProviderAdapter {
     { result: PaymentVerificationResult; fetchedAt: number }
   >();
   private static readonly statusInFlight = new Map<string, Promise<PaymentVerificationResult>>();
+  private readonly credentialsOverride?: IntaSendCredentialsConfig;
+
+  constructor(credentialsOverride?: IntaSendCredentialsConfig) {
+    this.credentialsOverride = credentialsOverride;
+  }
 
   private getSecretKey(): string {
+    if (this.credentialsOverride) {
+      return cleanDarajaEnvValue(this.credentialsOverride.secretKey);
+    }
     return cleanDarajaEnvValue(process.env.INTASEND_SECRET_KEY);
   }
 
   private getPublicKey(): string {
+    if (this.credentialsOverride) {
+      return cleanDarajaEnvValue(this.credentialsOverride.publicKey);
+    }
     return cleanDarajaEnvValue(process.env.INTASEND_PUBLIC_KEY);
   }
 
   private getWebhookChallenge(): string {
+    if (this.credentialsOverride) {
+      return cleanDarajaEnvValue(this.credentialsOverride.webhookChallenge);
+    }
     return cleanDarajaEnvValue(process.env.INTASEND_WEBHOOK_CHALLENGE);
   }
 
@@ -1024,6 +1045,9 @@ export class IntaSendAdapter implements PaymentProviderAdapter {
     }
     if (secret.startsWith('ISSecretKey_test_') || (!secret && pub.startsWith('ISPubKey_test_'))) {
       return 'sandbox';
+    }
+    if (this.credentialsOverride?.environment) {
+      return this.credentialsOverride.environment === 'production' ? 'production' : 'sandbox';
     }
     const envRaw = cleanDarajaEnvValue(process.env.INTASEND_ENV || 'sandbox').toLowerCase();
     return envRaw === 'production' || envRaw === 'live' ? 'production' : 'sandbox';
@@ -1039,6 +1063,108 @@ export class IntaSendAdapter implements PaymentProviderAdapter {
 
   isWebhookConfigured(): boolean {
     return Boolean(this.getWebhookChallenge());
+  }
+
+  async testConnection(): Promise<{
+    success: boolean;
+    environment: 'sandbox' | 'production';
+    walletCount?: number;
+    error?: string;
+  }> {
+    const secretKey = this.getSecretKey();
+    const publicKey = this.getPublicKey();
+    const env = this.getEnvironment();
+
+    if (!secretKey) {
+      return {
+        success: false,
+        environment: env,
+        error: 'IntaSend Secret Key (ISSecretKey_test_... or ISSecretKey_live_...) is required.',
+      };
+    }
+
+    if (!/^ISSecretKey_(test|live)_/i.test(secretKey)) {
+      return {
+        success: false,
+        environment: env,
+        error: 'Secret Key must begin with ISSecretKey_test_ (Sandbox) or ISSecretKey_live_ (Live).',
+      };
+    }
+
+    if (publicKey) {
+      if (!/^ISPubKey_(test|live)_/i.test(publicKey)) {
+        return {
+          success: false,
+          environment: env,
+          error: 'Publishable Key must begin with ISPubKey_test_ or ISPubKey_live_.',
+        };
+      }
+      const secretIsLive = secretKey.startsWith('ISSecretKey_live_');
+      const pubIsLive = publicKey.startsWith('ISPubKey_live_');
+      if (secretIsLive !== pubIsLive) {
+        return {
+          success: false,
+          environment: env,
+          error: 'Secret Key and Publishable Key must belong to the same mode (both test or both live).',
+        };
+      }
+    }
+
+    try {
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 15_000);
+      let resp: Response;
+      let data: any = {};
+      try {
+        resp = await fetch(`${IntaSendAdapter.BASE_URL}/wallets/`, {
+          method: 'GET',
+          headers: {
+            Authorization: `Bearer ${secretKey}`,
+            Accept: 'application/json',
+          },
+          signal: controller.signal,
+        });
+        data = await resp.json().catch(() => ({}));
+      } finally {
+        clearTimeout(timeout);
+      }
+
+      if (resp.status === 401 || resp.status === 403) {
+        return {
+          success: false,
+          environment: env,
+          error:
+            data?.detail ||
+            data?.message ||
+            `IntaSend authentication failed (${resp.status}). Verify your Secret Key.`,
+        };
+      }
+
+      if (!resp.ok) {
+        return {
+          success: false,
+          environment: env,
+          error:
+            data?.errors?.[0]?.detail ||
+            data?.detail ||
+            data?.message ||
+            `IntaSend API verification returned status ${resp.status}.`,
+        };
+      }
+
+      const results = Array.isArray(data?.results) ? data.results : Array.isArray(data) ? data : [];
+      return {
+        success: true,
+        environment: env,
+        walletCount: results.length,
+      };
+    } catch (err: any) {
+      return {
+        success: false,
+        environment: env,
+        error: err?.message || 'Unable to reach IntaSend API to verify credentials.',
+      };
+    }
   }
 
   async initiateMpesaStk(params: MpesaStkInitParams): Promise<MpesaStkInitResult> {
