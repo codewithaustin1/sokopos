@@ -13,6 +13,7 @@ import {
   CategoryProfitabilityRow,
   DateRange,
   ExecutivePLSummary,
+  HourlyRhythmPoint,
   MonthlyTargetPacing,
   SkuProfitabilityRow,
   TenderMixRow,
@@ -1622,3 +1623,51 @@ export function exportBiTableToCsv(params: {
   const csv = [headers, ...rows].map((row) => row.map(escapeCsvCell).join(',')).join('\r\n');
   triggerCsvDownload(csv, `sokopos-sales-ledger-${dateTag}.csv`);
 }
+
+export function calculateHourlyTradingRhythm(params: {
+  transactions: Transaction[];
+  products: Product[];
+  dateRange: DateRange;
+  selectedLocationId: string;
+}): HourlyRhythmPoint[] {
+  const { transactions, products, dateRange, selectedLocationId } = params;
+  const productMap = new Map<string, Product>();
+  for (const p of products) productMap.set(p.id, p);
+
+  const hourBuckets = Array.from({ length: 24 }, (_, hour) => ({
+    hour,
+    netSales: 0,
+    orders: 0,
+  }));
+
+  let totalNet = 0;
+  for (const tx of transactions) {
+    if (selectedLocationId !== 'all' && tx.locationId !== selectedLocationId) continue;
+    if (!isTimestampInRange(tx.timestamp, dateRange)) continue;
+    const d = new Date(tx.timestamp);
+    if (isNaN(d.getTime())) continue;
+    const hr = d.getHours();
+    const fin = computeTransactionFinancials(tx, productMap);
+    hourBuckets[hr].netSales += fin.netSales;
+    hourBuckets[hr].orders += 1;
+    totalNet += fin.netSales;
+  }
+
+  return hourBuckets
+    .filter((b) => (b.hour >= 7 && b.hour <= 22) || b.orders > 0)
+    .map((b) => {
+      const hh = String(b.hour).padStart(2, '0');
+      const nextHh = String((b.hour + 1) % 24).padStart(2, '0');
+      const net = round2(b.netSales);
+      return {
+        hour: b.hour,
+        label: `${hh}:00`,
+        fullLabel: `${hh}:00 – ${nextHh}:00`,
+        netSales: net,
+        orders: b.orders,
+        avgBasket: b.orders > 0 ? round2(net / b.orders) : 0,
+        sharePct: totalNet > 0 ? round2((net / totalNet) * 100) : 0,
+      };
+    });
+}
+

@@ -31,10 +31,12 @@ import { usePos } from '../context/PosContext';
 import { isSuperAdminEmail } from '../data/initialData';
 import { Product, Transaction } from '../types';
 import {
+  BiChartFilter,
   BiChartMetric,
   BiFocusTab,
   BiInspectorTarget,
   DateRange,
+  TenderMixRow,
 } from '../types/reporting';
 import {
   calculateDateRange,
@@ -47,6 +49,7 @@ import {
   calculateBranchTargetScorecards,
   calculateCategoryProfitability,
   calculateExecutivePLSummary,
+  calculateHourlyTradingRhythm,
   calculateMonthlyTargetPacing,
   calculateSkuProfitability,
   calculateTenderMix,
@@ -58,6 +61,12 @@ import { GlobalTimeRangeSelector } from './reports/GlobalTimeRangeSelector';
 import { ReportViewContainer } from './reports/ReportViewContainer';
 import { ReportPrintData, ReportPrintModal } from './reports/ReportPrintModal';
 import { ExecutiveTrendVisualizer } from './analytics/ExecutiveTrendVisualizer';
+import {
+  BranchPnlBarCard,
+  CategoryAndHourlyBand,
+  TenderMixDonutCard,
+} from './analytics/BiOverviewCharts';
+import { InlineMicroBarSvg, TargetPacingBulletSvg } from './charts/MicroCharts';
 import { BiInspectorDrawer } from './analytics/BiInspectorDrawer';
 import { BiTargetModal } from './analytics/BiTargetModal';
 import { BiSavedViewModal } from './analytics/BiSavedViewModal';
@@ -141,6 +150,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
   const [focusTab, setFocusTab] = useState<BiFocusTab>('sku_margin');
   const [chartMetric, setChartMetric] = useState<BiChartMetric>('net_sales');
   const [searchQuery, setSearchQuery] = useState('');
+  const [biChartFilter, setBiChartFilter] = useState<BiChartFilter>(null);
   const [activeSavedViewId, setActiveSavedViewId] = useState<string | null>(null);
 
   useEffect(() => {
@@ -349,6 +359,17 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
     [dateRange, selectedLocationId, transactions, analyticsRollups, products]
   );
 
+  const hourlyRhythm = useMemo(
+    () =>
+      calculateHourlyTradingRhythm({
+        transactions: transactions || [],
+        products: products || [],
+        dateRange,
+        selectedLocationId,
+      }),
+    [transactions, products, dateRange, selectedLocationId]
+  );
+
   // True calendar Month-to-Date target pacing & daily run-rate for active branch scope
   const targetPacing = useMemo(
     () =>
@@ -395,48 +416,77 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
     shiftHistory,
   ]);
 
-  // Search + Sort for each ledger tab
+  // Search + Chart Cross-Filter + Sort for each ledger tab
   const q = searchQuery.trim().toLowerCase();
 
   const sortedSkuRows = useMemo(() => {
-    const filtered = q
-      ? skuRows.filter(
-          (r) =>
-            r.name.toLowerCase().includes(q) ||
-            r.sku.toLowerCase().includes(q) ||
-            r.category.toLowerCase().includes(q)
-        )
-      : skuRows;
+    let filtered = skuRows;
+    if (biChartFilter?.type === 'category') {
+      filtered = filtered.filter((r) => r.category === biChartFilter.value);
+    }
+    if (q) {
+      filtered = filtered.filter(
+        (r) =>
+          r.name.toLowerCase().includes(q) ||
+          r.sku.toLowerCase().includes(q) ||
+          r.category.toLowerCase().includes(q)
+      );
+    }
 
     return [...filtered].sort((a, b) => {
       const dir = skuSort.dir === 'asc' ? 1 : -1;
       if (skuSort.field === 'name') return a.name.localeCompare(b.name) * dir;
       return ((a[skuSort.field] || 0) - (b[skuSort.field] || 0)) * dir;
     });
-  }, [skuRows, q, skuSort]);
+  }, [skuRows, q, skuSort, biChartFilter]);
 
   const sortedCategoryRows = useMemo(() => {
-    const filtered = q
-      ? categoryRows.filter((r) => r.category.toLowerCase().includes(q))
-      : categoryRows;
+    let filtered = categoryRows;
+    if (biChartFilter?.type === 'category') {
+      filtered = filtered.filter((r) => r.category === biChartFilter.value);
+    }
+    if (q) {
+      filtered = filtered.filter((r) => r.category.toLowerCase().includes(q));
+    }
 
     return [...filtered].sort((a, b) => {
       const dir = catSort.dir === 'asc' ? 1 : -1;
       if (catSort.field === 'category') return a.category.localeCompare(b.category) * dir;
       return ((a[catSort.field] || 0) - (b[catSort.field] || 0)) * dir;
     });
-  }, [categoryRows, q, catSort]);
+  }, [categoryRows, q, catSort, biChartFilter]);
 
   const sortedTxs = useMemo(() => {
-    const filtered = q
-      ? ledgerSourceTxs.filter(
-          (tx) =>
-            tx.receiptNumber.toLowerCase().includes(q) ||
-            tx.cashierName.toLowerCase().includes(q) ||
-            tx.locationName.toLowerCase().includes(q) ||
-            tx.items.some((it) => it.productName.toLowerCase().includes(q))
+    let filtered = ledgerSourceTxs;
+    if (biChartFilter?.type === 'tender') {
+      const targetTender = biChartFilter.value;
+      filtered = filtered.filter(
+        (tx) =>
+          tx.paymentMethod === targetTender ||
+          (tx.paymentMethod === 'split' &&
+            tx.paymentDetails?.splitBreakdown?.some((b) => b.method === targetTender))
+      );
+    } else if (biChartFilter?.type === 'category') {
+      const targetCat = biChartFilter.value;
+      filtered = filtered.filter((tx) =>
+        tx.items.some(
+          (it) => (productMap.get(it.productId)?.category || 'Uncategorized') === targetCat
         )
-      : ledgerSourceTxs;
+      );
+    } else if (biChartFilter?.type === 'hour') {
+      const targetHour = Number(biChartFilter.value);
+      filtered = filtered.filter((tx) => new Date(tx.timestamp).getHours() === targetHour);
+    }
+
+    if (q) {
+      filtered = filtered.filter(
+        (tx) =>
+          tx.receiptNumber.toLowerCase().includes(q) ||
+          tx.cashierName.toLowerCase().includes(q) ||
+          tx.locationName.toLowerCase().includes(q) ||
+          tx.items.some((it) => it.productName.toLowerCase().includes(q))
+      );
+    }
 
     return [...filtered].sort((a, b) => {
       const dir = txSort.dir === 'asc' ? 1 : -1;
@@ -449,7 +499,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
       }
       return (new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime()) * dir;
     });
-  }, [ledgerSourceTxs, q, txSort, productMap]);
+  }, [ledgerSourceTxs, q, txSort, productMap, biChartFilter]);
 
   const fmtMoney = (n: number) =>
     `${currency} ${n.toLocaleString(undefined, {
@@ -493,7 +543,32 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
     setSelectedLocationId(lockedAnalyticsLocationId || 'all');
     setDateRange(calculateDateRange('last_30d'));
     setSearchQuery('');
+    setBiChartFilter(null);
     setActiveSavedViewId(null);
+  };
+
+  const handleToggleTenderFilter = (method: TenderMixRow['method'], label: string) => {
+    setBiChartFilter((prev) => {
+      if (prev?.type === 'tender' && prev.value === method) return null;
+      return { type: 'tender', value: method, label };
+    });
+    setFocusTab('ledger');
+  };
+
+  const handleToggleCategoryFilter = (category: string) => {
+    setBiChartFilter((prev) => {
+      if (prev?.type === 'category' && prev.value === category) return null;
+      return { type: 'category', value: category, label: category };
+    });
+  };
+
+  const handleToggleHourFilter = (hour: number, label: string) => {
+    const val = String(hour);
+    setBiChartFilter((prev) => {
+      if (prev?.type === 'hour' && prev.value === val) return null;
+      return { type: 'hour', value: val, label: label || `${String(hour).padStart(2, '0')}:00` };
+    });
+    setFocusTab('ledger');
   };
 
   const handleExportCsv = () => {
@@ -641,7 +716,8 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
   const isFiltered =
     selectedLocationId !== (lockedAnalyticsLocationId || 'all') ||
     dateRange.preset !== 'last_30d' ||
-    searchQuery.trim().length > 0;
+    searchQuery.trim().length > 0 ||
+    Boolean(biChartFilter);
 
   return (
     <div className="flex-1 flex flex-col h-full bg-slate-100 overflow-hidden">
@@ -1143,17 +1219,13 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
                         </span>
                       </div>
 
-                      <div className="h-1.5 w-full bg-slate-100 rounded-full overflow-hidden">
-                        <div
-                          className={`h-full transition-all ${
-                            targetPacing.revenueStatus === 'achieved' ||
-                            targetPacing.revenueStatus === 'on_track'
-                              ? 'bg-emerald-600'
-                              : targetPacing.revenueStatus === 'watch'
-                              ? 'bg-amber-500'
-                              : 'bg-rose-600'
-                          }`}
-                          style={{ width: `${Math.min(100, targetPacing.revenuePct)}%` }}
+                      <div className="py-1">
+                        <TargetPacingBulletSvg
+                          actualPct={targetPacing.revenuePct}
+                          expectedPct={targetPacing.isCurrentMonth ? targetPacing.expectedPacePct : undefined}
+                          status={targetPacing.revenueStatus}
+                          height={12}
+                          ariaLabel={`MTD revenue ${targetPacing.revenuePct.toFixed(1)}% vs expected pace ${targetPacing.expectedPacePct.toFixed(1)}%`}
                         />
                       </div>
 
@@ -1361,23 +1433,41 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
                                   : 'Unset'}
                               </td>
                               <td className="py-2.5 px-3 text-right font-mono tabular-nums">
-                                <span className="font-semibold text-slate-900">
-                                  {fmtMoney(row.pacing.mtdNetRevenue)}
-                                </span>
-                                {row.hasExplicitTarget && (
-                                  <span
-                                    className={`ml-1.5 text-[11px] ${
-                                      row.pacing.revenueStatus === 'achieved' ||
-                                      row.pacing.revenueStatus === 'on_track'
-                                        ? 'text-emerald-700'
-                                        : row.pacing.revenueStatus === 'watch'
-                                        ? 'text-amber-700'
-                                        : 'text-rose-700'
-                                    }`}
-                                  >
-                                    ({row.pacing.revenuePct.toFixed(0)}%)
-                                  </span>
-                                )}
+                                <div className="flex flex-col items-end gap-1">
+                                  <div>
+                                    <span className="font-semibold text-slate-900">
+                                      {fmtMoney(row.pacing.mtdNetRevenue)}
+                                    </span>
+                                    {row.hasExplicitTarget && (
+                                      <span
+                                        className={`ml-1.5 text-[11px] ${
+                                          row.pacing.revenueStatus === 'achieved' ||
+                                          row.pacing.revenueStatus === 'on_track'
+                                            ? 'text-emerald-700'
+                                            : row.pacing.revenueStatus === 'watch'
+                                            ? 'text-amber-700'
+                                            : 'text-rose-700'
+                                        }`}
+                                      >
+                                        ({row.pacing.revenuePct.toFixed(0)}%)
+                                      </span>
+                                    )}
+                                  </div>
+                                  {row.hasExplicitTarget && (
+                                    <div className="w-24">
+                                      <TargetPacingBulletSvg
+                                        actualPct={row.pacing.revenuePct}
+                                        expectedPct={
+                                          row.pacing.isCurrentMonth
+                                            ? row.pacing.expectedPacePct
+                                            : undefined
+                                        }
+                                        status={row.pacing.revenueStatus}
+                                        height={8}
+                                      />
+                                    </div>
+                                  )}
+                                </div>
                               </td>
                               <td className="py-2.5 px-3 text-right font-mono tabular-nums font-semibold text-slate-900">
                                 {!row.hasExplicitTarget
@@ -1570,96 +1660,41 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
               </div>
 
               <div className="lg:col-span-4 space-y-5">
-                {/* Payment Channel Mix */}
-                <div className="bg-white rounded-xl border border-slate-200 p-4 sm:p-5">
-                  <div className="flex items-center justify-between mb-3">
-                    <h3 className="text-sm font-bold text-slate-900">Tender Channel Mix</h3>
-                    <span className="text-[11px] font-mono text-slate-500 tabular-nums">
-                      Net realized
-                    </span>
-                  </div>
-                  <div className="space-y-3">
-                    {tenderMix.map((t) => (
-                      <div key={t.method}>
-                        <div className="flex items-center justify-between text-xs mb-1">
-                          <span className="font-medium text-slate-700">{t.label}</span>
-                          <span className="font-mono tabular-nums text-slate-900 font-semibold">
-                            {fmtMoney(t.amount)}{' '}
-                            <span className="text-slate-400 font-normal">
-                              ({t.sharePct.toFixed(1)}%)
-                            </span>
-                          </span>
-                        </div>
-                        <div className="h-1.5 w-full bg-slate-100 rounded-full overflow-hidden">
-                          <div
-                            className={`h-full ${
-                              t.method === 'mpesa'
-                                ? 'bg-emerald-600'
-                                : t.method === 'cash'
-                                ? 'bg-blue-600'
-                                : t.method === 'card'
-                                ? 'bg-slate-700'
-                                : t.method === 'loyalty_points'
-                                ? 'bg-pink-700'
-                                : 'bg-amber-500'
-                            }`}
-                            style={{ width: `${Math.min(100, t.sharePct)}%` }}
-                          />
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                </div>
+                <TenderMixDonutCard
+                  tenderMix={tenderMix}
+                  currency={currency}
+                  activeFilter={biChartFilter}
+                  onToggleTender={handleToggleTenderFilter}
+                />
 
-                {/* Multi-Branch Benchmark */}
-                <div className="bg-white rounded-xl border border-slate-200 p-4 sm:p-5">
-                  <div className="flex items-center justify-between mb-3">
-                    <h3 className="text-sm font-bold text-slate-900">Branch P&amp;L Split</h3>
-                    <span className="text-[11px] font-mono text-slate-500 tabular-nums">
-                      {branchBenchmarks.length} node{branchBenchmarks.length === 1 ? '' : 's'}
-                    </span>
-                  </div>
-                  {branchBenchmarks.length === 0 ? (
-                    <p className="text-xs text-slate-500">No active branches configured.</p>
-                  ) : (
-                    <div className="divide-y divide-slate-100">
-                      {branchBenchmarks.map((b) => (
-                        <button
-                          key={b.locationId}
-                          type="button"
-                          onClick={() => {
-                            if (lockedAnalyticsLocationId) return;
-                            setSelectedLocationId((prev) =>
-                              prev === b.locationId ? 'all' : b.locationId
-                            );
-                          }}
-                          className={`w-full py-2 flex items-center justify-between text-left hover:bg-slate-50 px-1.5 -mx-1.5 rounded transition cursor-pointer ${
-                            selectedLocationId === b.locationId ? 'bg-blue-50/70' : ''
-                          }`}
-                        >
-                          <div className="min-w-0">
-                            <p className="text-xs font-semibold text-slate-900 truncate">
-                              {b.locationName}
-                            </p>
-                            <p className="text-[11px] text-slate-500 font-mono tabular-nums">
-                              {b.ordersCount} orders · {b.revenueSharePct.toFixed(0)}% share
-                            </p>
-                          </div>
-                          <div className="text-right shrink-0">
-                            <p className="text-xs font-mono font-semibold text-slate-900 tabular-nums">
-                              {fmtMoney(b.netRevenue)}
-                            </p>
-                            <p className="text-[11px] font-mono text-emerald-700 tabular-nums">
-                              {canViewCost ? `${b.marginPct.toFixed(1)}% GP` : '••••'}
-                            </p>
-                          </div>
-                        </button>
-                      ))}
-                    </div>
-                  )}
-                </div>
+                <BranchPnlBarCard
+                  branchBenchmarks={branchBenchmarks}
+                  selectedLocationId={selectedLocationId}
+                  lockedAnalyticsLocationId={lockedAnalyticsLocationId}
+                  currency={currency}
+                  canViewCost={canViewCost}
+                  onToggleBranch={(locId) => {
+                    if (lockedAnalyticsLocationId) return;
+                    setSelectedLocationId((prev) => (prev === locId ? 'all' : locId));
+                    setActiveSavedViewId(null);
+                  }}
+                />
               </div>
             </section>
+
+            {/* ----------------------------------------------------------------
+                3b. Category Profitability Matrix & Hourly Trading Rhythm
+               ---------------------------------------------------------------- */}
+            <CategoryAndHourlyBand
+              categoryRows={categoryRows}
+              hourlyRhythm={hourlyRhythm}
+              currency={currency}
+              canViewCost={canViewCost}
+              activeFilter={biChartFilter}
+              onToggleCategory={handleToggleCategoryFilter}
+              onToggleHour={handleToggleHourFilter}
+              isLoading={isBiDataLoading}
+            />
 
             {/* ----------------------------------------------------------------
                 4. Inventory-Aligned Filter Bar + Sortable Multi-Tab Ledger
@@ -1699,8 +1734,33 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
                   })}
                 </div>
 
-                {/* Search Input */}
+                {/* Search Input & Active Chart Filter */}
                 <div className="flex flex-wrap items-center gap-2">
+                  {biChartFilter && (
+                    <div className="text-xs text-slate-700 flex items-center gap-2 pr-1">
+                      <span>
+                        Chart filter:{' '}
+                        <strong className="font-semibold text-slate-900">
+                          {biChartFilter.type === 'tender'
+                            ? 'Tender'
+                            : biChartFilter.type === 'category'
+                            ? 'Category'
+                            : 'Hour'}{' '}
+                          = {biChartFilter.label}
+                        </strong>
+                      </span>
+                      <span aria-hidden="true" className="text-slate-300">
+                        ·
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setBiChartFilter(null)}
+                        className="font-semibold text-blue-600 hover:text-blue-800 cursor-pointer whitespace-nowrap"
+                      >
+                        Clear
+                      </button>
+                    </div>
+                  )}
                   <div className="relative flex-1 min-w-[220px] sm:w-64">
                     <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
                     <input
@@ -1927,17 +1987,31 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
                               ) : !r.hasCostData ? (
                                 <span className="text-amber-700">Uncosted</span>
                               ) : (
-                                <span
-                                  className={
-                                    r.marginPct >= 25
-                                      ? 'text-emerald-700'
-                                      : r.marginPct >= 12
-                                      ? 'text-amber-700'
-                                      : 'text-rose-700'
-                                  }
-                                >
-                                  {r.marginPct.toFixed(1)}%
-                                </span>
+                                <div className="inline-flex items-center justify-end gap-2">
+                                  <InlineMicroBarSvg
+                                    pct={Math.max(0, Math.min(100, r.marginPct))}
+                                    tone={
+                                      r.marginPct >= 25
+                                        ? 'emerald'
+                                        : r.marginPct >= 12
+                                        ? 'amber'
+                                        : 'rose'
+                                    }
+                                    width={40}
+                                    height={5}
+                                  />
+                                  <span
+                                    className={
+                                      r.marginPct >= 25
+                                        ? 'text-emerald-700'
+                                        : r.marginPct >= 12
+                                        ? 'text-amber-700'
+                                        : 'text-rose-700'
+                                    }
+                                  >
+                                    {r.marginPct.toFixed(1)}%
+                                  </span>
+                                </div>
                               )}
                             </td>
                             <td className="py-2.5 px-4 text-right font-mono tabular-nums text-slate-700">
@@ -2037,10 +2111,20 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
                             className="hover:bg-slate-50 transition cursor-pointer"
                           >
                             <td className="py-2.5 px-4 font-semibold text-slate-900">
-                              {c.category}
-                              <span className="ml-2 text-[11px] font-mono font-normal text-slate-400">
-                                {c.revenueSharePct.toFixed(1)}%
-                              </span>
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="truncate">{c.category}</span>
+                                <span className="inline-flex items-center gap-1.5 shrink-0">
+                                  <InlineMicroBarSvg
+                                    pct={c.revenueSharePct}
+                                    tone="blue"
+                                    width={40}
+                                    height={5}
+                                  />
+                                  <span className="text-[11px] font-mono font-normal text-slate-500 w-10 text-right tabular-nums">
+                                    {c.revenueSharePct.toFixed(1)}%
+                                  </span>
+                                </span>
+                              </div>
                             </td>
                             <td className="py-2.5 px-3 text-right font-mono tabular-nums">
                               {c.skuCount}

@@ -123,17 +123,19 @@ export const ExecutiveTrendVisualizer: React.FC<ExecutiveTrendVisualizerProps> =
                   width={44}
                 />
                 <Tooltip
+                  cursor={{ fill: '#F8FAFC' }}
                   contentStyle={{
-                    backgroundColor: '#0f172a',
-                    border: 'none',
+                    backgroundColor: '#FFFFFF',
+                    border: '1px solid #E2E8F0',
                     borderRadius: '8px',
-                    color: '#f8fafc',
+                    color: '#0F172A',
                     fontSize: '12px',
+                    boxShadow: '0 10px 15px -3px rgba(15, 23, 42, 0.08)',
                   }}
                   formatter={(value: number) => [`${value} orders`, 'Transactions']}
                   labelFormatter={(_, payload) => payload?.[0]?.payload?.fullLabel || ''}
                 />
-                <Bar dataKey="orders" fill="#2563eb" radius={[4, 4, 0, 0]} maxBarSize={28} />
+                <Bar dataKey="orders" fill="#2563eb" radius={[4, 4, 0, 0]} maxBarSize={28} isAnimationActive={false} />
               </BarChart>
             ) : metric === 'margin_pct' ? (
               <AreaChart data={data} margin={{ top: 8, right: 8, left: 0, bottom: 0 }}>
@@ -154,11 +156,12 @@ export const ExecutiveTrendVisualizer: React.FC<ExecutiveTrendVisualizerProps> =
                 />
                 <Tooltip
                   contentStyle={{
-                    backgroundColor: '#0f172a',
-                    border: 'none',
+                    backgroundColor: '#FFFFFF',
+                    border: '1px solid #E2E8F0',
                     borderRadius: '8px',
-                    color: '#f8fafc',
+                    color: '#0F172A',
                     fontSize: '12px',
+                    boxShadow: '0 10px 15px -3px rgba(15, 23, 42, 0.08)',
                   }}
                   formatter={(value: number) => [`${value.toFixed(1)}%`, 'Gross Margin']}
                   labelFormatter={(_, payload) => payload?.[0]?.payload?.fullLabel || ''}
@@ -166,10 +169,11 @@ export const ExecutiveTrendVisualizer: React.FC<ExecutiveTrendVisualizerProps> =
                 <Area
                   type="monotone"
                   dataKey="marginPct"
-                  stroke="#28a745"
+                  stroke="#16A34A"
                   strokeWidth={2}
-                  fill="#28a745"
+                  fill="#16A34A"
                   fillOpacity={0.12}
+                  isAnimationActive={false}
                 />
               </AreaChart>
             ) : (
@@ -191,11 +195,12 @@ export const ExecutiveTrendVisualizer: React.FC<ExecutiveTrendVisualizerProps> =
                 />
                 <Tooltip
                   contentStyle={{
-                    backgroundColor: '#0f172a',
-                    border: 'none',
+                    backgroundColor: '#FFFFFF',
+                    border: '1px solid #E2E8F0',
                     borderRadius: '8px',
-                    color: '#f8fafc',
+                    color: '#0F172A',
                     fontSize: '12px',
+                    boxShadow: '0 10px 15px -3px rgba(15, 23, 42, 0.08)',
                   }}
                   formatter={(value: number, name: string) => {
                     const lbl =
@@ -217,14 +222,16 @@ export const ExecutiveTrendVisualizer: React.FC<ExecutiveTrendVisualizerProps> =
                       strokeWidth={2}
                       fill="#2563eb"
                       fillOpacity={0.12}
+                      isAnimationActive={false}
                     />
                     {canViewCost && (
                       <Line
                         type="monotone"
                         dataKey="grossProfit"
-                        stroke="#28a745"
+                        stroke="#16A34A"
                         strokeWidth={2}
                         dot={false}
+                        isAnimationActive={false}
                       />
                     )}
                     <Line
@@ -234,6 +241,7 @@ export const ExecutiveTrendVisualizer: React.FC<ExecutiveTrendVisualizerProps> =
                       strokeWidth={1.5}
                       strokeDasharray="4 4"
                       dot={false}
+                      isAnimationActive={false}
                     />
                   </>
                 )}
@@ -242,10 +250,11 @@ export const ExecutiveTrendVisualizer: React.FC<ExecutiveTrendVisualizerProps> =
                     <Area
                       type="monotone"
                       dataKey="grossProfit"
-                      stroke="#28a745"
+                      stroke="#16A34A"
                       strokeWidth={2}
-                      fill="#28a745"
+                      fill="#16A34A"
                       fillOpacity={0.14}
+                      isAnimationActive={false}
                     />
                     <Line
                       type="monotone"
@@ -253,6 +262,7 @@ export const ExecutiveTrendVisualizer: React.FC<ExecutiveTrendVisualizerProps> =
                       stroke="#2563eb"
                       strokeWidth={1.5}
                       dot={false}
+                      isAnimationActive={false}
                     />
                   </>
                 )}

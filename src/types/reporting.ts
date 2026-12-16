@@ -358,3 +358,56 @@ export type BiInspectorTarget =
   | { type: 'transaction'; transactionId: string }
   | null;
 
+export interface HourlyRhythmPoint {
+  hour: number;
+  label: string;
+  fullLabel: string;
+  netSales: number;
+  orders: number;
+  avgBasket: number;
+  sharePct: number;
+}
+
+export interface BiChartFilter {
+  type: 'tender' | 'category' | 'hour';
+  value: string;
+  label: string;
+}
+
+export interface ReportChartFilter {
+  key: string;
+  value: string;
+  label: string;
+}
+
+export interface ReportChartDatum {
+  id: string;
+  label: string;
+  fullLabel?: string;
+  primary: number;
+  secondary?: number;
+  tertiary?: number;
+  pct?: number;
+  color?: string;
+  filterValue?: string;
+  filterLabel?: string;
+}
+
+export interface ReportChartSpec {
+  id: string;
+  title: string;
+  subtitle: string;
+  type: 'donut' | 'bar' | 'horizontal_bar' | 'stacked_bar' | 'composed' | 'diverging_bar';
+  valueKind: 'currency' | 'count' | 'percent';
+  secondaryKind?: 'currency' | 'count' | 'percent';
+  primaryLabel: string;
+  secondaryLabel?: string;
+  tertiaryLabel?: string;
+  filterKey: string;
+  costRestricted?: boolean;
+  emptyMessage?: string;
+  referenceLineValue?: number;
+  referenceLineLabel?: string;
+  data: ReportChartDatum[];
+}
+

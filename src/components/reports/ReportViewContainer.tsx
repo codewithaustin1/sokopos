@@ -14,6 +14,7 @@ import {
   REPORT_REGISTRY,
   ReportCategory,
   ReportMeta,
+  ReportChartFilter,
 } from '../../types/reporting';
 import { exportToCsv } from '../../utils/reportCalculations';
 import { ReportPrintModal } from './ReportPrintModal';
@@ -24,6 +25,7 @@ import { soundFx as directSoundFx } from '../../utils/audio';
 import { useActiveReportPayload } from './useActiveReportPayload';
 import { ReportNavigationBar } from './ReportNavigationBar';
 import { ReportSummaryGrid } from './ReportSummaryGrid';
+import { ReportChartBand } from './ReportChartBand';
 import { ReportDataDisplay, SortState, CloudPaginationControls } from './ReportDataDisplay';
 
 interface ReportViewContainerProps {
@@ -87,6 +89,8 @@ export const ReportViewContainer: React.FC<ReportViewContainerProps> = ({
 }) => {
   const {
     shiftHistory,
+    customers,
+    analyticsRollups,
     adminActivityLogs,
     supervisorOverrideLogs,
     suppliers,
@@ -97,15 +101,18 @@ export const ReportViewContainer: React.FC<ReportViewContainerProps> = ({
     entitlements,
     isSuperAdmin,
     requireCapability,
+    can,
   } = usePos();
 
   const canUseAdvancedReports = isSuperAdmin || entitlements.capabilities.advancedReportsAndExport;
+  const canViewCost = can('viewCostPrice');
   const audio = soundFx || directSoundFx;
 
   const [activeReportId, setActiveReportId] = useState<ReportType>('sales');
   const [phaseFilter, setPhaseFilter] = useState<'all' | ReportCategory>('phase1');
   const [searchQuery, setSearchQuery] = useState<string>('');
   const deferredSearchQuery = useDeferredValue(searchQuery);
+  const [activeChartFilter, setActiveChartFilter] = useState<ReportChartFilter | null>(null);
   const [sortState, setSortState] = useState<SortState | null>(null);
   const [currentPage, setCurrentPage] = useState<number>(1);
   const [pageSize, setPageSize] = useState<number>(25);
@@ -116,15 +123,29 @@ export const ReportViewContainer: React.FC<ReportViewContainerProps> = ({
     [canUseAdvancedReports]
   );
 
-  // Reset sorting and pagination cleanly when switching report scope
+  // Reset sorting, chart cross-filter, and pagination cleanly when switching report scope
   useEffect(() => {
     setSortState(null);
+    setActiveChartFilter(null);
     setCurrentPage(1);
   }, [activeReportId]);
 
   useEffect(() => {
+    setActiveChartFilter(null);
     setCurrentPage(1);
-  }, [selectedLocationId, dateRange, deferredSearchQuery, pageSize]);
+  }, [selectedLocationId, dateRange]);
+
+  useEffect(() => {
+    setCurrentPage(1);
+  }, [deferredSearchQuery, activeChartFilter, pageSize]);
+
+  const handleToggleChartFilter = useCallback((next: ReportChartFilter) => {
+    setActiveChartFilter((prev) => {
+      if (prev && prev.key === next.key && prev.value === next.value) return null;
+      return next;
+    });
+    setCurrentPage(1);
+  }, []);
 
   const activeCloudPagination = useMemo(() => {
     if (!cloudPagination?.enabled) return undefined;
@@ -239,6 +260,8 @@ export const ReportViewContainer: React.FC<ReportViewContainerProps> = ({
     products,
     locations,
     cashiers,
+    customers,
+    rollups: analyticsRollups,
     shiftHistory,
     suppliers,
     adminActivityLogs,
@@ -251,6 +274,8 @@ export const ReportViewContainer: React.FC<ReportViewContainerProps> = ({
     currentUserEmail,
     currency,
     searchQuery: deferredSearchQuery,
+    activeChartFilter,
+    canViewCost,
   });
 
   const handleSelectReport = useCallback(
@@ -430,6 +455,16 @@ export const ReportViewContainer: React.FC<ReportViewContainerProps> = ({
 
         {/* Live KPI Summary Cards */}
         <ReportSummaryGrid cards={reportPayload.summaryCards} />
+
+        {/* Interactive Report Charts (Click bars/slices to cross-filter table) */}
+        <ReportChartBand
+          charts={reportPayload.charts}
+          currency={currency}
+          activeFilter={activeChartFilter}
+          onToggleFilter={handleToggleChartFilter}
+          onClearFilter={() => setActiveChartFilter(null)}
+          isLoading={Boolean(activeCloudPagination?.isLoading)}
+        />
 
         {/* Responsive, Sortable, Paginated Report Data */}
         <ReportDataDisplay
