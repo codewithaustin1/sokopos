@@ -441,6 +441,7 @@ interface CursorPagesResult<T> {
 async function fetchCollectionCursorPagesDetailed<T>(params: {
   path: string;
   constraints?: any[];
+  orderByConstraints?: any[];
   pageSize?: number;
   maxDocs?: number;
   injectDocId?: boolean;
@@ -451,66 +452,83 @@ async function fetchCollectionCursorPagesDetailed<T>(params: {
   const pageSize = Math.min(Math.max(1, params.pageSize ?? DEFAULT_DIRECTORY_PAGE_SIZE), 500);
   const maxDocs = Math.max(pageSize, params.maxDocs ?? 1000);
   const baseConstraints = params.constraints ?? [];
-  const collected: T[] = [];
-  let cursorDoc: QueryDocumentSnapshot<DocumentData> | null = null;
+  const runPagedFetch = async (orderConstraints: any[]): Promise<CursorPagesResult<T>> => {
+    const collected: T[] = [];
+    let cursorDoc: QueryDocumentSnapshot<DocumentData> | null = null;
 
-  while (collected.length < maxDocs) {
-    if (isFirestoreQuotaCooldownActive()) {
-      return {
-        items: collected,
-        complete: false,
-        hitQuotaCooldown: true,
-        hitMaxDocsCap: false,
-      };
-    }
-    const remaining = maxDocs - collected.length;
-    const batchLimit = Math.min(pageSize, remaining);
-    const queryConstraints: any[] = [
-      ...baseConstraints,
-      orderBy(documentId(), 'asc'),
-      ...(cursorDoc ? [startAfter(cursorDoc)] : []),
-      limit(batchLimit),
-    ];
+    while (collected.length < maxDocs) {
+      if (isFirestoreQuotaCooldownActive()) {
+        return {
+          items: collected,
+          complete: false,
+          hitQuotaCooldown: true,
+          hitMaxDocsCap: false,
+        };
+      }
+      const remaining = maxDocs - collected.length;
+      const batchLimit = Math.min(pageSize, remaining);
+      const queryConstraints: any[] = [
+        ...baseConstraints,
+        ...orderConstraints,
+        orderBy(documentId(), 'asc'),
+        ...(cursorDoc ? [startAfter(cursorDoc)] : []),
+        limit(batchLimit),
+      ];
 
-    const snap = await getDocs(query(collection(db, params.path), ...queryConstraints));
-    if (snap.empty) {
-      return {
-        items: collected,
-        complete: true,
-        hitQuotaCooldown: false,
-        hitMaxDocsCap: false,
-      };
-    }
-    for (const docSnap of snap.docs) {
-      const data = docSnap.data() as Record<string, any>;
-      if (params.injectDocId && !data.id) {
-        collected.push({ ...data, id: docSnap.id } as T);
-      } else {
-        collected.push(data as T);
+      const snap = await getDocs(query(collection(db!, params.path), ...queryConstraints));
+      if (snap.empty) {
+        return {
+          items: collected,
+          complete: true,
+          hitQuotaCooldown: false,
+          hitMaxDocsCap: false,
+        };
+      }
+      for (const docSnap of snap.docs) {
+        const data = docSnap.data() as Record<string, any>;
+        if (params.injectDocId && !data.id) {
+          collected.push({ ...data, id: docSnap.id } as T);
+        } else {
+          collected.push(data as T);
+        }
+      }
+      cursorDoc = snap.docs[snap.docs.length - 1];
+      if (snap.size < batchLimit) {
+        return {
+          items: collected,
+          complete: true,
+          hitQuotaCooldown: false,
+          hitMaxDocsCap: false,
+        };
       }
     }
-    cursorDoc = snap.docs[snap.docs.length - 1];
-    if (snap.size < batchLimit) {
-      return {
-        items: collected,
-        complete: true,
-        hitQuotaCooldown: false,
-        hitMaxDocsCap: false,
-      };
-    }
-  }
 
-  return {
-    items: collected.slice(0, maxDocs),
-    complete: false,
-    hitQuotaCooldown: false,
-    hitMaxDocsCap: true,
+    return {
+      items: collected.slice(0, maxDocs),
+      complete: false,
+      hitQuotaCooldown: false,
+      hitMaxDocsCap: true,
+    };
   };
+
+  const extraOrders = params.orderByConstraints ?? [];
+  if (extraOrders.length === 0) {
+    return runPagedFetch([]);
+  }
+  try {
+    return await runPagedFetch(extraOrders);
+  } catch (err: any) {
+    if (err?.code === 'failed-precondition' || String(err?.message || '').toLowerCase().includes('index')) {
+      return runPagedFetch([]);
+    }
+    throw err;
+  }
 }
 
 async function fetchCollectionCursorPages<T>(params: {
   path: string;
   constraints?: any[];
+  orderByConstraints?: any[];
   pageSize?: number;
   maxDocs?: number;
 }): Promise<T[]> {
@@ -1117,10 +1135,117 @@ export interface ProductPageResult {
   hasMore: boolean;
 }
 
+function stripFirestoreProductSearchArrays<T extends Record<string, any>>(product: T): T {
+  const { searchTokens: _tokens, searchPrefixes: _prefixes, ...rest } = product;
+  return rest as T;
+}
+
+export function normalizeProductCodeForSearch(raw?: string | null): string {
+  return String(raw || '')
+    .trim()
+    .replace(/^['"]+|['"]+$/g, '')
+    .replace(/\s+/g, '')
+    .toLowerCase()
+    .slice(0, 120);
+}
+
+export function withNormalizedProductSearchFields<T extends Record<string, any>>(
+  product: T,
+  options?: { partial?: boolean; defaultUpdatedAt?: string }
+): T {
+  const stripped = stripFirestoreProductSearchArrays(product) as Record<string, any>;
+  const partial = Boolean(options?.partial);
+
+  if (!partial || typeof stripped.name === 'string') {
+    stripped.nameLower = String(stripped.name || '').trim().toLowerCase().slice(0, 240);
+  }
+  if (!partial || typeof stripped.sku === 'string') {
+    stripped.skuLower = normalizeProductCodeForSearch(stripped.sku);
+  }
+  if (!partial || typeof stripped.barcode === 'string') {
+    stripped.barcodeNormalized = normalizeProductCodeForSearch(stripped.barcode);
+  }
+  if (!partial || 'isDeleted' in stripped) {
+    stripped.isDeleted = Boolean(stripped.isDeleted);
+  }
+  if (!partial || !stripped.updatedAt) {
+    stripped.updatedAt = stripped.updatedAt || options?.defaultUpdatedAt || new Date().toISOString();
+  }
+  return stripped as T;
+}
+
+const backfilledProductSearchDocIds = new Set<string>();
+
+export function scheduleLegacyProductSearchBackfill(
+  businessId: string,
+  products: Product[]
+): void {
+  if (
+    !db ||
+    !auth.currentUser ||
+    !businessId ||
+    isDemoBusinessId(businessId) ||
+    isFirestoreQuotaCooldownActive() ||
+    !Array.isArray(products) ||
+    products.length === 0
+  ) {
+    return;
+  }
+
+  const pending = products.filter((p) => {
+    if (!p?.id || p.businessId !== businessId || isDemoRecordId(p.id)) return false;
+    if (backfilledProductSearchDocIds.has(p.id)) return false;
+    return (
+      typeof p.nameLower !== 'string' ||
+      typeof p.skuLower !== 'string' ||
+      typeof p.barcodeNormalized !== 'string' ||
+      typeof p.isDeleted !== 'boolean'
+    );
+  });
+  if (pending.length === 0) return;
+
+  pending.forEach((p) => {
+    if (backfilledProductSearchDocIds.size >= 4000) {
+      backfilledProductSearchDocIds.clear();
+    }
+    backfilledProductSearchDocIds.add(p.id);
+  });
+
+  void (async () => {
+    try {
+      for (let i = 0; i < pending.length; i += FIRESTORE_BATCH_LIMIT) {
+        if (!db || !auth.currentUser || isFirestoreQuotaCooldownActive()) break;
+        const chunk = pending.slice(i, i + FIRESTORE_BATCH_LIMIT);
+        const batch = writeBatch(db);
+        for (const p of chunk) {
+          batch.set(
+            doc(db, 'products', p.id),
+            sanitizeForFirestore({
+              nameLower: String(p.name || '').trim().toLowerCase().slice(0, 240),
+              skuLower: normalizeProductCodeForSearch(p.sku),
+              barcodeNormalized: normalizeProductCodeForSearch(p.barcode),
+              isDeleted: Boolean(p.isDeleted),
+            }),
+            { merge: true }
+          );
+        }
+        await batch.commit();
+      }
+    } catch (err) {
+      if (isFirestoreQuotaError(err)) {
+        markFirestoreQuotaExceeded();
+      } else {
+        // Re-allow retry on transient network errors
+        pending.forEach((p) => backfilledProductSearchDocIds.delete(p.id));
+      }
+    }
+  })();
+}
+
 /**
  * Cursor-paginated tenant product fetch (`limit(pageSize + 1)` + `startAfter`).
- * Reads only the requested slice instead of downloading the entire catalog upfront,
- * with automatic fallback if the `(businessId, name)` composite index is still building.
+ * Filters active products (`isDeleted == false`) ordered by `nameLower` on the server,
+ * with automatic fallback + lazy backfill for unmigrated legacy catalogs or building indexes.
  */
 export async function getTenantProductsPageFromFirestore(
   businessId: string,
@@ -1128,6 +1253,7 @@ export async function getTenantProductsPageFromFirestore(
     pageSize?: number;
     cursorDoc?: QueryDocumentSnapshot<DocumentData> | null;
     useServer?: boolean;
+    category?: string;
   }
 ): Promise<ProductPageResult> {
   const pageSize = Math.max(1, Math.min(100, options?.pageSize ?? 25));
@@ -1137,9 +1263,20 @@ export async function getTenantProductsPageFromFirestore(
   }
 
   const path = 'products';
-  const fetchPage = async (withOrderByName: boolean) => {
+  const categoryFilter =
+    options?.category && options.category !== 'All' && options.category !== 'all'
+      ? options.category.trim()
+      : '';
+
+  const runPageQuery = async (mode: 'normalized' | 'legacy_name' | 'doc_id') => {
     const constraints: any[] = [where('businessId', '==', businessId)];
-    if (withOrderByName) {
+    if (mode === 'normalized') {
+      constraints.push(where('isDeleted', '==', false));
+      if (categoryFilter) {
+        constraints.push(where('category', '==', categoryFilter));
+      }
+      constraints.push(orderBy('nameLower', 'asc'));
+    } else if (mode === 'legacy_name') {
       constraints.push(orderBy('name', 'asc'));
     }
     constraints.push(orderBy(documentId(), 'asc'));
@@ -1148,21 +1285,44 @@ export async function getTenantProductsPageFromFirestore(
     }
     constraints.push(limit(pageSize + 1));
 
-    const q = query(collection(db, path), ...constraints);
+    const q = query(collection(db!, path), ...constraints);
     return options?.useServer ? await getDocsFromServer(q) : await getDocs(q);
   };
 
   try {
     let snap;
+    let usedMode: 'normalized' | 'legacy_name' | 'doc_id' = 'normalized';
     try {
-      snap = await fetchPage(true);
+      snap = await runPageQuery('normalized');
+      // If page 1 is empty under normalized index, probe legacy schema once in case catalog awaits backfill
+      if (snap.empty && !options?.cursorDoc && !categoryFilter) {
+        try {
+          const legacyProbe = await runPageQuery('legacy_name');
+          if (!legacyProbe.empty) {
+            snap = legacyProbe;
+            usedMode = 'legacy_name';
+          }
+        } catch {
+          const docIdProbe = await runPageQuery('doc_id');
+          if (!docIdProbe.empty) {
+            snap = docIdProbe;
+            usedMode = 'doc_id';
+          }
+        }
+      }
     } catch (orderedErr: any) {
       if (
         orderedErr?.code === 'failed-precondition' ||
         String(orderedErr?.message || '').includes('index')
       ) {
-        console.warn('Products (businessId, name) index not ready; falling back to bounded unordered page query.');
-        snap = await fetchPage(false);
+        console.warn('Products normalized composite index not ready; falling back to bounded legacy page query.');
+        usedMode = 'legacy_name';
+        try {
+          snap = await runPageQuery('legacy_name');
+        } catch {
+          usedMode = 'doc_id';
+          snap = await runPageQuery('doc_id');
+        }
       } else {
         throw orderedErr;
       }
@@ -1170,9 +1330,11 @@ export async function getTenantProductsPageFromFirestore(
 
     const hasMore = snap.docs.length > pageSize;
     const pageDocs = hasMore ? snap.docs.slice(0, pageSize) : snap.docs;
-    const products = pageDocs
-      .map((d) => ({ ...(d.data() as Product), isPendingCloudSync: false }))
-      .filter((p) => !p.isDeleted);
+    const mapped = pageDocs.map((d) => ({ ...(d.data() as Product), isPendingCloudSync: false }));
+    scheduleLegacyProductSearchBackfill(businessId, mapped);
+    const products = mapped.filter(
+      (p) => !p.isDeleted && (usedMode === 'normalized' || !categoryFilter || p.category === categoryFilter)
+    );
 
     return {
       products,
@@ -1200,9 +1362,9 @@ export async function getTenantProductsPageFromFirestore(
         const snap = await getDocs(qFallback);
         const hasMore = snap.docs.length > pageSize;
         const pageDocs = hasMore ? snap.docs.slice(0, pageSize) : snap.docs;
-        const products = pageDocs
-          .map((d) => ({ ...(d.data() as Product), isPendingCloudSync: false }))
-          .filter((p) => !p.isDeleted);
+        const mapped = pageDocs.map((d) => ({ ...(d.data() as Product), isPendingCloudSync: false }));
+        scheduleLegacyProductSearchBackfill(businessId, mapped);
+        const products = mapped.filter((p) => !p.isDeleted);
         return {
           products,
           lastDoc: pageDocs.length > 0 ? pageDocs[pageDocs.length - 1] : null,
@@ -1238,8 +1400,8 @@ export async function getFreshTenantProductsFromFirestore(
 }
 
 /**
- * Targeted Firestore lookup by exact barcode (including UPC-A <-> EAN-13 leading zero)
- * or exact SKU so items not yet loaded in paged batches still ring up on scan.
+ * Targeted Firestore lookup by normalized barcode (including UPC-A <-> EAN-13 leading zero)
+ * or normalized SKU (`skuLower`), with legacy fallback + auto-backfill.
  */
 export async function lookupTenantProductByCodeFromFirestore(
   businessId: string,
@@ -1257,35 +1419,81 @@ export async function lookupTenantProductByCodeFromFirestore(
   } else if (cleanCode.length === 13 && cleanCode.startsWith('0')) {
     barcodeCandidates.push(cleanCode.substring(1));
   }
+  const normalizedBarcodeCandidates = Array.from(
+    new Set(barcodeCandidates.map((c) => normalizeProductCodeForSearch(c)).filter(Boolean))
+  );
+  const normalizedSku = normalizeProductCodeForSearch(cleanCode);
 
   const path = 'products';
+  const pickActiveMatch = (docs: QueryDocumentSnapshot<DocumentData>[]): Product | null => {
+    const mapped = docs.map((d) => ({ ...(d.data() as Product), isPendingCloudSync: false }));
+    scheduleLegacyProductSearchBackfill(businessId, mapped);
+    return mapped.find((p) => !p.isDeleted) || null;
+  };
+
   try {
+    // 1. Primary normalized indexed lookups (`barcodeNormalized` + `skuLower`)
+    for (const candidate of normalizedBarcodeCandidates) {
+      try {
+        const snap = await getDocs(
+          query(
+            collection(db, path),
+            where('businessId', '==', businessId),
+            where('isDeleted', '==', false),
+            where('barcodeNormalized', '==', candidate),
+            limit(2)
+          )
+        );
+        const match = pickActiveMatch(snap.docs);
+        if (match) return match;
+      } catch {
+        // Fallback to legacy query below
+      }
+    }
+
+    if (normalizedSku) {
+      try {
+        const snap = await getDocs(
+          query(
+            collection(db, path),
+            where('businessId', '==', businessId),
+            where('isDeleted', '==', false),
+            where('skuLower', '==', normalizedSku),
+            limit(2)
+          )
+        );
+        const match = pickActiveMatch(snap.docs);
+        if (match) return match;
+      } catch {
+        // Fallback to legacy query below
+      }
+    }
+
+    // 2. Legacy fallback for unbackfilled docs
     for (const candidate of barcodeCandidates) {
-      const qBarcode = query(
-        collection(db, path),
-        where('businessId', '==', businessId),
-        where('barcode', '==', candidate),
-        limit(3)
+      const snap = await getDocs(
+        query(
+          collection(db, path),
+          where('businessId', '==', businessId),
+          where('barcode', '==', candidate),
+          limit(3)
+        )
       );
-      const snap = await getDocs(qBarcode);
-      const match = snap.docs
-        .map((d) => ({ ...(d.data() as Product), isPendingCloudSync: false }))
-        .find((p) => !p.isDeleted);
+      const match = pickActiveMatch(snap.docs);
       if (match) return match;
     }
 
     const skuCandidates = Array.from(new Set([cleanCode, cleanCode.toUpperCase()]));
     for (const skuVal of skuCandidates) {
-      const qSku = query(
-        collection(db, path),
-        where('businessId', '==', businessId),
-        where('sku', '==', skuVal),
-        limit(3)
+      const snap = await getDocs(
+        query(
+          collection(db, path),
+          where('businessId', '==', businessId),
+          where('sku', '==', skuVal),
+          limit(3)
+        )
       );
-      const snap = await getDocs(qSku);
-      const match = snap.docs
-        .map((d) => ({ ...(d.data() as Product), isPendingCloudSync: false }))
-        .find((p) => !p.isDeleted);
+      const match = pickActiveMatch(snap.docs);
       if (match) return match;
     }
 
@@ -1301,8 +1509,8 @@ export async function lookupTenantProductByCodeFromFirestore(
 }
 
 /**
- * Bounded Firestore search (`limit(maxResults)`) across barcode, SKU, and name prefixes.
- * Lets Inventory & Register find unpaged SKUs on demand without reading the full catalog.
+ * Bounded Firestore search (`limit(maxResults)`) using normalized `nameLower` prefix range
+ * plus exact `barcodeNormalized` / `skuLower`, falling back to legacy prefix queries if needed.
  */
 export async function searchTenantProductsFromFirestore(
   businessId: string,
@@ -1317,11 +1525,14 @@ export async function searchTenantProductsFromFirestore(
 
   const path = 'products';
   const cleanCode = trimmed.replace(/\s+/g, '');
+  const lowerTerm = trimmed.toLowerCase().slice(0, 240);
+  const normalizedCode = normalizeProductCodeForSearch(cleanCode);
   const resultsMap = new Map<string, Product>();
 
   const collectDocs = (docs: QueryDocumentSnapshot<DocumentData>[]) => {
-    for (const d of docs) {
-      const prod = { ...(d.data() as Product), isPendingCloudSync: false };
+    const mapped = docs.map((d) => ({ ...(d.data() as Product), isPendingCloudSync: false }));
+    scheduleLegacyProductSearchBackfill(businessId, mapped);
+    for (const prod of mapped) {
       if (!prod.isDeleted && prod.id) {
         resultsMap.set(prod.id, prod);
       }
@@ -1329,59 +1540,91 @@ export async function searchTenantProductsFromFirestore(
   };
 
   try {
-    const queries: Promise<void>[] = [];
-
-    // 1. Exact barcode & SKU matches
-    queries.push(
+    const primaryQueries: Promise<void>[] = [
       getDocs(
         query(
           collection(db, path),
           where('businessId', '==', businessId),
-          where('barcode', '==', cleanCode),
+          where('isDeleted', '==', false),
+          where('barcodeNormalized', '==', normalizedCode),
           limit(5)
         )
       )
         .then((s) => collectDocs(s.docs))
-        .catch(() => {})
-    );
+        .catch(() => {}),
+      getDocs(
+        query(
+          collection(db, path),
+          where('businessId', '==', businessId),
+          where('isDeleted', '==', false),
+          where('skuLower', '==', normalizedCode),
+          limit(5)
+        )
+      )
+        .then((s) => collectDocs(s.docs))
+        .catch(() => {}),
+      getDocs(
+        query(
+          collection(db, path),
+          where('businessId', '==', businessId),
+          where('isDeleted', '==', false),
+          orderBy('nameLower', 'asc'),
+          where('nameLower', '>=', lowerTerm),
+          where('nameLower', '<=', `${lowerTerm}\uf8ff`),
+          limit(maxResults)
+        )
+      )
+        .then((s) => collectDocs(s.docs))
+        .catch(() => {}),
+    ];
 
-    const skuVariants = Array.from(new Set([cleanCode, cleanCode.toUpperCase()]));
-    for (const skuVal of skuVariants) {
-      queries.push(
+    await Promise.all(primaryQueries);
+
+    // Fallback for unmigrated docs or while composite indexes are building
+    if (resultsMap.size === 0) {
+      const legacyQueries: Promise<void>[] = [
         getDocs(
           query(
             collection(db, path),
             where('businessId', '==', businessId),
-            where('sku', '==', skuVal),
+            where('barcode', '==', cleanCode),
             limit(5)
           )
         )
           .then((s) => collectDocs(s.docs))
-          .catch(() => {})
-      );
-    }
-
-    // 2. Bounded name prefix range queries (original, Title Case, lowercase)
-    const titleCased = trimmed.replace(/\b\w/g, (c) => c.toUpperCase());
-    const namePrefixes = Array.from(new Set([trimmed, titleCased, trimmed.toLowerCase()]));
-    for (const prefix of namePrefixes) {
-      queries.push(
-        getDocs(
-          query(
-            collection(db, path),
-            where('businessId', '==', businessId),
-            orderBy('name', 'asc'),
-            where('name', '>=', prefix),
-            where('name', '<=', `${prefix}\uf8ff`),
-            limit(maxResults)
+          .catch(() => {}),
+        ...Array.from(new Set([cleanCode, cleanCode.toUpperCase()])).map((skuVal) =>
+          getDocs(
+            query(
+              collection(db, path),
+              where('businessId', '==', businessId),
+              where('sku', '==', skuVal),
+              limit(5)
+            )
           )
-        )
-          .then((s) => collectDocs(s.docs))
-          .catch(() => {})
-      );
+            .then((s) => collectDocs(s.docs))
+            .catch(() => {})
+        ),
+        ...Array.from(
+          new Set([trimmed, trimmed.replace(/\b\w/g, (c) => c.toUpperCase()), trimmed.toLowerCase()])
+        ).map((prefix) =>
+          getDocs(
+            query(
+              collection(db, path),
+              where('businessId', '==', businessId),
+              orderBy('name', 'asc'),
+              where('name', '>=', prefix),
+              where('name', '<=', `${prefix}\uf8ff`),
+              limit(maxResults)
+            )
+          )
+            .then((s) => collectDocs(s.docs))
+            .catch(() => {})
+        ),
+      ];
+      await Promise.all(legacyQueries);
     }
 
-    await Promise.all(queries);
     return Array.from(resultsMap.values()).slice(0, maxResults);
   } catch (error) {
     if (isFirestoreQuotaError(error)) {
@@ -1439,9 +1682,11 @@ export function subscribeToTenantProductsDelta(
         const upserts: Product[] = [];
         const deletedIds: string[] = [];
         let maxUpdatedAt = '';
+        const seenProducts: Product[] = [];
 
         for (const docSnap of snap.docs) {
           const prod = docSnap.data() as Product;
+          seenProducts.push(prod);
           if (prod.updatedAt && prod.updatedAt > maxUpdatedAt) {
             maxUpdatedAt = prod.updatedAt;
           }
@@ -1450,6 +1695,10 @@ export function subscribeToTenantProductsDelta(
           } else {
             upserts.push(prod);
           }
+        }
+
+        if (!isFromCache && seenProducts.length > 0) {
+          scheduleLegacyProductSearchBackfill(businessId, seenProducts);
         }
 
         if (!maxUpdatedAt && !isFromCache) {
@@ -1501,17 +1750,11 @@ export function subscribeToTenantProductsDelta(
   };
 }
 
-function stripFirestoreProductSearchArrays<T extends Record<string, any>>(product: T): T {
-  const { searchTokens: _tokens, searchPrefixes: _prefixes, ...rest } = product;
-  return rest as T;
-}
-
 export async function saveProductToFirestore(product: Product): Promise<void> {
   if (!db || !auth.currentUser || product.businessId === 'biz-demo' || product.id.startsWith('prod-demo-')) return;
   const path = `products/${product.id}`;
-  const payload: Product = stripFirestoreProductSearchArrays({
+  const payload: Product = withNormalizedProductSearchFields({
     ...product,
-    updatedAt: product.updatedAt || new Date().toISOString(),
     isDeleted: false,
   });
   try {
@@ -1534,11 +1777,13 @@ export async function batchSaveProductsToFirestore(products: Product[]): Promise
       batch.set(
         doc(db, 'products', product.id),
         sanitizeForFirestore(
-          stripFirestoreProductSearchArrays({
-            ...product,
-            updatedAt: product.updatedAt || nowIso,
-            isDeleted: false,
-          })
+          withNormalizedProductSearchFields(
+            {
+              ...product,
+              isDeleted: false,
+            },
+            { defaultUpdatedAt: nowIso }
+          )
         )
       );
     });
@@ -1568,10 +1813,12 @@ export async function batchUpdateProductsInFirestore(
     chunk.forEach(({ id, updates }) => {
       batch.set(
         doc(db, 'products', id),
-        sanitizeForFirestore({
-          ...updates,
-          updatedAt: updates.updatedAt || nowIso,
-        }),
+        sanitizeForFirestore(
+          withNormalizedProductSearchFields(updates, {
+            partial: true,
+            defaultUpdatedAt: nowIso,
+          })
+        ),
         { merge: true }
       );
     });
@@ -1637,6 +1884,7 @@ export async function getTenantCategoriesFromFirestore(
     return await fetchCollectionCursorPages<Category>({
       path,
       constraints: [where('businessId', '==', businessId)],
+      orderByConstraints: [orderBy('name', 'asc')],
       pageSize: DEFAULT_DIRECTORY_PAGE_SIZE,
       maxDocs: Math.min(Math.max(1, maxDocs), 500),
     });
@@ -2228,15 +2476,64 @@ export function subscribeToTenantTransactions(
   };
 }
 
+export type BatchOutboxCollectionName =
+  | 'transactions'
+  | 'products'
+  | 'locations'
+  | 'cashiers'
+  | 'categories'
+  | 'customers'
+  | 'suppliers'
+  | 'purchase_orders'
+  | 'stocktake_audits'
+  | 'analytics_daily_rollups';
+
+function normalizeOutboxDocumentPayload(
+  collectionName: string,
+  businessId: string,
+  payload: Record<string, any>
+): Record<string, any> {
+  const rawPayload: Record<string, any> = { ...payload };
+  if (collectionName === 'transactions') {
+    rawPayload.businessId = rawPayload.businessId || businessId;
+    rawPayload.syncedToCloud = true;
+    rawPayload.syncTimestamp = rawPayload.syncTimestamp || new Date().toISOString();
+    if (rawPayload.etimsData) {
+      rawPayload.etimsData = sanitizeEtimsDataPinsForFirestore(rawPayload.etimsData, {
+        clearInvalidWithEmptyString: true,
+      });
+    }
+  } else if (
+    collectionName === 'products' ||
+    collectionName === 'locations' ||
+    collectionName === 'cashiers' ||
+    collectionName === 'purchase_orders' ||
+    collectionName === 'stocktake_audits'
+  ) {
+    rawPayload.isPendingCloudSync = false;
+    if (collectionName === 'products') {
+      return withNormalizedProductSearchFields(rawPayload);
+    }
+  } else if (collectionName === 'customers') {
+    delete rawPayload.ledger;
+  }
+
+  if (collectionName === 'cashiers') {
+    rawPayload.pin = '••••••••';
+  }
+  return rawPayload;
+}
+
 /**
- * Atomic writeBatch flusher for pending offline queue items (transactions, products, locations, cashiers).
- * Groups up to 450 documents per commit to reduce write latency and overhead.
+ * Atomic writeBatch flusher for pending offline queue items across all standard tenant collections.
+ * Groups up to 400 documents per commit to reduce write latency and overhead.
  */
 export async function flushPendingDocsBatch(
   items: Array<{
-    collectionName: 'transactions' | 'products' | 'locations' | 'cashiers';
+    collectionName: BatchOutboxCollectionName;
     id: string;
     data: Record<string, any>;
+    businessId?: string;
   }>
 ): Promise<number> {
   if (!db || !auth.currentUser || !items || items.length === 0 || isFirestoreQuotaCooldownActive()) {
@@ -2244,33 +2541,21 @@ export async function flushPendingDocsBatch(
   }
 
   const eligible = items.filter(
-    (item) => item.id && !isDemoRecordId(item.id) && !isDemoBusinessId(item.data?.businessId)
+    (item) => item.id && !isDemoRecordId(item.id) && !isDemoBusinessId(item.businessId || item.data?.businessId)
   );
   if (eligible.length === 0) return 0;
 
   let committed = 0;
-  const CHUNK_SIZE = 450;
+  const CHUNK_SIZE = FIRESTORE_BATCH_LIMIT;
   for (let i = 0; i < eligible.length; i += CHUNK_SIZE) {
     const chunk = eligible.slice(i, i + CHUNK_SIZE);
     const batch = writeBatch(db);
     for (const item of chunk) {
-      const payload =
-        item.collectionName === 'cashiers'
-          ? { ...item.data, pin: '••••••••' }
-          : item.collectionName === 'products'
-          ? { ...item.data, updatedAt: item.data.updatedAt || new Date().toISOString(), isDeleted: Boolean(item.data.isDeleted) }
-          : item.collectionName === 'transactions'
-          ? {
-              ...item.data,
-              ...(item.data.etimsData
-                ? {
-                    etimsData: sanitizeEtimsDataPinsForFirestore(item.data.etimsData, {
-                      clearInvalidWithEmptyString: true,
-                    }),
-                  }
-                : {}),
-            }
-          : item.data;
+      const payload = normalizeOutboxDocumentPayload(
+        item.collectionName,
+        String(item.businessId || item.data?.businessId || ''),
+        item.data
+      );
       batch.set(doc(db, item.collectionName, item.id), sanitizeForFirestore(payload), { merge: true });
     }
     try {
@@ -2354,7 +2639,7 @@ export async function seedInitialTenantDataToFirestore(params: {
         .forEach((p) => {
           ops.push({
             ref: doc(db, 'products', p.id),
-            data: sanitizeForFirestore(stripFirestoreProductSearchArrays(p)),
+            data: sanitizeForFirestore(withNormalizedProductSearchFields(p)),
           });
           counts.products++;
         });
@@ -3362,6 +3647,7 @@ export async function getTenantCustomersFromFirestore(
     return await fetchCollectionCursorPages<Customer>({
       path: 'customers',
       constraints: [where('businessId', '==', businessId)],
+      orderByConstraints: [orderBy('name', 'asc')],
       pageSize: DEFAULT_DIRECTORY_PAGE_SIZE,
       maxDocs: Math.min(Math.max(1, maxDocs), 2000),
     });
@@ -3442,6 +3728,7 @@ export async function getTenantSuppliersFromFirestore(
     return await fetchCollectionCursorPages<Supplier>({
       path: 'suppliers',
       constraints: [where('businessId', '==', businessId)],
+      orderByConstraints: [orderBy('name', 'asc')],
       pageSize: DEFAULT_DIRECTORY_PAGE_SIZE,
       maxDocs: Math.min(Math.max(1, maxDocs), 500),
     });
@@ -3561,70 +3848,106 @@ export function subscribeToC2BReceipts(
     return () => {};
   }
   const path = 'daraja_c2b_receipts';
-  const q = query(
-    collection(db, path),
-    where('businessId', '==', businessId),
-    limit(120)
-  );
   const ttlMs = 48 * 60 * 60 * 1000;
+  const cutoff48hIso = new Date(Date.now() - ttlMs).toISOString();
 
-  return onSnapshot(
-    q,
-    (snap) => {
-      const nowMs = Date.now();
-      const items: DarajaC2BReceipt[] = [];
-      snap.forEach((docSnap) => {
-        const d = docSnap.data() as Record<string, any>;
-        if (!d || !d.transId || !d.businessId) return;
-        const receivedAtStr = String(d.receivedAt || '');
-        const receivedAtMs = receivedAtStr ? new Date(receivedAtStr).getTime() : nowMs;
-        if (Number.isFinite(receivedAtMs) && nowMs - receivedAtMs > ttlMs) return;
+  let activeUnsub: Unsubscribe = () => {};
+  let disposed = false;
 
-        const docLocationId = d.locationId ? String(d.locationId) : undefined;
-        if (locationId && docLocationId && docLocationId !== locationId) return;
+  const mapSnapToReceipts = (snap: any): DarajaC2BReceipt[] => {
+    const nowMs = Date.now();
+    const items: DarajaC2BReceipt[] = [];
+    snap.forEach((docSnap: any) => {
+      const d = docSnap.data() as Record<string, any>;
+      if (!d || !d.transId || !d.businessId) return;
+      const receivedAtStr = String(d.receivedAt || '');
+      const receivedAtMs = receivedAtStr ? new Date(receivedAtStr).getTime() : nowMs;
+      if (Number.isFinite(receivedAtMs) && nowMs - receivedAtMs > ttlMs) return;
 
-        const statusRaw = String(d.status || 'available');
-        if (statusRaw === 'expired') return;
-        const status: DarajaC2BReceipt['status'] = statusRaw === 'claimed' ? 'claimed' : 'available';
+      const docLocationId = d.locationId ? String(d.locationId) : undefined;
+      if (locationId && docLocationId && docLocationId !== locationId) return;
 
-        items.push({
-          id: String(d.id || docSnap.id),
-          businessId: String(d.businessId),
-          locationId: docLocationId,
-          shortCode: String(d.shortCode || ''),
-          transactionType: String(d.transactionType || 'Pay Bill'),
-          transId: String(d.transId),
-          transAmount: Number(d.transAmount || 0),
-          transTime: String(d.transTime || ''),
-          receivedAt: receivedAtStr || new Date().toISOString(),
-          billRefNumber: d.billRefNumber ? String(d.billRefNumber) : undefined,
-          invoiceNumber: d.invoiceNumber ? String(d.invoiceNumber) : undefined,
-          payerDisplayName: d.payerDisplayName ? String(d.payerDisplayName) : undefined,
-          payerPhoneMasked: d.payerPhoneMasked ? String(d.payerPhoneMasked) : undefined,
-          isSimulated: Boolean(d.isSimulated),
-          source: d.source === 'sandbox_simulator' ? 'sandbox_simulator' : 'daraja_webhook',
-          status,
-          claimedAt: d.claimedAt ? String(d.claimedAt) : undefined,
-          claimedByCashierId: d.claimedByCashierId ? String(d.claimedByCashierId) : undefined,
-          claimedByCashierName: d.claimedByCashierName ? String(d.claimedByCashierName) : undefined,
-          claimedByTerminal: d.claimedByTerminal ? String(d.claimedByTerminal) : undefined,
-          claimedLocationId: d.claimedLocationId ? String(d.claimedLocationId) : undefined,
-          claimedTransactionId: d.claimedTransactionId ? String(d.claimedTransactionId) : undefined,
-          claimedReceiptNumber: d.claimedReceiptNumber ? String(d.claimedReceiptNumber) : undefined,
-        });
+      const statusRaw = String(d.status || 'available');
+      if (statusRaw === 'expired') return;
+      const status: DarajaC2BReceipt['status'] = statusRaw === 'claimed' ? 'claimed' : 'available';
+
+      items.push({
+        id: String(d.id || docSnap.id),
+        businessId: String(d.businessId),
+        locationId: docLocationId,
+        shortCode: String(d.shortCode || ''),
+        transactionType: String(d.transactionType || 'Pay Bill'),
+        transId: String(d.transId),
+        transAmount: Number(d.transAmount || 0),
+        transTime: String(d.transTime || ''),
+        receivedAt: receivedAtStr || new Date().toISOString(),
+        billRefNumber: d.billRefNumber ? String(d.billRefNumber) : undefined,
+        invoiceNumber: d.invoiceNumber ? String(d.invoiceNumber) : undefined,
+        payerDisplayName: d.payerDisplayName ? String(d.payerDisplayName) : undefined,
+        payerPhoneMasked: d.payerPhoneMasked ? String(d.payerPhoneMasked) : undefined,
+        isSimulated: Boolean(d.isSimulated),
+        source: d.source === 'sandbox_simulator' ? 'sandbox_simulator' : 'daraja_webhook',
+        status,
+        claimedAt: d.claimedAt ? String(d.claimedAt) : undefined,
+        claimedByCashierId: d.claimedByCashierId ? String(d.claimedByCashierId) : undefined,
+        claimedByCashierName: d.claimedByCashierName ? String(d.claimedByCashierName) : undefined,
+        claimedByTerminal: d.claimedByTerminal ? String(d.claimedByTerminal) : undefined,
+        claimedLocationId: d.claimedLocationId ? String(d.claimedLocationId) : undefined,
+        claimedTransactionId: d.claimedTransactionId ? String(d.claimedTransactionId) : undefined,
+        claimedReceiptNumber: d.claimedReceiptNumber ? String(d.claimedReceiptNumber) : undefined,
       });
+    });
 
-      items.sort((a, b) => String(b.receivedAt || '').localeCompare(String(a.receivedAt || '')));
-      onReceipts(items);
-    },
-    (error) => {
-      if (isFirestoreQuotaError(error)) {
-        markFirestoreQuotaExceeded();
+    items.sort((a, b) => String(b.receivedAt || '').localeCompare(String(a.receivedAt || '')));
+    return items;
+  };
+
+  const attachListener = (useIndexedQuery: boolean) => {
+    if (disposed || !db || !auth.currentUser) return;
+    const q = useIndexedQuery
+      ? query(
+          collection(db, path),
+          where('businessId', '==', businessId),
+          where('receivedAt', '>=', cutoff48hIso),
+          orderBy('receivedAt', 'desc'),
+          limit(80)
+        )
+      : query(
+          collection(db, path),
+          where('businessId', '==', businessId),
+          limit(120)
+        );
+
+    activeUnsub = onSnapshot(
+      q,
+      (snap) => {
+        onReceipts(mapSnapToReceipts(snap));
+      },
+      (error: any) => {
+        if (isFirestoreQuotaError(error)) {
+          markFirestoreQuotaExceeded();
+        }
+        const errMsg = String(error?.message || '').toLowerCase();
+        if (
+          useIndexedQuery &&
+          (error?.code === 'failed-precondition' || errMsg.includes('index'))
+        ) {
+          activeUnsub();
+          attachListener(false);
+          return;
+        }
+        console.warn('Firestore daraja_c2b_receipts listener notice, activating polling fallback:', error);
+        onFallbackNeeded?.(error);
       }
-      console.warn('Firestore daraja_c2b_receipts listener notice, activating polling fallback:', error);
-      onFallbackNeeded?.(error);
-    }
-  );
+    );
+  };
+
+  attachListener(true);
+
+  return () => {
+    disposed = true;
+    activeUnsub();
+  };
 }
 
 // -------------------------------------------------------------
@@ -3659,15 +3982,17 @@ function pickRollupDoc(r: AnalyticsDailyRollup): AnalyticsDailyRollup {
 
 export async function getTenantAnalyticsRollupsFromFirestore(
   businessId: string,
-  options: { startDateKey?: string; endDateKey?: string; maxDocs?: number } = {}
+  options: { startDateKey?: string; endDateKey?: string; locationId?: string; maxDocs?: number } = {}
 ): Promise<AnalyticsDailyRollup[]> {
   if (!db || !businessId || isDemoBusinessId(businessId) || !auth.currentUser || isFirestoreQuotaCooldownActive()) {
     return [];
   }
-  const { startDateKey, endDateKey, maxDocs = 2500 } = options;
+  const { startDateKey, endDateKey, locationId, maxDocs = 2500 } = options;
+  const scopedLocation = locationId && locationId !== 'all' ? locationId.trim() : '';
   const path = 'analytics_daily_rollups';
   try {
     const constraints: any[] = [where('businessId', '==', businessId)];
+    if (scopedLocation) constraints.push(where('locationId', '==', scopedLocation));
     if (startDateKey) constraints.push(where('dateKey', '>=', startDateKey));
     if (endDateKey) constraints.push(where('dateKey', '<=', endDateKey));
     constraints.push(orderBy('dateKey', 'desc'));
@@ -3696,6 +4021,7 @@ export async function getTenantAnalyticsRollupsFromFirestore(
         const items: AnalyticsDailyRollup[] = [];
         snap.forEach((d) => {
           const row = d.data() as AnalyticsDailyRollup;
+          if (scopedLocation && row.locationId !== scopedLocation) return;
           if (startDateKey && row.dateKey < startDateKey) return;
           if (endDateKey && row.dateKey > endDateKey) return;
           items.push(row);
@@ -3797,15 +4123,34 @@ export async function getTenantAnalyticsTargetsFromFirestore(
   }
   const path = 'analytics_targets';
   try {
-    const q = query(collection(db, path), where('businessId', '==', businessId), limit(100));
+    const q = query(
+      collection(db, path),
+      where('businessId', '==', businessId),
+      orderBy('periodKey', 'desc'),
+      limit(100)
+    );
     const snap = await getDocs(q);
     const items: AnalyticsTarget[] = [];
     snap.forEach((d) => items.push(d.data() as AnalyticsTarget));
     return items;
-  } catch (error) {
+  } catch (error: any) {
     if (!auth.currentUser || isFirestoreQuotaError(error)) {
       if (isFirestoreQuotaError(error)) markFirestoreQuotaExceeded();
       return [];
+    }
+    if (error?.code === 'failed-precondition' || String(error?.message || '').toLowerCase().includes('index')) {
+      try {
+        const snap = await getDocs(query(collection(db, path), where('businessId', '==', businessId), limit(100)));
+        const items: AnalyticsTarget[] = [];
+        snap.forEach((d) => items.push(d.data() as AnalyticsTarget));
+        return items.sort((a, b) => (b.periodKey || '').localeCompare(a.periodKey || ''));
+      } catch (fallbackErr) {
+        if (isFirestoreQuotaError(fallbackErr)) {
+          markFirestoreQuotaExceeded();
+          return [];
+        }
+        handleFirestoreError(fallbackErr, OperationType.LIST, path);
+      }
     }
     handleFirestoreError(error, OperationType.LIST, path);
   }
@@ -3818,21 +4163,42 @@ export async function getTenantAnalyticsSavedViewsFromFirestore(
     return [];
   }
   const path = 'analytics_saved_views';
-  try {
-    const q = query(collection(db, path), where('businessId', '==', businessId), limit(100));
-    const snap = await getDocs(q);
-    const items: AnalyticsSavedView[] = [];
-    snap.forEach((d) => items.push(d.data() as AnalyticsSavedView));
+  const sortViews = (items: AnalyticsSavedView[]) =>
     items.sort(
       (a, b) =>
         Number(b.isPinned) - Number(a.isPinned) ||
         (b.updatedAt || '').localeCompare(a.updatedAt || '')
     );
-    return items;
-  } catch (error) {
+  try {
+    const q = query(
+      collection(db, path),
+      where('businessId', '==', businessId),
+      orderBy('isPinned', 'desc'),
+      orderBy('updatedAt', 'desc'),
+      limit(100)
+    );
+    const snap = await getDocs(q);
+    const items: AnalyticsSavedView[] = [];
+    snap.forEach((d) => items.push(d.data() as AnalyticsSavedView));
+    return sortViews(items);
+  } catch (error: any) {
     if (!auth.currentUser || isFirestoreQuotaError(error)) {
       if (isFirestoreQuotaError(error)) markFirestoreQuotaExceeded();
       return [];
+    }
+    if (error?.code === 'failed-precondition' || String(error?.message || '').toLowerCase().includes('index')) {
+      try {
+        const snap = await getDocs(query(collection(db, path), where('businessId', '==', businessId), limit(100)));
+        const items: AnalyticsSavedView[] = [];
+        snap.forEach((d) => items.push(d.data() as AnalyticsSavedView));
+        return sortViews(items);
+      } catch (fallbackErr) {
+        if (isFirestoreQuotaError(fallbackErr)) {
+          markFirestoreQuotaExceeded();
+          return [];
+        }
+        handleFirestoreError(fallbackErr, OperationType.LIST, path);
+      }
     }
     handleFirestoreError(error, OperationType.LIST, path);
   }
@@ -3935,39 +4301,9 @@ async function executeOutboxWriteToFirestore(entry: {
     return;
   }
 
-  const rawPayload: Record<string, any> = { ...entry.payload };
-  if (entry.collectionName === 'transactions') {
-    rawPayload.businessId = rawPayload.businessId || entry.businessId;
-    rawPayload.syncedToCloud = true;
-    rawPayload.syncTimestamp = rawPayload.syncTimestamp || new Date().toISOString();
-    if (rawPayload.etimsData) {
-      rawPayload.etimsData = sanitizeEtimsDataPinsForFirestore(rawPayload.etimsData, {
-        clearInvalidWithEmptyString: true,
-      });
-    }
-  } else if (
-    entry.collectionName === 'products' ||
-    entry.collectionName === 'locations' ||
-    entry.collectionName === 'cashiers' ||
-    entry.collectionName === 'purchase_orders' ||
-    entry.collectionName === 'stocktake_audits'
-  ) {
-    rawPayload.isPendingCloudSync = false;
-    if (entry.collectionName === 'products') {
-      rawPayload.updatedAt = rawPayload.updatedAt || new Date().toISOString();
-      rawPayload.isDeleted = Boolean(rawPayload.isDeleted);
-      delete rawPayload.searchTokens;
-      delete rawPayload.searchPrefixes;
-    }
-  } else if (entry.collectionName === 'customers') {
-    delete rawPayload.ledger;
-  }
-
-  if (entry.collectionName === 'cashiers') {
-    rawPayload.pin = '••••••••';
-  }
-
-  const cleanPayload = sanitizeForFirestore(rawPayload);
+  const cleanPayload = sanitizeForFirestore(
+    normalizeOutboxDocumentPayload(entry.collectionName, entry.businessId, entry.payload)
+  );
   await setDoc(doc(db, entry.collectionName, entry.docId), cleanPayload, { merge: true });
 }
 

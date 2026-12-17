@@ -8,6 +8,8 @@ import {
   queryCloudDocs,
   readLegacyJsonFileSafe,
   resolveSharedSecretKey,
+  runCloudStructuredQuery,
+  toCloudFirestoreValue,
 } from './cloudStateStore';
 import {
   readDarajaSecretEnvelope,
@@ -442,12 +444,44 @@ export async function listC2BReceiptsForBusiness(
   }
 
   // 3. Cold-start / R2-unconfigured Firestore fallback -> warms R2 + RAM cache
-  const docs = await queryCloudDocs(
-    C2B_INBOX_COLLECTION,
-    'businessId',
-    cleanBiz,
-    MAX_C2B_RECEIPTS_PER_BUSINESS
-  ).catch(() => []);
+  const cutoffIso = new Date(now - C2B_TTL_MS).toISOString();
+  const structuredRes = await runCloudStructuredQuery({
+    from: [{ collectionId: C2B_INBOX_COLLECTION }],
+    where: {
+      compositeFilter: {
+        op: 'AND',
+        filters: [
+          {
+            fieldFilter: {
+              field: { fieldPath: 'businessId' },
+              op: 'EQUAL',
+              value: toCloudFirestoreValue(cleanBiz),
+            },
+          },
+          {
+            fieldFilter: {
+              field: { fieldPath: 'receivedAt' },
+              op: 'GREATER_THAN_OR_EQUAL',
+              value: toCloudFirestoreValue(cutoffIso),
+            },
+          },
+        ],
+      },
+    },
+    orderBy: [{ field: { fieldPath: 'receivedAt' }, direction: 'DESCENDING' }],
+    limit: MAX_C2B_RECEIPTS_PER_BUSINESS,
+  }).catch(() => ({ ok: false, docs: [] as Array<{ data: Record<string, any> }>, quotaExhausted: false }));
+
+  const docs = structuredRes.ok
+    ? structuredRes.docs.map((d) => d.data)
+    : structuredRes.quotaExhausted
+      ? []
+      : await queryCloudDocs(
+          C2B_INBOX_COLLECTION,
+          'businessId',
+          cleanBiz,
+          MAX_C2B_RECEIPTS_PER_BUSINESS
+        ).catch(() => []);
 
   const byDocId = new Map<string, DarajaC2BReceipt>();
 

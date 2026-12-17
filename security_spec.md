@@ -55,4 +55,12 @@ Non-super-admin users cannot list, read, create, update, or delete records belon
 10. **Deeper Retail Operations (`purchase_orders`, `goods_received_notes`, `stocktake_audits`, `shift_summary_dispatches`)**:
    - All four operational collections enforce strict `businessId` tenant scoping on `get` and `list`.
    - `/goods_received_notes/{grnId}` and `/shift_summary_dispatches/{dispatchId}` are server-authoritative audit records (disallowing client updates/deletes; GRNs and shift summary dispatches are written via server Admin endpoints after RBAC verification).
-   - `/stocktake_audits/{auditId}` permits tenant staff to record blind counts and submit `pending_review` audits, while transitions to `approved` are locked to verified Store Owners, Super Admin, or Manager tokens via `/api/ops/approve-stocktake` to preserve blind-count segregation of duties.
+   - `/stocktake_audits/{auditId}` permits tenant staff to record blind counts and submit `pending_review` audits (including `'full_branch'` scope), while transitions to `approved` are locked to verified Store Owners, Super Admin, or Manager tokens via `/api/ops/approve-stocktake` to preserve blind-count segregation of duties.
+11. **Strict Field Allowlists, Business RBAC Tightening & Auth-Gated Health Probes**:
+   - `/test/{docId}` requires Firebase authentication (`isSignedIn() && isValidId(docId)`), blocking unauthenticated connectivity probing.
+   - `/businesses/{businessId}` restricts client updates strictly to `isTenantManagerOrOwner(businessId)`, the verified store `ownerEmail`, or `isSuperAdmin()` (replacing broad tenant-wide `hasTenantAccess` write permissions).
+   - `customers`, `suppliers`, `categories`, `stock_transfers`, `sync_logs`, `purged_sales_backups`, `purchase_orders`, `goods_received_notes`, `stocktake_audits`, and `shift_summary_dispatches` enforce `hasAll` + `hasOnly` schema allowlists and ID/type bounds on client `create`/`update` mutations.
+12. **Normalized Indexing & Write-Amplification Exemptions (`firestore.indexes.json`)**:
+   - Product search indexes use scalar lowercase equality/prefix fields (`nameLower`, `skuLower`, `barcodeNormalized`) and explicit boolean `isDeleted` instead of legacy `searchTokens` / `searchPrefixes` array indexes.
+   - Large nested maps and line-item arrays (`transactions.items`, `products.description`, `products.stockByLocation`, `purchase_orders.items`, `goods_received_notes.items`, `stocktake_audits.items`, `businesses.*Settings`, `purged_sales_backups.transactions`) are exempted via `fieldOverrides` (`indexes: []`) to prevent index fan-out and stay under per-document index entry limits.
+

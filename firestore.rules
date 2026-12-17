@@ -126,9 +126,9 @@ service cloud.firestore {
       allow read, write: if false;
     }
 
-    // Test connection endpoint - Used on app boot to verify network connectivity
+    // Test connection endpoint - Requires authenticated session to verify connectivity
     match /test/{docId} {
-      allow read: if isValidId(docId);
+      allow read: if isSignedIn() && isValidId(docId);
       allow write: if false;
     }
 
@@ -405,6 +405,19 @@ service cloud.firestore {
              );
     }
 
+    function isTenantManagerOrOwner(bizId) {
+      return isSuperAdmin() ||
+             isOwnerOrBusinessOwnerRole(bizId) ||
+             isStaffPinManager(bizId) ||
+             (
+               isEmailVerified() &&
+               !isStaffPinSession() &&
+               exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+               get(/databases/$(database)/documents/users/$(request.auth.uid)).data.businessId == bizId &&
+               get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role in ['business_owner', 'manager']
+             );
+    }
+
     function isValidDigitaxBranchIdOrEmpty(val) {
       return val == null ||
              val == '' ||
@@ -601,15 +614,37 @@ service cloud.firestore {
     }
 
     function isValidCustomer(data) {
-      return data.id is string && data.id.size() > 0 && data.id.size() <= 128 &&
-             data.businessId is string && data.businessId.size() > 0 && data.businessId.size() <= 128 &&
+      return data.keys().hasAll(['id', 'businessId', 'name', 'phone']) &&
+             data.keys().hasOnly([
+               'id', 'businessId', 'name', 'phone', 'email', 'address', 'notes', 'tags',
+               'loyaltyPoints', 'storeCreditBalance', 'creditLimit', 'isCreditAllowed',
+               'totalSpent', 'visitCount', 'firstVisitAt', 'lastVisitAt', 'kraPin',
+               'isAnonymized', 'anonymizedAt', 'anonymizedBy', 'createdAt', 'updatedAt',
+               'isPendingCloudSync'
+             ]) &&
+             isValidId(data.id) &&
+             isValidId(data.businessId) &&
              data.name is string && data.name.size() > 0 && data.name.size() <= 120 &&
              data.phone is string && data.phone.size() > 0 && data.phone.size() <= 32 &&
              (!('email' in data) || data.email == null || (data.email is string && data.email.size() <= 160)) &&
              (!('address' in data) || data.address == null || (data.address is string && data.address.size() <= 250)) &&
              (!('notes' in data) || data.notes == null || (data.notes is string && data.notes.size() <= 500)) &&
+             (!('tags' in data) || data.tags == null || (data.tags is list && data.tags.size() <= 20)) &&
+             (!('loyaltyPoints' in data) || data.loyaltyPoints is number) &&
+             (!('storeCreditBalance' in data) || data.storeCreditBalance is number) &&
+             (!('creditLimit' in data) || data.creditLimit is number) &&
+             (!('isCreditAllowed' in data) || data.isCreditAllowed is bool) &&
+             (!('totalSpent' in data) || data.totalSpent is number) &&
+             (!('visitCount' in data) || data.visitCount is number) &&
+             (!('firstVisitAt' in data) || data.firstVisitAt == null || (data.firstVisitAt is string && data.firstVisitAt.size() <= 64)) &&
+             (!('lastVisitAt' in data) || data.lastVisitAt == null || (data.lastVisitAt is string && data.lastVisitAt.size() <= 64)) &&
              (!('kraPin' in data) || isValidKraPinOrEmpty(data.kraPin)) &&
-             (!('isAnonymized' in data) || data.isAnonymized is bool);
+             (!('isAnonymized' in data) || data.isAnonymized is bool) &&
+             (!('anonymizedAt' in data) || data.anonymizedAt == null || (data.anonymizedAt is string && data.anonymizedAt.size() <= 64)) &&
+             (!('anonymizedBy' in data) || data.anonymizedBy == null || (data.anonymizedBy is string && data.anonymizedBy.size() <= 160)) &&
+             (!('createdAt' in data) || data.createdAt == null || (data.createdAt is string && data.createdAt.size() <= 64)) &&
+             (!('updatedAt' in data) || data.updatedAt == null || (data.updatedAt is string && data.updatedAt.size() <= 64)) &&
+             (!('isPendingCloudSync' in data) || data.isPendingCloudSync is bool);
     }
 
     function isValidCustomerCreditLedgerEntry(data, customerId) {
@@ -651,16 +686,36 @@ service cloud.firestore {
     }
 
     function isValidSupplier(data) {
-      return data.id is string && data.id.size() > 0 && data.id.size() <= 128 &&
-             data.businessId is string && data.businessId.size() > 0 && data.businessId.size() <= 128 &&
+      return data.keys().hasAll(['id', 'businessId', 'name', 'phone']) &&
+             data.keys().hasOnly([
+               'id', 'businessId', 'name', 'contactPerson', 'phone', 'email', 'category',
+               'address', 'city', 'kraPin', 'paymentTerms', 'bankName', 'bankAccount',
+               'mpesaPaybillOrTill', 'leadTimeDays', 'notes', 'status', 'totalInvoiced',
+               'ordersCount', 'lastDeliveryDate', 'createdAt', 'updatedAt', 'isPendingCloudSync'
+             ]) &&
+             isValidId(data.id) &&
+             isValidId(data.businessId) &&
              data.name is string && data.name.size() > 0 && data.name.size() <= 160 &&
              data.phone is string && data.phone.size() > 0 && data.phone.size() <= 32 &&
              (!('contactPerson' in data) || data.contactPerson == null || (data.contactPerson is string && data.contactPerson.size() <= 120)) &&
              (!('email' in data) || data.email == null || (data.email is string && data.email.size() <= 160)) &&
+             (!('category' in data) || data.category == null || (data.category is string && data.category.size() <= 100)) &&
              (!('address' in data) || data.address == null || (data.address is string && data.address.size() <= 250)) &&
              (!('city' in data) || data.city == null || (data.city is string && data.city.size() <= 100)) &&
+             (!('kraPin' in data) || isValidKraPinOrEmpty(data.kraPin)) &&
+             (!('paymentTerms' in data) || data.paymentTerms in ['cod', 'net_7', 'net_14', 'net_30', 'consignment', 'prepaid']) &&
+             (!('bankName' in data) || data.bankName == null || (data.bankName is string && data.bankName.size() <= 120)) &&
+             (!('bankAccount' in data) || data.bankAccount == null || (data.bankAccount is string && data.bankAccount.size() <= 64)) &&
+             (!('mpesaPaybillOrTill' in data) || data.mpesaPaybillOrTill == null || (data.mpesaPaybillOrTill is string && data.mpesaPaybillOrTill.size() <= 48)) &&
+             (!('leadTimeDays' in data) || data.leadTimeDays == null || (data.leadTimeDays is number && data.leadTimeDays >= 0)) &&
              (!('notes' in data) || data.notes == null || (data.notes is string && data.notes.size() <= 500)) &&
-             (!('kraPin' in data) || isValidKraPinOrEmpty(data.kraPin));
+             (!('status' in data) || data.status in ['active', 'inactive']) &&
+             (!('totalInvoiced' in data) || (data.totalInvoiced is number && data.totalInvoiced >= 0)) &&
+             (!('ordersCount' in data) || (data.ordersCount is number && data.ordersCount >= 0)) &&
+             (!('lastDeliveryDate' in data) || data.lastDeliveryDate == null || (data.lastDeliveryDate is string && data.lastDeliveryDate.size() <= 64)) &&
+             (!('createdAt' in data) || data.createdAt == null || (data.createdAt is string && data.createdAt.size() <= 64)) &&
+             (!('updatedAt' in data) || data.updatedAt == null || (data.updatedAt is string && data.updatedAt.size() <= 64)) &&
+             (!('isPendingCloudSync' in data) || data.isPendingCloudSync is bool);
     }
 
     // Businesses Collection (Tenants - billing, status, taxNumber/taxSettings, darajaConfig, and legacy settlement fields protected)
@@ -718,7 +773,7 @@ service cloud.firestore {
         (
           (
             (resource != null && hasTokenEmail() && resource.data.ownerEmail is string && resource.data.ownerEmail.lower() == request.auth.token.email.lower()) ||
-            hasTenantAccess(businessId)
+            isTenantManagerOrOwner(businessId)
           ) &&
           (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['taxNumber', 'taxSettings']) || isOwnerOrBusinessOwnerRole(businessId)) &&
           (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['darajaConfig']) || isOwnerOrBusinessOwnerRole(businessId)) &&
@@ -820,6 +875,21 @@ service cloud.firestore {
       );
     }
 
+    function isValidCategory(data, categoryId) {
+      return data.keys().hasAll(['id', 'businessId', 'name']) &&
+             data.keys().hasOnly([
+               'id', 'businessId', 'name', 'description', 'color', 'createdAt', 'isPendingCloudSync'
+             ]) &&
+             isValidId(data.id) &&
+             data.id == categoryId &&
+             isValidId(data.businessId) &&
+             data.name is string && data.name.size() > 0 && data.name.size() <= 120 &&
+             (!('description' in data) || data.description == null || (data.description is string && data.description.size() <= 400)) &&
+             (!('color' in data) || data.color == null || (data.color is string && data.color.size() <= 32)) &&
+             (!('createdAt' in data) || data.createdAt == null || (data.createdAt is string && data.createdAt.size() <= 64)) &&
+             (!('isPendingCloudSync' in data) || data.isPendingCloudSync is bool);
+    }
+
     // Categories Collection (Tenant product categories)
     match /categories/{categoryId} {
       allow get: if isSignedIn() && isValidId(categoryId) && (
@@ -827,11 +897,13 @@ service cloud.firestore {
         (resource != null && resource.data.businessId is string && hasTenantAccess(resource.data.businessId))
       );
       allow list: if hasTenantListAccess(resource.data.businessId);
-      allow create: if isValidId(categoryId) && (
+      allow create: if isValidId(categoryId) &&
+        isValidCategory(request.resource.data, categoryId) && (
         isSuperAdmin() ||
-        (request.resource.data.businessId is string && request.resource.data.businessId.size() > 0 && request.resource.data.businessId != 'biz-demo' && hasTenantAccess(request.resource.data.businessId))
+        (request.resource.data.businessId != 'biz-demo' && hasTenantAccess(request.resource.data.businessId))
       );
-      allow update: if isValidId(categoryId) && (
+      allow update: if isValidId(categoryId) &&
+        isValidCategory(request.resource.data, categoryId) && (
         isSuperAdmin() ||
         (
           resource != null &&
@@ -1099,6 +1171,28 @@ service cloud.firestore {
       );
     }
 
+    function isValidStockTransfer(data, transferId) {
+      return data.keys().hasAll([
+               'id', 'businessId', 'timestamp', 'productId', 'productName',
+               'fromLocationId', 'toLocationId', 'quantity', 'initiatedBy', 'status'
+             ]) &&
+             data.keys().hasOnly([
+               'id', 'businessId', 'timestamp', 'productId', 'productName',
+               'fromLocationId', 'toLocationId', 'quantity', 'initiatedBy', 'status'
+             ]) &&
+             isValidId(data.id) &&
+             data.id == transferId &&
+             isValidId(data.businessId) &&
+             data.timestamp is string && data.timestamp.size() > 0 && data.timestamp.size() <= 64 &&
+             isValidId(data.productId) &&
+             data.productName is string && data.productName.size() > 0 && data.productName.size() <= 200 &&
+             isValidId(data.fromLocationId) &&
+             isValidId(data.toLocationId) &&
+             data.quantity is number && data.quantity > 0 &&
+             data.initiatedBy is string && data.initiatedBy.size() > 0 && data.initiatedBy.size() <= 160 &&
+             data.status in ['in_transit', 'completed'];
+    }
+
     // Stock Transfers Collection (Inter-branch inventory movements)
     match /stock_transfers/{transferId} {
       allow get: if isSignedIn() && isValidId(transferId) && (
@@ -1106,11 +1200,13 @@ service cloud.firestore {
         (resource != null && resource.data.businessId is string && hasTenantAccess(resource.data.businessId))
       );
       allow list: if hasTenantListAccess(resource.data.businessId);
-      allow create: if isValidId(transferId) && (
+      allow create: if isValidId(transferId) &&
+        isValidStockTransfer(request.resource.data, transferId) && (
         isSuperAdmin() ||
-        (request.resource.data.businessId is string && request.resource.data.businessId.size() > 0 && request.resource.data.businessId != 'biz-demo' && hasTenantAccess(request.resource.data.businessId))
+        (request.resource.data.businessId != 'biz-demo' && hasTenantAccess(request.resource.data.businessId))
       );
-      allow update: if isValidId(transferId) && (
+      allow update: if isValidId(transferId) &&
+        isValidStockTransfer(request.resource.data, transferId) && (
         isSuperAdmin() ||
         (
           resource != null &&
@@ -1125,6 +1221,27 @@ service cloud.firestore {
       );
     }
 
+    function isValidSyncLog(data, syncLogId) {
+      return data.keys().hasAll([
+               'id', 'businessId', 'timestamp', 'locationId', 'locationName',
+               'type', 'recordsAffected', 'status', 'details'
+             ]) &&
+             data.keys().hasOnly([
+               'id', 'businessId', 'timestamp', 'locationId', 'locationName',
+               'type', 'recordsAffected', 'status', 'details'
+             ]) &&
+             isValidId(data.id) &&
+             data.id == syncLogId &&
+             isValidId(data.businessId) &&
+             data.timestamp is string && data.timestamp.size() > 0 && data.timestamp.size() <= 64 &&
+             isValidId(data.locationId) &&
+             data.locationName is string && data.locationName.size() > 0 && data.locationName.size() <= 160 &&
+             data.type in ['sale_sync', 'stock_adjustment', 'branch_transfer', 'catalog_sync', 'heartbeat', 'refund_sync'] &&
+             data.recordsAffected is number && data.recordsAffected >= 0 &&
+             data.status in ['success', 'queued', 'syncing'] &&
+             data.details is string && data.details.size() <= 1000;
+    }
+
     // Sync Logs Collection (Tenant audit events & replication history)
     match /sync_logs/{syncLogId} {
       allow get: if isSignedIn() && isValidId(syncLogId) && (
@@ -1132,11 +1249,13 @@ service cloud.firestore {
         (resource != null && resource.data.businessId is string && hasTenantAccess(resource.data.businessId))
       );
       allow list: if hasTenantListAccess(resource.data.businessId);
-      allow create: if isValidId(syncLogId) && (
+      allow create: if isValidId(syncLogId) &&
+        isValidSyncLog(request.resource.data, syncLogId) && (
         isSuperAdmin() ||
-        (request.resource.data.businessId is string && request.resource.data.businessId.size() > 0 && request.resource.data.businessId != 'biz-demo' && hasTenantAccess(request.resource.data.businessId))
+        (request.resource.data.businessId != 'biz-demo' && hasTenantAccess(request.resource.data.businessId))
       );
-      allow update: if isValidId(syncLogId) && (
+      allow update: if isValidId(syncLogId) &&
+        isValidSyncLog(request.resource.data, syncLogId) && (
         isSuperAdmin() ||
         (
           resource != null &&
@@ -1151,6 +1270,37 @@ service cloud.firestore {
       );
     }
 
+    function isValidPurgedSalesBackup(data, backupId) {
+      return data.keys().hasAll([
+               'id', 'businessId', 'businessName', 'createdAt', 'purgedByEmail',
+               'purgedByName', 'purgedByRole', 'transactionCount', 'grossSales',
+               'totalRefunded', 'netSales', 'currency', 'transactions'
+             ]) &&
+             data.keys().hasOnly([
+               'id', 'businessId', 'businessName', 'createdAt', 'purgedByEmail',
+               'purgedByName', 'purgedByRole', 'transactionCount', 'grossSales',
+               'totalRefunded', 'netSales', 'currency', 'transactions',
+               'metadata', 'r2ObjectKey', 'storageBackend'
+             ]) &&
+             isValidId(data.id) &&
+             data.id == backupId &&
+             isValidId(data.businessId) &&
+             data.businessName is string && data.businessName.size() > 0 && data.businessName.size() <= 160 &&
+             data.createdAt is string && data.createdAt.size() > 0 && data.createdAt.size() <= 64 &&
+             data.purgedByEmail is string && data.purgedByEmail.size() <= 160 &&
+             data.purgedByName is string && data.purgedByName.size() <= 160 &&
+             data.purgedByRole is string && data.purgedByRole.size() <= 64 &&
+             data.transactionCount is number && data.transactionCount >= 0 &&
+             data.grossSales is number &&
+             data.totalRefunded is number &&
+             data.netSales is number &&
+             data.currency is string && data.currency.size() > 0 && data.currency.size() <= 16 &&
+             data.transactions is list &&
+             (!('metadata' in data) || data.metadata == null || data.metadata is map) &&
+             (!('r2ObjectKey' in data) || data.r2ObjectKey == null || (data.r2ObjectKey is string && data.r2ObjectKey.size() <= 512)) &&
+             (!('storageBackend' in data) || data.storageBackend in ['r2', 'firestore', 'local']);
+    }
+
     // Purged Sales Backups Collection (Tenant pre-reset snapshot archives)
     match /purged_sales_backups/{backupId} {
       allow get: if isSignedIn() && isValidId(backupId) && (
@@ -1158,11 +1308,13 @@ service cloud.firestore {
         (resource != null && resource.data.businessId is string && hasTenantAccess(resource.data.businessId))
       );
       allow list: if hasTenantListAccess(resource.data.businessId);
-      allow create: if isEmailVerified() && isValidId(backupId) && (
+      allow create: if isEmailVerified() && isValidId(backupId) &&
+        isValidPurgedSalesBackup(request.resource.data, backupId) && (
         isSuperAdmin() ||
-        (request.resource.data.businessId is string && request.resource.data.businessId.size() > 0 && request.resource.data.businessId != 'biz-demo' && hasTenantAccess(request.resource.data.businessId))
+        (request.resource.data.businessId != 'biz-demo' && hasTenantAccess(request.resource.data.businessId))
       );
-      allow update: if isEmailVerified() && isValidId(backupId) && (
+      allow update: if isEmailVerified() && isValidId(backupId) &&
+        isValidPurgedSalesBackup(request.resource.data, backupId) && (
         isSuperAdmin() ||
         (
           resource != null &&
@@ -1750,37 +1902,40 @@ service cloud.firestore {
     // -------------------------------------------------------------------------
     // Deeper Retail Operations: POs, GRNs, Blind Stocktakes & Shift Summaries
     // -------------------------------------------------------------------------
-    function isTenantManagerOrOwner(bizId) {
-      return isSuperAdmin() ||
-             isOwnerOrBusinessOwnerRole(bizId) ||
-             isStaffPinManager(bizId) ||
-             (
-               isEmailVerified() &&
-               !isStaffPinSession() &&
-               exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
-               get(/databases/$(database)/documents/users/$(request.auth.uid)).data.businessId == bizId &&
-               get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role in ['business_owner', 'manager']
-             );
-    }
-
     function isValidPurchaseOrder(data, poId) {
       return data.keys().hasAll([
                'id', 'businessId', 'locationId', 'poNumber',
                'supplierId', 'supplierName', 'status', 'items',
                'totalAmount', 'createdAt', 'updatedAt'
              ]) &&
+             data.keys().hasOnly([
+               'id', 'businessId', 'locationId', 'locationName', 'poNumber',
+               'supplierId', 'supplierName', 'status', 'items', 'subtotal',
+               'taxTotal', 'totalAmount', 'expectedDeliveryDate', 'notes',
+               'grnIds', 'createdById', 'createdByName', 'createdAt',
+               'updatedAt', 'isPendingCloudSync'
+             ]) &&
              isValidId(data.id) &&
              data.id == poId &&
              isValidId(data.businessId) &&
              isValidId(data.locationId) &&
+             (!('locationName' in data) || data.locationName == null || (data.locationName is string && data.locationName.size() <= 160)) &&
              data.poNumber is string && data.poNumber.size() > 0 && data.poNumber.size() <= 64 &&
              isValidId(data.supplierId) &&
              data.supplierName is string && data.supplierName.size() > 0 && data.supplierName.size() <= 160 &&
              data.status in ['draft', 'sent', 'partially_received', 'received', 'cancelled'] &&
              data.items is list && data.items.size() > 0 && data.items.size() <= 200 &&
+             (!('subtotal' in data) || (data.subtotal is number && data.subtotal >= 0)) &&
+             (!('taxTotal' in data) || (data.taxTotal is number && data.taxTotal >= 0)) &&
              data.totalAmount is number && data.totalAmount >= 0 &&
+             (!('expectedDeliveryDate' in data) || data.expectedDeliveryDate == null || (data.expectedDeliveryDate is string && data.expectedDeliveryDate.size() <= 64)) &&
+             (!('notes' in data) || data.notes == null || (data.notes is string && data.notes.size() <= 1000)) &&
+             (!('grnIds' in data) || data.grnIds is list) &&
+             (!('createdById' in data) || data.createdById == null || (data.createdById is string && data.createdById.size() <= 128)) &&
+             (!('createdByName' in data) || data.createdByName == null || (data.createdByName is string && data.createdByName.size() <= 160)) &&
              data.createdAt is string && data.createdAt.size() <= 64 &&
-             data.updatedAt is string && data.updatedAt.size() <= 64;
+             data.updatedAt is string && data.updatedAt.size() <= 64 &&
+             (!('isPendingCloudSync' in data) || data.isPendingCloudSync is bool);
     }
 
     match /purchase_orders/{poId} {
@@ -1821,19 +1976,31 @@ service cloud.firestore {
                'purchaseOrderId', 'poNumber', 'supplierId', 'supplierName',
                'receivedAt', 'items', 'totalReceivedQty', 'totalReceivedValue'
              ]) &&
+             data.keys().hasOnly([
+               'id', 'businessId', 'locationId', 'locationName', 'grnNumber',
+               'purchaseOrderId', 'poNumber', 'supplierId', 'supplierName',
+               'supplierInvoiceRef', 'receivedAt', 'receivedById', 'receivedByName',
+               'notes', 'items', 'totalReceivedQty', 'totalReceivedValue', 'createdAt'
+             ]) &&
              isValidId(data.id) &&
              data.id == grnId &&
              isValidId(data.businessId) &&
              isValidId(data.locationId) &&
+             (!('locationName' in data) || data.locationName == null || (data.locationName is string && data.locationName.size() <= 160)) &&
              data.grnNumber is string && data.grnNumber.size() > 0 && data.grnNumber.size() <= 64 &&
              isValidId(data.purchaseOrderId) &&
              data.poNumber is string && data.poNumber.size() > 0 && data.poNumber.size() <= 64 &&
              isValidId(data.supplierId) &&
              data.supplierName is string && data.supplierName.size() > 0 && data.supplierName.size() <= 160 &&
+             (!('supplierInvoiceRef' in data) || data.supplierInvoiceRef == null || (data.supplierInvoiceRef is string && data.supplierInvoiceRef.size() <= 120)) &&
              data.receivedAt is string && data.receivedAt.size() <= 64 &&
+             (!('receivedById' in data) || data.receivedById == null || (data.receivedById is string && data.receivedById.size() <= 128)) &&
+             (!('receivedByName' in data) || data.receivedByName == null || (data.receivedByName is string && data.receivedByName.size() <= 160)) &&
+             (!('notes' in data) || data.notes == null || (data.notes is string && data.notes.size() <= 1000)) &&
              data.items is list && data.items.size() > 0 && data.items.size() <= 200 &&
              data.totalReceivedQty is number && data.totalReceivedQty > 0 &&
-             data.totalReceivedValue is number && data.totalReceivedValue >= 0;
+             data.totalReceivedValue is number && data.totalReceivedValue >= 0 &&
+             (!('createdAt' in data) || data.createdAt == null || (data.createdAt is string && data.createdAt.size() <= 64));
     }
 
     match /goods_received_notes/{grnId} {
@@ -1856,19 +2023,45 @@ service cloud.firestore {
                'scope', 'blindCount', 'status', 'items',
                'totalSkus', 'countedSkus', 'createdAt', 'updatedAt'
              ]) &&
+             data.keys().hasOnly([
+               'id', 'businessId', 'locationId', 'locationName', 'auditNumber',
+               'scope', 'scopeLabel', 'categoryFilter', 'supplierIdFilter',
+               'notes', 'blindCount', 'status', 'items', 'totalSkus', 'countedSkus',
+               'totalVarianceUnits', 'totalVarianceValue', 'createdById', 'createdByName',
+               'createdAt', 'submittedAt', 'submittedById', 'submittedByName',
+               'reviewedById', 'reviewedByName', 'reviewedAt', 'reviewNotes',
+               'updatedAt', 'isPendingCloudSync'
+             ]) &&
              isValidId(data.id) &&
              data.id == auditId &&
              isValidId(data.businessId) &&
              isValidId(data.locationId) &&
+             (!('locationName' in data) || data.locationName == null || (data.locationName is string && data.locationName.size() <= 160)) &&
              data.auditNumber is string && data.auditNumber.size() > 0 && data.auditNumber.size() <= 64 &&
-             data.scope in ['full', 'category', 'supplier', 'low_stock'] &&
+             data.scope in ['full_branch', 'full', 'category', 'supplier', 'low_stock'] &&
+             (!('scopeLabel' in data) || data.scopeLabel == null || (data.scopeLabel is string && data.scopeLabel.size() <= 160)) &&
+             (!('categoryFilter' in data) || data.categoryFilter == null || (data.categoryFilter is string && data.categoryFilter.size() <= 120)) &&
+             (!('supplierIdFilter' in data) || data.supplierIdFilter == null || (data.supplierIdFilter is string && data.supplierIdFilter.size() <= 128)) &&
+             (!('notes' in data) || data.notes == null || (data.notes is string && data.notes.size() <= 1000)) &&
              data.blindCount is bool &&
              data.status in ['in_progress', 'pending_review', 'approved', 'rejected', 'cancelled'] &&
              data.items is list && data.items.size() > 0 && data.items.size() <= 1000 &&
              data.totalSkus is number && data.totalSkus > 0 &&
              data.countedSkus is number && data.countedSkus >= 0 &&
+             (!('totalVarianceUnits' in data) || data.totalVarianceUnits is number) &&
+             (!('totalVarianceValue' in data) || data.totalVarianceValue is number) &&
+             (!('createdById' in data) || data.createdById == null || (data.createdById is string && data.createdById.size() <= 128)) &&
+             (!('createdByName' in data) || data.createdByName == null || (data.createdByName is string && data.createdByName.size() <= 160)) &&
              data.createdAt is string && data.createdAt.size() <= 64 &&
-             data.updatedAt is string && data.updatedAt.size() <= 64;
+             (!('submittedAt' in data) || data.submittedAt == null || (data.submittedAt is string && data.submittedAt.size() <= 64)) &&
+             (!('submittedById' in data) || data.submittedById == null || (data.submittedById is string && data.submittedById.size() <= 128)) &&
+             (!('submittedByName' in data) || data.submittedByName == null || (data.submittedByName is string && data.submittedByName.size() <= 160)) &&
+             (!('reviewedById' in data) || data.reviewedById == null || (data.reviewedById is string && data.reviewedById.size() <= 128)) &&
+             (!('reviewedByName' in data) || data.reviewedByName == null || (data.reviewedByName is string && data.reviewedByName.size() <= 160)) &&
+             (!('reviewedAt' in data) || data.reviewedAt == null || (data.reviewedAt is string && data.reviewedAt.size() <= 64)) &&
+             (!('reviewNotes' in data) || data.reviewNotes == null || (data.reviewNotes is string && data.reviewNotes.size() <= 1000)) &&
+             data.updatedAt is string && data.updatedAt.size() <= 64 &&
+             (!('isPendingCloudSync' in data) || data.isPendingCloudSync is bool);
     }
 
     match /stocktake_audits/{auditId} {
@@ -1914,17 +2107,30 @@ service cloud.firestore {
                'dateKey', 'channel', 'recipients', 'status',
                'summarySnapshot', 'dispatchedAt'
              ]) &&
+             data.keys().hasOnly([
+               'id', 'businessId', 'locationId', 'locationName', 'dispatchType',
+               'dateKey', 'shiftId', 'shiftNumber', 'channel', 'recipients', 'status',
+               'subject', 'summarySnapshot', 'providerMessageId', 'errorMessage',
+               'dispatchedAt', 'dispatchedByName'
+             ]) &&
              isValidId(data.id) &&
              data.id == dispatchId &&
              isValidId(data.businessId) &&
              isValidId(data.locationId) &&
+             (!('locationName' in data) || data.locationName == null || (data.locationName is string && data.locationName.size() <= 160)) &&
              data.dispatchType in ['shift_close', 'daily_eod'] &&
              isValidDateKey(data.dateKey) &&
+             (!('shiftId' in data) || data.shiftId == null || (data.shiftId is string && data.shiftId.size() <= 128)) &&
+             (!('shiftNumber' in data) || data.shiftNumber == null || (data.shiftNumber is string && data.shiftNumber.size() <= 64)) &&
              data.channel in ['email', 'whatsapp'] &&
              data.recipients is list &&
              data.status in ['sent', 'failed', 'skipped'] &&
+             (!('subject' in data) || data.subject == null || (data.subject is string && data.subject.size() <= 240)) &&
              data.summarySnapshot is map &&
-             data.dispatchedAt is string && data.dispatchedAt.size() <= 64;
+             (!('providerMessageId' in data) || data.providerMessageId == null || (data.providerMessageId is string && data.providerMessageId.size() <= 160)) &&
+             (!('errorMessage' in data) || data.errorMessage == null || (data.errorMessage is string && data.errorMessage.size() <= 500)) &&
+             data.dispatchedAt is string && data.dispatchedAt.size() <= 64 &&
+             (!('dispatchedByName' in data) || data.dispatchedByName == null || (data.dispatchedByName is string && data.dispatchedByName.size() <= 160));
     }
 
     match /shift_summary_dispatches/{dispatchId} {

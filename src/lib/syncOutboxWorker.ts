@@ -1,12 +1,15 @@
 import { auth } from './firebase';
 import {
+  type BatchOutboxCollectionName,
   flushOutboxMutationToFirestore,
+  flushPendingDocsBatch,
   getFirestoreQuotaCooldownUntilMs,
   isDemoBusinessId,
   isFirestoreQuotaCooldownActive,
   markFirestoreQuotaExceeded,
   OutboxDispatchResult,
 } from './firestoreService';
+import { scheduleOwnerTenantDirtyPing } from './tenantSyncPing';
 import {
   getAllOutboxEntries,
   removeOutboxEntries,
@@ -47,6 +50,42 @@ function getOutboxPriorityRank(collectionName: OutboxCollectionName): number {
   if (collectionName === 'etims_credit_notes') return 3;
   return 1;
 }
+
+const BATCH_OUTBOX_COLLECTIONS = new Set<OutboxCollectionName>([
+  'transactions',
+  'products',
+  'locations',
+  'cashiers',
+  'categories',
+  'customers',
+  'suppliers',
+  'purchase_orders',
+  'stocktake_audits',
+  'analytics_daily_rollups',
+]);
+
+function isBatchableOutboxEntry(entry: OutboxMutationEntry): boolean {
+  return (
+    entry.operation === 'upsert' &&
+    BATCH_OUTBOX_COLLECTIONS.has(entry.collectionName) &&
+    (!entry.scopedFields || Object.keys(entry.scopedFields).length === 0)
+  );
+}
+
+const OUTBOX_DIRTY_SCOPE_MAP: Record<
+  string,
+  Array<'catalog' | 'transactions' | 'business' | 'locations' | 'staff' | 'ops'>
+> = {
+  products: ['catalog'],
+  categories: ['catalog'],
+  locations: ['locations'],
+  cashiers: ['staff'],
+  transactions: ['transactions'],
+  purchase_orders: ['ops'],
+  goods_received_notes: ['ops'],
+  stocktake_audits: ['ops'],
+  shift_summary_dispatches: ['ops'],
+};
 
 export interface AtomicSaleReconciledEvent {
   entryId: string;
@@ -336,13 +375,13 @@ export async function flushSyncOutbox(params: {
       }
     }
   } else {
-    for (const entry of otherEntries) {
+    const dispatchSingleEntry = async (entry: OutboxMutationEntry) => {
       const isEtims = isEtimsOutboxCollection(entry.collectionName);
 
       if (!isEtims && (firestoreQuotaHit || isFirestoreQuotaCooldownActive())) {
         scheduleQuotaPause(entry);
         firestoreQuotaHit = true;
-        continue;
+        return;
       }
 
       const res: OutboxDispatchResult = isEtims
@@ -368,6 +407,88 @@ export async function flushSyncOutbox(params: {
       } else {
         handleEntryFailure(entry, res.error, res.errorCode, res.retryable);
       }
+    };
+
+    const pingBatchScopes = (committedEntries: OutboxMutationEntry[]) => {
+      const scopes = new Set<'catalog' | 'transactions' | 'business' | 'locations' | 'staff' | 'ops'>();
+      for (const entry of committedEntries) {
+        const entryScopes = OUTBOX_DIRTY_SCOPE_MAP[entry.collectionName];
+        if (entryScopes) {
+          entryScopes.forEach((s) => scopes.add(s));
+        }
+      }
+      if (scopes.size > 0) {
+        scheduleOwnerTenantDirtyPing({
+          businessId: params.businessId,
+          scopes: Array.from(scopes),
+          reason: 'owner_outbox_batch_upsert',
+        });
+      }
+    };
+
+    const flushBatchRun = async (runEntries: OutboxMutationEntry[]) => {
+      if (runEntries.length === 0) return;
+      if (runEntries.length === 1) {
+        await dispatchSingleEntry(runEntries[0]);
+        return;
+      }
+      const OUTBOX_BATCH_CHUNK = 400;
+      for (let i = 0; i < runEntries.length; i += OUTBOX_BATCH_CHUNK) {
+        const chunk = runEntries.slice(i, i + OUTBOX_BATCH_CHUNK);
+        if (firestoreQuotaHit || isFirestoreQuotaCooldownActive()) {
+          firestoreQuotaHit = true;
+          chunk.forEach((entry) => scheduleQuotaPause(entry));
+          continue;
+        }
+        try {
+          const committed = await flushPendingDocsBatch(
+            chunk.map((entry) => ({
+              collectionName: entry.collectionName as BatchOutboxCollectionName,
+              id: entry.docId,
+              data: entry.payload,
+              businessId: entry.businessId,
+            }))
+          );
+          if (committed === chunk.length) {
+            chunk.forEach((entry) => ackedIds.push(entry.id));
+            pingBatchScopes(chunk);
+          } else if (isFirestoreQuotaCooldownActive()) {
+            firestoreQuotaHit = true;
+            chunk.forEach((entry) => scheduleQuotaPause(entry));
+          } else {
+            // Replay chunk entry-by-entry so skipped demo/invalid records or single-doc failures handle cleanly
+            for (const entry of chunk) {
+              await dispatchSingleEntry(entry);
+            }
+          }
+        } catch {
+          if (isFirestoreQuotaCooldownActive()) {
+            firestoreQuotaHit = true;
+            chunk.forEach((entry) => scheduleQuotaPause(entry));
+          } else {
+            // Fallback to single-doc dispatch (preserves tenant permission self-heal and dead-letter rules)
+            for (const entry of chunk) {
+              await dispatchSingleEntry(entry);
+            }
+          }
+        }
+      }
+    };
+
+    let pendingBatchRun: OutboxMutationEntry[] = [];
+    for (const entry of otherEntries) {
+      if (!isEtimsOutboxCollection(entry.collectionName) && isBatchableOutboxEntry(entry)) {
+        pendingBatchRun.push(entry);
+      } else {
+        if (pendingBatchRun.length > 0) {
+          await flushBatchRun(pendingBatchRun);
+          pendingBatchRun = [];
+        }
+        await dispatchSingleEntry(entry);
+      }
+    }
+    if (pendingBatchRun.length > 0) {
+      await flushBatchRun(pendingBatchRun);
     }
   }
 

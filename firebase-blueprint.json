@@ -231,11 +231,14 @@
         "imageUrl": { "type": "string", "pattern": "^https://.+", "maxLength": 2048 },
         "imageR2Key": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+/products/[a-zA-Z0-9_.\\-]+$", "maxLength": 512 },
         "imageUpdatedAt": { "type": "string", "maxLength": 64 },
+        "supplierId": { "type": "string", "maxLength": 128 },
+        "supplierName": { "type": "string", "maxLength": 160 },
         "nameLower": { "type": "string", "maxLength": 240 },
         "skuLower": { "type": "string", "maxLength": 120 },
         "barcodeNormalized": { "type": "string", "maxLength": 120 },
         "updatedAt": { "type": "string" },
-        "isDeleted": { "type": "boolean" }
+        "isDeleted": { "type": "boolean" },
+        "isPendingCloudSync": { "type": "boolean" }
       },
       "required": ["id", "businessId", "name", "sku", "sellingPrice"]
     },
@@ -249,7 +252,8 @@
         "name": { "type": "string" },
         "description": { "type": "string" },
         "color": { "type": "string" },
-        "createdAt": { "type": "string" }
+        "createdAt": { "type": "string" },
+        "isPendingCloudSync": { "type": "boolean" }
       },
       "required": ["id", "businessId", "name"]
     },
@@ -504,7 +508,11 @@
         "grossSales": { "type": "number" },
         "totalRefunded": { "type": "number" },
         "netSales": { "type": "number" },
-        "currency": { "type": "string" }
+        "currency": { "type": "string" },
+        "transactions": { "type": "array" },
+        "metadata": { "type": "object" },
+        "r2ObjectKey": { "type": "string" },
+        "storageBackend": { "type": "string", "enum": ["r2", "firestore", "local"] }
       },
       "required": ["id", "businessId", "createdAt", "purgedByEmail", "transactionCount", "grossSales"]
     },
@@ -557,6 +565,7 @@
         "address": { "type": "string", "maxLength": 250 },
         "kraPin": { "type": "string", "pattern": "^[AP][0-9]{9}[A-Z]$", "maxLength": 11 },
         "notes": { "type": "string", "maxLength": 500 },
+        "tags": { "type": "array" },
         "isAnonymized": { "type": "boolean" },
         "anonymizedAt": { "type": "string", "maxLength": 64 },
         "anonymizedBy": { "type": "string", "maxLength": 160 },
@@ -568,7 +577,9 @@
         "visitCount": { "type": "number" },
         "firstVisitAt": { "type": "string", "maxLength": 64 },
         "lastVisitAt": { "type": "string", "maxLength": 64 },
-        "createdAt": { "type": "string", "maxLength": 64 }
+        "createdAt": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "maxLength": 64 },
+        "isPendingCloudSync": { "type": "boolean" }
       },
       "required": ["id", "businessId", "name", "phone"]
     },
@@ -616,7 +627,9 @@
         "totalInvoiced": { "type": "number" },
         "ordersCount": { "type": "number" },
         "lastDeliveryDate": { "type": "string", "maxLength": 64 },
-        "createdAt": { "type": "string", "maxLength": 64 }
+        "createdAt": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "maxLength": 64 },
+        "isPendingCloudSync": { "type": "boolean" }
       },
       "required": ["id", "businessId", "name", "phone", "paymentTerms", "status"]
     },
@@ -976,7 +989,8 @@
         "createdById": { "type": "string", "maxLength": 128 },
         "createdByName": { "type": "string", "maxLength": 160 },
         "createdAt": { "type": "string", "maxLength": 64 },
-        "updatedAt": { "type": "string", "maxLength": 64 }
+        "updatedAt": { "type": "string", "maxLength": 64 },
+        "isPendingCloudSync": { "type": "boolean" }
       },
       "required": ["id", "businessId", "locationId", "poNumber", "supplierId", "supplierName", "status", "items", "totalAmount", "createdAt", "updatedAt"]
     },
@@ -1016,8 +1030,11 @@
         "locationId": { "type": "string", "maxLength": 128 },
         "locationName": { "type": "string", "maxLength": 160 },
         "auditNumber": { "type": "string", "maxLength": 64 },
-        "scope": { "type": "string", "enum": ["full", "category", "supplier", "low_stock"] },
+        "scope": { "type": "string", "enum": ["full_branch", "full", "category", "supplier", "low_stock"] },
         "scopeLabel": { "type": "string", "maxLength": 160 },
+        "categoryFilter": { "type": "string", "maxLength": 120 },
+        "supplierIdFilter": { "type": "string", "maxLength": 128 },
+        "notes": { "type": "string", "maxLength": 1000 },
         "blindCount": { "type": "boolean" },
         "status": { "type": "string", "enum": ["in_progress", "pending_review", "approved", "rejected", "cancelled"] },
         "items": { "type": "array" },
@@ -1029,12 +1046,14 @@
         "createdByName": { "type": "string", "maxLength": 160 },
         "createdAt": { "type": "string", "maxLength": 64 },
         "submittedAt": { "type": "string", "maxLength": 64 },
+        "submittedById": { "type": "string", "maxLength": 128 },
         "submittedByName": { "type": "string", "maxLength": 160 },
         "reviewedById": { "type": "string", "maxLength": 128 },
         "reviewedByName": { "type": "string", "maxLength": 160 },
         "reviewedAt": { "type": "string", "maxLength": 64 },
         "reviewNotes": { "type": "string", "maxLength": 1000 },
-        "updatedAt": { "type": "string", "maxLength": 64 }
+        "updatedAt": { "type": "string", "maxLength": 64 },
+        "isPendingCloudSync": { "type": "boolean" }
       },
       "required": ["id", "businessId", "locationId", "auditNumber", "scope", "blindCount", "status", "items", "totalSkus", "countedSkus", "createdAt", "updatedAt"]
     },

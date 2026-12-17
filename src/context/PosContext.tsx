@@ -6251,9 +6251,9 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
           } else {
             const defaultTemplate = INITIAL_PRODUCTS.filter((p) => p.businessId === targetBizId);
             if (defaultTemplate.length > 0) {
-              for (const prod of defaultTemplate) {
-                await saveProductToFirestore({ ...prod, isPendingCloudSync: false }).catch(() => {});
-              }
+              await batchSaveProductsToFirestore(
+                defaultTemplate.map((prod) => ({ ...prod, isPendingCloudSync: false }))
+              ).catch(() => 0);
               const reFresh = await getFreshTenantProductsFromFirestore(targetBizId, PRODUCT_PAGE_SIZE);
               if (reFresh && reFresh.length > 0) {
                 setInventorySource('firestore');

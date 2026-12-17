@@ -2619,24 +2619,44 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
     collectionId: string,
     businessId: string,
     limitCount: number,
-    fallbackBearerToken?: string
+    fallbackBearerToken?: string,
+    orderBy?: Array<{ field: { fieldPath: string }; direction: 'ASCENDING' | 'DESCENDING' }>
   ): Promise<Record<string, any>[]> {
+    const baseWhere = {
+      fieldFilter: {
+        field: { fieldPath: 'businessId' },
+        op: 'EQUAL',
+        value: toCloudFirestoreValue(businessId),
+      },
+    };
     const res = await runCloudStructuredQuery(
       {
         from: [{ collectionId }],
-        where: {
-          fieldFilter: {
-            field: { fieldPath: 'businessId' },
-            op: 'EQUAL',
-            value: toCloudFirestoreValue(businessId),
-          },
-        },
+        where: baseWhere,
+        ...(orderBy && orderBy.length > 0 ? { orderBy } : {}),
         limit: limitCount,
       },
       fallbackBearerToken
-    ).catch(() => ({ ok: false, docs: [] as Array<{ data: Record<string, any> }> }));
+    ).catch(() => ({
+      ok: false,
+      indexMissing: false,
+      docs: [] as Array<{ data: Record<string, any> }>,
+    }));
     if (res.ok) {
       return res.docs.map((d) => d.data);
+    }
+    if (res.indexMissing && orderBy && orderBy.length > 0) {
+      const retryRes = await runCloudStructuredQuery(
+        {
+          from: [{ collectionId }],
+          where: baseWhere,
+          limit: limitCount,
+        },
+        fallbackBearerToken
+      ).catch(() => ({ ok: false, docs: [] as Array<{ data: Record<string, any> }> }));
+      if (retryRes.ok) {
+        return retryRes.docs.map((d) => d.data);
+      }
     }
     if (!fallbackBearerToken) {
       return queryFirestoreDocs(collectionId, 'businessId', businessId, limitCount).catch(() => []);
@@ -3079,8 +3099,38 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
         }
 
         if (scopedFields && Object.keys(scopedFields).length > 0 && (col === 'products' || col === 'customers')) {
-          const fieldPaths = Object.keys(scopedFields);
-          const nestedData = expandDottedFieldMap(scopedFields);
+          const normalizedScopedFields: Record<string, any> = { ...scopedFields };
+          if (col === 'products') {
+            delete normalizedScopedFields.searchTokens;
+            delete normalizedScopedFields.searchPrefixes;
+            if (typeof normalizedScopedFields.name === 'string') {
+              normalizedScopedFields.nameLower = normalizedScopedFields.name
+                .trim()
+                .toLowerCase()
+                .slice(0, 240);
+            }
+            if (typeof normalizedScopedFields.sku === 'string') {
+              normalizedScopedFields.skuLower = normalizedScopedFields.sku
+                .trim()
+                .replace(/^['"]+|['"]+$/g, '')
+                .replace(/\s+/g, '')
+                .toLowerCase()
+                .slice(0, 120);
+            }
+            if (typeof normalizedScopedFields.barcode === 'string') {
+              normalizedScopedFields.barcodeNormalized = normalizedScopedFields.barcode
+                .trim()
+                .replace(/^['"]+|['"]+$/g, '')
+                .replace(/\s+/g, '')
+                .toLowerCase()
+                .slice(0, 120);
+            }
+            if ('isDeleted' in normalizedScopedFields) {
+              normalizedScopedFields.isDeleted = Boolean(normalizedScopedFields.isDeleted);
+            }
+          }
+          const fieldPaths = Object.keys(normalizedScopedFields);
+          const nestedData = expandDottedFieldMap(normalizedScopedFields);
           const ok = await patchFirestoreDoc(col, docId, nestedData, fieldPaths);
           if (ok) {
             recordAck(mutId, col);
@@ -3133,6 +3183,19 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
           if (col === 'products') {
             cleanDoc.updatedAt = cleanDoc.updatedAt || new Date().toISOString();
             cleanDoc.isDeleted = Boolean(cleanDoc.isDeleted);
+            cleanDoc.nameLower = String(cleanDoc.name || '').trim().toLowerCase().slice(0, 240);
+            cleanDoc.skuLower = String(cleanDoc.sku || '')
+              .trim()
+              .replace(/^['"]+|['"]+$/g, '')
+              .replace(/\s+/g, '')
+              .toLowerCase()
+              .slice(0, 120);
+            cleanDoc.barcodeNormalized = String(cleanDoc.barcode || '')
+              .trim()
+              .replace(/^['"]+|['"]+$/g, '')
+              .replace(/\s+/g, '')
+              .toLowerCase()
+              .slice(0, 120);
             delete cleanDoc.searchTokens;
             delete cleanDoc.searchPrefixes;
           }
@@ -3848,12 +3911,29 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
       const caller = await resolveTenantSearchOrPosCaller(req, res, targetBizId);
       if (!caller) return;
 
-      const records = await queryCloudDocs(
-        'shift_summary_dispatches',
-        'businessId',
-        caller.businessId,
-        60
-      ).catch(() => []);
+      const orderedRes = await runCloudStructuredQuery({
+        from: [{ collectionId: 'shift_summary_dispatches' }],
+        where: {
+          fieldFilter: {
+            field: { fieldPath: 'businessId' },
+            op: 'EQUAL',
+            value: toCloudFirestoreValue(caller.businessId),
+          },
+        },
+        orderBy: [{ field: { fieldPath: 'dispatchedAt' }, direction: 'DESCENDING' }],
+        limit: 60,
+      }).catch(() => ({ ok: false, docs: [] as Array<{ data: Record<string, any> }>, quotaExhausted: false }));
+
+      const records = orderedRes.ok
+        ? orderedRes.docs.map((d) => d.data)
+        : orderedRes.quotaExhausted
+          ? []
+          : await queryCloudDocs(
+              'shift_summary_dispatches',
+              'businessId',
+              caller.businessId,
+              60
+            ).catch(() => []);
 
       const sorted = (Array.isArray(records) ? records : [])
         .filter((r) => r && r.businessId === caller.businessId)
@@ -4163,7 +4243,9 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
           ? queryTenantCollectionWithCaller('products', targetBizId, 500, fallbackBearerToken)
           : Promise.resolve([]),
         catalogDirty
-          ? queryTenantCollectionWithCaller('categories', targetBizId, 200, fallbackBearerToken)
+          ? queryTenantCollectionWithCaller('categories', targetBizId, 200, fallbackBearerToken, [
+              { field: { fieldPath: 'name' }, direction: 'ASCENDING' },
+            ])
           : Promise.resolve([]),
         staffDirty
           ? queryTenantCollectionWithCaller('cashiers', targetBizId, 200, fallbackBearerToken)
@@ -4272,18 +4354,30 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
     // 4. Back-office Operations & CRM Directories (on-demand only)
     const opsPromise = includeOps
       ? Promise.all([
-          queryTenantCollectionWithCaller('purchase_orders', targetBizId, 150, fallbackBearerToken),
-          queryTenantCollectionWithCaller('goods_received_notes', targetBizId, 150, fallbackBearerToken),
-          queryTenantCollectionWithCaller('stocktake_audits', targetBizId, 100, fallbackBearerToken),
-          queryTenantCollectionWithCaller('shift_summary_dispatches', targetBizId, 60, fallbackBearerToken),
+          queryTenantCollectionWithCaller('purchase_orders', targetBizId, 150, fallbackBearerToken, [
+            { field: { fieldPath: 'updatedAt' }, direction: 'DESCENDING' },
+          ]),
+          queryTenantCollectionWithCaller('goods_received_notes', targetBizId, 150, fallbackBearerToken, [
+            { field: { fieldPath: 'receivedAt' }, direction: 'DESCENDING' },
+          ]),
+          queryTenantCollectionWithCaller('stocktake_audits', targetBizId, 100, fallbackBearerToken, [
+            { field: { fieldPath: 'updatedAt' }, direction: 'DESCENDING' },
+          ]),
+          queryTenantCollectionWithCaller('shift_summary_dispatches', targetBizId, 60, fallbackBearerToken, [
+            { field: { fieldPath: 'dispatchedAt' }, direction: 'DESCENDING' },
+          ]),
         ])
       : Promise.resolve(null);
 
     const customersPromise = includeCustomers
-      ? queryTenantCollectionWithCaller('customers', targetBizId, 300, fallbackBearerToken)
+      ? queryTenantCollectionWithCaller('customers', targetBizId, 300, fallbackBearerToken, [
+          { field: { fieldPath: 'name' }, direction: 'ASCENDING' },
+        ])
       : Promise.resolve(null);
     const suppliersPromise = includeSuppliers
-      ? queryTenantCollectionWithCaller('suppliers', targetBizId, 200, fallbackBearerToken)
+      ? queryTenantCollectionWithCaller('suppliers', targetBizId, 200, fallbackBearerToken, [
+          { field: { fieldPath: 'name' }, direction: 'ASCENDING' },
+        ])
       : Promise.resolve(null);
 
     const [bizRes, catalogRes, txRes, opsRes, crmCustomers, crmSuppliers] = await Promise.all([
@@ -9393,7 +9487,20 @@ Extract:
 
       const [bizDocs, txDocs, locDocs, digitaxVault] = await Promise.all([
         listFirestoreDocsPaginated('businesses', 500, caller.bearerToken).catch(() => []),
-        listFirestoreDocsPaginated('transactions', 2000, caller.bearerToken).catch(() => []),
+        runCloudStructuredQuery(
+          {
+            from: [{ collectionId: 'transactions' }],
+            orderBy: [{ field: { fieldPath: 'timestamp' }, direction: 'DESCENDING' }],
+            limit: 2000,
+          },
+          caller.bearerToken
+        )
+          .then((r) =>
+            r.ok
+              ? r.docs.map((d) => d.data)
+              : listFirestoreDocsPaginated('transactions', 2000, caller.bearerToken).catch(() => [])
+          )
+          .catch(() => listFirestoreDocsPaginated('transactions', 2000, caller.bearerToken).catch(() => [])),
         listFirestoreDocsPaginated('locations', 1000, caller.bearerToken).catch(() => []),
         hydrateAllDigitaxCredentialsFromFirestore(caller.bearerToken, true).catch(() =>
           loadDigitaxCredentialsVault()
@@ -10438,7 +10545,20 @@ Extract:
 
       const requestedLimit = Math.min(Math.max(Number(req.query.limit) || 250, 20), 500);
       const [dbDocs, bizDocs] = await Promise.all([
-        listFirestoreDocs('payment_records', requestedLimit, caller.bearerToken).catch(() => []),
+        runCloudStructuredQuery(
+          {
+            from: [{ collectionId: 'payment_records' }],
+            orderBy: [{ field: { fieldPath: 'createdAt' }, direction: 'DESCENDING' }],
+            limit: requestedLimit,
+          },
+          caller.bearerToken
+        )
+          .then((r) =>
+            r.ok
+              ? r.docs.map((d) => d.data)
+              : listFirestoreDocs('payment_records', requestedLimit, caller.bearerToken).catch(() => [])
+          )
+          .catch(() => listFirestoreDocs('payment_records', requestedLimit, caller.bearerToken).catch(() => [])),
         listFirestoreDocs('businesses', 500, caller.bearerToken).catch(() => []),
       ]);
 
