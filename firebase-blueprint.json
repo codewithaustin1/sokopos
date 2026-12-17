@@ -537,6 +537,8 @@
         "format": { "type": "string", "maxLength": 32 },
         "sectionMedia": { "type": "object" },
         "tiers": { "type": "array" },
+        "mandatoryEmailPasswordOtp": { "type": "boolean" },
+        "enforceScope": { "type": "string", "enum": ["owners_and_partners"] },
         "updatedAt": { "type": "string", "maxLength": 64 },
         "updatedBy": { "type": "string", "maxLength": 160 }
       },

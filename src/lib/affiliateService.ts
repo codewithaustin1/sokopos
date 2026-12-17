@@ -493,12 +493,26 @@ export interface EmailOtpCapabilities {
   emailProviderConfigured: boolean;
   customTokenConfigured: boolean;
   passwordResetOtpConfigured?: boolean;
+  mandatoryEmailPasswordOtp: boolean;
+  enforceScope?: 'owners_and_partners';
   otpDigits: number;
   ttlSeconds: number;
   resendCooldownSeconds: number;
 }
 
-export type EmailOtpPurpose = 'passwordless_login' | 'step_up_2fa' | 'password_reset';
+export type EmailOtpPurpose =
+  | 'passwordless_login'
+  | 'step_up_2fa'
+  | 'password_reset'
+  | 'email_password_2fa';
+
+export interface AuthSecurityPolicy {
+  id: 'auth_security';
+  mandatoryEmailPasswordOtp: boolean;
+  enforceScope: 'owners_and_partners';
+  updatedAt: string;
+  updatedBy: string | null;
+}
 
 export async function fetchEmailOtpCapabilities(): Promise<EmailOtpCapabilities | null> {
   try {
@@ -510,6 +524,8 @@ export async function fetchEmailOtpCapabilities(): Promise<EmailOtpCapabilities 
       emailProviderConfigured: Boolean(data.emailProviderConfigured),
       customTokenConfigured: Boolean(data.customTokenConfigured),
       passwordResetOtpConfigured: Boolean(data.passwordResetOtpConfigured),
+      mandatoryEmailPasswordOtp: Boolean(data.mandatoryEmailPasswordOtp),
+      enforceScope: data.enforceScope === 'owners_and_partners' ? 'owners_and_partners' : undefined,
       otpDigits: Number(data.otpDigits) || 6,
       ttlSeconds: Number(data.ttlSeconds) || 600,
       resendCooldownSeconds: Number(data.resendCooldownSeconds) || 60,
@@ -519,9 +535,153 @@ export async function fetchEmailOtpCapabilities(): Promise<EmailOtpCapabilities 
   }
 }
 
+export async function initiatePasswordOtpLogin(
+  email: string,
+  password: string
+): Promise<{
+  success: boolean;
+  otpRequired?: boolean;
+  requiresEmailVerificationLink?: boolean;
+  reusedActiveChallenge?: boolean;
+  email?: string;
+  challengeToken?: string;
+  expiresInSeconds?: number;
+  resendCooldownSeconds?: number;
+  code?: string;
+  error?: string;
+}> {
+  try {
+    const resp = await fetch(resolveApiUrl('/api/auth/otp/password-initiate'), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email, password }),
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) {
+      return {
+        success: false,
+        otpRequired: Boolean(data?.otpRequired),
+        code: data?.code,
+        error: data?.error || 'Could not sign in. Please check your credentials and try again.',
+      };
+    }
+    return {
+      success: true,
+      otpRequired: Boolean(data?.otpRequired),
+      requiresEmailVerificationLink: Boolean(data?.requiresEmailVerificationLink),
+      reusedActiveChallenge: Boolean(data?.reusedActiveChallenge),
+      email: typeof data?.email === 'string' ? data.email : undefined,
+      challengeToken: typeof data?.challengeToken === 'string' ? data.challengeToken : undefined,
+      expiresInSeconds: typeof data?.expiresInSeconds === 'number' ? data.expiresInSeconds : 600,
+      resendCooldownSeconds: typeof data?.resendCooldownSeconds === 'number' ? data.resendCooldownSeconds : 60,
+    };
+  } catch (err: any) {
+    return {
+      success: false,
+      error: err?.message || 'Network error validating sign-in security policy.',
+    };
+  }
+}
+
+export async function verifyPasswordOtpGrant(
+  email: string,
+  otpGrantToken: string
+): Promise<{ success: boolean; valid: boolean; uid?: string; error?: string }> {
+  try {
+    const resp = await fetch(resolveApiUrl('/api/auth/otp/verify-grant'), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email, otpGrantToken }),
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok || !data?.valid) {
+      return {
+        success: false,
+        valid: false,
+        error: data?.error || 'Verification session expired.',
+      };
+    }
+    return {
+      success: true,
+      valid: true,
+      uid: typeof data?.uid === 'string' ? data.uid : undefined,
+    };
+  } catch {
+    return { success: false, valid: false, error: 'Network error verifying OTP session grant.' };
+  }
+}
+
+export async function fetchAuthSecurityPolicy(idToken: string): Promise<{
+  success: boolean;
+  policy?: AuthSecurityPolicy;
+  emailProviderConfigured?: boolean;
+  error?: string;
+}> {
+  try {
+    const resp = await fetch(resolveApiUrl('/api/admin/auth-security'), {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${idToken}`,
+      },
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok || !data?.policy) {
+      return {
+        success: false,
+        error: data?.error || 'Failed to load account security policy.',
+      };
+    }
+    return {
+      success: true,
+      policy: data.policy as AuthSecurityPolicy,
+      emailProviderConfigured: Boolean(data.emailProviderConfigured),
+    };
+  } catch (err: any) {
+    return { success: false, error: err?.message || 'Network error loading security policy.' };
+  }
+}
+
+export async function updateAuthSecurityPolicy(
+  idToken: string,
+  mandatoryEmailPasswordOtp: boolean
+): Promise<{
+  success: boolean;
+  policy?: AuthSecurityPolicy;
+  previousEnabled?: boolean;
+  emailProviderConfigured?: boolean;
+  error?: string;
+}> {
+  try {
+    const resp = await fetch(resolveApiUrl('/api/admin/auth-security'), {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${idToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ mandatoryEmailPasswordOtp }),
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok || !data?.policy) {
+      return {
+        success: false,
+        error: data?.error || 'Failed to update account security policy.',
+      };
+    }
+    return {
+      success: true,
+      policy: data.policy as AuthSecurityPolicy,
+      previousEnabled: Boolean(data.previousEnabled),
+      emailProviderConfigured: Boolean(data.emailProviderConfigured),
+    };
+  } catch (err: any) {
+    return { success: false, error: err?.message || 'Network error updating security policy.' };
+  }
+}
+
 export async function requestLoginOtp(
   email: string,
-  purpose: EmailOtpPurpose = 'passwordless_login'
+  purpose: EmailOtpPurpose = 'passwordless_login',
+  challengeToken?: string
 ): Promise<{
   success: boolean;
   expiresInSeconds?: number;
@@ -534,7 +694,11 @@ export async function requestLoginOtp(
     const resp = await fetch(resolveApiUrl('/api/auth/otp/send'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ email, purpose }),
+      body: JSON.stringify({
+        email,
+        purpose,
+        ...(challengeToken ? { challengeToken } : {}),
+      }),
     });
     const data = await resp.json().catch(() => ({}));
     if (!resp.ok) {
@@ -558,12 +722,14 @@ export async function requestLoginOtp(
 export async function verifyLoginOtp(
   email: string,
   otp: string,
-  purpose: EmailOtpPurpose = 'passwordless_login'
+  purpose: EmailOtpPurpose = 'passwordless_login',
+  challengeToken?: string
 ): Promise<{
   success: boolean;
   verified?: boolean;
   customToken?: string;
   resetToken?: string;
+  otpGrantToken?: string;
   expiresInSeconds?: number;
   uid?: string;
   email?: string;
@@ -575,7 +741,12 @@ export async function verifyLoginOtp(
     const resp = await fetch(resolveApiUrl('/api/auth/otp/verify'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ email, otp, purpose }),
+      body: JSON.stringify({
+        email,
+        otp,
+        purpose,
+        ...(challengeToken ? { challengeToken } : {}),
+      }),
     });
     const data = await resp.json().catch(() => ({}));
     if (!resp.ok) {
@@ -591,6 +762,7 @@ export async function verifyLoginOtp(
       verified: Boolean(data?.verified),
       customToken: typeof data?.customToken === 'string' ? data.customToken : undefined,
       resetToken: typeof data?.resetToken === 'string' ? data.resetToken : undefined,
+      otpGrantToken: typeof data?.otpGrantToken === 'string' ? data.otpGrantToken : undefined,
       expiresInSeconds: typeof data?.expiresInSeconds === 'number' ? data.expiresInSeconds : undefined,
       uid: typeof data?.uid === 'string' ? data.uid : undefined,
       email: typeof data?.email === 'string' ? data.email : undefined,

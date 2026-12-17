@@ -54,6 +54,8 @@ import {
   fetchAffiliateDashboard,
   fetchEmailOtpCapabilities,
   EmailOtpCapabilities,
+  EmailOtpPurpose,
+  initiatePasswordOtpLogin,
   requestLoginOtp,
   verifyLoginOtp,
   confirmPasswordResetWithToken,
@@ -296,8 +298,12 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
   const [verificationError, setVerificationError] = useState<string | null>(null);
   const [verificationContext, setVerificationContext] = useState<'owner' | 'partner'>('owner');
 
-  // 6-Digit Passwordless Email OTP State (Resend + Firebase Custom Token)
+  // 6-Digit Email OTP State (Passwordless Login & Mandatory Email/Password 2FA)
   const [pendingOtpEmail, setPendingOtpEmail] = useState<string | null>(null);
+  const [pendingOtpPurpose, setPendingOtpPurpose] = useState<EmailOtpPurpose>('passwordless_login');
+  const [pendingOtpFlow, setPendingOtpFlow] = useState<'owner' | 'partner'>('owner');
+  const [pendingOtpChallengeToken, setPendingOtpChallengeToken] = useState<string | null>(null);
+  const [pendingOtpPassword, setPendingOtpPassword] = useState<string>('');
   const [loginOtpCode, setLoginOtpCode] = useState<string>('');
   const [isVerifyingLoginOtp, setIsVerifyingLoginOtp] = useState<boolean>(false);
   const [loginOtpError, setLoginOtpError] = useState<string | null>(null);
@@ -351,6 +357,10 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
     try {
       const res = await requestLoginOtp(email, 'passwordless_login');
       if (res.success) {
+        setPendingOtpPurpose('passwordless_login');
+        setPendingOtpFlow('owner');
+        setPendingOtpChallengeToken(null);
+        setPendingOtpPassword('');
         setPendingOtpEmail(email);
         setLoginOtpCode('');
         setLoginOtpError(null);
@@ -373,6 +383,28 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
     }
   };
 
+  const completePartnerPortalPostLogin = async (email: string) => {
+    const uid = auth.currentUser?.uid || '';
+    try {
+      const data = await fetchAffiliateDashboard(uid, email);
+      if (!data.enrolled) {
+        await enrollAffiliate({
+          uid,
+          email,
+          name: auth.currentUser?.displayName || email.split('@')[0],
+          mpesaPhone: '0700000000',
+          accountType: 'public_partner',
+        });
+      }
+    } catch (dashErr) {
+      console.warn('Affiliate check on sign in:', dashErr);
+    }
+    setIsAuthModalOpen(false);
+    setIsAffiliateModalOpen(true);
+    soundFx.playSuccess();
+    showToast('Welcome back to the SokoPoS Partner Portal!', 'success');
+  };
+
   const handleVerifyLoginOtp = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!pendingOtpEmail || isVerifyingLoginOtp || isAuthTransitioning) return;
@@ -385,13 +417,64 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
     setIsVerifyingLoginOtp(true);
     setLoginOtpError(null);
     try {
-      const res = await verifyLoginOtp(pendingOtpEmail, cleanOtp, 'passwordless_login');
+      const res = await verifyLoginOtp(
+        pendingOtpEmail,
+        cleanOtp,
+        pendingOtpPurpose,
+        pendingOtpChallengeToken || undefined
+      );
       if (!res.success) {
         if (typeof res.remainingAttempts === 'number') {
           setOtpRemainingAttempts(res.remainingAttempts);
         }
         setLoginOtpError(res.error || 'Incorrect 6-digit verification code. Please try again.');
         soundFx.playError();
+        return;
+      }
+
+      if (pendingOtpPurpose === 'email_password_2fa') {
+        if (!res.verified || !res.otpGrantToken || !pendingOtpPassword) {
+          setLoginOtpError('Your verification session expired. Please go back and re-enter your password.');
+          soundFx.playError();
+          return;
+        }
+        const verifiedEmail = pendingOtpEmail;
+        const flowTarget = pendingOtpFlow;
+        const sessionRes = await loginWithFirebaseEmailPassword(
+          verifiedEmail,
+          pendingOtpPassword,
+          false,
+          undefined,
+          res.otpGrantToken
+        );
+        if (sessionRes.success) {
+          setPendingOtpEmail(null);
+          setPendingOtpChallengeToken(null);
+          setPendingOtpPassword('');
+          setPendingOtpPurpose('passwordless_login');
+          setPendingOtpFlow('owner');
+          setLoginOtpCode('');
+          setLoginOtpError(null);
+          setOtpRemainingAttempts(null);
+          if (flowTarget === 'partner') {
+            await completePartnerPortalPostLogin(verifiedEmail);
+          } else {
+            setIsAuthModalOpen(false);
+            onLoginSuccess?.();
+          }
+        } else if (sessionRes.requiresVerification) {
+          setPendingOtpEmail(null);
+          setPendingOtpChallengeToken(null);
+          setPendingOtpPassword('');
+          setVerificationContext(flowTarget);
+          setVerificationError(null);
+          setVerificationFeedback(
+            `Your email address has not been verified yet. Please check ${sessionRes.email || verifiedEmail} and verify to continue.`
+          );
+        } else {
+          setLoginOtpError(sessionRes.error || 'Could not complete sign-in. Please try again.');
+          soundFx.playError();
+        }
         return;
       }
 
@@ -404,6 +487,8 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
       const sessionRes = await loginWithFirebaseEmailOtp(res.customToken);
       if (sessionRes.success) {
         setPendingOtpEmail(null);
+        setPendingOtpChallengeToken(null);
+        setPendingOtpPassword('');
         setLoginOtpCode('');
         setLoginOtpError(null);
         setOtpRemainingAttempts(null);
@@ -426,7 +511,11 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
     setIsSendingLoginOtp(true);
     setLoginOtpError(null);
     try {
-      const res = await requestLoginOtp(pendingOtpEmail, 'passwordless_login');
+      const res = await requestLoginOtp(
+        pendingOtpEmail,
+        pendingOtpPurpose,
+        pendingOtpChallengeToken || undefined
+      );
       if (res.success) {
         setLoginOtpCode('');
         setOtpRemainingAttempts(null);
@@ -855,7 +944,7 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
   const previousFocusRef = useRef<HTMLElement | null>(null);
 
   useEffect(() => {
-    if (!isAuthModalOpen || activeTab !== 'owner') return;
+    if (!isAuthModalOpen || (activeTab !== 'owner' && activeTab !== 'partner')) return;
     let cancelled = false;
     fetchEmailOtpCapabilities().then((caps) => {
       if (!cancelled && caps) {
@@ -881,6 +970,10 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
     resetForgotPasswordFlowState();
     setPartnerAuthError(null);
     setPendingOtpEmail(null);
+    setPendingOtpPurpose('passwordless_login');
+    setPendingOtpFlow('owner');
+    setPendingOtpChallengeToken(null);
+    setPendingOtpPassword('');
     setLoginOtpCode('');
     setLoginOtpError(null);
     setOtpRemainingAttempts(null);
@@ -897,6 +990,10 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
     resetForgotPasswordFlowState();
     setPartnerAuthError(null);
     setPendingOtpEmail(null);
+    setPendingOtpPurpose('passwordless_login');
+    setPendingOtpFlow('owner');
+    setPendingOtpChallengeToken(null);
+    setPendingOtpPassword('');
     setLoginOtpCode('');
     setLoginOtpError(null);
     setOtpRemainingAttempts(null);
@@ -1259,6 +1356,34 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
     setVerificationContext('owner');
     setIsAuthenticatingEmail(true);
     try {
+      const initRes = await initiatePasswordOtpLogin(email, password);
+      if (!initRes.success) {
+        setEmailAuthError(initRes.error || 'Could not sign you in. Please check your credentials and try again.');
+        soundFx.playError();
+        return;
+      }
+
+      if (initRes.otpRequired) {
+        const targetEmail = initRes.email || email.trim().toLowerCase();
+        setPendingOtpPurpose('email_password_2fa');
+        setPendingOtpFlow('owner');
+        setPendingOtpEmail(targetEmail);
+        setPendingOtpChallengeToken(initRes.challengeToken || null);
+        setPendingOtpPassword(password);
+        setLoginOtpCode('');
+        setLoginOtpError(null);
+        setOtpRemainingAttempts(null);
+        setOtpResendCooldownSec(initRes.resendCooldownSeconds || 60);
+        setOtpExpirySeconds(initRes.expiresInSeconds || 600);
+        showToast(
+          initRes.reusedActiveChallenge
+            ? `Enter your active 6-digit verification code sent to ${targetEmail}.`
+            : `6-digit verification code sent to ${targetEmail}.`,
+          'info'
+        );
+        return;
+      }
+
       const res = await loginWithFirebaseEmailPassword(email, password, false);
       if (res.success) {
         setIsAuthModalOpen(false);
@@ -1437,6 +1562,34 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
       // Partner Sign-In mode
       setIsAuthenticatingPartner(true);
       try {
+        const initRes = await initiatePasswordOtpLogin(email, password);
+        if (!initRes.success) {
+          setPartnerAuthError(initRes.error || 'Invalid partner email or password.');
+          soundFx.playError();
+          return;
+        }
+
+        if (initRes.otpRequired) {
+          const targetEmail = initRes.email || email;
+          setPendingOtpPurpose('email_password_2fa');
+          setPendingOtpFlow('partner');
+          setPendingOtpEmail(targetEmail);
+          setPendingOtpChallengeToken(initRes.challengeToken || null);
+          setPendingOtpPassword(password);
+          setLoginOtpCode('');
+          setLoginOtpError(null);
+          setOtpRemainingAttempts(null);
+          setOtpResendCooldownSec(initRes.resendCooldownSeconds || 60);
+          setOtpExpirySeconds(initRes.expiresInSeconds || 600);
+          showToast(
+            initRes.reusedActiveChallenge
+              ? `Enter your active 6-digit verification code sent to ${targetEmail}.`
+              : `6-digit verification code sent to ${targetEmail}.`,
+            'info'
+          );
+          return;
+        }
+
         const authRes = await loginWithFirebaseEmailPassword(email, password, false);
         if (authRes.requiresVerification) {
           setVerificationContext('partner');
@@ -1445,26 +1598,7 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
             `Your email address has not been verified yet. Please check ${authRes.email || email} and verify to access the partner portal.`
           );
         } else if (authRes.success) {
-          const uid = auth.currentUser?.uid || '';
-          try {
-            const data = await fetchAffiliateDashboard(uid, email);
-            if (!data.enrolled) {
-              await enrollAffiliate({
-                uid,
-                email,
-                name: auth.currentUser?.displayName || email.split('@')[0],
-                mpesaPhone: '0700000000',
-                accountType: 'public_partner',
-              });
-            }
-          } catch (dashErr) {
-            console.warn('Affiliate check on sign in:', dashErr);
-          }
-
-          setIsAuthModalOpen(false);
-          setIsAffiliateModalOpen(true);
-          soundFx.playSuccess();
-          showToast('Welcome back to the SokoPoS Partner Portal!', 'success');
+          await completePartnerPortalPostLogin(email);
         } else {
           setPartnerAuthError(authRes.error || 'Invalid partner email or password.');
           soundFx.playError();
@@ -2924,10 +3058,12 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
                 </div>
                 <div>
                   <h2 id="auth-modal-title" className="font-display text-xl sm:text-[22px] font-extrabold text-[#0F172A] tracking-tight mb-1">
-                    Check your inbox
+                    {pendingOtpPurpose === 'email_password_2fa' ? 'Verify your sign-in' : 'Check your inbox'}
                   </h2>
                   <p className="text-[13px] text-[#475569] leading-relaxed">
-                    Type the 6-digit login code we sent to{' '}
+                    {pendingOtpPurpose === 'email_password_2fa'
+                      ? 'Password confirmed. Enter the 6-digit security code we sent to '
+                      : 'Type the 6-digit login code we sent to '}
                     <span className="font-semibold text-[#0F172A]">{pendingOtpEmail}</span>.
                   </p>
                   <p className="text-[11px] font-medium text-[#64748B] mt-1 font-mono tabular-nums">
@@ -2957,7 +3093,7 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
                       htmlFor="email-otp-code-input"
                       className="block text-xs font-semibold text-[#0F172A] mb-1.5"
                     >
-                      6-Digit Login Code
+                      {pendingOtpPurpose === 'email_password_2fa' ? '6-Digit Security Code' : '6-Digit Login Code'}
                     </label>
                     <input
                       id="email-otp-code-input"
@@ -2984,16 +3120,30 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
                     {isAuthTransitioning || isVerifyingLoginOtp ? (
                       <>
                         <Loader2 className="w-4 h-4 animate-spin" />
-                        <span>{isAuthTransitioning ? 'Clearing previous session...' : 'Opening your shop...'}</span>
+                        <span>
+                          {isAuthTransitioning
+                            ? 'Clearing previous session...'
+                            : pendingOtpFlow === 'partner'
+                            ? 'Opening Partner Portal...'
+                            : 'Opening your shop...'}
+                        </span>
                       </>
                     ) : (
                       <>
                         <span>
-                          {isCheckoutContextActive
+                          {pendingOtpPurpose === 'email_password_2fa'
+                            ? pendingOtpFlow === 'partner'
+                              ? 'Verify & open Partner Portal'
+                              : isCheckoutContextActive
+                              ? 'Verify & continue to payment'
+                              : 'Verify & open shop'
+                            : isCheckoutContextActive
                             ? 'Confirm & continue to payment'
                             : 'Open my shop'}
                         </span>
-                        {isCheckoutContextActive && <ArrowRight className="w-4 h-4" />}
+                        {(isCheckoutContextActive || pendingOtpPurpose === 'email_password_2fa') && (
+                          <ArrowRight className="w-4 h-4" />
+                        )}
                       </>
                     )}
                   </button>
@@ -3015,13 +3165,17 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
                       type="button"
                       onClick={() => {
                         setPendingOtpEmail(null);
+                        setPendingOtpChallengeToken(null);
+                        setPendingOtpPassword('');
+                        setPendingOtpPurpose('passwordless_login');
+                        setPendingOtpFlow('owner');
                         setLoginOtpCode('');
                         setLoginOtpError(null);
                         setOtpRemainingAttempts(null);
                       }}
                       className="text-xs font-bold text-slate-500 hover:text-slate-900 cursor-pointer"
                     >
-                      Use another email
+                      {pendingOtpPurpose === 'email_password_2fa' ? 'Back to password' : 'Use another email'}
                     </button>
                   </div>
                 </form>
@@ -3724,6 +3878,27 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
                           </div>
                         </div>
 
+                        {otpCapabilities?.mandatoryEmailPasswordOtp && (
+                          <div
+                            className={`px-3 py-2 rounded-[10px] border text-xs flex items-start gap-2 ${
+                              otpCapabilities.emailProviderConfigured
+                                ? 'bg-[#F8FAFC] border-[#E2E8F0] text-[#475569]'
+                                : 'bg-[#FEF2F2] border-[#FECACA] text-[#B91C1C]'
+                            }`}
+                          >
+                            <ShieldCheck
+                              className={`w-4 h-4 shrink-0 mt-0.5 ${
+                                otpCapabilities.emailProviderConfigured ? 'text-[#28a745]' : 'text-[#DC2626]'
+                              }`}
+                            />
+                            <span>
+                              {otpCapabilities.emailProviderConfigured
+                                ? 'Mandatory 6-digit email verification is required on every password login.'
+                                : 'Mandatory email verification is active, but email delivery is unconfigured. Password sign-ins are blocked until configured.'}
+                            </span>
+                          </div>
+                        )}
+
                         {/* Error alert banner */}
                         {emailAuthError && (
                           <div className="p-3 rounded-[10px] bg-[#FEF2F2] border border-[#FECACA] text-[#B91C1C] text-xs font-medium flex items-start gap-2 animate-in fade-in duration-150">
@@ -3740,7 +3915,7 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
                           {isAuthTransitioning || isAuthenticatingEmail ? (
                             <>
                               <Loader2 className="w-4 h-4 animate-spin" />
-                              <span>{isAuthTransitioning ? 'Clearing previous session...' : 'Opening your shop...'}</span>
+                              <span>{isAuthTransitioning ? 'Clearing previous session...' : 'Verifying credentials...'}</span>
                             </>
                           ) : (
                             <>
@@ -4086,6 +4261,27 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
                     </label>
                   )}
 
+                  {partnerMode === 'signin' && otpCapabilities?.mandatoryEmailPasswordOtp && (
+                    <div
+                      className={`px-3 py-2 rounded-[10px] border text-xs flex items-start gap-2 ${
+                        otpCapabilities.emailProviderConfigured
+                          ? 'bg-[#F8FAFC] border-[#E2E8F0] text-[#475569]'
+                          : 'bg-[#FEF2F2] border-[#FECACA] text-[#B91C1C]'
+                      }`}
+                    >
+                      <ShieldCheck
+                        className={`w-4 h-4 shrink-0 mt-0.5 ${
+                          otpCapabilities.emailProviderConfigured ? 'text-[#28a745]' : 'text-[#DC2626]'
+                        }`}
+                      />
+                      <span>
+                        {otpCapabilities.emailProviderConfigured
+                          ? 'Mandatory 6-digit email verification is required on every partner password login.'
+                          : 'Mandatory email verification is active, but email delivery is unconfigured. Partner sign-ins are blocked until configured.'}
+                      </span>
+                    </div>
+                  )}
+
                   {/* Error alert banner */}
                   {partnerAuthError && (
                     <div className="p-3 rounded-[10px] bg-[#FEF2F2] border border-[#FECACA] text-[#B91C1C] text-xs font-medium flex items-start gap-2 animate-in fade-in duration-150">
@@ -4107,7 +4303,7 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
                             ? 'Clearing previous session...'
                             : partnerMode === 'register'
                             ? 'Creating account...'
-                            : 'Signing in...'}
+                            : 'Verifying credentials...'}
                         </span>
                       </>
                     ) : (

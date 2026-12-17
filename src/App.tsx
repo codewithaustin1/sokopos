@@ -515,7 +515,7 @@ function PosAppContent() {
   const [isPaymentOpen, setIsPaymentOpen] = useState(false);
   const [paymentInitialMethod, setPaymentInitialMethod] = useState<PaymentMethod>('mpesa');
   const [isSignOutModalOpen, setIsSignOutModalOpen] = useState(false);
-  const [superAdminModalDefaultTab, setSuperAdminModalDefaultTab] = useState<'tenants' | 'subscriptions' | 'pricing' | 'audit' | 'provision' | 'branding' | 'traffic'>('tenants');
+  const [superAdminModalDefaultTab, setSuperAdminModalDefaultTab] = useState<'tenants' | 'subscriptions' | 'pricing' | 'audit' | 'provision' | 'branding' | 'security' | 'traffic'>('tenants');
   const lastHandledSessionEpochRef = useRef<number>(0);
 
   // Retain lazy modal chunks after first open so paired AnimatePresence exit animations complete cleanly
@@ -559,7 +559,7 @@ function PosAppContent() {
     }
   }, [currentUser, sessionEpoch, isDemoSession]);
 
-  const handleOpenSuperAdmin = (tab?: 'tenants' | 'subscriptions' | 'pricing' | 'audit' | 'provision' | 'branding' | 'traffic') => {
+  const handleOpenSuperAdmin = (tab?: 'tenants' | 'subscriptions' | 'pricing' | 'audit' | 'provision' | 'branding' | 'security' | 'traffic') => {
     if (isSellingMode || isDemoSession || !isSuperAdmin) return;
     const targetTab = (tab === 'subscriptions' || tab === 'traffic') && !isSuperAdminEmail(currentUser?.email) ? 'tenants' : (tab || 'tenants');
     setSuperAdminModalDefaultTab(targetTab);

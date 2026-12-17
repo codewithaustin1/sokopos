@@ -42,6 +42,7 @@ import { SuperAdminTrafficTab } from './superadmin/SuperAdminTrafficTab';
 import { SuperAdminBrandingTab } from './superadmin/SuperAdminBrandingTab';
 import { SuperAdminReconciliationTab } from './superadmin/SuperAdminReconciliationTab';
 import { SuperAdminEtimsOutboxTab } from './superadmin/SuperAdminEtimsOutboxTab';
+import { SuperAdminAccountSecurityTab } from './superadmin/SuperAdminAccountSecurityTab';
 import { PackageTierId } from '../types/pricing';
 import { normalizePlanTier } from '../utils/subscriptionEntitlements';
 
@@ -54,6 +55,7 @@ export type SuperAdminTabId =
   | 'audit'
   | 'provision'
   | 'branding'
+  | 'security'
   | 'affiliates'
   | 'traffic';
 
@@ -97,6 +99,7 @@ const ADMIN_NAV_GROUPS: Array<{
     label: 'Platform & Governance',
     items: [
       { id: 'etims', domId: 'superadmin-tab-etims-btn', label: 'eTIMS Outbox', group: 'Platform & Governance', icon: ShieldCheck, restricted: true },
+      { id: 'security', domId: 'superadmin-tab-security-btn', label: 'Account Security', group: 'Platform & Governance', icon: KeyRound },
       { id: 'branding', domId: 'superadmin-tab-branding-btn', label: 'Platform Branding', group: 'Platform & Governance', icon: Palette },
       { id: 'audit', domId: 'superadmin-tab-audit-btn', label: 'Write Audit Log', group: 'Platform & Governance', icon: FileText },
     ],
@@ -2326,6 +2329,11 @@ export const SuperAdminDashboardModal: React.FC<SuperAdminDashboardModalProps> =
             {/* TAB 9: PLATFORM BRANDING & ASSETS                              */}
             {/* ============================================================== */}
             {activeTab === 'branding' && <SuperAdminBrandingTab />}
+
+            {/* ============================================================== */}
+            {/* TAB 10: ACCOUNT SECURITY POLICY                                */}
+            {/* ============================================================== */}
+            {activeTab === 'security' && <SuperAdminAccountSecurityTab />}
           </div>
         </div>
       </div>

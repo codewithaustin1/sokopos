@@ -7,7 +7,48 @@ import {
   clearCapturedReferralCode,
   claimPendingReferral,
   recordReferralAttribution,
+  fetchEmailOtpCapabilities,
+  verifyPasswordOtpGrant,
 } from '../lib/affiliateService';
+
+const PWD_OTP_SESSION_PREFIX = 'sokopos_pwd_otp_verified:';
+
+function markPasswordOtpSessionVerified(email: string): void {
+  try {
+    if (typeof window !== 'undefined' && email) {
+      sessionStorage.setItem(`${PWD_OTP_SESSION_PREFIX}${email.trim().toLowerCase()}`, 'true');
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function hasPasswordOtpSessionVerified(email: string): boolean {
+  try {
+    if (typeof window !== 'undefined' && email) {
+      return sessionStorage.getItem(`${PWD_OTP_SESSION_PREFIX}${email.trim().toLowerCase()}`) === 'true';
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return false;
+}
+
+function clearAllPasswordOtpSessionMarkers(): void {
+  try {
+    if (typeof window === 'undefined') return;
+    const keysToRemove: string[] = [];
+    for (let i = 0; i < sessionStorage.length; i++) {
+      const k = sessionStorage.key(i);
+      if (k && k.startsWith(PWD_OTP_SESSION_PREFIX)) {
+        keysToRemove.push(k);
+      }
+    }
+    keysToRemove.forEach((k) => sessionStorage.removeItem(k));
+  } catch {
+    // ignore storage errors
+  }
+}
 import { trackPlatformEvent } from '../lib/telemetryService';
 import { resolveApiUrl } from '../lib/apiConfig';
 import {
@@ -423,7 +464,8 @@ interface PosContextType {
     emailInput: string,
     passwordInput: string,
     isSignUpMode?: boolean,
-    customStoreName?: string
+    customStoreName?: string,
+    verifiedOtpGrantToken?: string
   ) => Promise<{ success: boolean; requiresVerification?: boolean; email?: string; error?: string }>;
   loginWithFirebaseEmailOtp: (
     customToken: string
@@ -2146,6 +2188,32 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         const expirationTime = tokenResult?.expirationTime
           ? new Date(tokenResult.expirationTime).getTime()
           : Date.now() + 3600 * 1000;
+
+        const signInProvider =
+          tokenResult?.signInProvider || (tokenResult?.claims as any)?.firebase?.sign_in_provider;
+        if (
+          isOnlineRef.current &&
+          signInProvider === 'password' &&
+          !hasPasswordOtpSessionVerified(normalizedEmail)
+        ) {
+          const otpCaps = await fetchEmailOtpCapabilities().catch(() => null);
+          if (authTransitionEpochRef.current !== eventEpoch || isTearingDownSessionRef.current || activeManualLoginRef.current) {
+            return;
+          }
+          if (otpCaps?.mandatoryEmailPasswordOtp) {
+            await firebaseSignOut(auth).catch(() => {});
+            localStorage.setItem(STORAGE_KEYS.IS_LOGGED_OUT, 'true');
+            setFirebaseUser(null);
+            setFirebaseEmailVerifiedState(false);
+            setCurrentUser(null);
+            setIsFirebaseAuthLoading(false);
+            showToast(
+              'Mandatory 6-digit email verification is required for every password sign-in. Please sign in again.',
+              'info'
+            );
+            return;
+          }
+        }
 
         const pendingStoreName = sessionStorage.getItem('sokopos_pending_store_name') || undefined;
         if (pendingStoreName) {
@@ -16160,7 +16228,8 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     emailInput: string,
     passwordInput: string,
     isSignUpMode: boolean = false,
-    customStoreName?: string
+    customStoreName?: string,
+    verifiedOtpGrantToken?: string
   ): Promise<{ success: boolean; requiresVerification?: boolean; email?: string; error?: string }> =>
     runSerializedAuthOp(async () => {
       const email = emailInput.trim().toLowerCase();
@@ -16172,6 +16241,35 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
 
       if (password.length < 6) {
         return { success: false, error: 'Password must be at least 6 characters long.' };
+      }
+
+      if (!isSignUpMode && isOnlineRef.current) {
+        const otpCaps = await fetchEmailOtpCapabilities().catch(() => null);
+        if (otpCaps?.mandatoryEmailPasswordOtp) {
+          if (!otpCaps.emailProviderConfigured) {
+            return {
+              success: false,
+              error:
+                'Mandatory 6-digit email verification is required for password logins, but email delivery is not configured on this server. Sign-in is blocked until Platform Support configures email delivery.',
+            };
+          }
+          if (!verifiedOtpGrantToken) {
+            return {
+              success: false,
+              error: '6-digit email verification is required before completing sign-in.',
+            };
+          }
+          const grantCheck = await verifyPasswordOtpGrant(email, verifiedOtpGrantToken);
+          if (!grantCheck.valid) {
+            return {
+              success: false,
+              error:
+                grantCheck.error ||
+                'Your 6-digit verification session expired. Please request a fresh code.',
+            };
+          }
+          markPasswordOtpSessionVerified(email);
+        }
       }
 
       const hadPriorUser = Boolean(currentUserRef.current);
@@ -16717,6 +16815,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       setFirebaseEmailVerifiedState(true);
 
       const normalizedEmail = refreshedUser.email!.toLowerCase().trim();
+      markPasswordOtpSessionVerified(normalizedEmail);
       const isSuperAdminEmail = normalizedEmail === SUPER_ADMIN_EMAIL.toLowerCase();
       const pendingStoreName = sessionStorage.getItem('sokopos_pending_store_name') || undefined;
       if (pendingStoreName) {
@@ -19660,6 +19759,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
 
         // 2. Clear auth identity, staff token, and pagination/search caches prior to Firebase sign-out
         clearStaffTerminalToken();
+        clearAllPasswordOtpSessionMarkers();
         setFirebaseUser(null);
         setFirebaseEmailVerifiedState(false);
         setPendingVerificationEmail(null);

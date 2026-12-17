@@ -507,6 +507,22 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
     return caller;
   }
 
+  async function requirePlatformSupportOrSuperAdminCaller(
+    req: express.Request,
+    res: express.Response
+  ): Promise<AuthenticatedCaller | null> {
+    const caller = await requireVerifiedCaller(req, res);
+    if (!caller) return null;
+    if (caller.isSuperAdmin) return caller;
+    const userDoc = await getFirestoreDoc('users', caller.uid, caller.bearerToken);
+    const role = String(userDoc?.role || '').trim();
+    if (role === 'super_admin' || role === 'platform_support') {
+      return caller;
+    }
+    res.status(403).json({ error: 'Platform Support or Super Admin privileges required.' });
+    return null;
+  }
+
   type TenantAccessDeniedReason =
     | 'missing_business_id'
     | 'demo_store'
@@ -4433,7 +4449,11 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
     return resolved.rawSecret;
   }
 
-  type ServerEmailOtpPurpose = 'passwordless_login' | 'step_up_2fa' | 'password_reset';
+  type ServerEmailOtpPurpose =
+    | 'passwordless_login'
+    | 'step_up_2fa'
+    | 'password_reset'
+    | 'email_password_2fa';
 
   interface StoredEmailOtpChallenge {
     email: string;
@@ -4445,6 +4465,199 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
     attempts: number;
     maxAttempts: number;
     createdAt: number;
+    uid?: string;
+  }
+
+  interface ServerAuthSecurityPolicy {
+    id: 'auth_security';
+    mandatoryEmailPasswordOtp: boolean;
+    enforceScope: 'owners_and_partners';
+    updatedAt: string;
+    updatedBy: string | null;
+  }
+
+  const PLATFORM_AUTH_SECURITY_R2_KEY = 'platform/auth/auth_security_policy.json';
+  const AUTH_SECURITY_POLICY_CACHE_TTL_MS = 15_000;
+  let cachedAuthSecurityPolicy: { policy: ServerAuthSecurityPolicy; fetchedAt: number } | null = null;
+
+  function isResendConfiguredServer(): boolean {
+    const resendApiKey = (process.env.RESEND_API_KEY || '').trim();
+    return Boolean(resendApiKey && resendApiKey !== 'MY_RESEND_API_KEY');
+  }
+
+  function normalizeServerAuthSecurityPolicy(raw: any): ServerAuthSecurityPolicy {
+    return {
+      id: 'auth_security',
+      mandatoryEmailPasswordOtp: Boolean(raw?.mandatoryEmailPasswordOtp),
+      enforceScope: 'owners_and_partners',
+      updatedAt: typeof raw?.updatedAt === 'string' ? raw.updatedAt : '',
+      updatedBy: typeof raw?.updatedBy === 'string' && raw.updatedBy.trim() ? raw.updatedBy.trim() : null,
+    };
+  }
+
+  async function getServerAuthSecurityPolicy(
+    preferredBearerToken?: string,
+    forceRefresh = false
+  ): Promise<ServerAuthSecurityPolicy> {
+    if (
+      !forceRefresh &&
+      cachedAuthSecurityPolicy &&
+      Date.now() - cachedAuthSecurityPolicy.fetchedAt < AUTH_SECURITY_POLICY_CACHE_TTL_MS
+    ) {
+      return cachedAuthSecurityPolicy.policy;
+    }
+
+    // 1. Authoritative Firestore platform_settings/auth_security (public-read policy doc)
+    try {
+      let rawFirestoreDoc: Record<string, any> | null = null;
+      if (preferredBearerToken) {
+        rawFirestoreDoc = await getFirestoreDoc('platform_settings', 'auth_security', preferredBearerToken);
+      }
+      if (!rawFirestoreDoc && !getServerFirestoreQuotaStatus().active) {
+        const publicUrl = `${firestoreCollectionUrl('platform_settings')}/auth_security${
+          firebaseWebApiKey ? `?key=${encodeURIComponent(firebaseWebApiKey)}` : ''
+        }`;
+        const resp = await fetch(publicUrl);
+        if (resp.ok) {
+          const json = await resp.json();
+          rawFirestoreDoc = fromFirestoreDoc(json);
+        } else if (resp.status === 404) {
+          const fallbackPolicy = normalizeServerAuthSecurityPolicy({ mandatoryEmailPasswordOtp: false });
+          cachedAuthSecurityPolicy = { policy: fallbackPolicy, fetchedAt: Date.now() };
+          return fallbackPolicy;
+        }
+      }
+      if (rawFirestoreDoc) {
+        const normalized = normalizeServerAuthSecurityPolicy(rawFirestoreDoc);
+        cachedAuthSecurityPolicy = { policy: normalized, fetchedAt: Date.now() };
+        return normalized;
+      }
+    } catch {
+      // fall through to R2 mirror / cached policy
+    }
+
+    // 2. R2 mirror fallback
+    if (getR2ConfigStatus().configured) {
+      try {
+        const r2Doc = await getJsonFromR2<ServerAuthSecurityPolicy>(PLATFORM_AUTH_SECURITY_R2_KEY);
+        if (r2Doc) {
+          const normalized = normalizeServerAuthSecurityPolicy(r2Doc);
+          cachedAuthSecurityPolicy = { policy: normalized, fetchedAt: Date.now() };
+          return normalized;
+        }
+      } catch {
+        // ignore R2 errors
+      }
+    }
+
+    // Fail-safe: keep last known cached policy if available rather than downgrading
+    if (cachedAuthSecurityPolicy) {
+      return cachedAuthSecurityPolicy.policy;
+    }
+    return normalizeServerAuthSecurityPolicy({ mandatoryEmailPasswordOtp: false });
+  }
+
+  async function signPasswordOtpChallengeToken(payload: {
+    email: string;
+    uid: string;
+    exp: number;
+  }): Promise<string> {
+    const hmacKey = await getEmailOtpHmacKey();
+    const encoded = base64UrlEncode(JSON.stringify(payload));
+    const sig = crypto
+      .createHmac('sha256', hmacKey)
+      .update(`pwd2fa_challenge::${encoded}`)
+      .digest('hex');
+    return `${encoded}.${sig}`;
+  }
+
+  async function verifyPasswordOtpChallengeToken(token: string): Promise<{
+    email: string;
+    uid: string;
+    exp: number;
+  } | null> {
+    const parts = String(token || '').split('.');
+    if (parts.length !== 2) return null;
+    const [encoded, providedSig] = parts;
+    if (!encoded || !/^[a-f0-9]{64}$/i.test(providedSig)) return null;
+    const hmacKey = await getEmailOtpHmacKey();
+    const expectedSig = crypto
+      .createHmac('sha256', hmacKey)
+      .update(`pwd2fa_challenge::${encoded}`)
+      .digest('hex');
+    const a = Buffer.from(expectedSig, 'hex');
+    const b = Buffer.from(providedSig, 'hex');
+    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
+    try {
+      const b64 = encoded.replace(/-/g, '+').replace(/_/g, '/');
+      const padded = b64 + '='.repeat((4 - (b64.length % 4)) % 4);
+      const parsed = JSON.parse(Buffer.from(padded, 'base64').toString('utf8'));
+      if (
+        !parsed ||
+        typeof parsed.email !== 'string' ||
+        typeof parsed.uid !== 'string' ||
+        typeof parsed.exp !== 'number'
+      ) {
+        return null;
+      }
+      if (Date.now() > parsed.exp) return null;
+      return parsed;
+    } catch {
+      return null;
+    }
+  }
+
+  async function signPasswordOtpGrantToken(payload: {
+    jti: string;
+    email: string;
+    uid: string;
+    exp: number;
+  }): Promise<string> {
+    const hmacKey = await getEmailOtpHmacKey();
+    const encoded = base64UrlEncode(JSON.stringify(payload));
+    const sig = crypto
+      .createHmac('sha256', hmacKey)
+      .update(`pwd2fa_grant::${encoded}`)
+      .digest('hex');
+    return `${encoded}.${sig}`;
+  }
+
+  async function verifyPasswordOtpGrantToken(token: string): Promise<{
+    jti: string;
+    email: string;
+    uid: string;
+    exp: number;
+  } | null> {
+    const parts = String(token || '').split('.');
+    if (parts.length !== 2) return null;
+    const [encoded, providedSig] = parts;
+    if (!encoded || !/^[a-f0-9]{64}$/i.test(providedSig)) return null;
+    const hmacKey = await getEmailOtpHmacKey();
+    const expectedSig = crypto
+      .createHmac('sha256', hmacKey)
+      .update(`pwd2fa_grant::${encoded}`)
+      .digest('hex');
+    const a = Buffer.from(expectedSig, 'hex');
+    const b = Buffer.from(providedSig, 'hex');
+    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
+    try {
+      const b64 = encoded.replace(/-/g, '+').replace(/_/g, '/');
+      const padded = b64 + '='.repeat((4 - (b64.length % 4)) % 4);
+      const parsed = JSON.parse(Buffer.from(padded, 'base64').toString('utf8'));
+      if (
+        !parsed ||
+        typeof parsed.jti !== 'string' ||
+        typeof parsed.email !== 'string' ||
+        typeof parsed.uid !== 'string' ||
+        typeof parsed.exp !== 'number'
+      ) {
+        return null;
+      }
+      if (Date.now() > parsed.exp) return null;
+      return parsed;
+    } catch {
+      return null;
+    }
   }
 
   interface StoredPasswordResetToken {
@@ -4572,6 +4785,7 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
             attempts: Number(remote.attempts || 0),
             maxAttempts: Number(remote.maxAttempts || EMAIL_OTP_MAX_ATTEMPTS),
             createdAt: Number(remote.createdAt || Date.now()),
+            uid: typeof remote.uid === 'string' ? remote.uid : undefined,
           };
           ephemeralOtpStore.set(key, cleanRecord);
           return { record: cleanRecord, etag: meta.etag, useCloud: true };
@@ -4950,14 +5164,105 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
     statusCode: 429,
   });
 
-  app.get('/api/auth/otp/capabilities', (_req, res) => {
+  async function dispatchEmailOtpViaResend(params: {
+    cleanEmail: string;
+    otp: string;
+    purpose: ServerEmailOtpPurpose;
+  }): Promise<{ ok: boolean; status?: number; code?: string; error?: string }> {
     const resendApiKey = (process.env.RESEND_API_KEY || '').trim();
-    const isResendKeySet = Boolean(resendApiKey && resendApiKey !== 'MY_RESEND_API_KEY');
+    if (!resendApiKey || resendApiKey === 'MY_RESEND_API_KEY') {
+      return {
+        ok: false,
+        status: 503,
+        code: 'EMAIL_PROVIDER_UNCONFIGURED',
+        error:
+          'Email delivery is not configured on this server yet. Add RESEND_API_KEY (and optional RESEND_FROM_EMAIL) in AI Studio Secrets.',
+      };
+    }
+
+    const fromEmail = (process.env.RESEND_FROM_EMAIL || '').trim() || 'SokoPoS <onboarding@resend.dev>';
+    const isPasswordReset = params.purpose === 'password_reset';
+    const isPassword2fa = params.purpose === 'email_password_2fa' || params.purpose === 'step_up_2fa';
+    const subject = isPasswordReset
+      ? `Reset your SokoPoS password — Code: ${params.otp}`
+      : isPassword2fa
+      ? `SokoPoS sign-in security code: ${params.otp}`
+      : `Your SokoPoS sign-in code: ${params.otp}`;
+    const headingText = isPasswordReset
+      ? 'Reset Your SokoPoS Password'
+      : isPassword2fa
+      ? 'Confirm Your SokoPoS Sign-In'
+      : 'SokoPoS Verification Code';
+    const leadCopy = isPasswordReset
+      ? 'Use the 6-digit verification code below to confirm your identity and set a new password for your SokoPoS account. This code expires in <strong>10 minutes</strong>.'
+      : isPassword2fa
+      ? 'Your password was verified. Enter the 6-digit verification code below to finish signing in to your SokoPoS account. This code expires in <strong>10 minutes</strong>.'
+      : 'Use the 6-digit verification code below to sign in to your SokoPoS account. This code expires in <strong>10 minutes</strong>.';
+    const footerCopy = isPasswordReset
+      ? 'If you did not request a password reset, you can safely ignore this email—your existing password will remain unchanged.'
+      : 'If you did not attempt to sign in, change your password immediately and never share this code with anyone.';
+    const htmlBody = `
+        <div style="font-family:Inter,system-ui,-apple-system,sans-serif;max-width:480px;margin:0 auto;padding:24px;background:#ffffff;border:1px solid #e2e8f0;border-radius:12px;color:#0f172a;">
+          <h2 style="margin:0 0 8px;font-size:20px;font-weight:800;color:#090d16;">${headingText}</h2>
+          <p style="margin:0 0 20px;font-size:14px;line-height:1.5;color:#475569;">
+            ${leadCopy}
+          </p>
+          <div style="padding:18px 20px;background:#f8fafc;border:1px solid #cbd5e1;border-radius:10px;text-align:center;margin-bottom:20px;">
+            <span style="font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:32px;font-weight:800;letter-spacing:0.28em;color:#059669;">${params.otp}</span>
+          </div>
+          <p style="margin:0;font-size:12px;line-height:1.5;color:#64748b;">
+            ${footerCopy}
+          </p>
+        </div>
+      `;
+    const textBody = isPasswordReset
+      ? `Your SokoPoS password reset code is ${params.otp}. It expires in 10 minutes. If you did not request a password reset, ignore this email.`
+      : `Your SokoPoS sign-in verification code is ${params.otp}. It expires in 10 minutes. If you did not attempt to sign in, change your password immediately.`;
+
+    const resendResp = await fetch('https://api.resend.com/emails', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${resendApiKey}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        from: fromEmail,
+        to: [params.cleanEmail],
+        subject,
+        html: htmlBody,
+        text: textBody,
+        headers: {
+          'X-Entity-Ref-ID': crypto.randomUUID(),
+        },
+      }),
+    });
+
+    if (!resendResp.ok) {
+      const resendErr: any = await resendResp.json().catch(() => ({}));
+      console.warn(`Resend API error (${resendResp.status}):`, resendErr?.message || resendErr?.name || 'Unknown error');
+      return {
+        ok: false,
+        status: 502,
+        code: 'EMAIL_DELIVERY_FAILED',
+        error:
+          resendErr?.message ||
+          'Resend could not deliver the verification email. Check RESEND_API_KEY and RESEND_FROM_EMAIL domain settings.',
+      };
+    }
+
+    return { ok: true };
+  }
+
+  app.get('/api/auth/otp/capabilities', async (_req, res) => {
+    const isResendKeySet = isResendConfiguredServer();
     const hasServiceAccount = hasServiceAccountCredentials();
+    const policy = await getServerAuthSecurityPolicy();
     return res.json({
       emailProviderConfigured: isResendKeySet,
       customTokenConfigured: hasServiceAccount,
       passwordResetOtpConfigured: isResendKeySet && hasServiceAccount,
+      mandatoryEmailPasswordOtp: Boolean(policy.mandatoryEmailPasswordOtp),
+      enforceScope: policy.enforceScope,
       provider: 'resend',
       otpDigits: 6,
       ttlSeconds: Math.floor(EMAIL_OTP_TTL_MS / 1000),
@@ -4965,15 +5270,301 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
     });
   });
 
+  app.get('/api/admin/auth-security', async (req, res) => {
+    try {
+      const caller = await requirePlatformSupportOrSuperAdminCaller(req, res);
+      if (!caller) return;
+
+      const policy = await getServerAuthSecurityPolicy(caller.bearerToken, true);
+      return res.json({
+        success: true,
+        policy,
+        emailProviderConfigured: isResendConfiguredServer(),
+      });
+    } catch (err: any) {
+      console.error('Error in GET /api/admin/auth-security:', err);
+      return res.status(500).json({ error: err?.message || 'Failed to load account security policy.' });
+    }
+  });
+
+  app.post('/api/admin/auth-security', async (req, res) => {
+    try {
+      const caller = await requirePlatformSupportOrSuperAdminCaller(req, res);
+      if (!caller) return;
+
+      const { mandatoryEmailPasswordOtp } = req.body || {};
+      if (typeof mandatoryEmailPasswordOtp !== 'boolean') {
+        return res.status(400).json({
+          success: false,
+          error: 'mandatoryEmailPasswordOtp boolean is required.',
+        });
+      }
+
+      const prevPolicy = await getServerAuthSecurityPolicy(caller.bearerToken, true);
+      const nextPolicy: ServerAuthSecurityPolicy = {
+        id: 'auth_security',
+        mandatoryEmailPasswordOtp,
+        enforceScope: 'owners_and_partners',
+        updatedAt: new Date().toISOString(),
+        updatedBy: caller.email,
+      };
+
+      const firestoreOk = await patchFirestoreDoc(
+        'platform_settings',
+        'auth_security',
+        nextPolicy,
+        ['id', 'mandatoryEmailPasswordOtp', 'enforceScope', 'updatedAt', 'updatedBy'],
+        caller.bearerToken
+      );
+
+      let r2Ok = false;
+      if (getR2ConfigStatus().configured) {
+        const uploaded = await putJsonToR2({
+          objectKey: PLATFORM_AUTH_SECURITY_R2_KEY,
+          data: nextPolicy,
+          cacheControl: 'private, no-store, max-age=0',
+        }).catch(() => null);
+        r2Ok = Boolean(uploaded);
+      }
+
+      if (!firestoreOk && !r2Ok) {
+        return res.status(500).json({
+          success: false,
+          error: 'Could not persist account security policy to cloud storage. Please try again.',
+        });
+      }
+
+      cachedAuthSecurityPolicy = { policy: nextPolicy, fetchedAt: Date.now() };
+      return res.json({
+        success: true,
+        policy: nextPolicy,
+        previousEnabled: Boolean(prevPolicy.mandatoryEmailPasswordOtp),
+        emailProviderConfigured: isResendConfiguredServer(),
+      });
+    } catch (err: any) {
+      console.error('Error in POST /api/admin/auth-security:', err);
+      return res.status(500).json({
+        success: false,
+        error: err?.message || 'Failed to update account security policy.',
+      });
+    }
+  });
+
+  app.post('/api/auth/otp/password-initiate', otpSendLimiter, async (req, res) => {
+    try {
+      const { email, password } = req.body || {};
+      const cleanEmail = String(email || '').trim().toLowerCase();
+      const rawPassword = typeof password === 'string' ? password.trim() : '';
+
+      if (!cleanEmail || !isValidEmailAddress(cleanEmail)) {
+        return res.status(400).json({
+          success: false,
+          code: 'INVALID_EMAIL',
+          error: 'Please enter a valid email address.',
+        });
+      }
+
+      if (!rawPassword || rawPassword.length < 6 || rawPassword.length > 128) {
+        return res.status(400).json({
+          success: false,
+          code: 'INVALID_PASSWORD',
+          error: 'Password must be between 6 and 128 characters long.',
+        });
+      }
+
+      const policy = await getServerAuthSecurityPolicy(undefined, true);
+      if (!policy.mandatoryEmailPasswordOtp) {
+        return res.json({
+          success: true,
+          otpRequired: false,
+          mandatoryEmailPasswordOtp: false,
+        });
+      }
+
+      // Strict fail-closed enforcement when mandatory OTP is ON
+      if (!isResendConfiguredServer()) {
+        return res.status(503).json({
+          success: false,
+          otpRequired: true,
+          code: 'EMAIL_PROVIDER_UNCONFIGURED',
+          error:
+            'Mandatory 6-digit email verification is required for password logins, but email delivery is not configured. Sign-in is blocked until Platform Support configures email delivery.',
+        });
+      }
+
+      if (!firebaseWebApiKey) {
+        return res.status(503).json({
+          success: false,
+          code: 'AUTH_PROVIDER_UNAVAILABLE',
+          error: 'Authentication service is temporarily unavailable.',
+        });
+      }
+
+      // Validate password server-side via Firebase Identity Toolkit REST without creating a client session
+      const signInResp = await fetch(
+        `https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=${encodeURIComponent(firebaseWebApiKey)}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            email: cleanEmail,
+            password: rawPassword,
+            returnSecureToken: true,
+          }),
+        }
+      );
+
+      const signInData: any = await signInResp.json().catch(() => ({}));
+      if (!signInResp.ok || !signInData?.idToken) {
+        const fbCode = String(signInData?.error?.message || '').toUpperCase();
+        if (fbCode.includes('TOO_MANY_ATTEMPTS_TRY_LATER')) {
+          return res.status(429).json({
+            success: false,
+            code: 'TOO_MANY_ATTEMPTS',
+            error: 'Too many failed attempts. Please wait a moment or reset your password.',
+          });
+        }
+        if (fbCode.includes('USER_DISABLED')) {
+          return res.status(403).json({
+            success: false,
+            code: 'USER_DISABLED',
+            error: 'This account has been disabled. Contact Platform Support.',
+          });
+        }
+        return res.status(401).json({
+          success: false,
+          code: 'INVALID_CREDENTIALS',
+          error: 'Incorrect password or email. Please check your credentials and try again.',
+        });
+      }
+
+      const verifiedUser = await verifyFirebaseIdToken(String(signInData.idToken));
+      if (!verifiedUser) {
+        return res.status(401).json({
+          success: false,
+          code: 'INVALID_CREDENTIALS',
+          error: 'Could not verify your account credentials. Please try again.',
+        });
+      }
+
+      // Unverified email accounts must still complete standard email-link verification first
+      if (!verifiedUser.emailVerified && verifiedUser.uid !== SUPER_ADMIN_UID) {
+        return res.json({
+          success: true,
+          otpRequired: false,
+          requiresEmailVerificationLink: true,
+          email: verifiedUser.email,
+        });
+      }
+
+      const key = `${cleanEmail}::email_password_2fa`;
+      const { record: existing } = await loadOtpChallengeFromCloud(key);
+      const now = Date.now();
+      const challengeToken = await signPasswordOtpChallengeToken({
+        email: cleanEmail,
+        uid: verifiedUser.uid,
+        exp: now + EMAIL_OTP_TTL_MS,
+      });
+
+      if (existing && now < existing.resendAfter && existing.expiresAt > now) {
+        return res.json({
+          success: true,
+          otpRequired: true,
+          reusedActiveChallenge: true,
+          email: cleanEmail,
+          challengeToken,
+          expiresInSeconds: Math.max(1, Math.ceil((existing.expiresAt - now) / 1000)),
+          resendCooldownSeconds: Math.max(1, Math.ceil((existing.resendAfter - now) / 1000)),
+        });
+      }
+
+      const otp = crypto.randomInt(100000, 1000000).toString();
+      const salt = crypto.randomBytes(16).toString('hex');
+      const otpHmac = await computeEmailOtpHmac(cleanEmail, 'email_password_2fa', salt, otp);
+
+      const newChallenge: StoredEmailOtpChallenge = {
+        email: cleanEmail,
+        purpose: 'email_password_2fa',
+        salt,
+        otpHmac,
+        expiresAt: now + EMAIL_OTP_TTL_MS,
+        resendAfter: now + EMAIL_OTP_RESEND_COOLDOWN_MS,
+        attempts: 0,
+        maxAttempts: EMAIL_OTP_MAX_ATTEMPTS,
+        createdAt: now,
+        uid: verifiedUser.uid,
+      };
+      await saveOtpChallengeToCloud(key, newChallenge);
+
+      const emailResult = await dispatchEmailOtpViaResend({
+        cleanEmail,
+        otp,
+        purpose: 'email_password_2fa',
+      });
+      if (!emailResult.ok) {
+        await saveOtpChallengeToCloud(key, null);
+        return res.status(emailResult.status || 502).json({
+          success: false,
+          otpRequired: true,
+          code: emailResult.code || 'EMAIL_DELIVERY_FAILED',
+          error:
+            emailResult.error ||
+            'Could not send the mandatory 6-digit verification email. Sign-in is blocked until email delivery succeeds.',
+        });
+      }
+
+      return res.json({
+        success: true,
+        otpRequired: true,
+        email: cleanEmail,
+        challengeToken,
+        expiresInSeconds: Math.floor(EMAIL_OTP_TTL_MS / 1000),
+        resendCooldownSeconds: Math.floor(EMAIL_OTP_RESEND_COOLDOWN_MS / 1000),
+      });
+    } catch (err: any) {
+      console.error('Error in /api/auth/otp/password-initiate:', err);
+      return res.status(500).json({
+        success: false,
+        code: 'OTP_INITIATE_ERROR',
+        error: err?.message || 'Could not initiate verification code.',
+      });
+    }
+  });
+
+  app.post('/api/auth/otp/verify-grant', async (req, res) => {
+    try {
+      const { email, otpGrantToken } = req.body || {};
+      const cleanEmail = String(email || '').trim().toLowerCase();
+      const parsed = await verifyPasswordOtpGrantToken(String(otpGrantToken || '').trim());
+      if (!parsed || !cleanEmail || parsed.email !== cleanEmail) {
+        return res.status(401).json({
+          success: false,
+          valid: false,
+          error: 'Verification grant is missing or expired.',
+        });
+      }
+      return res.json({
+        success: true,
+        valid: true,
+        email: parsed.email,
+        uid: parsed.uid,
+      });
+    } catch {
+      return res.status(401).json({ success: false, valid: false });
+    }
+  });
+
   app.post('/api/auth/otp/send', otpSendLimiter, async (req, res) => {
     try {
-      const { email, purpose: rawPurpose } = req.body || {};
+      const { email, purpose: rawPurpose, challengeToken } = req.body || {};
       const cleanEmail = String(email || '').trim().toLowerCase();
       const purpose: ServerEmailOtpPurpose =
         rawPurpose === 'step_up_2fa'
           ? 'step_up_2fa'
           : rawPurpose === 'password_reset'
           ? 'password_reset'
+          : rawPurpose === 'email_password_2fa'
+          ? 'email_password_2fa'
           : 'passwordless_login';
 
       if (!cleanEmail || !isValidEmailAddress(cleanEmail)) {
@@ -4982,6 +5573,17 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
           code: 'INVALID_EMAIL',
           error: 'Please enter a valid email address.',
         });
+      }
+
+      if (purpose === 'email_password_2fa') {
+        const parsedChallenge = await verifyPasswordOtpChallengeToken(String(challengeToken || ''));
+        if (!parsedChallenge || parsedChallenge.email !== cleanEmail) {
+          return res.status(401).json({
+            success: false,
+            code: 'CHALLENGE_EXPIRED',
+            error: 'Your sign-in verification session expired. Please re-enter your password.',
+          });
+        }
       }
 
       if ((purpose === 'passwordless_login' || purpose === 'password_reset') && !hasServiceAccountCredentials()) {
@@ -4995,8 +5597,7 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
         });
       }
 
-      const resendApiKey = (process.env.RESEND_API_KEY || '').trim();
-      if (!resendApiKey || resendApiKey === 'MY_RESEND_API_KEY') {
+      if (!isResendConfiguredServer()) {
         return res.status(503).json({
           success: false,
           code: 'EMAIL_PROVIDER_UNCONFIGURED',
@@ -5053,70 +5654,23 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
         attempts: 0,
         maxAttempts: EMAIL_OTP_MAX_ATTEMPTS,
         createdAt: now,
+        ...(existing?.uid ? { uid: existing.uid } : {}),
       };
       await saveOtpChallengeToCloud(key, newChallenge);
 
-      const fromEmail = (process.env.RESEND_FROM_EMAIL || '').trim() || 'SokoPoS <onboarding@resend.dev>';
-      const isPasswordReset = purpose === 'password_reset';
-      const subject = isPasswordReset
-        ? `Reset your SokoPoS password — Code: ${otp}`
-        : `Your SokoPoS sign-in code: ${otp}`;
-      const headingText = isPasswordReset ? 'Reset Your SokoPoS Password' : 'SokoPoS Verification Code';
-      const leadCopy = isPasswordReset
-        ? 'Use the 6-digit verification code below to confirm your identity and set a new password for your SokoPoS account. This code expires in <strong>10 minutes</strong>.'
-        : 'Use the 6-digit verification code below to sign in to your SokoPoS account. This code expires in <strong>10 minutes</strong>.';
-      const footerCopy = isPasswordReset
-        ? 'If you did not request a password reset, you can safely ignore this email—your existing password will remain unchanged.'
-        : 'If you did not request this code, you can safely ignore this email. Never share this code with anyone.';
-      const htmlBody = `
-        <div style="font-family:Inter,system-ui,-apple-system,sans-serif;max-width:480px;margin:0 auto;padding:24px;background:#ffffff;border:1px solid #e2e8f0;border-radius:12px;color:#0f172a;">
-          <h2 style="margin:0 0 8px;font-size:20px;font-weight:800;color:#090d16;">${headingText}</h2>
-          <p style="margin:0 0 20px;font-size:14px;line-height:1.5;color:#475569;">
-            ${leadCopy}
-          </p>
-          <div style="padding:18px 20px;background:#f8fafc;border:1px solid #cbd5e1;border-radius:10px;text-align:center;margin-bottom:20px;">
-            <span style="font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:32px;font-weight:800;letter-spacing:0.28em;color:#059669;">${otp}</span>
-          </div>
-          <p style="margin:0;font-size:12px;line-height:1.5;color:#64748b;">
-            ${footerCopy}
-          </p>
-        </div>
-      `;
-      const textBody = isPasswordReset
-        ? `Your SokoPoS password reset code is ${otp}. It expires in 10 minutes. If you did not request a password reset, ignore this email.`
-        : `Your SokoPoS sign-in code is ${otp}. It expires in 10 minutes. If you did not request this code, ignore this email.`;
-
-      const resendResp = await fetch('https://api.resend.com/emails', {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${resendApiKey}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          from: fromEmail,
-          to: [cleanEmail],
-          subject,
-          html: htmlBody,
-          text: textBody,
-          headers: {
-            'X-Entity-Ref-ID': crypto.randomUUID(),
-          },
-        }),
-      });
-
-      if (!resendResp.ok) {
-        const resendErr: any = await resendResp.json().catch(() => ({}));
-        console.warn(`Resend API error (${resendResp.status}):`, resendErr?.message || resendErr?.name || 'Unknown error');
+      const emailResult = await dispatchEmailOtpViaResend({ cleanEmail, otp, purpose });
+      if (!emailResult.ok) {
         await saveOtpChallengeToCloud(key, null);
-        return res.status(502).json({
+        return res.status(emailResult.status || 502).json({
           success: false,
-          code: 'EMAIL_DELIVERY_FAILED',
+          code: emailResult.code || 'EMAIL_DELIVERY_FAILED',
           error:
-            resendErr?.message ||
+            emailResult.error ||
             'Resend could not deliver the verification email. Check RESEND_API_KEY and RESEND_FROM_EMAIL domain settings.',
         });
       }
 
+      const isPasswordReset = purpose === 'password_reset';
       return res.json({
         success: true,
         message: isPasswordReset
@@ -5137,7 +5691,7 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
 
   app.post('/api/auth/otp/verify', otpVerifyLimiter, async (req, res) => {
     try {
-      const { email, otp, purpose: rawPurpose } = req.body || {};
+      const { email, otp, purpose: rawPurpose, challengeToken } = req.body || {};
       const cleanEmail = String(email || '').trim().toLowerCase();
       const cleanOtp = String(otp || '').trim();
       const purpose: ServerEmailOtpPurpose =
@@ -5145,6 +5699,8 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
           ? 'step_up_2fa'
           : rawPurpose === 'password_reset'
           ? 'password_reset'
+          : rawPurpose === 'email_password_2fa'
+          ? 'email_password_2fa'
           : 'passwordless_login';
 
       if (!cleanEmail || !isValidEmailAddress(cleanEmail)) {
@@ -5161,6 +5717,18 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
           code: 'INVALID_OTP_FORMAT',
           error: 'Please enter the full 6-digit verification code.',
         });
+      }
+
+      let parsedChallenge: { email: string; uid: string; exp: number } | null = null;
+      if (purpose === 'email_password_2fa') {
+        parsedChallenge = await verifyPasswordOtpChallengeToken(String(challengeToken || ''));
+        if (!parsedChallenge || parsedChallenge.email !== cleanEmail) {
+          return res.status(401).json({
+            success: false,
+            code: 'CHALLENGE_EXPIRED',
+            error: 'Your sign-in verification session expired. Please re-enter your password.',
+          });
+        }
       }
 
       const key = `${cleanEmail}::${purpose}`;
@@ -5222,6 +5790,31 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
           success: false,
           code: 'OTP_EXPIRED',
           error: 'This verification code has already been used. Please request a new 6-digit code.',
+        });
+      }
+
+      if (purpose === 'email_password_2fa') {
+        const uid = String(record.uid || parsedChallenge?.uid || '').trim();
+        const otpGrantToken = await signPasswordOtpGrantToken({
+          jti: crypto.randomBytes(16).toString('hex'),
+          email: cleanEmail,
+          uid,
+          exp: Date.now() + 5 * 60 * 1000,
+        });
+        let customToken: string | undefined;
+        if (hasServiceAccountCredentials()) {
+          const minted = await mintFirebaseCustomTokenForEmail(cleanEmail).catch(() => null);
+          if (minted?.ok && minted.customToken) {
+            customToken = minted.customToken;
+          }
+        }
+        return res.json({
+          success: true,
+          verified: true,
+          email: cleanEmail,
+          uid,
+          otpGrantToken,
+          ...(customToken ? { customToken } : {}),
         });
       }
 

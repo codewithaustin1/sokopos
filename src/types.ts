@@ -802,7 +802,7 @@ export interface SuperAdminAuditEntry {
   businessId: string;
   businessName: string;
   action: 'create' | 'update' | 'delete' | 'switch_tenant' | 'provision_business' | 'reconcile' | 'retry' | 'override';
-  recordType: 'product' | 'transaction' | 'user' | 'location' | 'business' | 'stock' | 'payment' | 'etims';
+  recordType: 'product' | 'transaction' | 'user' | 'location' | 'business' | 'stock' | 'payment' | 'etims' | 'security';
   recordId: string;
   description: string;
   beforeValue: unknown;
