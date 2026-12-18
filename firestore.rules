@@ -1047,7 +1047,7 @@ service cloud.firestore {
           request.resource.data.businessId is string &&
           request.resource.data.businessId.size() > 0 &&
           request.resource.data.businessId != 'biz-demo' &&
-          (isEmailVerified() || isStaffPinManager(request.resource.data.businessId)) &&
+          (isEmailVerified() || isStaffPinManager(request.resource.data.businessId) || isStaffPinForTenant(request.resource.data.businessId)) &&
           hasTenantAccess(request.resource.data.businessId) &&
           canAssignCashierRole(request.resource.data.businessId, request.resource.data)
         )
@@ -1059,7 +1059,7 @@ service cloud.firestore {
         (
           resource != null &&
           resource.data.businessId is string &&
-          (isEmailVerified() || isStaffPinManager(resource.data.businessId)) &&
+          (isEmailVerified() || isStaffPinManager(resource.data.businessId) || isStaffPinForTenant(resource.data.businessId)) &&
           hasTenantAccess(resource.data.businessId) &&
           request.resource.data.businessId == resource.data.businessId &&
           canAssignCashierRole(resource.data.businessId, request.resource.data) &&

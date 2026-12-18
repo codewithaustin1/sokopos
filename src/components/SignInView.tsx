@@ -32,6 +32,7 @@ import { LegalTab } from '../data/legalContent';
 import { WhatsAppFloatingButton } from './landing/WhatsAppFloatingButton';
 import { PublicSiteHeader } from './common/PublicSiteHeader';
 import { AppLogo } from './common/AppLogo';
+import { InfiniteMovingCards } from './common/InfiniteMovingCards';
 import { AppFooter } from './common/AppFooter';
 import { InteractiveGradientMesh } from './common/InteractiveGradientMesh';
 import { scrollToTop } from '../utils/scrollUtils';
@@ -73,9 +74,6 @@ const SolutionsGallery = lazyWithRetry(() =>
 );
 const LifecycleShowcase = lazyWithRetry(() =>
   import('./landing/LifecycleShowcase').then((m) => ({ default: m.LifecycleShowcase }))
-);
-const ZeroSetupTcoComparison = lazyWithRetry(() =>
-  import('./landing/ZeroSetupTcoComparison').then((m) => ({ default: m.ZeroSetupTcoComparison }))
 );
 
 // Isolated Animated Counter Subcomponent: Keeps main-thread 60fps by updating the DOM ref directly without React state churn
@@ -157,6 +155,7 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
     loginBgGraphic,
     loginBgGraphicName,
     sectionMedia,
+    partnerLogos,
   } = usePos();
 
   const [activeTab, setActiveTab] = useState<'owner' | 'partner' | 'staff' | 'register'>('owner');
@@ -2636,7 +2635,7 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
         <section className="hidden md:block sp-s sp-reveal scroll-mt-20" id="hardware">
           <div className="sp-wrap">
             <h2 className="sp-t text-balance">
-              Skip the <span className="sp-hl-savings">Ksh 80,000 POS hardware</span> bundle.
+              Save the <span className="sp-hl-savings">Ksh 80,000 POS hardware</span> bundle.
             </h2>
             <p className="sp-sub">
               Start on the phone, tablet, or laptop already on your counter. Add a scanner or thermal printer only when your shop needs one.
@@ -2662,21 +2661,17 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
           </div>
         </section>
 
-        {/* SECTION 4: ZERO SETUP FEE YEAR-1 TCO COMPARISON & SALES SHEET (#compare - Desktop / Tablet) */}
-        <section className="hidden md:block sp-s sp-reveal scroll-mt-20" id="compare">
-          <div className="sp-wrap">
-            <SilentLazyBoundary>
-              <Suspense fallback={null}>
-                <ZeroSetupTcoComparison
-                  pricingTiers={pricingTiers}
-                  onLaunchDemo={handleLaunchDemoSandbox}
-                  onCreateAccount={() => openAuthModal('register')}
-                  onViewPricing={navigateToPricing}
-                  variant="landing"
-                />
-              </Suspense>
-            </SilentLazyBoundary>
+        {/* OUR PARTNERS INFINITE MOVING CARDS */}
+        <section className="py-12 bg-slate-50/70 dark:bg-slate-900/50 border-y border-slate-200/80 dark:border-slate-800 overflow-hidden" id="partners">
+          <div className="sp-wrap text-center mb-6">
+            <h2 className="text-xs font-black tracking-widest uppercase text-blue-600 dark:text-blue-400 mb-1">
+              Trusted By Leading Retailers &amp; Brands
+            </h2>
+            <h3 className="text-xl sm:text-2xl font-black text-slate-900 dark:text-slate-100">
+              Our Partners &amp; Enterprise Merchants
+            </h3>
           </div>
+          <InfiniteMovingCards items={partnerLogos} direction="left" speed="normal" />
         </section>
 
         {/* SECTION 5: DUAL-PATH DECISION CARDS */}
@@ -2843,7 +2838,7 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
             aria-modal="true"
             aria-labelledby="auth-modal-title"
             id="auth-modal-card"
-            className={`relative w-full bg-white rounded-2xl border border-[#E2E8F0] shadow-2xl shadow-slate-950/20 overflow-hidden my-auto animate-in zoom-in-95 fade-in duration-200 ${
+            className={`relative w-full bg-white rounded-2xl border border-[#E2E8F0] shadow-2xl shadow-slate-950/20 overflow-hidden my-auto transform scale-[0.85] origin-center animate-in zoom-in-95 fade-in duration-200 ${
               isCheckoutContextActive
                 ? 'max-w-[460px] md:max-w-[780px] grid grid-cols-1 md:grid-cols-[310px_1fr]'
                 : 'max-w-[432px]'

@@ -1,4 +1,5 @@
 import React, { createContext, useContext, useState, useEffect, useCallback, ReactNode, useMemo, useRef } from 'react';
+import { PartnerItem, DEFAULT_PARTNERS } from '../components/common/InfiniteMovingCards';
 import {
   captureReferralCodeFromUrl,
   captureAndValidateReferralFromUrl,
@@ -738,6 +739,8 @@ interface PosContextType {
   ) => Promise<string>;
   refreshPlatformSettings: () => Promise<boolean>;
   resetAllPlatformBranding: () => Promise<void>;
+  partnerLogos: PartnerItem[];
+  updatePartnerLogos: (items: PartnerItem[]) => Promise<void>;
   r2StorageHealth: R2StorageHealthResult | null;
   brandingDiagnostics: Partial<Record<BrandingSlotId, BrandingSlotDiagnosticResult>>;
   isCheckingBrandingHealth: boolean;
@@ -3159,6 +3162,27 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     }
     return next;
   });
+
+  const [partnerLogos, setPartnerLogosState] = useState<PartnerItem[]>(() => {
+    if (typeof window !== 'undefined') {
+      const cached = localStorage.getItem('sokopos_partner_logos');
+      if (cached) {
+        try {
+          const parsed = JSON.parse(cached);
+          if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+        } catch {}
+      }
+    }
+    return DEFAULT_PARTNERS;
+  });
+
+  const updatePartnerLogos = useCallback(async (items: PartnerItem[]): Promise<void> => {
+    setPartnerLogosState(items);
+    if (typeof window !== 'undefined') {
+      localStorage.setItem('sokopos_partner_logos', JSON.stringify(items));
+    }
+    showToast('Partner logos updated successfully', 'success');
+  }, [showToast]);
 
   const [sectionMedia, setSectionMediaState] = useState<Record<string, SectionMediaEntry>>(() => {
     const next: Record<string, SectionMediaEntry> = {};
@@ -20862,6 +20886,8 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         uploadBrandingSlotFile,
         refreshPlatformSettings,
         resetAllPlatformBranding,
+        partnerLogos,
+        updatePartnerLogos,
         r2StorageHealth,
         brandingDiagnostics,
         isCheckingBrandingHealth,

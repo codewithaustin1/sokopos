@@ -27,6 +27,7 @@ import {
   Wrench,
   X,
   Store,
+  Building2,
 } from 'lucide-react';
 import { usePos } from '../../context/PosContext';
 import { BrandingSlotId, IndustrySolutionId, SectionMediaSlotId } from '../../types';
