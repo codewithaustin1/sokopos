@@ -217,7 +217,9 @@ import {
   getBusinessesByOwnerEmailFromFirestore,
   resolveBusinessUniquenessConflicts,
   deleteBusinessConflictsFromFirestore,
+  getUserProfileFromFirestore,
   saveUserProfileToFirestore,
+  UserProfileDoc,
   getFreshTenantProductsFromFirestore,
   getTenantProductsPageFromFirestore,
   lookupTenantProductByCodeFromFirestore,
@@ -366,6 +368,7 @@ import {
   verifyStaffPinViaServer,
   verifyManagerOverrideViaServer,
   saveStaffCredentialOnServer,
+  deleteStaffCredentialOnServer,
   checkStaffIdentityAvailabilityOnServer,
   fetchStaffTerminalBootstrap,
   setStaffTerminalToken,
@@ -373,11 +376,18 @@ import {
   getStaffTerminalToken,
   syncStaffOutboxViaServer,
   pullStaffSyncViaServer,
+  updateStaffSelfProfileViaServer,
   VerifyPinResult,
   PROTECTED_PIN_MASK,
   isProtectedPin,
   isBcryptHash,
 } from '../lib/pinSecurityService';
+import {
+  DEFAULT_AVATAR_COLOR,
+  deriveInitials,
+  normalizeAvatarColorClass,
+  sanitizeDisplayName,
+} from '../utils/avatarConfig';
 import {
   getItemDiscountedUnitPrice,
 } from '../utils/discountUtils';
@@ -637,6 +647,12 @@ interface PosContextType {
   allSystemUsers: Cashier[];
   createSystemUser: (user: Omit<Cashier, 'id' | 'businessId'>) => Promise<boolean>;
   updateSystemUser: (id: string, updates: Partial<Cashier>) => Promise<boolean>;
+  updateOwnProfile: (profile: {
+    displayName: string;
+    avatarColor: string;
+    avatarUrl: string;
+    avatarR2Key: string;
+  }) => Promise<boolean>;
   deleteSystemUser: (id: string) => void;
   refreshTenantStaff: (force?: boolean) => Promise<void>;
   isStaffLoading: boolean;
@@ -1544,6 +1560,14 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
   const [isAuthTransitioning, setIsAuthTransitioning] = useState<boolean>(false);
   const [lastStaffLoginError, setLastStaffLoginError] = useState<string | null>(null);
   const [sessionEpoch, setSessionEpoch] = useState<number>(0);
+  const sessionEpochRef = useRef<number>(sessionEpoch);
+  sessionEpochRef.current = sessionEpoch;
+  const explicitCashierHandoverRef = useRef<{
+    businessId: string;
+    cashierId: string;
+    sessionEpoch: number;
+  } | null>(null);
+  const persistedOwnerBackfillRef = useRef<Set<string>>(new Set());
   const [isForeignOutboxDismissed, setIsForeignOutboxDismissed] = useState<boolean>(false);
   const [isStorageHydrated, setIsStorageHydrated] = useState<boolean>(false);
   const [outboxItems, setOutboxItems] = useState<OutboxMutationEntry[]>([]);
@@ -2257,6 +2281,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         };
 
         const capturedAttr = isSuperAdminEmail ? null : getCapturedReferralAttribution();
+        let cloudUserProfile: UserProfileDoc | null = null;
         if (isOnlineRef.current) {
           const profilePayload = {
             uid: fbUser.uid,
@@ -2268,11 +2293,11 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
             ...(capturedAttr?.code ? { referredByCode: capturedAttr.code } : {}),
             ...(capturedAttr ? { referredAt: new Date().toISOString() } : {}),
           };
-          const savedProfile = await withTimeout(
-            saveUserProfileToFirestore(profilePayload),
-            6500,
-            false
-          );
+          const [savedProfile, fetchedProfile] = await Promise.all([
+            withTimeout(saveUserProfileToFirestore(profilePayload), 6500, false),
+            withTimeout(getUserProfileFromFirestore(fbUser.uid), 3500, null),
+          ]);
+          cloudUserProfile = fetchedProfile;
           if (!savedProfile) {
             await withTimeout(saveUserProfileToFirestore(profilePayload), 6500, false);
           }
@@ -2280,6 +2305,25 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         if (authTransitionEpochRef.current !== eventEpoch || isTearingDownSessionRef.current || activeManualLoginRef.current) {
           return;
         }
+        const hydratedCustomUrl =
+          cloudUserProfile?.avatarUrl && isCdnHttpsUrl(cloudUserProfile.avatarUrl)
+            ? cloudUserProfile.avatarUrl
+            : '';
+        const hydratedDisplayName = cloudUserProfile?.displayName
+          ? sanitizeDisplayName(cloudUserProfile.displayName)
+          : undefined;
+        const hydratedAuthUser: AuthUser = {
+          ...authUser,
+          ...(hydratedDisplayName ? { displayName: hydratedDisplayName } : {}),
+          ...(cloudUserProfile?.avatarColor
+            ? { avatarColor: normalizeAvatarColorClass(cloudUserProfile.avatarColor) }
+            : { avatarColor: isSuperAdminEmail ? 'bg-slate-800' : DEFAULT_AVATAR_COLOR }),
+          avatarUrl: hydratedCustomUrl || fbUser.photoURL || undefined,
+          ...(hydratedCustomUrl && cloudUserProfile?.avatarR2Key
+            ? { avatarR2Key: cloudUserProfile.avatarR2Key }
+            : {}),
+          initials: deriveInitials(hydratedDisplayName || authUser.name, authUser.initials),
+        };
         void finalizeReferralAttribution({
           uid: fbUser.uid,
           email: fbUser.email,
@@ -2294,10 +2338,11 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         const prevUid = currentUserRef.current?.firebaseUid || currentUserRef.current?.id || null;
         isIdbHydratedRef.current = true;
         setIsForeignOutboxDismissed(false);
-        setCurrentUser(authUser);
+        setCurrentUser(hydratedAuthUser);
         setActiveBusinessIdState(targetBizId);
         localStorage.setItem(STORAGE_KEYS.ACTIVE_BIZ_ID, targetBizId);
         if (prevUid !== fbUser.uid) {
+          explicitCashierHandoverRef.current = null;
           setSessionEpoch((prev) => prev + 1);
         }
       } catch (tokenErr) {
@@ -2593,6 +2638,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       showToast('Access denied: You cannot switch to another business tenant.', 'error');
       return;
     }
+    explicitCashierHandoverRef.current = null;
     setActiveBusinessIdState(bizId);
     localStorage.setItem(STORAGE_KEYS.ACTIVE_BIZ_ID, bizId);
     if (isSuperAdmin) {
@@ -4644,6 +4690,8 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
 
   // 8. Multi-Tenant System Users Store (Staff, persisted in IndexedDB)
   const [allSystemUsers, setAllSystemUsers] = useState<Cashier[]>(INITIAL_SYSTEM_USERS);
+  const allSystemUsersRef = useRef<Cashier[]>(INITIAL_SYSTEM_USERS);
+  allSystemUsersRef.current = allSystemUsers;
 
   useEffect(() => {
     if (!isIdbHydratedRef.current) return;
@@ -4652,10 +4700,93 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     );
   }, [allSystemUsers]);
 
-  // Scoped System Users for active tenant
+  const DEFAULT_OWNER_PIN_HASH = '$2b$10$g925CNtpaFfvsV/TNlwblucRcqdLXBHj5NsDDYiXvKkgByQUBVoGq';
+
+  const sortTenantCashiersOwnerFirst = useCallback((users: Cashier[]): Cashier[] => {
+    if (users.length <= 1) return users;
+    const rankOf = (u: Cashier): number => {
+      if (u.id.startsWith('user-owner-')) return 0;
+      if (u.role === 'business_owner') return 1;
+      if (u.role === 'super_admin') return 2;
+      return 3;
+    };
+    return [...users].sort((a, b) => rankOf(a) - rankOf(b));
+  }, []);
+
+  const buildOwnerCashierRecord = useCallback(
+    (biz: Business, authUser?: AuthUser | null): Cashier => {
+      const bizOwnerName =
+        biz.ownerName &&
+        biz.ownerName !== 'New Business' &&
+        biz.ownerName !== 'Business Account'
+          ? biz.ownerName.trim()
+          : '';
+      const resolvedName = bizOwnerName || authUser?.name?.trim() || 'Business Owner';
+      const resolvedEmail = biz.ownerEmail || authUser?.email || 'owner@sokopos.local';
+      const derivedInitials = resolvedName
+        .split(' ')
+        .filter(Boolean)
+        .map((n) => n[0])
+        .join('')
+        .substring(0, 2)
+        .toUpperCase();
+      return {
+        id: `user-owner-${biz.id}`,
+        businessId: biz.id,
+        name: resolvedName,
+        ...(authUser?.displayName ? { displayName: authUser.displayName } : {}),
+        initials: derivedInitials || authUser?.initials || 'BO',
+        code: '#1001',
+        username: resolvedEmail.split('@')[0].toLowerCase().replace(/[^a-z0-9]/g, '.') || 'owner',
+        pin: DEFAULT_OWNER_PIN_HASH, // Bcrypt of '1234'
+        role: 'business_owner',
+        avatarColor: normalizeAvatarColorClass(authUser?.avatarColor, 'bg-indigo-600'),
+        ...(authUser?.avatarUrl && isCdnHttpsUrl(authUser.avatarUrl) && authUser.avatarR2Key
+          ? { avatarUrl: authUser.avatarUrl, avatarR2Key: authUser.avatarR2Key }
+          : {}),
+        shiftStartedAt: biz.createdAt || new Date().toISOString(),
+        assignedLocationId: `loc-main-${biz.id}`,
+      };
+    },
+    []
+  );
+
+  const buildSuperAdminOperatorCashier = useCallback(
+    (authUser: AuthUser, businessId: string, assignedLocationId?: string): Cashier => {
+      const resolvedName = authUser.name?.trim() || 'Platform Support';
+      const derivedInitials = resolvedName
+        .split(' ')
+        .filter(Boolean)
+        .map((n) => n[0])
+        .join('')
+        .substring(0, 2)
+        .toUpperCase();
+      return {
+        id: `super-admin-${authUser.firebaseUid || authUser.id || 'platform'}`,
+        businessId,
+        name: resolvedName,
+        ...(authUser.displayName ? { displayName: authUser.displayName } : {}),
+        initials: authUser.initials || derivedInitials || 'PS',
+        code: '#0001',
+        username: (authUser.email || 'platform.support').split('@')[0].toLowerCase(),
+        pin: DEFAULT_OWNER_PIN_HASH,
+        role: 'super_admin',
+        avatarColor: normalizeAvatarColorClass(authUser.avatarColor, 'bg-purple-600'),
+        ...(authUser.avatarUrl ? { avatarUrl: authUser.avatarUrl } : {}),
+        ...(authUser.avatarR2Key ? { avatarR2Key: authUser.avatarR2Key } : {}),
+        shiftStartedAt: authUser.createdAt || new Date().toISOString(),
+        assignedLocationId: assignedLocationId || `loc-main-${businessId}`,
+      };
+    },
+    []
+  );
+
+  // Scoped System Users for active tenant (owner record always prioritized first)
   const systemUsers = useMemo(() => {
-    return allSystemUsers.filter((u) => u.businessId === activeBusinessId);
-  }, [allSystemUsers, activeBusinessId]);
+    return sortTenantCashiersOwnerFirst(
+      allSystemUsers.filter((u) => u.businessId === activeBusinessId)
+    );
+  }, [allSystemUsers, activeBusinessId, sortTenantCashiersOwnerFirst]);
 
   // Appointed Public Demo Cashier Profile (resolved from system users)
   const appointedDemoCashier = useMemo<Cashier | null>(() => {
@@ -4769,53 +4900,65 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       return [...prevLocs, defaultLoc];
     });
 
-    // 2. Ensure business owner primary account exists in allSystemUsers
-    setAllSystemUsers((prevUsers) => {
-      const existing = prevUsers.filter((u) => u.businessId === biz.id);
-      if (existing.length > 0) return prevUsers;
-      const ownerStaff: Cashier = {
-        id: `user-owner-${biz.id}`,
-        businessId: biz.id,
-        name: biz.ownerName || 'Business Owner',
-        initials: (biz.ownerName || 'BO')
-          .split(' ')
-          .map((n) => n[0])
-          .join('')
-          .substring(0, 2)
-          .toUpperCase(),
-        code: '#1001',
-        username: biz.ownerEmail.split('@')[0].toLowerCase().replace(/[^a-z0-9]/g, '.'),
-        pin: '$2b$10$g925CNtpaFfvsV/TNlwblucRcqdLXBHj5NsDDYiXvKkgByQUBVoGq', // Bcrypt of '1234'
-        role: 'business_owner',
-        avatarColor: 'bg-indigo-600',
-        shiftStartedAt: new Date().toISOString(),
-        assignedLocationId: `loc-main-${biz.id}`,
-      };
-      const canWriteCashier = Boolean(
-        auth.currentUser &&
-          (auth.currentUser.emailVerified ||
-            auth.currentUser.email?.toLowerCase() === SUPER_ADMIN_EMAIL.toLowerCase()) &&
-          (auth.currentUser.email?.toLowerCase() === SUPER_ADMIN_EMAIL.toLowerCase() ||
-            biz.ownerEmail?.toLowerCase() === auth.currentUser.email?.toLowerCase())
-      );
-      if (canWriteCashier) {
-        saveCashierToFirestore(ownerStaff).catch((e) => console.warn('Sync default owner user:', e));
-      }
-      return [...prevUsers, ownerStaff];
-    });
-  }, []);
+    // 2. Ensure business owner primary account exists in allSystemUsers (even when staff cashiers already exist)
+    if (!isDemoBusinessId(biz.id) && biz.id !== 'biz-upfront') {
+      setAllSystemUsers((prevUsers) => {
+        const existingTenantUsers = prevUsers.filter((u) => u.businessId === biz.id);
+        const ownerRecordId = `user-owner-${biz.id}`;
+        const hasOwnerRecord = existingTenantUsers.some(
+          (u) => u.id === ownerRecordId || u.role === 'business_owner'
+        );
+        if (hasOwnerRecord) return prevUsers;
+
+        const ownerStaff = buildOwnerCashierRecord(biz, currentUserRef.current);
+        const fbEmail = auth.currentUser?.email?.toLowerCase().trim() || '';
+        const isSA = fbEmail === SUPER_ADMIN_EMAIL.toLowerCase();
+        const canWriteCashier = Boolean(
+          isOnlineRef.current &&
+            auth.currentUser &&
+            (auth.currentUser.emailVerified || isSA) &&
+            (isSA ||
+              (biz.ownerEmail && biz.ownerEmail.toLowerCase().trim() === fbEmail))
+        );
+        if (canWriteCashier && !persistedOwnerBackfillRef.current.has(biz.id)) {
+          persistedOwnerBackfillRef.current.add(biz.id);
+          saveCashierToFirestore(ownerStaff).catch((e) => {
+            persistedOwnerBackfillRef.current.delete(biz.id);
+            console.warn('Sync default owner user:', e);
+          });
+          if (existingTenantUsers.length > 0) {
+            void flushR2MirrorSyncRef.current?.(biz.id, {
+              products: [],
+              cashiers: [ownerStaff, ...existingTenantUsers],
+              bumpStamp: true,
+              source: 'catalog_mutation',
+            });
+          }
+        }
+        return [ownerStaff, ...prevUsers];
+      });
+    }
+  }, [buildOwnerCashierRecord]);
 
   const healedTenantsRef = useRef<Set<string>>(new Set());
 
-  // Auto-heal active business defaults on initial load and whenever active business changes
+  // Auto-heal active business defaults on initial load, tenant switches, and after remote staff hydration
   useEffect(() => {
-    if (currentBusiness && currentBusiness.id && currentBusiness.id !== 'biz-upfront') {
-      if (!healedTenantsRef.current.has(currentBusiness.id)) {
+    if (
+      currentBusiness &&
+      currentBusiness.id &&
+      currentBusiness.id !== 'biz-upfront' &&
+      !isDemoBusinessId(currentBusiness.id)
+    ) {
+      const hasOwnerRecord = systemUsers.some(
+        (u) => u.id === `user-owner-${currentBusiness.id}` || u.role === 'business_owner'
+      );
+      if (!healedTenantsRef.current.has(currentBusiness.id) || !hasOwnerRecord) {
         healedTenantsRef.current.add(currentBusiness.id);
         ensureTenantDefaults(currentBusiness);
       }
     }
-  }, [currentBusiness?.id, ensureTenantDefaults]);
+  }, [currentBusiness?.id, systemUsers, ensureTenantDefaults]);
 
   const createSystemUser = async (user: Omit<Cashier, 'id' | 'businessId'>): Promise<boolean> => {
     // Only authenticated business owners or super-admin can create system users
@@ -4925,48 +5068,73 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       newUserId = `user-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
     }
 
-    // Isolate staff PIN hash into server-only credentials vault (also enforces global uniqueness on server)
-    const credRes = await saveStaffCredentialOnServer({
-      cashierId: newUserId,
-      businessId: activeBusinessId,
-      hash: hashedPin,
-      role: user.role,
-      name: user.name,
-      code: rawCode,
-      username: rawUsername,
-    });
-
-    if (!credRes.success && credRes.status === 409) {
-      showToast(credRes.error || 'Staff ID or Username is already in use in SokoPoS.', 'error');
-      return false;
-    }
-    if (!credRes.success && credRes.status === 403) {
-      const nextRequiredTier = getRequiredTierForStaffCount(systemUsers.length + 1);
-      openUpgradePrompt({
-        title: 'Staff Account Limit Reached',
-        description: credRes.error || `Your ${entitlements.tierName} plan has reached its staff seat limit.`,
-        requiredTier: nextRequiredTier,
-        featureLabel: 'Additional Staff Seats',
-        quotaMetric:
-          entitlements.limits.maxStaffUsers > 0
-            ? { label: 'Staff Accounts', used: systemUsers.length, limit: entitlements.limits.maxStaffUsers }
-            : undefined,
+    if (user.role !== 'business_owner' && user.role !== 'super_admin') {
+      // Isolate staff PIN hash into server-only credentials vault (also enforces global uniqueness on server)
+      const credRes = await saveStaffCredentialOnServer({
+        cashierId: newUserId,
+        businessId: activeBusinessId,
+        hash: hashedPin,
+        role: user.role,
+        name: user.name,
+        code: rawCode,
+        username: rawUsername,
       });
-      return false;
+
+      if (!credRes.success && credRes.status === 409) {
+        showToast(credRes.error || 'Staff ID or Username is already in use in SokoPoS.', 'error');
+        return false;
+      }
+      if (!credRes.success && credRes.status === 403) {
+        if (credRes.code === 'DISALLOWED_STAFF_ROLE' || credRes.code === 'SUBSCRIPTION_SUSPENDED') {
+          showToast(credRes.error || 'Cannot create staff credential.', 'error');
+          return false;
+        }
+        const nextRequiredTier = getRequiredTierForStaffCount(systemUsers.length + 1);
+        openUpgradePrompt({
+          title: 'Staff Account Limit Reached',
+          description: credRes.error || `Your ${entitlements.tierName} plan has reached its staff seat limit.`,
+          requiredTier: nextRequiredTier,
+          featureLabel: 'Additional Staff Seats',
+          quotaMetric:
+            entitlements.limits.maxStaffUsers > 0
+              ? { label: 'Staff Accounts', used: systemUsers.length, limit: entitlements.limits.maxStaffUsers }
+              : undefined,
+        });
+        return false;
+      }
+      if (!credRes.success && credRes.status && credRes.status >= 400 && credRes.status < 500) {
+        showToast(credRes.error || 'Could not save staff credentials.', 'error');
+        return false;
+      }
     }
+
+    const normalizedLocationId =
+      typeof user.assignedLocationId === 'string' ? user.assignedLocationId.trim() : '';
 
     const newUser: Cashier = {
       ...user,
+      ...(user.displayName !== undefined ? { displayName: sanitizeDisplayName(user.displayName) } : {}),
+      avatarColor: normalizeAvatarColorClass(user.avatarColor, DEFAULT_AVATAR_COLOR),
+      ...(user.avatarUrl !== undefined
+        ? { avatarUrl: isCdnHttpsUrl(user.avatarUrl) ? user.avatarUrl.trim() : '' }
+        : {}),
+      ...(user.avatarR2Key !== undefined
+        ? { avatarR2Key: String(user.avatarR2Key || '').trim() }
+        : {}),
       code: rawCode,
       username: rawUsername,
       pin: PROTECTED_PIN_MASK,
+      assignedLocationId: normalizedLocationId,
       id: newUserId,
       businessId: activeBusinessId,
-      isPendingCloudSync: !isOnline,
+      isPendingCloudSync: true,
     };
 
-    setAllSystemUsers((prev) => [...prev, newUser]);
-    void queueMutationToOutbox({
+    const nextUsersSnapshot = [...allSystemUsersRef.current.filter((u) => u.id !== newUser.id), newUser];
+    allSystemUsersRef.current = nextUsersSnapshot;
+    setAllSystemUsers(nextUsersSnapshot);
+
+    await queueMutationToOutbox({
       businessId: activeBusinessId,
       collectionName: 'cashiers',
       docId: newUser.id,
@@ -5000,10 +5168,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
 
     showToast(`System user ${newUser.name} created (individual account attribution enforced)`, 'success');
     if (isOnline && !isDemoBusinessId(activeBusinessId)) {
-      const nextStaff = [
-        ...allSystemUsers.filter((u) => u.businessId === activeBusinessId && u.id !== newUser.id),
-        newUser,
-      ];
+      const nextStaff = allSystemUsersRef.current.filter((u) => u.businessId === activeBusinessId);
       void flushR2MirrorSyncRef.current?.(activeBusinessId, {
         products: [],
         cashiers: nextStaff,
@@ -5015,8 +5180,9 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
   };
 
   const updateSystemUser = async (id: string, updates: Partial<Cashier>): Promise<boolean> => {
-    const oldUser = allSystemUsers.find((u) => u.id === id);
+    const oldUser = allSystemUsersRef.current.find((u) => u.id === id);
     if (!oldUser) return false;
+    const targetBusinessId = oldUser.businessId || activeBusinessId;
 
     const GENERIC_PROHIBITED = ['cashier', 'shared', 'pos', 'terminal', 'till', 'store', 'user', 'staff', 'counter', 'operator', 'guest', 'general'];
     const normalizedUsername = updates.username !== undefined ? updates.username.trim().toLowerCase() : undefined;
@@ -5039,11 +5205,11 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     }
 
     // Refresh current tenant cashiers from Firestore + verify global identity availability via server endpoint
-    let globalUsers: Cashier[] = [...allSystemUsers];
+    let globalUsers: Cashier[] = [...allSystemUsersRef.current];
     if (isOnline && auth.currentUser && (normalizedUsername !== undefined || cleanCode !== undefined)) {
       try {
         const [tenantRemoteCashiers, serverAvailability] = await Promise.all([
-          getTenantCashiersFromFirestore(activeBusinessId),
+          getTenantCashiersFromFirestore(targetBusinessId),
           checkStaffIdentityAvailabilityOnServer({
             username: normalizedUsername,
             code: normalizedCode,
@@ -5105,7 +5271,27 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       ...updates,
       ...(normalizedUsername !== undefined ? { username: normalizedUsername } : {}),
       ...(normalizedCode !== undefined ? { code: normalizedCode } : {}),
+      ...(updates.displayName !== undefined ? { displayName: sanitizeDisplayName(updates.displayName) } : {}),
+      ...(updates.avatarColor !== undefined
+        ? { avatarColor: normalizeAvatarColorClass(updates.avatarColor, oldUser.avatarColor) }
+        : {}),
+      ...(updates.avatarUrl !== undefined
+        ? { avatarUrl: isCdnHttpsUrl(updates.avatarUrl) ? updates.avatarUrl.trim() : '' }
+        : {}),
+      ...(updates.avatarR2Key !== undefined
+        ? { avatarR2Key: String(updates.avatarR2Key || '').trim() }
+        : {}),
     };
+    delete finalUpdates.businessId;
+    if ('assignedLocationId' in updates) {
+      finalUpdates.assignedLocationId =
+        typeof updates.assignedLocationId === 'string' ? updates.assignedLocationId.trim() : '';
+    }
+    if (oldUser.id.startsWith('user-owner-') && updates.role && updates.role !== 'business_owner') {
+      finalUpdates.role = 'business_owner';
+    }
+
+    const effectiveRole = finalUpdates.role || oldUser.role;
 
     const hasNewPin = Boolean(updates.pin && updates.pin.trim() && updates.pin !== PROTECTED_PIN_MASK);
     let hashedPin: string | undefined;
@@ -5114,19 +5300,21 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       finalUpdates.pin = PROTECTED_PIN_MASK;
     }
 
-    // Keep server-only vault in sync for PIN and/or identity/role metadata changes
+    // Keep server-only vault in sync for staff PIN roles (business_owner & super_admin authenticate via Firebase Auth)
     if (
-      hasNewPin ||
-      normalizedUsername !== undefined ||
-      normalizedCode !== undefined ||
-      updates.role !== undefined ||
-      updates.name !== undefined
+      effectiveRole !== 'business_owner' &&
+      effectiveRole !== 'super_admin' &&
+      (hasNewPin ||
+        normalizedUsername !== undefined ||
+        normalizedCode !== undefined ||
+        updates.role !== undefined ||
+        updates.name !== undefined)
     ) {
       const credRes = await saveStaffCredentialOnServer({
         cashierId: id,
-        businessId: oldUser.businessId,
+        businessId: targetBusinessId,
         ...(hashedPin ? { hash: hashedPin } : {}),
-        role: updates.role || oldUser.role,
+        role: effectiveRole,
         name: updates.name || oldUser.name,
         code: normalizedCode ?? oldUser.code,
         username: normalizedUsername ?? oldUser.username,
@@ -5136,19 +5324,25 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         showToast(credRes.error || 'Staff ID or Username is already in use in SokoPoS.', 'error');
         return false;
       }
+      if (!credRes.success && credRes.status && credRes.status >= 400 && credRes.status < 500) {
+        showToast(credRes.error || 'Could not update staff credentials on server.', 'error');
+        return false;
+      }
     }
 
     const updatedUser: Cashier = {
       ...oldUser,
       ...finalUpdates,
-      isPendingCloudSync: !isOnline,
+      businessId: targetBusinessId,
+      isPendingCloudSync: true,
     };
 
-    setAllSystemUsers((prev) =>
-      prev.map((u) => (u.id === id ? updatedUser : u))
-    );
-    void queueMutationToOutbox({
-      businessId: oldUser.businessId || activeBusinessId,
+    const nextUsersSnapshot = allSystemUsersRef.current.map((u) => (u.id === id ? updatedUser : u));
+    allSystemUsersRef.current = nextUsersSnapshot;
+    setAllSystemUsers(nextUsersSnapshot);
+
+    await queueMutationToOutbox({
+      businessId: targetBusinessId,
       collectionName: 'cashiers',
       docId: id,
       operation: 'upsert',
@@ -5158,13 +5352,13 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
 
     if (isSuperAdmin) {
       logSuperAdminAction(
-        oldUser.businessId,
+        targetBusinessId,
         'user',
         id,
         'update',
         `Updated system user ${oldUser.name}`,
         oldUser,
-        { ...oldUser, ...finalUpdates }
+        updatedUser
       );
     }
 
@@ -5179,13 +5373,10 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       afterValue: updatedUser,
     });
 
-    showToast(`User ${oldUser.name} updated`, 'success');
-    if (isOnline && !isDemoBusinessId(oldUser.businessId || activeBusinessId)) {
-      const targetBiz = oldUser.businessId || activeBusinessId;
-      const nextStaff = allSystemUsers
-        .filter((u) => u.businessId === targetBiz)
-        .map((u) => (u.id === id ? updatedUser : u));
-      void flushR2MirrorSyncRef.current?.(targetBiz, {
+    showToast(`User ${updatedUser.name} updated`, 'success');
+    if (isOnline && !isDemoBusinessId(targetBusinessId)) {
+      const nextStaff = allSystemUsersRef.current.filter((u) => u.businessId === targetBusinessId);
+      void flushR2MirrorSyncRef.current?.(targetBusinessId, {
         products: [],
         cashiers: nextStaff,
         bumpStamp: true,
@@ -5196,7 +5387,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
   };
 
   const deleteSystemUser = (id: string) => {
-    const targetUser = allSystemUsers.find((u) => u.id === id);
+    const targetUser = allSystemUsersRef.current.find((u) => u.id === id);
     if (!targetUser) return;
 
     requestDestructiveAction({
@@ -5207,15 +5398,33 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       recordId: id,
       businessId: targetUser.businessId,
       onConfirm: () => {
-        setAllSystemUsers((prev) => prev.filter((u) => u.id !== id));
+        const targetBiz = targetUser.businessId || activeBusinessId;
+        const nextUsersSnapshot = allSystemUsersRef.current.filter((u) => u.id !== id);
+        allSystemUsersRef.current = nextUsersSnapshot;
+        setAllSystemUsers(nextUsersSnapshot);
+
         void queueMutationToOutbox({
-          businessId: targetUser.businessId || activeBusinessId,
+          businessId: targetBiz,
           collectionName: 'cashiers',
           docId: id,
           operation: 'delete',
-          payload: { id, businessId: targetUser.businessId || activeBusinessId },
+          payload: { id, businessId: targetBiz },
           label: `Delete staff ${targetUser.name}`,
         });
+        if (targetUser.avatarR2Key && !isDemoBusinessId(targetBiz)) {
+          void deleteR2Object({
+            scope: 'avatar',
+            businessId: targetBiz,
+            subjectId: targetUser.id,
+            objectKey: targetUser.avatarR2Key,
+          });
+        }
+        if (!isDemoBusinessId(targetBiz)) {
+          void deleteStaffCredentialOnServer({
+            cashierId: id,
+            businessId: targetBiz,
+          });
+        }
         if (isSuperAdmin) {
           logSuperAdminAction(
             targetUser.businessId,
@@ -5237,9 +5446,8 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
           afterValue: null,
         });
         showToast(`User ${targetUser.name} deleted`, 'info');
-        if (isOnline && !isDemoBusinessId(targetUser.businessId || activeBusinessId)) {
-          const targetBiz = targetUser.businessId || activeBusinessId;
-          const nextStaff = allSystemUsers.filter(
+        if (isOnline && !isDemoBusinessId(targetBiz)) {
+          const nextStaff = allSystemUsersRef.current.filter(
             (u) => u.businessId === targetBiz && u.id !== id
           );
           void flushR2MirrorSyncRef.current?.(targetBiz, {
@@ -5253,27 +5461,403 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     });
   };
 
-  // Active Cashier for the current shift
-  const [currentCashier, setCurrentCashier] = useState<Cashier>(() => {
+  const updateOwnProfile = async (profile: {
+    displayName: string;
+    avatarColor: string;
+    avatarUrl: string;
+    avatarR2Key: string;
+  }): Promise<boolean> => {
+    const activeUser = currentUserRef.current;
+    if (!activeUser) return false;
+
+    const targetBizId = activeUser.businessId || activeBusinessId;
+    const isDemo = Boolean(activeUser.isDemoSession) || isDemoBusinessId(targetBizId);
+    const cleanDisplay = sanitizeDisplayName(profile.displayName);
+    const cleanColor = normalizeAvatarColorClass(
+      profile.avatarColor,
+      activeUser.role === 'super_admin' && !isDemo ? 'bg-slate-800' : DEFAULT_AVATAR_COLOR
+    );
+    const cleanCustomUrl =
+      profile.avatarUrl && isCdnHttpsUrl(profile.avatarUrl) ? profile.avatarUrl.trim() : '';
+    const cleanCustomKey =
+      cleanCustomUrl && profile.avatarR2Key ? profile.avatarR2Key.trim() : '';
+    const googleFallbackUrl =
+      auth.currentUser?.photoURL && auth.currentUser.photoURL.startsWith('https://')
+        ? auth.currentUser.photoURL
+        : undefined;
+    const effectiveUserAvatarUrl = cleanCustomUrl || googleFallbackUrl || undefined;
+    const nextInitials = deriveInitials(cleanDisplay || activeUser.name, activeUser.initials);
+
+    setCurrentUser((prev) => {
+      if (!prev) return null;
+      return {
+        ...prev,
+        displayName: cleanDisplay || undefined,
+        avatarColor: cleanColor,
+        avatarUrl: effectiveUserAvatarUrl,
+        avatarR2Key: cleanCustomKey || undefined,
+        initials: nextInitials,
+      };
+    });
+
+    // Update matching Cashier record in tenant roster (preserves official name for receipts/logs)
+    const matchedCashier =
+      activeUser.role === 'super_admin'
+        ? undefined
+        : activeUser.authProvider === 'credentials'
+        ? allSystemUsersRef.current.find(
+            (u) =>
+              u.businessId === targetBizId &&
+              (u.id === activeUser.id ||
+                (activeUser.username && u.username?.toLowerCase() === activeUser.username.toLowerCase()))
+          )
+        : allSystemUsersRef.current.find(
+            (u) => u.businessId === targetBizId && u.id === `user-owner-${targetBizId}`
+          ) ||
+          allSystemUsersRef.current.find(
+            (u) => u.businessId === targetBizId && u.role === 'business_owner'
+          );
+
+    let updatedCashierRecord: Cashier | null = null;
+    if (matchedCashier) {
+      updatedCashierRecord = {
+        ...matchedCashier,
+        displayName: cleanDisplay,
+        avatarColor: cleanColor,
+        avatarUrl: cleanCustomUrl,
+        avatarR2Key: cleanCustomKey,
+        isPendingCloudSync: !isDemo,
+      };
+      const nextUsersSnapshot = allSystemUsersRef.current.map((u) =>
+        u.id === matchedCashier.id ? updatedCashierRecord! : u
+      );
+      allSystemUsersRef.current = nextUsersSnapshot;
+      setAllSystemUsers(nextUsersSnapshot);
+
+      if (currentCashier.id === matchedCashier.id) {
+        setCurrentCashierState(updatedCashierRecord);
+      }
+    } else if (activeUser.role === 'super_admin' && currentCashier.id.startsWith('super-admin-')) {
+      setCurrentCashierState((prev) => ({
+        ...prev,
+        displayName: cleanDisplay || undefined,
+        avatarColor: cleanColor,
+        avatarUrl: effectiveUserAvatarUrl,
+        avatarR2Key: cleanCustomKey || undefined,
+      }));
+    }
+
+    if (!isDemo && targetBizId && isOnlineRef.current) {
+      if (
+        activeUser.firebaseUid &&
+        auth.currentUser &&
+        !auth.currentUser.uid.startsWith('staff:')
+      ) {
+        await saveUserProfileToFirestore({
+          uid: activeUser.firebaseUid,
+          email: activeUser.email,
+          role: activeUser.role,
+          businessId: targetBizId,
+          displayName: cleanDisplay,
+          avatarColor: cleanColor,
+          avatarUrl: cleanCustomUrl,
+          avatarR2Key: cleanCustomKey,
+          isExplicitProfileUpdate: true,
+        });
+        if (updatedCashierRecord && activeUser.role !== 'super_admin') {
+          await queueMutationToOutbox({
+            businessId: targetBizId,
+            collectionName: 'cashiers',
+            docId: updatedCashierRecord.id,
+            operation: 'upsert',
+            payload: updatedCashierRecord,
+            label: `Profile ${updatedCashierRecord.name}`,
+          });
+          const nextStaff = allSystemUsersRef.current.filter((u) => u.businessId === targetBizId);
+          void flushR2MirrorSyncRef.current?.(targetBizId, {
+            products: [],
+            cashiers: nextStaff,
+            bumpStamp: true,
+            source: 'catalog_mutation',
+          });
+        }
+      } else if (activeUser.authProvider === 'credentials') {
+        const res = await updateStaffSelfProfileViaServer({
+          businessId: targetBizId,
+          cashierId: matchedCashier?.id || activeUser.id,
+          displayName: cleanDisplay,
+          avatarColor: cleanColor,
+          avatarUrl: cleanCustomUrl,
+          avatarR2Key: cleanCustomKey,
+        });
+        if (!res.success && updatedCashierRecord) {
+          console.warn('Self-profile server sync note:', res.error);
+        }
+      }
+    }
+
+    showToast('Profile updated', 'success');
+    return true;
+  };
+
+  // Active Cashier / Operator for the current shift & Register actions
+  const [currentCashier, setCurrentCashierState] = useState<Cashier>(() => {
     return systemUsers[0] || INITIAL_SYSTEM_USERS[0];
   });
 
-  // Keep cashier aligned with tenant
+  // Public setter used by explicit shift handovers and staff selection
+  const setCurrentCashier = useCallback((cashier: Cashier) => {
+    explicitCashierHandoverRef.current = {
+      businessId: cashier.businessId,
+      cashierId: cashier.id,
+      sessionEpoch: sessionEpochRef.current,
+    };
+    setCurrentCashierState(cashier);
+  }, []);
+
+  // Keep currentCashier aligned with authenticated Business Owner / Super Admin or explicit handover
   useEffect(() => {
-    if (systemUsers.length > 0 && !systemUsers.some((u) => u.id === currentCashier.id)) {
-      setCurrentCashier(systemUsers[0]);
+    const activeUser = currentUser;
+    const isDemo = isDemoBusinessId(activeBusinessId);
+
+    // 1. Logged-out or demo mode: keep first owner-prioritized profile in tenant
+    if (!activeUser || isDemo) {
+      if (systemUsers.length > 0 && !systemUsers.some((u) => u.id === currentCashier.id)) {
+        setCurrentCashierState(systemUsers[0]);
+      }
+      return;
     }
-  }, [systemUsers, currentCashier.id]);
+
+    // 2. Preserve an active explicit shift handover for this tenant & session while staff member still exists
+    const handover = explicitCashierHandoverRef.current;
+    if (
+      handover &&
+      handover.businessId === activeBusinessId &&
+      handover.sessionEpoch === sessionEpoch
+    ) {
+      const handedOverCashier = systemUsers.find((u) => u.id === handover.cashierId);
+      if (handedOverCashier) {
+        if (
+          currentCashier.id !== handedOverCashier.id ||
+          currentCashier.name !== handedOverCashier.name ||
+          currentCashier.displayName !== handedOverCashier.displayName ||
+          currentCashier.avatarColor !== handedOverCashier.avatarColor ||
+          currentCashier.avatarUrl !== handedOverCashier.avatarUrl ||
+          currentCashier.avatarR2Key !== handedOverCashier.avatarR2Key ||
+          currentCashier.role !== handedOverCashier.role ||
+          currentCashier.businessId !== handedOverCashier.businessId
+        ) {
+          setCurrentCashierState(handedOverCashier);
+        }
+        return;
+      }
+      explicitCashierHandoverRef.current = null;
+    }
+
+    // 3. Platform Support / Super Admin always acts as Super Admin operator across all tenants
+    if (activeUser.role === 'super_admin') {
+      const saOperator = buildSuperAdminOperatorCashier(
+        activeUser,
+        activeBusinessId,
+        currentCashier.businessId === activeBusinessId ? currentCashier.assignedLocationId : undefined
+      );
+      if (
+        currentCashier.id !== saOperator.id ||
+        currentCashier.businessId !== saOperator.businessId ||
+        currentCashier.name !== saOperator.name ||
+        currentCashier.displayName !== saOperator.displayName ||
+        currentCashier.avatarColor !== saOperator.avatarColor ||
+        currentCashier.avatarUrl !== saOperator.avatarUrl ||
+        currentCashier.role !== 'super_admin'
+      ) {
+        setCurrentCashierState(saOperator);
+      }
+      return;
+    }
+
+    // 4. Staff PIN / credentials login stays bound to that staff member
+    if (activeUser.authProvider === 'credentials') {
+      const matchedStaff = systemUsers.find(
+        (u) =>
+          u.id === activeUser.id ||
+          (activeUser.username && u.username?.toLowerCase() === activeUser.username.toLowerCase())
+      );
+      if (
+        matchedStaff &&
+        (currentCashier.id !== matchedStaff.id ||
+          currentCashier.name !== matchedStaff.name ||
+          currentCashier.displayName !== matchedStaff.displayName ||
+          currentCashier.avatarColor !== matchedStaff.avatarColor ||
+          currentCashier.avatarUrl !== matchedStaff.avatarUrl ||
+          currentCashier.avatarR2Key !== matchedStaff.avatarR2Key ||
+          currentCashier.businessId !== matchedStaff.businessId)
+      ) {
+        setCurrentCashierState(matchedStaff);
+      }
+      return;
+    }
+
+    // 5. Authenticated Business Owner / Partner / Firebase user: bind to user-owner-* (never arbitrary cashier)
+    const ownerRecordId = `user-owner-${activeBusinessId}`;
+    const ownerEmailUsername = (activeUser.email || '')
+      .split('@')[0]
+      .toLowerCase()
+      .replace(/[^a-z0-9]/g, '.');
+    const matchedOwner =
+      systemUsers.find((u) => u.id === ownerRecordId) ||
+      systemUsers.find((u) => u.role === 'business_owner') ||
+      (ownerEmailUsername
+        ? systemUsers.find((u) => u.username?.toLowerCase() === ownerEmailUsername)
+        : undefined);
+
+    const fallbackBiz: Business =
+      currentBusiness && currentBusiness.id === activeBusinessId
+        ? currentBusiness
+        : ({
+            id: activeBusinessId,
+            name: activeUser.businessName || 'Business Account',
+            code: 'POS',
+            ownerEmail: activeUser.email || '',
+            ownerName: activeUser.name || 'Business Owner',
+            createdAt: activeUser.createdAt || new Date().toISOString(),
+            plan: 'free',
+            status: 'active',
+            currency: 'KES',
+          } as Business);
+
+    const baseOwnerOperator = matchedOwner || buildOwnerCashierRecord(fallbackBiz, activeUser);
+    const resolvedOwnerName =
+      baseOwnerOperator.name &&
+      baseOwnerOperator.name !== 'Business Owner' &&
+      baseOwnerOperator.name !== 'New Business'
+        ? baseOwnerOperator.name
+        : activeUser.name || baseOwnerOperator.name;
+
+    const targetOwnerOperator: Cashier = {
+      ...baseOwnerOperator,
+      name: resolvedOwnerName,
+      ...(baseOwnerOperator.displayName !== undefined
+        ? { displayName: baseOwnerOperator.displayName }
+        : activeUser.displayName
+        ? { displayName: activeUser.displayName }
+        : {}),
+      avatarColor: baseOwnerOperator.avatarColor || activeUser.avatarColor || 'bg-indigo-600',
+      ...(baseOwnerOperator.avatarUrl
+        ? { avatarUrl: baseOwnerOperator.avatarUrl }
+        : activeUser.avatarUrl && activeUser.avatarR2Key
+        ? { avatarUrl: activeUser.avatarUrl, avatarR2Key: activeUser.avatarR2Key }
+        : {}),
+    };
+
+    if (
+      currentCashier.id !== targetOwnerOperator.id ||
+      currentCashier.businessId !== targetOwnerOperator.businessId ||
+      currentCashier.name !== targetOwnerOperator.name ||
+      currentCashier.displayName !== targetOwnerOperator.displayName ||
+      currentCashier.avatarColor !== targetOwnerOperator.avatarColor ||
+      currentCashier.avatarUrl !== targetOwnerOperator.avatarUrl ||
+      currentCashier.avatarR2Key !== targetOwnerOperator.avatarR2Key ||
+      currentCashier.role !== targetOwnerOperator.role
+    ) {
+      setCurrentCashierState(targetOwnerOperator);
+    }
+  }, [
+    currentUser,
+    activeBusinessId,
+    currentBusiness,
+    systemUsers,
+    sessionEpoch,
+    currentCashier.id,
+    currentCashier.businessId,
+    currentCashier.name,
+    currentCashier.displayName,
+    currentCashier.avatarColor,
+    currentCashier.avatarUrl,
+    currentCashier.avatarR2Key,
+    currentCashier.role,
+    currentCashier.assignedLocationId,
+    buildOwnerCashierRecord,
+    buildSuperAdminOperatorCashier,
+  ]);
+
+  // Keep currentUser personalization aligned with synced Cashier doc (for Staff PIN & Owner updates across terminals)
+  useEffect(() => {
+    const activeUser = currentUser;
+    if (!activeUser || activeUser.role === 'super_admin' || isDemoBusinessId(activeBusinessId)) {
+      return;
+    }
+    const matchedRecord =
+      activeUser.authProvider === 'credentials'
+        ? systemUsers.find(
+            (u) =>
+              u.id === activeUser.id ||
+              (activeUser.username && u.username?.toLowerCase() === activeUser.username.toLowerCase())
+          )
+        : activeUser.role === 'business_owner'
+        ? systemUsers.find((u) => u.id === `user-owner-${activeBusinessId}`) ||
+          systemUsers.find((u) => u.role === 'business_owner')
+        : undefined;
+    if (!matchedRecord) return;
+
+    const nextDisplayName = matchedRecord.displayName
+      ? sanitizeDisplayName(matchedRecord.displayName)
+      : activeUser.displayName;
+    const nextColor = matchedRecord.avatarColor
+      ? normalizeAvatarColorClass(matchedRecord.avatarColor)
+      : activeUser.avatarColor;
+    const recordCustomUrl =
+      matchedRecord.avatarUrl && isCdnHttpsUrl(matchedRecord.avatarUrl)
+        ? matchedRecord.avatarUrl
+        : '';
+    const googleFallbackUrl =
+      auth.currentUser?.photoURL && auth.currentUser.photoURL.startsWith('https://')
+        ? auth.currentUser.photoURL
+        : undefined;
+    const nextAvatarUrl =
+      recordCustomUrl ||
+      (matchedRecord.avatarUrl === '' ? googleFallbackUrl : activeUser.avatarUrl);
+    const nextR2Key = recordCustomUrl ? matchedRecord.avatarR2Key : undefined;
+    const nextInitials = deriveInitials(nextDisplayName || activeUser.name, activeUser.initials);
+
+    if (
+      activeUser.displayName !== nextDisplayName ||
+      activeUser.avatarColor !== nextColor ||
+      activeUser.avatarUrl !== nextAvatarUrl ||
+      activeUser.avatarR2Key !== nextR2Key ||
+      activeUser.initials !== nextInitials
+    ) {
+      setCurrentUser((prev) => {
+        if (!prev) return null;
+        return {
+          ...prev,
+          displayName: nextDisplayName,
+          avatarColor: nextColor,
+          avatarUrl: nextAvatarUrl,
+          avatarR2Key: nextR2Key,
+          initials: nextInitials,
+        };
+      });
+    }
+  }, [currentUser, systemUsers, activeBusinessId]);
 
   const [isPinLocked, setIsPinLocked] = useState<boolean>(false);
 
   const verifyPin = async (pin: string): Promise<boolean> => {
     try {
+      const effectiveFallbackHash =
+        currentCashier.pin && !isProtectedPin(currentCashier.pin)
+          ? currentCashier.pin
+          : currentCashier.id.startsWith('user-owner-') ||
+              currentCashier.id.startsWith('super-admin-') ||
+              currentCashier.role === 'super_admin'
+            ? DEFAULT_OWNER_PIN_HASH
+            : currentCashier.pin;
+
       const result = await verifyStaffPinViaServer({
         pin,
         cashierId: currentCashier.id,
         businessId: currentCashier.businessId,
-        fallbackHash: currentCashier.pin,
+        fallbackHash: effectiveFallbackHash,
       });
 
       if (result.isValid) {
@@ -5307,12 +5891,12 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       return { success: true };
     }
 
-    const DEFAULT_OWNER_PIN_HASH =
-      '$2b$10$g925CNtpaFfvsV/TNlwblucRcqdLXBHj5NsDDYiXvKkgByQUBVoGq';
     const effectiveFallbackHash =
       currentCashier.pin && !isProtectedPin(currentCashier.pin)
         ? currentCashier.pin
-        : currentCashier.id.startsWith('user-owner-')
+        : currentCashier.id.startsWith('user-owner-') ||
+            currentCashier.id.startsWith('super-admin-') ||
+            currentCashier.role === 'super_admin'
           ? DEFAULT_OWNER_PIN_HASH
           : undefined;
 
@@ -5883,14 +6467,16 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         });
       }
       if (mirror.cashiers && mirror.cashiers.length > 0) {
-        setAllSystemUsers((prev) => {
-          const hasTenantUsers = prev.some((u) => u.businessId === targetBizId);
-          if (hasTenantUsers) return prev;
-          return [
-            ...mirror.cashiers!.map((u) => ({ ...u, pin: PROTECTED_PIN_MASK })),
-            ...prev,
-          ];
-        });
+        const scopedMirrorCashiers = mirror.cashiers
+          .filter((u) => u && u.id && (!u.businessId || u.businessId === targetBizId))
+          .map((u) => ({ ...u, businessId: targetBizId, pin: PROTECTED_PIN_MASK }));
+        if (scopedMirrorCashiers.length > 0) {
+          setAllSystemUsers((prev) => {
+            const hasTenantUsers = prev.some((u) => u.businessId === targetBizId);
+            if (hasTenantUsers) return prev;
+            return [...scopedMirrorCashiers, ...prev];
+          });
+        }
       }
       return mirror.products;
     },
@@ -10687,11 +11273,20 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     }
 
     try {
+      const effectiveFallbackHash =
+        currentCashier.pin && !isProtectedPin(currentCashier.pin)
+          ? currentCashier.pin
+          : currentCashier.id.startsWith('user-owner-') ||
+              currentCashier.id.startsWith('super-admin-') ||
+              currentCashier.role === 'super_admin'
+            ? DEFAULT_OWNER_PIN_HASH
+            : currentCashier.pin;
+
       const staffRes = await verifyStaffPinViaServer({
         pin: trimmed,
         cashierId: currentCashier.id,
         businessId: currentCashier.businessId,
-        fallbackHash: currentCashier.pin,
+        fallbackHash: effectiveFallbackHash,
       });
 
       if (staffRes.isValid) {
@@ -14941,13 +15536,29 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
 
         if (!pull.cashiersUnchanged && pull.cashiers && pull.cashiers.length > 0) {
           lastStaffFetchRef.current[activeBusinessId] = Date.now();
+          const pendingDeletedIds = new Set(
+            outboxItemsRef.current
+              .filter(
+                (e) =>
+                  e.businessId === activeBusinessId &&
+                  e.collectionName === 'cashiers' &&
+                  e.operation === 'delete'
+              )
+              .map((e) => e.docId)
+          );
           setAllSystemUsers((prev) => {
             const otherTenants = prev.filter((u) => u.businessId !== activeBusinessId);
-            const localPending = prev.filter((u) => u.businessId === activeBusinessId && u.isPendingCloudSync);
-            const map = new Map<string, Cashier>();
-            pull.cashiers!.forEach((u) =>
-              map.set(u.id, { ...u, pin: PROTECTED_PIN_MASK, isPendingCloudSync: false })
+            const localPending = prev.filter(
+              (u) =>
+                u.businessId === activeBusinessId &&
+                u.isPendingCloudSync &&
+                !pendingDeletedIds.has(u.id)
             );
+            const map = new Map<string, Cashier>();
+            pull.cashiers!.forEach((u) => {
+              if (!u?.id || u.businessId !== activeBusinessId || pendingDeletedIds.has(u.id)) return;
+              map.set(u.id, { ...u, pin: PROTECTED_PIN_MASK, isPendingCloudSync: false });
+            });
             localPending.forEach((u) => map.set(u.id, u));
             return [...Array.from(map.values()), ...otherTenants];
           });
@@ -15114,7 +15725,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
 
   const refreshAllBusinessesForSuperAdmin = useCallback(
     async (force = false): Promise<Business[]> => {
-      if (!auth.currentUser) {
+      if (!auth.currentUser || isTearingDownSessionRef.current) {
         return businessesRef.current;
       }
       const email = (auth.currentUser.email || '').trim().toLowerCase();
@@ -15348,19 +15959,35 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         const remoteCashiers = await getTenantCashiersFromFirestore(activeBusinessId);
         lastStaffFetchRef.current[activeBusinessId] = Date.now();
         if (Array.isArray(remoteCashiers)) {
+          const pendingDeletedIds = new Set(
+            outboxItemsRef.current
+              .filter(
+                (e) =>
+                  e.businessId === activeBusinessId &&
+                  e.collectionName === 'cashiers' &&
+                  e.operation === 'delete'
+              )
+              .map((e) => e.docId)
+          );
           setAllSystemUsers((prev) => {
             const currentTenantLocal = prev.filter((u) => u.businessId === activeBusinessId);
             const otherTenants = prev.filter((u) => u.businessId !== activeBusinessId);
-            const pendingOffline = currentTenantLocal.filter((u) => u.isPendingCloudSync);
+            const pendingOffline = currentTenantLocal.filter(
+              (u) => u.isPendingCloudSync && !pendingDeletedIds.has(u.id)
+            );
             const map = new Map<string, Cashier>();
-            remoteCashiers.forEach((r) => map.set(r.id, { ...r, isPendingCloudSync: false }));
+            remoteCashiers.forEach((r) => {
+              if (!r?.id || r.businessId !== activeBusinessId || pendingDeletedIds.has(r.id)) return;
+              map.set(r.id, { ...r, pin: PROTECTED_PIN_MASK, isPendingCloudSync: false });
+            });
+            // Preserve un-acked local creates AND local edits over remote until outbox flushes
             pendingOffline.forEach((u) => {
-              if (!map.has(u.id)) map.set(u.id, u);
+              map.set(u.id, u);
             });
             const tenantResult =
               remoteCashiers.length > 0 || pendingOffline.length > 0
                 ? Array.from(map.values())
-                : currentTenantLocal;
+                : currentTenantLocal.filter((u) => !pendingDeletedIds.has(u.id));
             return [...tenantResult, ...otherTenants];
           });
         }
@@ -15646,7 +16273,13 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
   useEffect(() => {
     const activeEmail = firebaseEmail || (auth.currentUser?.email || '').toLowerCase().trim();
     const isSA = activeEmail === SUPER_ADMIN_EMAIL.toLowerCase();
-    if (!firebaseUid || !auth.currentUser || (!firebaseEmailVerified && !isSA)) {
+    if (
+      !firebaseUid ||
+      !auth.currentUser ||
+      isTearingDownSessionRef.current ||
+      isAuthTransitioning ||
+      (!firebaseEmailVerified && !isSA)
+    ) {
       return;
     }
     let cancelled = false;
@@ -15662,7 +16295,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
           .catch(() => {});
       }
 
-      if (cancelled || !auth.currentUser) return;
+      if (cancelled || !auth.currentUser || isTearingDownSessionRef.current) return;
       const userEmail = firebaseEmail || (auth.currentUser.email || '').toLowerCase().trim();
       if (!userEmail) return;
 
@@ -15738,7 +16371,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     return () => {
       cancelled = true;
     };
-  }, [firebaseUid, firebaseEmail, firebaseEmailVerified]);
+  }, [firebaseUid, firebaseEmail, firebaseEmailVerified, isAuthTransitioning]);
 
   // R2-First Web Owner Bootstrap + Strict Zero-Overlap Cursors (replaces persistent Firestore onSnapshot streams)
   // Subsequent live updates arrive via unified SSE dirtyVersion invalidation + /api/tenant/sync-pull.
@@ -15824,14 +16457,27 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
 
           if (Array.isArray(bootRes.cashiers) && bootRes.cashiers.length > 0) {
             lastStaffFetchRef.current[activeBusinessId] = Date.now();
+            const pendingDeletedIds = new Set(
+              outboxItemsRef.current
+                .filter(
+                  (e) =>
+                    e.businessId === activeBusinessId &&
+                    e.collectionName === 'cashiers' &&
+                    e.operation === 'delete'
+                )
+                .map((e) => e.docId)
+            );
             setAllSystemUsers((prev) => {
               const currentTenantLocal = prev.filter((u) => u.businessId === activeBusinessId);
               const otherTenants = prev.filter((u) => u.businessId !== activeBusinessId);
-              const pendingOffline = currentTenantLocal.filter((u) => u.isPendingCloudSync);
-              const map = new Map<string, Cashier>();
-              bootRes.cashiers!.forEach((r) =>
-                map.set(r.id, { ...r, pin: PROTECTED_PIN_MASK, isPendingCloudSync: false })
+              const pendingOffline = currentTenantLocal.filter(
+                (u) => u.isPendingCloudSync && !pendingDeletedIds.has(u.id)
               );
+              const map = new Map<string, Cashier>();
+              bootRes.cashiers!.forEach((r) => {
+                if (!r?.id || r.businessId !== activeBusinessId || pendingDeletedIds.has(r.id)) return;
+                map.set(r.id, { ...r, pin: PROTECTED_PIN_MASK, isPendingCloudSync: false });
+              });
               pendingOffline.forEach((u) => map.set(u.id, u));
               return [...Array.from(map.values()), ...otherTenants];
             });
@@ -16119,6 +16765,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         };
 
         const capturedAttr = isSuperAdminEmail ? null : getCapturedReferralAttribution();
+        let cloudUserProfile: UserProfileDoc | null = null;
         if (isOnlineRef.current) {
           const profilePayload = {
             uid: firebaseUser.uid,
@@ -16130,15 +16777,34 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
             ...(capturedAttr?.code ? { referredByCode: capturedAttr.code } : {}),
             ...(capturedAttr ? { referredAt: new Date().toISOString() } : {}),
           };
-          const savedProfile = await withTimeout(
-            saveUserProfileToFirestore(profilePayload),
-            6500,
-            false
-          );
+          const [savedProfile, fetchedProfile] = await Promise.all([
+            withTimeout(saveUserProfileToFirestore(profilePayload), 6500, false),
+            withTimeout(getUserProfileFromFirestore(firebaseUser.uid), 3500, null),
+          ]);
+          cloudUserProfile = fetchedProfile;
           if (!savedProfile) {
             await withTimeout(saveUserProfileToFirestore(profilePayload), 6500, false);
           }
         }
+        const hydratedCustomUrl =
+          cloudUserProfile?.avatarUrl && isCdnHttpsUrl(cloudUserProfile.avatarUrl)
+            ? cloudUserProfile.avatarUrl
+            : '';
+        const hydratedDisplayName = cloudUserProfile?.displayName
+          ? sanitizeDisplayName(cloudUserProfile.displayName)
+          : undefined;
+        const hydratedAuthUser: AuthUser = {
+          ...authUser,
+          ...(hydratedDisplayName ? { displayName: hydratedDisplayName } : {}),
+          ...(cloudUserProfile?.avatarColor
+            ? { avatarColor: normalizeAvatarColorClass(cloudUserProfile.avatarColor) }
+            : { avatarColor: isSuperAdminEmail ? 'bg-slate-800' : DEFAULT_AVATAR_COLOR }),
+          avatarUrl: hydratedCustomUrl || firebaseUser.photoURL || undefined,
+          ...(hydratedCustomUrl && cloudUserProfile?.avatarR2Key
+            ? { avatarR2Key: cloudUserProfile.avatarR2Key }
+            : {}),
+          initials: deriveInitials(hydratedDisplayName || authUser.name, authUser.initials),
+        };
         void finalizeReferralAttribution({
           uid: firebaseUser.uid,
           email: firebaseUser.email,
@@ -16154,7 +16820,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         setIsForeignOutboxDismissed(false);
         setFirebaseUser(firebaseUser);
         setFirebaseEmailVerifiedState(Boolean(firebaseUser.emailVerified));
-        setCurrentUser(authUser);
+        setCurrentUser(hydratedAuthUser);
         setActiveBusinessIdState(targetBizId);
         localStorage.setItem(STORAGE_KEYS.ACTIVE_BIZ_ID, targetBizId);
         setSessionEpoch((prev) => prev + 1);
@@ -16432,6 +17098,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         };
 
         const capturedAttr = isSuperAdminEmail ? null : getCapturedReferralAttribution();
+        let cloudUserProfile: UserProfileDoc | null = null;
         if (isOnlineRef.current) {
           const profilePayload = {
             uid: firebaseUser.uid,
@@ -16443,15 +17110,34 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
             ...(capturedAttr?.code ? { referredByCode: capturedAttr.code } : {}),
             ...(capturedAttr ? { referredAt: new Date().toISOString() } : {}),
           };
-          const savedProfile = await withTimeout(
-            saveUserProfileToFirestore(profilePayload),
-            6500,
-            false
-          );
+          const [savedProfile, fetchedProfile] = await Promise.all([
+            withTimeout(saveUserProfileToFirestore(profilePayload), 6500, false),
+            withTimeout(getUserProfileFromFirestore(firebaseUser.uid), 3500, null),
+          ]);
+          cloudUserProfile = fetchedProfile;
           if (!savedProfile) {
             await withTimeout(saveUserProfileToFirestore(profilePayload), 6500, false);
           }
         }
+        const hydratedCustomUrl =
+          cloudUserProfile?.avatarUrl && isCdnHttpsUrl(cloudUserProfile.avatarUrl)
+            ? cloudUserProfile.avatarUrl
+            : '';
+        const hydratedDisplayName = cloudUserProfile?.displayName
+          ? sanitizeDisplayName(cloudUserProfile.displayName)
+          : undefined;
+        const hydratedAuthUser: AuthUser = {
+          ...authUser,
+          ...(hydratedDisplayName ? { displayName: hydratedDisplayName } : {}),
+          ...(cloudUserProfile?.avatarColor
+            ? { avatarColor: normalizeAvatarColorClass(cloudUserProfile.avatarColor) }
+            : { avatarColor: isSuperAdminEmail ? 'bg-slate-800' : DEFAULT_AVATAR_COLOR }),
+          avatarUrl: hydratedCustomUrl || firebaseUser.photoURL || undefined,
+          ...(hydratedCustomUrl && cloudUserProfile?.avatarR2Key
+            ? { avatarR2Key: cloudUserProfile.avatarR2Key }
+            : {}),
+          initials: deriveInitials(hydratedDisplayName || authUser.name, authUser.initials),
+        };
         void finalizeReferralAttribution({
           uid: firebaseUser.uid,
           email: firebaseUser.email,
@@ -16467,7 +17153,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         setIsForeignOutboxDismissed(false);
         setFirebaseUser(firebaseUser);
         setFirebaseEmailVerifiedState(Boolean(firebaseUser.emailVerified));
-        setCurrentUser(authUser);
+        setCurrentUser(hydratedAuthUser);
         setActiveBusinessIdState(targetBizId);
         localStorage.setItem(STORAGE_KEYS.ACTIVE_BIZ_ID, targetBizId);
         setSessionEpoch((prev) => prev + 1);
@@ -16668,22 +17354,46 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         };
 
         const capturedAttr = isSuperAdminEmail ? null : getCapturedReferralAttribution();
+        let cloudUserProfile: UserProfileDoc | null = null;
         if (isOnlineRef.current) {
-          await withTimeout(
-            saveUserProfileToFirestore({
-              uid: firebaseUser.uid,
-              email: firebaseUser.email,
-              role,
-              businessId: targetBizId,
-              displayName: firebaseUser.displayName || '',
-              ...(capturedAttr?.affiliateId ? { referredByAffiliateId: capturedAttr.affiliateId } : {}),
-              ...(capturedAttr?.code ? { referredByCode: capturedAttr.code } : {}),
-              ...(capturedAttr ? { referredAt: new Date().toISOString() } : {}),
-            }),
-            3500,
-            false
-          );
+          const [, fetchedProfile] = await Promise.all([
+            withTimeout(
+              saveUserProfileToFirestore({
+                uid: firebaseUser.uid,
+                email: firebaseUser.email,
+                role,
+                businessId: targetBizId,
+                displayName: firebaseUser.displayName || '',
+                ...(capturedAttr?.affiliateId ? { referredByAffiliateId: capturedAttr.affiliateId } : {}),
+                ...(capturedAttr?.code ? { referredByCode: capturedAttr.code } : {}),
+                ...(capturedAttr ? { referredAt: new Date().toISOString() } : {}),
+              }),
+              3500,
+              false
+            ),
+            withTimeout(getUserProfileFromFirestore(firebaseUser.uid), 3500, null),
+          ]);
+          cloudUserProfile = fetchedProfile;
         }
+        const hydratedCustomUrl =
+          cloudUserProfile?.avatarUrl && isCdnHttpsUrl(cloudUserProfile.avatarUrl)
+            ? cloudUserProfile.avatarUrl
+            : '';
+        const hydratedDisplayName = cloudUserProfile?.displayName
+          ? sanitizeDisplayName(cloudUserProfile.displayName)
+          : undefined;
+        const hydratedAuthUser: AuthUser = {
+          ...authUser,
+          ...(hydratedDisplayName ? { displayName: hydratedDisplayName } : {}),
+          ...(cloudUserProfile?.avatarColor
+            ? { avatarColor: normalizeAvatarColorClass(cloudUserProfile.avatarColor) }
+            : { avatarColor: isSuperAdminEmail ? 'bg-slate-800' : DEFAULT_AVATAR_COLOR }),
+          avatarUrl: hydratedCustomUrl || firebaseUser.photoURL || undefined,
+          ...(hydratedCustomUrl && cloudUserProfile?.avatarR2Key
+            ? { avatarR2Key: cloudUserProfile.avatarR2Key }
+            : {}),
+          initials: deriveInitials(hydratedDisplayName || authUser.name, authUser.initials),
+        };
         void finalizeReferralAttribution({
           uid: firebaseUser.uid,
           email: firebaseUser.email,
@@ -16699,7 +17409,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         setIsForeignOutboxDismissed(false);
         setFirebaseUser(firebaseUser);
         setFirebaseEmailVerifiedState(Boolean(firebaseUser.emailVerified));
-        setCurrentUser(authUser);
+        setCurrentUser(hydratedAuthUser);
         setActiveBusinessIdState(targetBizId);
         localStorage.setItem(STORAGE_KEYS.ACTIVE_BIZ_ID, targetBizId);
         setSessionEpoch((prev) => prev + 1);
@@ -16854,6 +17564,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       };
 
       const capturedAttr = isSuperAdminEmail ? null : getCapturedReferralAttribution();
+      let cloudUserProfile: UserProfileDoc | null = null;
       if (isOnlineRef.current) {
         const profilePayload = {
           uid: refreshedUser.uid,
@@ -16865,15 +17576,38 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
           ...(capturedAttr?.code ? { referredByCode: capturedAttr.code } : {}),
           ...(capturedAttr ? { referredAt: new Date().toISOString() } : {}),
         };
-        const savedProfile = await withTimeout(
-          saveUserProfileToFirestore(profilePayload),
-          6500,
-          false
-        );
+        const [savedProfile, fetchedProfile] = await Promise.all([
+          withTimeout(
+            saveUserProfileToFirestore(profilePayload),
+            6500,
+            false
+          ),
+          withTimeout(getUserProfileFromFirestore(refreshedUser.uid), 3500, null),
+        ]);
+        cloudUserProfile = fetchedProfile;
         if (!savedProfile) {
           await withTimeout(saveUserProfileToFirestore(profilePayload), 6500, false);
         }
       }
+      const hydratedCustomUrl =
+        cloudUserProfile?.avatarUrl && isCdnHttpsUrl(cloudUserProfile.avatarUrl)
+          ? cloudUserProfile.avatarUrl
+          : '';
+      const hydratedDisplayName = cloudUserProfile?.displayName
+        ? sanitizeDisplayName(cloudUserProfile.displayName)
+        : undefined;
+      const hydratedAuthUser: AuthUser = {
+        ...authUser,
+        ...(hydratedDisplayName ? { displayName: hydratedDisplayName } : {}),
+        ...(cloudUserProfile?.avatarColor
+          ? { avatarColor: normalizeAvatarColorClass(cloudUserProfile.avatarColor) }
+          : { avatarColor: isSuperAdminEmail ? 'bg-slate-800' : DEFAULT_AVATAR_COLOR }),
+        avatarUrl: hydratedCustomUrl || refreshedUser.photoURL || undefined,
+        ...(hydratedCustomUrl && cloudUserProfile?.avatarR2Key
+          ? { avatarR2Key: cloudUserProfile.avatarR2Key }
+          : {}),
+        initials: deriveInitials(hydratedDisplayName || authUser.name, authUser.initials),
+      };
       void finalizeReferralAttribution({
         uid: refreshedUser.uid,
         email: refreshedUser.email!,
@@ -16888,7 +17622,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       isIdbHydratedRef.current = true;
       setIsForeignOutboxDismissed(false);
       setPendingVerificationEmail(null);
-      setCurrentUser(authUser);
+      setCurrentUser(hydratedAuthUser);
       setActiveBusinessIdState(targetBizId);
       localStorage.setItem(STORAGE_KEYS.ACTIVE_BIZ_ID, targetBizId);
       setSessionEpoch((prev) => prev + 1);
@@ -16945,6 +17679,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         businessName: 'Upfront Retail Solutions',
       };
       isIdbHydratedRef.current = true;
+      explicitCashierHandoverRef.current = null;
       setIsForeignOutboxDismissed(false);
       setCurrentUser(superAdminUser);
       setActiveBusinessIdState('biz-upfront');
@@ -17069,6 +17804,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     };
 
     isIdbHydratedRef.current = true;
+    explicitCashierHandoverRef.current = null;
     setIsForeignOutboxDismissed(false);
     setCurrentUser(bizOwnerUser);
     setActiveBusinessIdState(matchedBiz.id);
@@ -17301,6 +18037,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
             let hydratedBiz: Business | undefined;
             let hydratedLocations: Location[] = [];
 
+            let resolvedMatchedUser: Cashier = matchedUser;
             if (isDemoSessionActive) {
               hydratedBiz = INITIAL_BUSINESSES.find((b) => b.id === 'biz-demo');
               hydratedLocations = INITIAL_LOCATIONS;
@@ -17446,7 +18183,8 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
                 }
                 const scopedCachedStaff = preResetUsers.filter((u) => u.businessId === targetBizId);
                 const mergedStaff = bootstrapStaff.length > 0 ? bootstrapStaff : scopedCachedStaff;
-                setAllSystemUsers(mergedStaff.some((u) => u.id === matchedUser.id) ? mergedStaff : [matchedUser, ...mergedStaff]);
+                resolvedMatchedUser = mergedStaff.find((u) => u.id === matchedUser.id) || matchedUser;
+                setAllSystemUsers(mergedStaff.some((u) => u.id === matchedUser.id) ? mergedStaff : [resolvedMatchedUser, ...mergedStaff]);
               } else {
                 setAllProducts(preResetProducts.filter((p) => p.businessId === targetBizId));
                 setAllCategories(preResetCategories.filter((c) => c.businessId === targetBizId));
@@ -17454,7 +18192,8 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
                 setAllSuppliers(preResetSuppliers.filter((s) => s.businessId === targetBizId));
                 setAllTransactions(preResetTransactions.filter((t) => t.businessId === targetBizId));
                 const scopedStaff = preResetUsers.filter((u) => u.businessId === targetBizId);
-                setAllSystemUsers(scopedStaff.some((u) => u.id === matchedUser.id) ? scopedStaff : [matchedUser]);
+                resolvedMatchedUser = scopedStaff.find((u) => u.id === matchedUser.id) || matchedUser;
+                setAllSystemUsers(scopedStaff.some((u) => u.id === matchedUser.id) ? scopedStaff : [resolvedMatchedUser]);
               }
               setAllShifts(preResetShifts.filter((s) => s.businessId === targetBizId));
             }
@@ -17462,7 +18201,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
             const targetBizLocations = (isDemoSessionActive ? INITIAL_LOCATIONS : hydratedLocations).filter(
               (l) => l.businessId === targetBizId
             );
-            const resolvedAssignedLocId = matchedUser.assignedLocationId || activeVerifyResult?.assignedLocationId || '';
+            const resolvedAssignedLocId = resolvedMatchedUser.assignedLocationId || activeVerifyResult?.assignedLocationId || '';
             const targetLocationId = isDemoSessionActive
               ? 'loc-demo-01'
               : resolvedAssignedLocId && targetBizLocations.some((l) => l.id === resolvedAssignedLocId)
@@ -17488,20 +18227,34 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
               }
             }
 
+            const staffDisplayName = resolvedMatchedUser.displayName
+              ? sanitizeDisplayName(resolvedMatchedUser.displayName)
+              : undefined;
+            const staffAvatarUrl =
+              resolvedMatchedUser.avatarUrl && isCdnHttpsUrl(resolvedMatchedUser.avatarUrl)
+                ? resolvedMatchedUser.avatarUrl
+                : undefined;
+
             const authUser: AuthUser = {
-              id: matchedUser.id,
+              id: resolvedMatchedUser.id,
               ...(staffFirebaseUid ? { firebaseUid: staffFirebaseUid } : {}),
-              email: `${matchedUser.username || matchedUser.code.replace(/^#/, '')}@${isDemoSessionActive ? 'demo' : biz?.code?.toLowerCase() || 'pos'}.internal`,
-              name: matchedUser.name,
-              initials: matchedUser.initials,
+              email: `${resolvedMatchedUser.username || resolvedMatchedUser.code.replace(/^#/, '')}@${isDemoSessionActive ? 'demo' : biz?.code?.toLowerCase() || 'pos'}.internal`,
+              name: resolvedMatchedUser.name,
+              ...(staffDisplayName ? { displayName: staffDisplayName } : {}),
+              initials: deriveInitials(staffDisplayName || resolvedMatchedUser.name, resolvedMatchedUser.initials),
+              avatarColor: normalizeAvatarColorClass(resolvedMatchedUser.avatarColor, DEFAULT_AVATAR_COLOR),
+              ...(staffAvatarUrl ? { avatarUrl: staffAvatarUrl } : {}),
+              ...(staffAvatarUrl && resolvedMatchedUser.avatarR2Key
+                ? { avatarR2Key: resolvedMatchedUser.avatarR2Key }
+                : {}),
               authProvider: 'credentials',
-              role: matchedUser.role as UserRole,
+              role: resolvedMatchedUser.role as UserRole,
               businessId: targetBizId,
               businessName: resolvedBizName,
-              username: matchedUser.username,
+              username: resolvedMatchedUser.username,
               pin: PROTECTED_PIN_MASK,
               assignedLocationId: targetLocationId,
-              createdAt: matchedUser.shiftStartedAt,
+              createdAt: resolvedMatchedUser.shiftStartedAt,
               isDemoSession: isDemoSessionActive,
             };
 
@@ -17519,11 +18272,16 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
               localStorage.removeItem('sokopos_demo_intent');
             }
 
-            setCurrentCashier(
-              targetLocationId && !matchedUser.assignedLocationId
-                ? { ...matchedUser, assignedLocationId: targetLocationId }
-                : matchedUser
-            );
+            const assignedStaff =
+              targetLocationId && !resolvedMatchedUser.assignedLocationId
+                ? { ...resolvedMatchedUser, assignedLocationId: targetLocationId }
+                : resolvedMatchedUser;
+            explicitCashierHandoverRef.current = {
+              businessId: targetBizId,
+              cashierId: assignedStaff.id,
+              sessionEpoch: sessionEpochRef.current,
+            };
+            setCurrentCashierState(assignedStaff);
 
             if (targetLocationId) {
               setCurrentLocationIdState(targetLocationId);
@@ -19088,8 +19846,12 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         hashedPin = await hashPinOnServer(newPin.trim());
       }
 
-      // Update matching staff record if exists
-      const matchedCashier = allSystemUsers.find((u) => u.id === currentUser.id || u.username === currentUser.username);
+      // Update matching staff record scoped strictly to currentUser's business
+      const matchedCashier = allSystemUsers.find(
+        (u) =>
+          u.businessId === currentUser.businessId &&
+          (u.id === currentUser.id || u.username === currentUser.username)
+      );
       if (matchedCashier) {
         const updates: Partial<Cashier> = {};
         if (hashedPin) updates.pin = hashedPin;
@@ -19792,10 +20554,12 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         }
 
         // Reset business selection & defaults (never seed biz-upfront as the active default business)
+        explicitCashierHandoverRef.current = null;
+        persistedOwnerBackfillRef.current.clear();
         setActiveBusinessIdState(INITIAL_DEMO_BUSINESS.id);
         setBusinesses([INITIAL_DEMO_BUSINESS]);
         setCurrentLocationIdState(INITIAL_LOCATIONS[0].id);
-        setCurrentCashier(INITIAL_SYSTEM_USERS[0]);
+        setCurrentCashierState(INITIAL_SYSTEM_USERS[0]);
         setIsForeignOutboxDismissed(false);
         setIsTenantsLoading(false);
         setTenantsLoadError(null);
@@ -20058,6 +20822,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         allSystemUsers,
         createSystemUser,
         updateSystemUser,
+        updateOwnProfile,
         deleteSystemUser,
         refreshTenantStaff,
         isStaffLoading,

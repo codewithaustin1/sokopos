@@ -7,6 +7,7 @@
 import { auth } from './firebase';
 import { resolveApiUrl } from './apiConfig';
 import { saveLargeKvAsset } from './localTerminalDb';
+import { getStaffTerminalToken } from './pinSecurityService';
 import {
   BrandingSlotId,
   IndustrySolutionId,
@@ -20,6 +21,7 @@ import { isYouTubeUrl, parseYouTubeUrl } from '../utils/youtubeMedia';
 
 export const BRANDING_CACHE_API_NAME = 'sokopos-branding-cdn-v1';
 export const PRODUCT_PHOTOS_CACHE_API_NAME = 'sokopos-product-photos-v1';
+export const USER_AVATARS_CACHE_API_NAME = 'sokopos-user-avatars-v1';
 export const BRANDING_URL_MAP_STORAGE_KEY = 'sokopos_branding_cdn_urls_v1';
 export const TENANT_BRANDING_URL_MAP_STORAGE_KEY = 'sokopos_tenant_branding_cdn_urls_v1';
 export const TENANT_MPESA_STICKERS_STORAGE_KEY = 'sokopos_tenant_mpesa_stickers_v1';
@@ -32,6 +34,7 @@ const PLATFORM_R2_KEY_REGEX =
   /^platform\/(logo|favicon|hero|industry_retail|industry_bars|industry_supermarkets|industry_pharmacies|section_[a-z0-9_]{2,48})\/[a-zA-Z0-9_.-]+$/;
 const TENANT_R2_KEY_REGEX = /^[a-zA-Z0-9_-]{1,128}\/branding\/[a-zA-Z0-9_.-]+$/;
 const PRODUCT_R2_KEY_REGEX = /^[a-zA-Z0-9_-]{1,128}\/products\/[a-zA-Z0-9_.-]+$/;
+const AVATAR_R2_KEY_REGEX = /^[a-zA-Z0-9_-]{1,128}\/avatars\/[a-zA-Z0-9_.-]{1,128}\/[a-zA-Z0-9_.-]+$/;
 
 export interface CachedBrandingSlotRecord {
   url: string | null;
@@ -138,6 +141,22 @@ export function isValidTenantR2Key(val?: string | null, businessId?: string): va
   if (!trimmed || trimmed.includes('..') || !TENANT_R2_KEY_REGEX.test(trimmed)) return false;
   if (businessId) {
     return trimmed.startsWith(`${businessId.trim()}/branding/`);
+  }
+  return true;
+}
+
+export function isValidAvatarR2Key(
+  val?: string | null,
+  businessId?: string,
+  subjectId?: string
+): val is string {
+  if (typeof val !== 'string') return false;
+  const trimmed = val.trim();
+  if (!trimmed || trimmed.includes('..') || !AVATAR_R2_KEY_REGEX.test(trimmed)) return false;
+  if (businessId) {
+    const bizPrefix = `${businessId.trim()}/avatars/`;
+    if (!trimmed.startsWith(bizPrefix)) return false;
+    if (subjectId && !trimmed.startsWith(`${bizPrefix}${subjectId.trim()}/`)) return false;
   }
   return true;
 }
@@ -669,26 +688,64 @@ export function syncCachedBrandingFromPlatformSettings(settings: PlatformSetting
   }
 }
 
-async function getAuthBearerToken(): Promise<string> {
+async function warmAvatarCache(publicUrl: string, blob?: Blob): Promise<void> {
+  if (!isCdnHttpsUrl(publicUrl) || typeof caches === 'undefined') return;
+  try {
+    const cache = await caches.open(USER_AVATARS_CACHE_API_NAME);
+    if (blob) {
+      await cache.put(
+        publicUrl,
+        new Response(blob, {
+          status: 200,
+          headers: {
+            'Content-Type': blob.type || 'image/webp',
+            'Cache-Control': 'public, max-age=31536000',
+          },
+        })
+      );
+      return;
+    }
+    const existing = await cache.match(publicUrl);
+    if (!existing) {
+      const resp = await fetch(publicUrl, { mode: 'cors', cache: 'default' });
+      if (resp.ok) await cache.put(publicUrl, resp);
+    }
+  } catch {
+    // Non-fatal
+  }
+}
+
+async function getAuthBearerToken(allowStaffToken = false): Promise<string> {
+  if (allowStaffToken) {
+    const staffToken = getStaffTerminalToken();
+    if (staffToken && (!auth.currentUser || auth.currentUser.uid.startsWith('staff:'))) {
+      return staffToken;
+    }
+  }
   if (!auth.currentUser) {
+    if (allowStaffToken) {
+      const staffToken = getStaffTerminalToken();
+      if (staffToken) return staffToken;
+    }
     throw new Error('Authentication required. Please sign in with a verified Google or email account.');
   }
   return auth.currentUser.getIdToken();
 }
 
 async function uploadBlobToR2Api(params: {
-  scope: 'platform' | 'tenant' | 'product';
+  scope: 'platform' | 'tenant' | 'product' | 'avatar';
   slotId?: BrandingSlotId;
   assetSlot?: 'logo' | 'mpesa_sticker';
   businessId?: string;
   productId?: string;
+  subjectId?: string;
   blob: Blob;
   fileName: string;
   contentType?: string;
   previousObjectKey?: string | null;
   onProgress?: (pct: number) => void;
 }): Promise<{ publicUrl: string; objectKey: string; contentType: string; bytes: number }> {
-  const token = await getAuthBearerToken();
+  const token = await getAuthBearerToken(params.scope === 'avatar');
   const contentType = params.contentType || params.blob.type || 'image/webp';
   const ext = getExtensionFromContentType(contentType, params.fileName);
   const safeFileName = (params.fileName || `asset.${ext}`).slice(0, 140);
@@ -699,6 +756,7 @@ async function uploadBlobToR2Api(params: {
   if (params.assetSlot) formData.append('assetSlot', params.assetSlot);
   if (params.businessId) formData.append('businessId', params.businessId);
   if (params.productId) formData.append('productId', params.productId);
+  if (params.subjectId) formData.append('subjectId', params.subjectId);
   if (params.previousObjectKey) formData.append('previousObjectKey', params.previousObjectKey);
   formData.append('file', params.blob, safeFileName);
 
@@ -754,6 +812,8 @@ async function uploadBlobToR2Api(params: {
 
   if (params.scope === 'product') {
     await warmProductPhotoCache(responseJson.publicUrl, params.blob).catch(() => {});
+  } else if (params.scope === 'avatar') {
+    await warmAvatarCache(responseJson.publicUrl, params.blob).catch(() => {});
   } else {
     await warmBrandingAssetCache(responseJson.publicUrl, params.blob).catch(() => {});
   }
@@ -882,20 +942,50 @@ export async function uploadProductPhotoToR2(params: {
   });
 }
 
+export async function uploadUserAvatarToR2(params: {
+  businessId: string;
+  subjectId: string;
+  blob: Blob;
+  fileName: string;
+  contentType?: string;
+  previousObjectKey?: string | null;
+  onProgress?: (pct: number) => void;
+}): Promise<{ publicUrl: string; objectKey: string; contentType: string; bytes: number }> {
+  if (!params.businessId || params.businessId === 'biz-demo') {
+    throw new Error('Demo store profile photos cannot be uploaded to cloud storage.');
+  }
+  if (!params.subjectId || !params.subjectId.trim()) {
+    throw new Error('User subject ID is required for profile photo upload.');
+  }
+  return uploadBlobToR2Api({
+    scope: 'avatar',
+    businessId: params.businessId,
+    subjectId: params.subjectId.trim(),
+    blob: params.blob,
+    fileName: params.fileName,
+    contentType: params.contentType,
+    previousObjectKey: params.previousObjectKey,
+    onProgress: params.onProgress,
+  });
+}
+
 export async function deleteR2Object(params: {
-  scope: 'platform' | 'tenant' | 'product';
+  scope: 'platform' | 'tenant' | 'product' | 'avatar';
   assetSlot?: 'logo' | 'mpesa_sticker';
   businessId?: string;
+  subjectId?: string;
   objectKey?: string | null;
 }): Promise<void> {
   const cleanKey = String(params.objectKey || '').trim();
-  if (!cleanKey || !auth.currentUser) return;
+  if (!cleanKey) return;
+  if (params.scope !== 'avatar' && !auth.currentUser) return;
   if (params.scope === 'platform' && !isValidPlatformR2Key(cleanKey)) return;
   if (params.scope === 'tenant' && !isValidTenantR2Key(cleanKey, params.businessId)) return;
   if (params.scope === 'product' && !isValidProductR2Key(cleanKey, params.businessId)) return;
+  if (params.scope === 'avatar' && !isValidAvatarR2Key(cleanKey, params.businessId, params.subjectId)) return;
 
   try {
-    const token = await getAuthBearerToken();
+    const token = await getAuthBearerToken(params.scope === 'avatar');
     await fetch(resolveApiUrl('/api/storage/delete'), {
       method: 'POST',
       headers: {
@@ -905,6 +995,7 @@ export async function deleteR2Object(params: {
       body: JSON.stringify({
         scope: params.scope,
         ...(params.assetSlot ? { assetSlot: params.assetSlot } : {}),
+        ...(params.subjectId ? { subjectId: params.subjectId } : {}),
         businessId: params.businessId,
         objectKey: cleanKey,
       }),

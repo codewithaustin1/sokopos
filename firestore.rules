@@ -306,11 +306,54 @@ service cloud.firestore {
              !('referredAt' in existingData);
     }
 
+    function isValidOptionalAvatarColor(data, existingData) {
+      return !('avatarColor' in data) || (
+        data.avatarColor is string && (
+          data.avatarColor in [
+            'bg-blue-600',
+            'bg-indigo-600',
+            'bg-emerald-600',
+            'bg-teal-600',
+            'bg-amber-600',
+            'bg-orange-600',
+            'bg-rose-600',
+            'bg-purple-600',
+            'bg-cyan-700',
+            'bg-slate-800'
+          ] ||
+          (existingData != null && 'avatarColor' in existingData && data.avatarColor == existingData.avatarColor)
+        )
+      );
+    }
+
+    function isValidOptionalAvatarUrl(data) {
+      return !('avatarUrl' in data) || (
+        data.avatarUrl is string &&
+        data.avatarUrl.size() <= 2048 &&
+        (data.avatarUrl == '' || data.avatarUrl.matches('^https://.*'))
+      );
+    }
+
+    function isValidOptionalAvatarR2Key(data) {
+      return !('avatarR2Key' in data) || (
+        data.avatarR2Key is string &&
+        data.avatarR2Key.size() <= 512 &&
+        !data.avatarR2Key.matches('.*\\.\\..*')
+      );
+    }
+
+    function isValidAvatarPersonalizationFields(data, existingData) {
+      return (!('displayName' in data) || (data.displayName is string && data.displayName.size() <= 64)) &&
+             isValidOptionalAvatarColor(data, existingData) &&
+             isValidOptionalAvatarUrl(data) &&
+             isValidOptionalAvatarR2Key(data);
+    }
+
     // Users Collection (Profile documents keyed by Firebase Auth UID; prevents self-escalation)
     match /users/{userId} {
       allow get: if isSignedIn() && isValidId(userId) && (request.auth.uid == userId || isSuperAdmin());
       allow list: if isSuperAdmin();
-      allow create: if isEmailVerified() && isValidId(userId) && isValidReferralFields(request.resource.data) && (
+      allow create: if isEmailVerified() && isValidId(userId) && isValidReferralFields(request.resource.data) && isValidAvatarPersonalizationFields(request.resource.data, null) && (
         isSuperAdmin() || (
           request.auth.uid == userId &&
           (!('uid' in request.resource.data) || request.resource.data.uid == request.auth.uid) &&
@@ -327,7 +370,7 @@ service cloud.firestore {
           ))
         )
       );
-      allow update: if isEmailVerified() && isValidId(userId) && isValidReferralFields(request.resource.data) && (
+      allow update: if isEmailVerified() && isValidId(userId) && isValidReferralFields(request.resource.data) && isValidAvatarPersonalizationFields(request.resource.data, resource != null ? resource.data : null) && (
         isSuperAdmin() || (
           request.auth.uid == userId &&
           (!('uid' in request.resource.data) || request.resource.data.uid == request.auth.uid) &&
@@ -997,7 +1040,8 @@ service cloud.firestore {
       );
       allow list: if hasTenantListAccess(resource.data.businessId);
       allow create: if isValidId(cashierId) &&
-        isValidCashierRole(request.resource.data) && (
+        isValidCashierRole(request.resource.data) &&
+        isValidAvatarPersonalizationFields(request.resource.data, null) && (
         isSuperAdmin() ||
         (
           request.resource.data.businessId is string &&
@@ -1009,7 +1053,8 @@ service cloud.firestore {
         )
       );
       allow update: if isValidId(cashierId) &&
-        isValidCashierRole(request.resource.data) && (
+        isValidCashierRole(request.resource.data) &&
+        isValidAvatarPersonalizationFields(request.resource.data, resource != null ? resource.data : null) && (
         isSuperAdmin() ||
         (
           resource != null &&

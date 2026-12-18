@@ -16,6 +16,15 @@ import {
 import { usePos } from '../context/PosContext';
 import { Cashier } from '../types';
 import { RolePrivilegesPanel } from './RolePrivilegesPanel';
+import { UserAvatar } from './common/UserAvatar';
+import { AvatarPersonalizationPicker } from './common/AvatarPersonalizationPicker';
+import {
+  DEFAULT_AVATAR_COLOR,
+  deriveInitials,
+  normalizeAvatarColorClass,
+  sanitizeDisplayName,
+} from '../utils/avatarConfig';
+import { deleteR2Object } from '../lib/r2StorageService';
 import {
   FlipList,
   FlipItem,
@@ -47,6 +56,7 @@ export const StaffManagementView: React.FC = () => {
     isStaffLoading,
     entitlements,
     openUpgradePrompt,
+    isDemoSession,
   } = usePos();
 
   useEffect(() => {
@@ -61,6 +71,11 @@ export const StaffManagementView: React.FC = () => {
 
   // Form fields
   const [name, setName] = useState('');
+  const [displayName, setDisplayName] = useState('');
+  const [avatarColor, setAvatarColor] = useState(DEFAULT_AVATAR_COLOR);
+  const [avatarUrl, setAvatarUrl] = useState('');
+  const [avatarR2Key, setAvatarR2Key] = useState('');
+  const [isUploadingPhoto, setIsUploadingPhoto] = useState(false);
   const [role, setRole] = useState<Cashier['role']>('cashier');
   const [username, setUsername] = useState('');
   const [pin, setPin] = useState('');
@@ -68,6 +83,9 @@ export const StaffManagementView: React.FC = () => {
   const [assignedLocationId, setAssignedLocationId] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
+
+  const initialR2KeyRef = React.useRef('');
+  const didSaveRef = React.useRef(false);
 
   const maxStaff = isSuperAdmin ? -1 : entitlements.limits.maxStaffUsers;
   const isAtStaffLimit = isQuotaAtOrAboveLimit(systemUsers.length, maxStaff);
@@ -90,7 +108,14 @@ export const StaffManagementView: React.FC = () => {
       });
       return;
     }
+    didSaveRef.current = false;
+    initialR2KeyRef.current = '';
     setName('');
+    setDisplayName('');
+    setAvatarColor(DEFAULT_AVATAR_COLOR);
+    setAvatarUrl('');
+    setAvatarR2Key('');
+    setIsUploadingPhoto(false);
     setRole('cashier');
     setUsername('');
     setPin('');
@@ -102,19 +127,48 @@ export const StaffManagementView: React.FC = () => {
   };
 
   const openEditModal = (user: Cashier) => {
+    const savedKey = user.avatarR2Key || '';
+    didSaveRef.current = false;
+    initialR2KeyRef.current = savedKey;
     setEditingUser(user);
     setName(user.name);
+    setDisplayName(user.displayName || '');
+    setAvatarColor(normalizeAvatarColorClass(user.avatarColor));
+    setAvatarUrl(user.avatarUrl || '');
+    setAvatarR2Key(savedKey);
+    setIsUploadingPhoto(false);
     setRole(user.role);
     setUsername(user.username || '');
     setPin(user.pin.startsWith('$2') || user.pin.includes('•') || user.pin.startsWith('[') ? '' : user.pin);
     setCode(user.code);
-    setAssignedLocationId(user.assignedLocationId || locations[0]?.id || '');
+    setAssignedLocationId(user.assignedLocationId || '');
     setFormError(null);
     setIsAddModalOpen(true);
   };
 
+  const handleCloseModal = () => {
+    if (isSubmitting || isUploadingPhoto) return;
+    if (
+      !didSaveRef.current &&
+      avatarR2Key &&
+      avatarR2Key !== initialR2KeyRef.current &&
+      currentBusiness?.id &&
+      !isDemoSession &&
+      editingUser?.id
+    ) {
+      void deleteR2Object({
+        scope: 'avatar',
+        businessId: currentBusiness.id,
+        subjectId: editingUser.id,
+        objectKey: avatarR2Key,
+      });
+    }
+    setIsAddModalOpen(false);
+  };
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isUploadingPhoto) return;
     setFormError(null);
     if (!name.trim()) return;
     if (!editingUser && !pin.trim()) return;
@@ -152,12 +206,11 @@ export const StaffManagementView: React.FC = () => {
       }
     }
 
-    const initials = name
-      .split(' ')
-      .map((n) => n[0])
-      .join('')
-      .substring(0, 2)
-      .toUpperCase();
+    const cleanDisplayName = sanitizeDisplayName(displayName);
+    const cleanAvatarColor = normalizeAvatarColorClass(avatarColor);
+    const cleanAvatarUrl = avatarUrl.trim();
+    const cleanAvatarR2Key = avatarR2Key.trim();
+    const initials = deriveInitials(cleanDisplayName || name.trim(), 'ST');
 
     setIsSubmitting(true);
     try {
@@ -165,11 +218,15 @@ export const StaffManagementView: React.FC = () => {
       if (editingUser) {
         const updates: Partial<Cashier> = {
           name: name.trim(),
+          displayName: cleanDisplayName,
           initials,
           role,
           username: cleanUsername,
           code: code.trim(),
-          assignedLocationId,
+          avatarColor: cleanAvatarColor,
+          avatarUrl: cleanAvatarUrl,
+          avatarR2Key: cleanAvatarR2Key,
+          assignedLocationId: assignedLocationId || '',
         };
         if (pin.trim()) {
           updates.pin = pin.trim();
@@ -178,17 +235,35 @@ export const StaffManagementView: React.FC = () => {
       } else {
         ok = await createSystemUser({
           name: name.trim(),
+          displayName: cleanDisplayName,
           initials,
           code: code.trim() || `#${Math.floor(1000 + Math.random() * 9000)}`,
           username: cleanUsername,
           pin: pin.trim(),
           role,
-          avatarColor: 'bg-blue-600',
+          avatarColor: cleanAvatarColor,
+          avatarUrl: cleanAvatarUrl,
+          avatarR2Key: cleanAvatarR2Key,
           shiftStartedAt: new Date().toISOString(),
-          assignedLocationId,
+          assignedLocationId: assignedLocationId || '',
         });
       }
       if (ok) {
+        didSaveRef.current = true;
+        if (
+          initialR2KeyRef.current &&
+          initialR2KeyRef.current !== cleanAvatarR2Key &&
+          currentBusiness?.id &&
+          !isDemoSession &&
+          editingUser?.id
+        ) {
+          void deleteR2Object({
+            scope: 'avatar',
+            businessId: currentBusiness.id,
+            subjectId: editingUser.id,
+            objectKey: initialR2KeyRef.current,
+          });
+        }
         setIsAddModalOpen(false);
       }
     } finally {
@@ -341,41 +416,6 @@ export const StaffManagementView: React.FC = () => {
       {/* Main Content Area */}
       {activeStaffSubTab === 'users' ? (
         <div className="p-3.5 sm:p-6 space-y-4 sm:space-y-6 pb-20 md:pb-8">
-          {/* Appointed Public Demo Notice & Control Banner */}
-          <div className="bg-gradient-to-r from-amber-50 via-amber-50/60 to-orange-50 border border-amber-200/80 rounded-2xl p-4 sm:p-5 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 shadow-2xs">
-            <div className="flex items-start gap-3">
-              <div className="w-9 h-9 rounded-xl bg-amber-500 text-white flex items-center justify-center shrink-0 shadow-xs">
-                <Star className="w-5 h-5 fill-white" />
-              </div>
-              <div>
-                <div className="flex items-center gap-2">
-                  <h4 className="font-bold text-xs sm:text-sm text-slate-800">
-                    Public Demo Appointed Profile
-                  </h4>
-                  <span className="bg-amber-200/80 text-amber-900 text-[10px] font-black px-2 py-0.5 rounded-full uppercase tracking-wider">
-                    Platform Managed
-                  </span>
-                </div>
-                <p className="text-[11px] text-slate-600 mt-0.5 leading-relaxed">
-                  When visitors launch "Try Live Demo", the staff login interface automatically prefills the cashier profile designated below. The demo session runs on an isolated sandbox dataset so real inventory and production accounts remain pristine.
-                </p>
-              </div>
-            </div>
-            {(() => {
-              const appointed = systemUsers.find((u) => u.id === appointedDemoCashierId);
-              return (
-                <div className="shrink-0 bg-white dark:bg-slate-900 border border-amber-200 dark:border-amber-800 rounded-xl px-3 py-2 flex items-center gap-2.5 shadow-2xs">
-                  <div className="text-left">
-                    <div className="text-[10px] uppercase font-bold text-slate-400">Current Appointed Profile</div>
-                    <div className="text-xs font-black text-slate-800">
-                      {appointed ? `${appointed.name} (${appointed.code || appointed.username})` : 'Default Cashier (#7000)'}
-                    </div>
-                  </div>
-                </div>
-              );
-            })()}
-          </div>
-
           {/* Users Container */}
         <div className="bg-white rounded-2xl border border-slate-200 overflow-hidden shadow-2xs">
           <div className="px-4 sm:px-6 py-3.5 sm:py-4 border-b border-slate-100 flex flex-col sm:flex-row sm:items-center justify-between gap-1">
@@ -401,17 +441,34 @@ export const StaffManagementView: React.FC = () => {
               {systemUsers.map((user) => {
                 const branch = locations.find((l) => l.id === user.assignedLocationId);
                 const isAppointed = user.id === appointedDemoCashierId;
+                const isProtectedOwner =
+                  user.id.startsWith('user-owner-') ||
+                  user.role === 'business_owner' ||
+                  currentUser?.id === user.id ||
+                  currentUser?.username === user.username;
                 return (
                   <FlipItem key={user.id} className="p-4 flex flex-col gap-3">
                     <div className="flex items-start justify-between gap-2">
-                      <div className="flex items-center gap-2.5">
-                        <div
-                          className={`w-9 h-9 rounded-full ${user.avatarColor} text-white font-black text-xs flex items-center justify-center shrink-0 shadow-2xs`}
-                        >
-                          {user.initials}
-                        </div>
-                        <div>
-                          <div className="font-bold text-slate-900 text-xs">{user.name}</div>
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <UserAvatar
+                          name={user.name}
+                          displayName={user.displayName}
+                          initials={user.initials}
+                          avatarUrl={user.avatarUrl}
+                          avatarColor={user.avatarColor}
+                          size="md"
+                          roundedClassName="rounded-full"
+                          className="shadow-2xs"
+                        />
+                        <div className="min-w-0">
+                          <div className="font-bold text-slate-900 text-xs truncate">
+                            {user.displayName || user.name}
+                          </div>
+                          {user.displayName && user.displayName.trim() !== user.name && (
+                            <div className="text-[11px] text-slate-500 truncate">
+                              Official: {user.name}
+                            </div>
+                          )}
                           <div className="text-[11px] text-slate-400">
                             Username: <span className="font-mono font-bold text-slate-700">{user.username || user.code}</span>
                           </div>
@@ -420,16 +477,18 @@ export const StaffManagementView: React.FC = () => {
                       <div className="flex flex-col items-end gap-1">
                         <span
                           className={`font-bold text-[10px] uppercase px-2 py-0.5 rounded-full shrink-0 ${
-                            user.role === 'manager'
+                            user.role === 'business_owner'
+                              ? 'bg-indigo-100 text-indigo-800'
+                              : user.role === 'manager'
                               ? 'bg-purple-100 text-purple-800'
                               : user.role === 'supervisor'
                               ? 'bg-blue-100 text-blue-800'
                               : 'bg-emerald-100 text-emerald-800'
                           }`}
                         >
-                          {user.role}
+                          {user.role.replace('_', ' ')}
                         </span>
-                        {isAppointed && (
+                        {isSuperAdmin && isAppointed && (
                           <span className="flex items-center gap-1 text-[9px] font-bold text-amber-800 bg-amber-100 px-1.5 py-0.5 rounded">
                             <Star className="w-2.5 h-2.5 fill-amber-500 text-amber-500" /> Demo Appointed
                           </span>
@@ -446,27 +505,28 @@ export const StaffManagementView: React.FC = () => {
                       </div>
                     </div>
 
-                    {/* Appointed demo profile toggle in mobile */}
-                    {isAppointed ? (
-                      <div className="flex items-center justify-between text-xs bg-amber-50/80 border border-amber-200 p-2 rounded-lg text-amber-900">
-                        <div className="flex items-center gap-1.5 font-bold">
-                          <Star className="w-3.5 h-3.5 fill-amber-500 text-amber-500" />
-                          <span>Appointed Demo Profile</span>
+                    {/* Appointed demo profile toggle in mobile (Super Admin only) */}
+                    {isSuperAdmin &&
+                      (isAppointed ? (
+                        <div className="flex items-center justify-between text-xs bg-amber-50/80 border border-amber-200 p-2 rounded-lg text-amber-900">
+                          <div className="flex items-center gap-1.5 font-bold">
+                            <Star className="w-3.5 h-3.5 fill-amber-500 text-amber-500" />
+                            <span>Appointed Demo Profile</span>
+                          </div>
+                          <span className="text-[10px] bg-amber-200/80 text-amber-900 font-bold px-1.5 py-0.5 rounded">
+                            Active Prefill
+                          </span>
                         </div>
-                        <span className="text-[10px] bg-amber-200/80 text-amber-900 font-bold px-1.5 py-0.5 rounded">
-                          Active Prefill
-                        </span>
-                      </div>
-                    ) : (
-                      <button
-                        type="button"
-                        onClick={() => appointDemoCashier(user.id)}
-                        className="w-full py-1.5 px-2 bg-slate-50 hover:bg-amber-50 text-slate-600 hover:text-amber-800 border border-slate-200 hover:border-amber-300 font-bold text-[11px] rounded-lg transition flex items-center justify-center gap-1.5 cursor-pointer"
-                      >
-                        <Star className="w-3.5 h-3.5 text-slate-400" />
-                        <span>Appoint for Public Demo Prefill</span>
-                      </button>
-                    )}
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => appointDemoCashier(user.id)}
+                          className="w-full py-1.5 px-2 bg-slate-50 hover:bg-amber-50 text-slate-600 hover:text-amber-800 border border-slate-200 hover:border-amber-300 font-bold text-[11px] rounded-lg transition flex items-center justify-center gap-1.5 cursor-pointer"
+                        >
+                          <Star className="w-3.5 h-3.5 text-slate-400" />
+                          <span>Appoint for Public Demo Prefill</span>
+                        </button>
+                      ))}
 
                     <div className="flex items-center justify-end gap-2 pt-1 border-t border-slate-100 text-xs">
                       <button
@@ -478,7 +538,13 @@ export const StaffManagementView: React.FC = () => {
                       </button>
                       <button
                         onClick={() => deleteSystemUser(user.id)}
-                        className="px-3 py-1.5 bg-red-50 hover:bg-red-100 text-red-700 font-bold rounded-lg flex items-center gap-1.5 transition cursor-pointer"
+                        disabled={isProtectedOwner}
+                        title={isProtectedOwner ? 'Primary owner account cannot be deleted' : 'Delete User'}
+                        className={`px-3 py-1.5 font-bold rounded-lg flex items-center gap-1.5 transition ${
+                          isProtectedOwner
+                            ? 'bg-slate-100 text-slate-400 cursor-not-allowed'
+                            : 'bg-red-50 hover:bg-red-100 text-red-700 cursor-pointer'
+                        }`}
                       >
                         <Trash2 className="w-3.5 h-3.5" />
                         <span>Delete</span>
@@ -501,7 +567,7 @@ export const StaffManagementView: React.FC = () => {
                   <th className="py-3 px-4">Login Username</th>
                   <th className="py-3 px-4">Terminal PIN</th>
                   <th className="py-3 px-4">Assigned Branch</th>
-                  <th className="py-3 px-4 text-center">Demo Status</th>
+                  {isSuperAdmin && <th className="py-3 px-4 text-center">Demo Status</th>}
                   <th className="py-3 px-6 text-right">Actions</th>
                 </tr>
               </thead>
@@ -509,32 +575,51 @@ export const StaffManagementView: React.FC = () => {
                 {systemUsers.map((user) => {
                   const branch = locations.find((l) => l.id === user.assignedLocationId);
                   const isAppointed = user.id === appointedDemoCashierId;
+                  const isProtectedOwner =
+                    user.id.startsWith('user-owner-') ||
+                    user.role === 'business_owner' ||
+                    currentUser?.id === user.id ||
+                    currentUser?.username === user.username;
                   return (
                     <FlipTableRow key={user.id} className="hover:bg-slate-50/80 transition">
                       <td className="py-4 px-6">
-                        <div className="flex items-center gap-3">
-                          <div
-                            className={`w-9 h-9 rounded-full ${user.avatarColor} text-white font-black text-xs flex items-center justify-center shrink-0 shadow-2xs`}
-                          >
-                            {user.initials}
-                          </div>
-                          <div>
-                            <div className="font-bold text-slate-800">{user.name}</div>
-                            <div className="text-[11px] text-slate-400">Code: {user.code}</div>
+                        <div className="flex items-center gap-3 min-w-0">
+                          <UserAvatar
+                            name={user.name}
+                            displayName={user.displayName}
+                            initials={user.initials}
+                            avatarUrl={user.avatarUrl}
+                            avatarColor={user.avatarColor}
+                            size="md"
+                            roundedClassName="rounded-full"
+                            className="shadow-2xs"
+                          />
+                          <div className="min-w-0">
+                            <div className="font-bold text-slate-800 truncate">
+                              {user.displayName || user.name}
+                            </div>
+                            <div className="text-[11px] text-slate-400 truncate">
+                              Code: {user.code}
+                              {user.displayName && user.displayName.trim() !== user.name
+                                ? ` · Official: ${user.name}`
+                                : ''}
+                            </div>
                           </div>
                         </div>
                       </td>
                       <td className="py-4 px-4">
                         <span
                           className={`font-bold text-[10px] uppercase px-2 py-0.5 rounded-full ${
-                            user.role === 'manager'
+                            user.role === 'business_owner'
+                              ? 'bg-indigo-100 text-indigo-800'
+                              : user.role === 'manager'
                               ? 'bg-purple-100 text-purple-800'
                               : user.role === 'supervisor'
                               ? 'bg-blue-100 text-blue-800'
                               : 'bg-emerald-100 text-emerald-800'
                           }`}
                         >
-                          {user.role}
+                          {user.role.replace('_', ' ')}
                         </span>
                       </td>
                       <td className="py-4 px-4 font-mono font-bold text-slate-700">
@@ -546,27 +631,29 @@ export const StaffManagementView: React.FC = () => {
                       <td className="py-4 px-4 text-slate-700 font-medium">
                         {branch?.name || 'All Store Branches'}
                       </td>
-                      <td className="py-4 px-4 text-center">
-                        {isAppointed ? (
-                          <span
-                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[10px] font-bold bg-amber-100 text-amber-900 border border-amber-300 shadow-2xs"
-                            title="This cashier profile is prefilled on the Try Live Demo login interface"
-                          >
-                            <Star className="w-3 h-3 fill-amber-500 text-amber-500" />
-                            Appointed Demo Profile
-                          </span>
-                        ) : (
-                          <button
-                            type="button"
-                            onClick={() => appointDemoCashier(user.id)}
-                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[10px] font-bold text-slate-500 hover:text-amber-800 hover:bg-amber-50 border border-slate-200 hover:border-amber-300 transition cursor-pointer"
-                            title="Appoint this cashier profile to be prefilled for public live demo visitors"
-                          >
-                            <Star className="w-3 h-3 text-slate-400" />
-                            Appoint for Demo
-                          </button>
-                        )}
-                      </td>
+                      {isSuperAdmin && (
+                        <td className="py-4 px-4 text-center">
+                          {isAppointed ? (
+                            <span
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[10px] font-bold bg-amber-100 text-amber-900 border border-amber-300 shadow-2xs"
+                              title="This cashier profile is prefilled on the Try Live Demo login interface"
+                            >
+                              <Star className="w-3 h-3 fill-amber-500 text-amber-500" />
+                              Appointed Demo Profile
+                            </span>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => appointDemoCashier(user.id)}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[10px] font-bold text-slate-500 hover:text-amber-800 hover:bg-amber-50 border border-slate-200 hover:border-amber-300 transition cursor-pointer"
+                              title="Appoint this cashier profile to be prefilled for public live demo visitors"
+                            >
+                              <Star className="w-3 h-3 text-slate-400" />
+                              Appoint for Demo
+                            </button>
+                          )}
+                        </td>
+                      )}
                       <td className="py-4 px-6 text-right space-x-2">
                         <button
                           onClick={() => openEditModal(user)}
@@ -577,8 +664,17 @@ export const StaffManagementView: React.FC = () => {
                         </button>
                         <button
                           onClick={() => deleteSystemUser(user.id)}
-                          className="p-1.5 text-slate-400 hover:text-red-600 rounded-lg hover:bg-red-50 transition cursor-pointer"
-                          title="Delete User (Safeguard Protected)"
+                          disabled={isProtectedOwner}
+                          className={`p-1.5 rounded-lg transition ${
+                            isProtectedOwner
+                              ? 'text-slate-300 cursor-not-allowed'
+                              : 'text-slate-400 hover:text-red-600 hover:bg-red-50 cursor-pointer'
+                          }`}
+                          title={
+                            isProtectedOwner
+                              ? 'Primary owner account cannot be deleted'
+                              : 'Delete User (Safeguard Protected)'
+                          }
                         >
                           <Trash2 className="w-3.5 h-3.5" />
                         </button>
@@ -600,12 +696,10 @@ export const StaffManagementView: React.FC = () => {
       {/* Add / Edit System User Modal */}
       <ModalOverlay
         isOpen={isAddModalOpen}
-        onBackdropClick={() => {
-          if (!isSubmitting) setIsAddModalOpen(false);
-        }}
+        onBackdropClick={handleCloseModal}
       >
-          <div className="bg-white w-full max-w-md rounded-2xl shadow-2xl overflow-hidden border border-slate-200">
-            <div className="bg-slate-900 px-6 py-4 text-white flex items-center justify-between">
+          <div className="bg-white w-full max-w-lg rounded-2xl shadow-2xl overflow-hidden border border-slate-200 max-h-[90vh] flex flex-col">
+            <div className="bg-slate-900 px-6 py-4 text-white flex items-center justify-between shrink-0">
               <div className="flex items-center gap-2">
                 <UserPlus className="w-4 h-4 text-blue-400" />
                 <h3 className="font-black text-sm">
@@ -613,14 +707,16 @@ export const StaffManagementView: React.FC = () => {
                 </h3>
               </div>
               <button
-                onClick={() => setIsAddModalOpen(false)}
-                className="text-slate-400 hover:text-white p-1"
+                type="button"
+                onClick={handleCloseModal}
+                disabled={isSubmitting || isUploadingPhoto}
+                className="text-slate-400 hover:text-white p-1 disabled:opacity-50"
               >
                 <X className="w-5 h-5" />
               </button>
             </div>
 
-            <form onSubmit={handleSubmit} className="p-6 space-y-3.5 text-xs">
+            <form onSubmit={handleSubmit} className="p-6 space-y-3.5 text-xs overflow-y-auto modal-scrollbar">
               {formError && (
                 <div className="bg-red-50 border border-red-200 text-red-700 p-3 rounded-xl flex items-start gap-2">
                   <AlertCircle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
@@ -646,12 +742,16 @@ export const StaffManagementView: React.FC = () => {
                   <select
                     value={role}
                     onChange={(e) => setRole(e.target.value as any)}
-                    className="w-full px-3 py-2 border border-slate-300 rounded-xl focus:outline-none focus:border-blue-600 font-bold bg-white"
+                    disabled={Boolean(editingUser?.id?.startsWith('user-owner-'))}
+                    className="w-full px-3 py-2 border border-slate-300 rounded-xl focus:outline-none focus:border-blue-600 font-bold bg-white disabled:bg-slate-50 disabled:text-slate-500"
                   >
                     <option value="cashier">Cashier</option>
                     <option value="supervisor">Supervisor</option>
                     <option value="manager">Store Manager</option>
                     <option value="inventory_clerk">Inventory Clerk</option>
+                    {(isSuperAdmin || editingUser?.role === 'business_owner') && (
+                      <option value="business_owner">Business Owner</option>
+                    )}
                   </select>
                 </div>
 
@@ -712,23 +812,50 @@ export const StaffManagementView: React.FC = () => {
                 </select>
               </div>
 
+              <AvatarPersonalizationPicker
+                compact
+                officialName={name.trim() || editingUser?.name || 'Staff Member'}
+                displayName={displayName}
+                onDisplayNameChange={setDisplayName}
+                avatarColor={avatarColor}
+                onAvatarColorChange={setAvatarColor}
+                avatarUrl={avatarUrl}
+                avatarR2Key={avatarR2Key}
+                businessId={currentBusiness?.id}
+                subjectId={editingUser?.id || 'new-staff'}
+                isDemoMode={isDemoSession}
+                allowPhotoUpload={Boolean(editingUser && currentBusiness?.id && !isDemoSession)}
+                onAvatarUploaded={({ publicUrl, objectKey }) => {
+                  setAvatarUrl(publicUrl);
+                  setAvatarR2Key(objectKey);
+                }}
+                onAvatarRemoved={() => {
+                  setAvatarUrl('');
+                  setAvatarR2Key('');
+                }}
+                onUploadStateChange={setIsUploadingPhoto}
+                disabled={isSubmitting}
+              />
+
               <div className="pt-3 border-t border-slate-100 flex items-center justify-end gap-2">
                 <button
                   type="button"
-                  onClick={() => setIsAddModalOpen(false)}
-                  disabled={isSubmitting}
+                  onClick={handleCloseModal}
+                  disabled={isSubmitting || isUploadingPhoto}
                   className="px-4 py-2 font-bold text-slate-600 hover:bg-slate-100 rounded-xl transition disabled:opacity-50"
                 >
                   Cancel
                 </button>
                 <button
                   type="submit"
-                  disabled={isSubmitting}
+                  disabled={isSubmitting || isUploadingPhoto}
                   className="bg-blue-600 hover:bg-blue-700 text-white font-bold px-4 py-2 rounded-xl transition shadow-xs cursor-pointer flex items-center gap-1.5 disabled:opacity-50"
                 >
                   {isSubmitting && <Loader2 className="w-4 h-4 animate-spin" />}
                   <span>
-                    {isSubmitting
+                    {isUploadingPhoto
+                      ? 'Uploading Photo...'
+                      : isSubmitting
                       ? 'Hashing & Saving...'
                       : editingUser
                       ? 'Save Changes'

@@ -412,6 +412,7 @@ export interface AuthUser {
   displayName?: string;
   initials: string;
   avatarUrl?: string;
+  avatarR2Key?: string;
   avatarColor?: string;
   authProvider: 'google' | 'credentials' | 'firebase';
   role: UserRole;
@@ -755,12 +756,15 @@ export interface Cashier {
   id: string;
   businessId: string;
   name: string;
+  displayName?: string;
   initials: string;
   code: string;
   pin: string; // Stores cryptographic Bcrypt hash ($2b$10$...)
   username?: string;
-  role: 'business_owner' | 'manager' | 'cashier' | 'supervisor' | 'inventory_clerk';
+  role: 'super_admin' | 'business_owner' | 'manager' | 'cashier' | 'supervisor' | 'inventory_clerk';
   avatarColor: string;
+  avatarUrl?: string;
+  avatarR2Key?: string;
   shiftStartedAt: string;
   assignedLocationId?: string;
   isPendingCloudSync?: boolean;

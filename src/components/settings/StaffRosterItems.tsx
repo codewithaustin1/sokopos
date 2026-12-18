@@ -1,6 +1,7 @@
 import React from 'react';
 import { Edit2, Trash2, Lock } from 'lucide-react';
 import { Cashier } from '../../types';
+import { UserAvatar } from '../common/UserAvatar';
 
 interface StaffItemProps {
   user: Cashier;
@@ -12,6 +13,8 @@ interface StaffItemProps {
 
 const getRoleStyle = (role: Cashier['role']) => {
   switch (role) {
+    case 'super_admin':
+      return { label: 'Platform Support', textClass: 'text-purple-700 dark:text-purple-400' };
     case 'business_owner':
       return { label: 'Business Owner', textClass: 'text-purple-700 dark:text-purple-400' };
     case 'manager':
@@ -33,25 +36,29 @@ export const StaffRosterRow: React.FC<StaffItemProps> = React.memo(
       <tr className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40 transition-colors">
         <td className="py-2.5 px-3">
           <div className="flex items-center gap-2.5 min-w-0">
-            <div
-              aria-hidden="true"
-              className={`w-8 h-8 rounded-lg text-white font-semibold flex items-center justify-center text-xs shrink-0 ${
-                user.avatarColor || 'bg-slate-700'
-              }`}
-            >
-              {user.initials || user.name.substring(0, 2).toUpperCase()}
-            </div>
+            <UserAvatar
+              name={user.name}
+              displayName={user.displayName}
+              initials={user.initials}
+              avatarUrl={user.avatarUrl}
+              avatarColor={user.avatarColor || 'bg-slate-700'}
+              size="sm"
+              roundedClassName="rounded-lg"
+            />
             <div className="min-w-0">
               <div className="font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-1.5 truncate">
-                <span className="truncate">{user.name}</span>
+                <span className="truncate">{user.displayName || user.name}</span>
                 {isSelf && (
                   <span className="text-[11px] text-blue-600 dark:text-blue-400 font-medium shrink-0">
                     · You
                   </span>
                 )}
               </div>
-              <div className="text-[11px] text-slate-500 dark:text-slate-400 font-mono tabular-nums">
+              <div className="text-[11px] text-slate-500 dark:text-slate-400 font-mono tabular-nums truncate">
                 {user.code}
+                {user.displayName && user.displayName.trim() !== user.name
+                  ? ` · ${user.name}`
+                  : ''}
               </div>
             </div>
           </div>
@@ -122,23 +129,29 @@ export const StaffMobileCard: React.FC<StaffItemProps> = React.memo(
       >
         <div className="flex items-start justify-between gap-2.5">
           <div className="flex items-center gap-2.5 min-w-0">
-            <div
-              aria-hidden="true"
-              className={`w-9 h-9 rounded-lg text-white font-semibold flex items-center justify-center text-xs shrink-0 ${
-                user.avatarColor || 'bg-slate-700'
-              }`}
-            >
-              {user.initials || user.name.substring(0, 2).toUpperCase()}
-            </div>
+            <UserAvatar
+              name={user.name}
+              displayName={user.displayName}
+              initials={user.initials}
+              avatarUrl={user.avatarUrl}
+              avatarColor={user.avatarColor || 'bg-slate-700'}
+              size="md"
+              roundedClassName="rounded-lg"
+            />
             <div className="min-w-0">
               <div className="font-semibold text-sm text-slate-900 dark:text-slate-100 flex items-center gap-1.5 truncate">
-                <span className="truncate">{user.name}</span>
+                <span className="truncate">{user.displayName || user.name}</span>
                 {isSelf && (
                   <span className="text-[11px] text-blue-600 dark:text-blue-400 font-medium shrink-0">
                     · You
                   </span>
                 )}
               </div>
+              {user.displayName && user.displayName.trim() !== user.name && (
+                <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                  Official: {user.name}
+                </div>
+              )}
               <div className="text-xs text-slate-500 dark:text-slate-400 flex items-center gap-1.5 flex-wrap">
                 <span className={`font-medium ${roleMeta.textClass}`}>{roleMeta.label}</span>
                 <span className="text-slate-300 dark:text-slate-600" aria-hidden="true">·</span>

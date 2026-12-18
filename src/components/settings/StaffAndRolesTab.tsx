@@ -27,6 +27,7 @@ export const StaffAndRolesTab: React.FC = React.memo(() => {
     deleteSystemUser,
     entitlements,
     openUpgradePrompt,
+    isDemoSession,
   } = usePos();
 
   const [subTab, setSubTab] = useState<StaffSubTabId>('roster');
@@ -61,6 +62,7 @@ export const StaffAndRolesTab: React.FC = React.memo(() => {
         : 'all branches';
       return (
         user.name.toLowerCase().includes(q) ||
+        (user.displayName || '').toLowerCase().includes(q) ||
         user.username.toLowerCase().includes(q) ||
         (user.code || '').toLowerCase().includes(q) ||
         user.role.replace('_', ' ').toLowerCase().includes(q) ||
@@ -444,6 +446,8 @@ export const StaffAndRolesTab: React.FC = React.memo(() => {
         locations={locations}
         allSystemUsers={allSystemUsers}
         isSuperAdmin={isSuperAdmin}
+        businessId={currentBusiness.id}
+        isDemoSession={isDemoSession}
         onClose={handleCloseAccountModal}
         onCreateUser={createSystemUser}
         onUpdateUser={updateSystemUser}

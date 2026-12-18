@@ -2,6 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { Shield, Loader2, LogOut } from 'lucide-react';
 import { usePos } from '../context/PosContext';
 import { AppLogo } from './common/AppLogo';
+import { UserAvatar } from './common/UserAvatar';
 import { ModalOverlay } from './common/MotionPrimitives';
 
 export const PinLockModal: React.FC = () => {
@@ -117,13 +118,20 @@ export const PinLockModal: React.FC = () => {
         {/* PIN Auth Card with Dedicated Scrolling Protection */}
         <div className="bg-white dark:bg-slate-900 p-4 sm:p-6 rounded-2xl shadow-md border border-slate-200 dark:border-slate-800 flex flex-col items-center shrink-0">
           {/* Cashier Avatar */}
-          <div
-            className={`w-14 h-14 sm:w-16 sm:h-16 ${currentCashier.avatarColor} text-white rounded-xl flex items-center justify-center font-black text-xl sm:text-2xl mb-1.5 border-2 border-white dark:border-slate-800 shadow-md shrink-0`}
-          >
-            {currentCashier.initials}
-          </div>
+          <UserAvatar
+            name={currentCashier.name}
+            displayName={currentCashier.displayName}
+            initials={currentCashier.initials}
+            avatarUrl={currentCashier.avatarUrl}
+            avatarColor={currentCashier.avatarColor}
+            size="xl"
+            roundedClassName="rounded-xl"
+            className="mb-1.5 border-2 border-white dark:border-slate-800 shadow-md"
+          />
 
-          <h2 className="text-sm sm:text-base font-bold text-slate-800 dark:text-slate-100">{currentCashier.name}</h2>
+          <h2 className="text-sm sm:text-base font-bold text-slate-800 dark:text-slate-100">
+            {currentCashier.displayName || currentCashier.name}
+          </h2>
           <p className="text-xs text-slate-500 dark:text-slate-400 font-mono tabular-nums mb-2">
             {currentCashier.code} · {currentCashier.role}
           </p>
@@ -213,7 +221,11 @@ export const PinLockModal: React.FC = () => {
             className="mt-3 sm:mt-4 min-h-[40px] text-xs font-semibold text-slate-500 dark:text-slate-400 hover:text-red-600 dark:hover:text-red-400 disabled:opacity-50 disabled:cursor-not-allowed transition flex items-center gap-1.5 cursor-pointer py-2 px-3 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap"
           >
             <LogOut className="w-3.5 h-3.5 shrink-0" />
-            <span>{isAuthTransitioning ? 'Switching operator...' : `Not ${currentCashier.name.split(' ')[0]}? Switch cashier`}</span>
+            <span>
+              {isAuthTransitioning
+                ? 'Switching operator...'
+                : `Not ${(currentCashier.displayName || currentCashier.name).split(' ')[0]}? Switch cashier`}
+            </span>
           </button>
         </div>
 

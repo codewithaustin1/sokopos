@@ -28,13 +28,16 @@ export const ALLOWED_PLATFORM_BRANDING_SLOTS: readonly BrandingSlotId[] = [
 export const MAX_R2_IMAGE_BYTES = 5 * 1024 * 1024; // 5 MB hard server limit for images
 export const MAX_R2_HERO_VIDEO_BYTES = 25 * 1024 * 1024; // 25 MB limit for hero/section showcase videos
 
-export type R2StorageScope = 'tenant' | 'platform' | 'product';
+export type R2StorageScope = 'tenant' | 'platform' | 'product' | 'avatar';
 
 const SAFE_BUSINESS_ID_REGEX = /^[a-zA-Z0-9_-]{1,128}$/;
+const SAFE_AVATAR_SUBJECT_REGEX = /^[a-zA-Z0-9_.-]{1,128}$/;
 const PLATFORM_KEY_REGEX =
   /^platform\/(logo|favicon|hero|industry_retail|industry_bars|industry_supermarkets|industry_pharmacies|section_[a-z0-9_]{2,48})\/[a-zA-Z0-9_.-]{1,220}$/;
 const TENANT_KEY_REGEX = /^[a-zA-Z0-9_-]{1,128}\/branding\/[a-zA-Z0-9_.-]{1,220}$/;
 const PRODUCT_KEY_REGEX = /^[a-zA-Z0-9_-]{1,128}\/products\/[a-zA-Z0-9_.-]{1,220}$/;
+const AVATAR_KEY_REGEX =
+  /^[a-zA-Z0-9_-]{1,128}\/avatars\/[a-zA-Z0-9_.-]{1,128}\/[a-zA-Z0-9_.-]{1,220}$/;
 
 export interface R2ConfigStatus {
   configured: boolean;
@@ -153,10 +156,19 @@ export function sanitizeBusinessIdForR2(businessId: unknown): string {
   return clean;
 }
 
+export function sanitizeAvatarSubjectId(subjectId: unknown): string {
+  const clean = String(subjectId || '').trim();
+  if (!clean || clean.includes('..') || clean === '.' || clean === '..' || !SAFE_AVATAR_SUBJECT_REGEX.test(clean)) {
+    throw new Error('Invalid user subjectId for R2 avatar storage scope.');
+  }
+  return clean;
+}
+
 export function isObjectKeyOwnedByScope(
   objectKey: unknown,
   scope: R2StorageScope,
-  businessId?: string
+  businessId?: string,
+  subjectId?: string
 ): objectKey is string {
   if (typeof objectKey !== 'string') return false;
   const key = objectKey.trim();
@@ -175,6 +187,20 @@ export function isObjectKeyOwnedByScope(
   }
   if (scope === 'product') {
     return key.startsWith(`${safeBizId}/products/`) && PRODUCT_KEY_REGEX.test(key);
+  }
+  if (scope === 'avatar') {
+    if (!key.startsWith(`${safeBizId}/avatars/`) || !AVATAR_KEY_REGEX.test(key)) {
+      return false;
+    }
+    if (subjectId !== undefined) {
+      try {
+        const safeSubject = sanitizeAvatarSubjectId(subjectId);
+        return key.startsWith(`${safeBizId}/avatars/${safeSubject}/`);
+      } catch {
+        return false;
+      }
+    }
+    return true;
   }
   return key.startsWith(`${safeBizId}/branding/`) && TENANT_KEY_REGEX.test(key);
 }
@@ -262,7 +288,7 @@ export function validateImageUploadPayload(
   buffer: Buffer,
   declaredMime?: string,
   originalName?: string,
-  options?: { allowVideo?: boolean }
+  options?: { allowVideo?: boolean; disallowSvg?: boolean }
 ): DetectedImageFormat {
   if (!Buffer.isBuffer(buffer) || buffer.length === 0) {
     throw new Error('Uploaded file is empty.');
@@ -300,7 +326,7 @@ export function validateImageUploadPayload(
   if (isWebpMagic(buffer)) {
     return { contentType: 'image/webp', ext: 'webp' };
   }
-  if (isIcoMagic(buffer)) {
+  if (!options?.disallowSvg && isIcoMagic(buffer)) {
     return { contentType: 'image/x-icon', ext: 'ico' };
   }
 
@@ -309,7 +335,7 @@ export function validateImageUploadPayload(
     lowerName.endsWith('.svg') ||
     buffer.subarray(0, 512).toString('utf8').toLowerCase().includes('<svg');
 
-  if (looksLikeSvg) {
+  if (looksLikeSvg && !options?.disallowSvg) {
     if (!validateSafeSvgText(buffer)) {
       throw new Error('SVG file failed security sanitization (disallowed script or active content).');
     }
@@ -319,6 +345,8 @@ export function validateImageUploadPayload(
   throw new Error(
     options?.allowVideo
       ? 'Unsupported or corrupted media format. Allowed formats: PNG, JPEG, WebP, sanitized SVG, MP4, WebM, or MOV.'
+      : options?.disallowSvg
+      ? 'Unsupported profile photo format. Please upload a PNG, JPEG, or WebP photo.'
       : 'Unsupported or corrupted image format. Allowed formats: PNG, JPEG, WebP, ICO, or sanitized SVG.'
   );
 }
@@ -338,6 +366,7 @@ export function buildR2ObjectKey(params: {
   businessId?: string;
   slotId?: BrandingSlotId;
   productId?: string;
+  subjectId?: string;
   originalName?: string;
   ext: string;
 }): string {
@@ -364,6 +393,12 @@ export function buildR2ObjectKey(params: {
     return `${safeBizId}/products/${prodSeg}${ts}-${shortUuid}-${base}.${safeExt}`;
   }
 
+  if (params.scope === 'avatar') {
+    const safeSubject = sanitizeAvatarSubjectId(params.subjectId);
+    const base = buildSafeBaseFilename(params.originalName, 'avatar');
+    return `${safeBizId}/avatars/${safeSubject}/${ts}-${shortUuid}-${base}.${safeExt}`;
+  }
+
   const base = buildSafeBaseFilename(params.originalName, 'logo');
   return `${safeBizId}/branding/${ts}-${shortUuid}-${base}.${safeExt}`;
 }
@@ -378,6 +413,7 @@ export async function uploadImageToR2(params: {
   businessId?: string;
   slotId?: BrandingSlotId;
   productId?: string;
+  subjectId?: string;
   buffer: Buffer;
   declaredMime?: string;
   originalName?: string;
@@ -392,22 +428,24 @@ export async function uploadImageToR2(params: {
   const allowVideo =
     params.scope === 'platform' &&
     (params.slotId === 'hero' || isValidSectionSlotId(params.slotId));
+  const disallowSvg = params.scope === 'avatar';
   const detected = validateImageUploadPayload(
     params.buffer,
     params.declaredMime,
     params.originalName,
-    { allowVideo }
+    { allowVideo, disallowSvg }
   );
   const objectKey = buildR2ObjectKey({
     scope: params.scope,
     businessId: params.businessId,
     slotId: params.slotId,
     productId: params.productId,
+    subjectId: params.subjectId,
     originalName: params.originalName,
     ext: detected.ext,
   });
 
-  if (!isObjectKeyOwnedByScope(objectKey, params.scope, params.businessId)) {
+  if (!isObjectKeyOwnedByScope(objectKey, params.scope, params.businessId, params.subjectId)) {
     throw new Error('Generated R2 key failed scope ownership verification.');
   }
 
@@ -424,6 +462,7 @@ export async function uploadImageToR2(params: {
         ...(params.businessId ? { businessid: sanitizeBusinessIdForR2(params.businessId) } : {}),
         ...(params.slotId ? { slotid: params.slotId } : {}),
         ...(params.productId ? { productid: params.productId.slice(0, 64) } : {}),
+        ...(params.subjectId ? { subjectid: sanitizeAvatarSubjectId(params.subjectId).slice(0, 64) } : {}),
         ...(params.uploadedByUid ? { uploadedby: params.uploadedByUid.slice(0, 64) } : {}),
       },
     })
@@ -440,9 +479,10 @@ export async function uploadImageToR2(params: {
 export async function deleteImageFromR2(params: {
   scope: R2StorageScope;
   businessId?: string;
+  subjectId?: string;
   objectKey: string;
 }): Promise<{ deleted: boolean; objectKey: string }> {
-  if (!isObjectKeyOwnedByScope(params.objectKey, params.scope, params.businessId)) {
+  if (!isObjectKeyOwnedByScope(params.objectKey, params.scope, params.businessId, params.subjectId)) {
     throw new Error('Object key is outside your authorized R2 tenant prefix.');
   }
   const cfg = getResolvedR2Config();

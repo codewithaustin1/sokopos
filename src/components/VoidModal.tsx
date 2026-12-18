@@ -3,6 +3,7 @@ import { X, Trash2, KeyRound, Loader2, ChevronDown } from 'lucide-react';
 import { usePos } from '../context/PosContext';
 import { CartItem } from '../types';
 import { ModalOverlay } from './common/MotionPrimitives';
+import { UserAvatar } from './common/UserAvatar';
 
 interface VoidModalProps {
   isOpen: boolean;
@@ -222,14 +223,18 @@ export const VoidModal: React.FC<VoidModalProps> = ({
           <div className="space-y-3">
             <div className="flex items-center justify-between bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2">
               <div className="flex items-center gap-2 min-w-0">
-                <span
-                  className={`w-7 h-7 rounded-lg ${currentCashier.avatarColor || 'bg-blue-600'} text-white text-[11px] font-bold flex items-center justify-center shrink-0`}
-                >
-                  {currentCashier.initials}
-                </span>
+                <UserAvatar
+                  name={currentCashier.name}
+                  displayName={currentCashier.displayName}
+                  initials={currentCashier.initials}
+                  avatarUrl={currentCashier.avatarUrl}
+                  avatarColor={currentCashier.avatarColor}
+                  size="xs"
+                  roundedClassName="rounded-lg"
+                />
                 <div className="min-w-0">
                   <div className="font-bold text-slate-800 dark:text-slate-100 truncate">
-                    {currentCashier.name}
+                    {currentCashier.displayName || currentCashier.name}
                   </div>
                   <div className="text-[11px] text-slate-500 dark:text-slate-400 font-mono truncate">
                     {currentCashier.code} · {currentCashier.role.replace('_', ' ')}

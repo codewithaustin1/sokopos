@@ -2,6 +2,14 @@ import React, { useState, useEffect, useRef } from 'react';
 import { Users, X, Eye, EyeOff, AlertCircle, Loader2 } from 'lucide-react';
 import { Cashier, Location } from '../../types';
 import { ModalOverlay } from '../common/MotionPrimitives';
+import { AvatarPersonalizationPicker } from '../common/AvatarPersonalizationPicker';
+import {
+  DEFAULT_AVATAR_COLOR,
+  deriveInitials,
+  normalizeAvatarColorClass,
+  sanitizeDisplayName,
+} from '../../utils/avatarConfig';
+import { deleteR2Object } from '../../lib/r2StorageService';
 
 interface StaffAccountModalProps {
   isOpen: boolean;
@@ -9,6 +17,8 @@ interface StaffAccountModalProps {
   locations: Location[];
   allSystemUsers: Cashier[];
   isSuperAdmin: boolean;
+  businessId?: string;
+  isDemoSession?: boolean;
   onClose: () => void;
   onCreateUser: (user: Omit<Cashier, 'id' | 'businessId'>) => Promise<boolean>;
   onUpdateUser: (id: string, updates: Partial<Cashier>) => Promise<boolean>;
@@ -35,11 +45,18 @@ export const StaffAccountModal: React.FC<StaffAccountModalProps> = ({
   locations,
   allSystemUsers,
   isSuperAdmin,
+  businessId,
+  isDemoSession = false,
   onClose,
   onCreateUser,
   onUpdateUser,
 }) => {
   const [name, setName] = useState('');
+  const [displayName, setDisplayName] = useState('');
+  const [avatarColor, setAvatarColor] = useState(DEFAULT_AVATAR_COLOR);
+  const [avatarUrl, setAvatarUrl] = useState('');
+  const [avatarR2Key, setAvatarR2Key] = useState('');
+  const [isUploadingPhoto, setIsUploadingPhoto] = useState(false);
   const [role, setRole] = useState<Cashier['role']>('cashier');
   const [username, setUsername] = useState('');
   const [pin, setPin] = useState('');
@@ -49,22 +66,37 @@ export const StaffAccountModal: React.FC<StaffAccountModalProps> = ({
   const [isSubmitting, setIsSubmitting] = useState(false);
 
   const nameInputRef = useRef<HTMLInputElement>(null);
+  const initialR2KeyRef = useRef('');
+  const didSaveRef = useRef(false);
 
   useEffect(() => {
     if (!isOpen) return;
+    didSaveRef.current = false;
     if (editingUser) {
+      const savedKey = editingUser.avatarR2Key || '';
+      initialR2KeyRef.current = savedKey;
       setName(editingUser.name || '');
+      setDisplayName(editingUser.displayName || '');
+      setAvatarColor(normalizeAvatarColorClass(editingUser.avatarColor));
+      setAvatarUrl(editingUser.avatarUrl || '');
+      setAvatarR2Key(savedKey);
       setRole(editingUser.role || 'cashier');
       setUsername(editingUser.username || '');
       setPin('');
       setAssignedLocationId(editingUser.assignedLocationId || '');
     } else {
+      initialR2KeyRef.current = '';
       setName('');
+      setDisplayName('');
+      setAvatarColor(DEFAULT_AVATAR_COLOR);
+      setAvatarUrl('');
+      setAvatarR2Key('');
       setRole('cashier');
       setUsername('');
       setPin('');
       setAssignedLocationId('');
     }
+    setIsUploadingPhoto(false);
     setShowPin(false);
     setErrorMsg(null);
     setIsSubmitting(false);
@@ -75,20 +107,41 @@ export const StaffAccountModal: React.FC<StaffAccountModalProps> = ({
     return () => window.clearTimeout(timer);
   }, [isOpen, editingUser]);
 
+  const handleDismiss = () => {
+    if (isSubmitting || isUploadingPhoto) return;
+    if (
+      !didSaveRef.current &&
+      avatarR2Key &&
+      avatarR2Key !== initialR2KeyRef.current &&
+      businessId &&
+      !isDemoSession &&
+      editingUser?.id
+    ) {
+      void deleteR2Object({
+        scope: 'avatar',
+        businessId,
+        subjectId: editingUser.id,
+        objectKey: avatarR2Key,
+      });
+    }
+    onClose();
+  };
+
   useEffect(() => {
     if (!isOpen) return;
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !isSubmitting) {
+      if (e.key === 'Escape' && !isSubmitting && !isUploadingPhoto) {
         e.preventDefault();
-        onClose();
+        handleDismiss();
       }
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [isOpen, isSubmitting, onClose]);
+  });
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isUploadingPhoto) return;
     setErrorMsg(null);
 
     const trimmedName = name.trim();
@@ -134,13 +187,11 @@ export const StaffAccountModal: React.FC<StaffAccountModalProps> = ({
       return;
     }
 
-    const initials = trimmedName
-      .split(/\s+/)
-      .filter(Boolean)
-      .map((part) => part[0])
-      .join('')
-      .substring(0, 2)
-      .toUpperCase() || 'ST';
+    const cleanDisplayName = sanitizeDisplayName(displayName);
+    const cleanAvatarColor = normalizeAvatarColorClass(avatarColor);
+    const cleanAvatarUrl = avatarUrl.trim();
+    const cleanAvatarR2Key = avatarR2Key.trim();
+    const initials = deriveInitials(cleanDisplayName || trimmedName, 'ST');
 
     setIsSubmitting(true);
     try {
@@ -148,10 +199,14 @@ export const StaffAccountModal: React.FC<StaffAccountModalProps> = ({
       if (editingUser) {
         const updates: Partial<Cashier> = {
           name: trimmedName,
+          displayName: cleanDisplayName,
           initials,
           role,
           username: cleanUsername,
-          assignedLocationId: assignedLocationId || undefined,
+          avatarColor: cleanAvatarColor,
+          avatarUrl: cleanAvatarUrl,
+          avatarR2Key: cleanAvatarR2Key,
+          assignedLocationId: assignedLocationId || '',
         };
         if (trimmedPin) {
           updates.pin = trimmedPin;
@@ -160,17 +215,35 @@ export const StaffAccountModal: React.FC<StaffAccountModalProps> = ({
       } else {
         ok = await onCreateUser({
           name: trimmedName,
+          displayName: cleanDisplayName,
           initials,
           code: `#${Math.floor(1000 + Math.random() * 9000)}`,
           username: cleanUsername,
           pin: trimmedPin,
           role,
-          avatarColor: 'bg-blue-600',
+          avatarColor: cleanAvatarColor,
+          avatarUrl: cleanAvatarUrl,
+          avatarR2Key: cleanAvatarR2Key,
           shiftStartedAt: new Date().toISOString(),
-          assignedLocationId: assignedLocationId || undefined,
+          assignedLocationId: assignedLocationId || '',
         });
       }
       if (ok) {
+        didSaveRef.current = true;
+        if (
+          initialR2KeyRef.current &&
+          initialR2KeyRef.current !== cleanAvatarR2Key &&
+          businessId &&
+          !isDemoSession &&
+          editingUser?.id
+        ) {
+          void deleteR2Object({
+            scope: 'avatar',
+            businessId,
+            subjectId: editingUser.id,
+            objectKey: initialR2KeyRef.current,
+          });
+        }
         onClose();
       }
     } finally {
@@ -183,12 +256,10 @@ export const StaffAccountModal: React.FC<StaffAccountModalProps> = ({
       isOpen={isOpen}
       id="staff-account-modal-backdrop"
       ariaLabelledBy="staff-account-modal-title"
-      onBackdropClick={() => {
-        if (!isSubmitting) onClose();
-      }}
+      onBackdropClick={handleDismiss}
     >
       <div
-        className="bg-white dark:bg-slate-900 w-full max-w-lg rounded-2xl border border-slate-200 dark:border-slate-800 shadow-lg p-5 sm:p-6 my-auto"
+        className="bg-white dark:bg-slate-900 w-full max-w-xl rounded-2xl border border-slate-200 dark:border-slate-800 shadow-lg p-5 sm:p-6 my-auto max-h-[90vh] overflow-y-auto modal-scrollbar"
       >
         <div className="flex items-start justify-between gap-3 pb-4 border-b border-slate-100 dark:border-slate-800">
           <div className="flex items-center gap-2.5 min-w-0">
@@ -204,15 +275,15 @@ export const StaffAccountModal: React.FC<StaffAccountModalProps> = ({
               </h3>
               <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
                 {editingUser
-                  ? `Update role, branch access, or PIN for ${editingUser.name}.`
-                  : 'Create an individual operator login and terminal PIN.'}
+                  ? `Update profile, role, branch access, or PIN for ${editingUser.name}.`
+                  : 'Create an individual operator login, profile badge, and terminal PIN.'}
               </p>
             </div>
           </div>
           <button
             type="button"
-            onClick={onClose}
-            disabled={isSubmitting}
+            onClick={handleDismiss}
+            disabled={isSubmitting || isUploadingPhoto}
             aria-label="Close staff account dialog"
             className="min-w-[36px] min-h-[36px] flex items-center justify-center rounded-lg text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition cursor-pointer shrink-0 disabled:opacity-50"
           >
@@ -265,7 +336,8 @@ export const StaffAccountModal: React.FC<StaffAccountModalProps> = ({
                 id="user-select-role"
                 value={role}
                 onChange={(e) => setRole(e.target.value as Cashier['role'])}
-                className="w-full min-h-[42px] px-3 py-2 text-xs bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-500"
+                disabled={Boolean(editingUser?.id?.startsWith('user-owner-'))}
+                className="w-full min-h-[42px] px-3 py-2 text-xs bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-500 disabled:opacity-60"
               >
                 <option value="cashier">Cashier</option>
                 <option value="supervisor">Supervisor</option>
@@ -360,11 +432,36 @@ export const StaffAccountModal: React.FC<StaffAccountModalProps> = ({
             </div>
           </div>
 
+          <AvatarPersonalizationPicker
+            compact
+            officialName={name.trim() || editingUser?.name || 'Staff Member'}
+            displayName={displayName}
+            onDisplayNameChange={setDisplayName}
+            avatarColor={avatarColor}
+            onAvatarColorChange={setAvatarColor}
+            avatarUrl={avatarUrl}
+            avatarR2Key={avatarR2Key}
+            businessId={businessId}
+            subjectId={editingUser?.id || 'new-staff'}
+            isDemoMode={isDemoSession}
+            allowPhotoUpload={Boolean(editingUser && businessId && !isDemoSession)}
+            onAvatarUploaded={({ publicUrl, objectKey }) => {
+              setAvatarUrl(publicUrl);
+              setAvatarR2Key(objectKey);
+            }}
+            onAvatarRemoved={() => {
+              setAvatarUrl('');
+              setAvatarR2Key('');
+            }}
+            onUploadStateChange={setIsUploadingPhoto}
+            disabled={isSubmitting}
+          />
+
           <div className="flex flex-col-reverse sm:flex-row sm:justify-end gap-2 pt-4 border-t border-slate-100 dark:border-slate-800">
             <button
               type="button"
-              onClick={onClose}
-              disabled={isSubmitting}
+              onClick={handleDismiss}
+              disabled={isSubmitting || isUploadingPhoto}
               className="min-h-[44px] sm:min-h-[38px] px-4 py-2 text-xs font-medium text-slate-700 dark:text-slate-300 bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-700 rounded-lg transition cursor-pointer disabled:opacity-50"
             >
               Cancel
@@ -372,11 +469,17 @@ export const StaffAccountModal: React.FC<StaffAccountModalProps> = ({
             <button
               id="btn-submit-save-user"
               type="submit"
-              disabled={isSubmitting}
+              disabled={isSubmitting || isUploadingPhoto}
               className="min-h-[44px] sm:min-h-[38px] px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold rounded-lg transition inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-60"
             >
               {isSubmitting && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-              <span>{editingUser ? 'Save Account Changes' : 'Provision Account'}</span>
+              <span>
+                {isUploadingPhoto
+                  ? 'Uploading Photo...'
+                  : editingUser
+                  ? 'Save Account Changes'
+                  : 'Provision Account'}
+              </span>
             </button>
           </div>
         </form>

@@ -4,6 +4,7 @@ import { usePos } from '../context/PosContext';
 import { useCheckout } from '../context/CheckoutContext';
 import { isSuperAdminEmail } from '../data/initialData';
 import { ModalOverlay } from './common/MotionPrimitives';
+import { UserAvatar } from './common/UserAvatar';
 
 interface SignOutConfirmModalProps {
   isOpen: boolean;
@@ -73,19 +74,24 @@ export const SignOutConfirmModal: React.FC<SignOutConfirmModalProps> = ({
         <div className="p-6 space-y-4">
           {/* Active User Card */}
           <div className="bg-slate-50 dark:bg-slate-950/70 p-3.5 rounded-xl border border-slate-200/80 dark:border-slate-800 flex items-center gap-3">
-            <div
-              className={`w-10 h-10 rounded-lg flex items-center justify-center font-bold text-xs shrink-0 ${
-                currentUser.role === 'super_admin' && !isDemoSession
-                  ? 'bg-amber-500 text-slate-950'
-                  : 'bg-blue-600 text-white'
-              }`}
-            >
-              {currentUser.initials}
-            </div>
+            <UserAvatar
+              name={currentUser.name}
+              displayName={currentUser.displayName}
+              initials={currentUser.initials}
+              avatarUrl={currentUser.avatarUrl}
+              avatarColor={
+                currentUser.avatarColor ||
+                (currentUser.role === 'super_admin' && !isDemoSession
+                  ? 'bg-slate-800'
+                  : 'bg-blue-600')
+              }
+              size="lg"
+              roundedClassName="rounded-lg"
+            />
             <div className="flex-1 min-w-0">
               <div className="flex items-center gap-2">
                 <span className="font-bold text-xs text-slate-800 dark:text-slate-100 truncate">
-                  {currentUser.name}
+                  {currentUser.displayName || currentUser.name}
                 </span>
                 <span className="text-[11px] capitalize font-medium text-slate-500 dark:text-slate-400">
                   ·{' '}

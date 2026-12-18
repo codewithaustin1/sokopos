@@ -168,6 +168,7 @@ export async function checkStaffIdentityAvailabilityOnServer(params: {
 export interface SaveStaffCredentialResult {
   success: boolean;
   error?: string;
+  code?: string;
   status?: number;
 }
 
@@ -206,11 +207,34 @@ export async function saveStaffCredentialOnServer(params: {
     return {
       success: false,
       status: response.status,
+      code: data.code,
       error: data.error || 'Failed to save staff credential on server.',
     };
   } catch (err) {
     console.warn('Failed saving staff credential to server vault:', err);
     return { success: false, error: 'Server unreachable while saving staff credential.' };
+  }
+}
+
+export async function deleteStaffCredentialOnServer(params: {
+  cashierId: string;
+  businessId: string;
+}): Promise<boolean> {
+  try {
+    const bearerToken = await resolveCallerAuthToken();
+    if (!bearerToken) return false;
+    const response = await fetch(resolveApiUrl('/api/auth/delete-staff-credential'), {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${bearerToken}`,
+      },
+      body: JSON.stringify(params),
+    });
+    return response.ok;
+  } catch (err) {
+    console.warn('Failed deleting staff credential from server vault:', err);
+    return false;
   }
 }
 
@@ -695,6 +719,59 @@ export async function pullStaffSyncViaServer(
     return { success: false };
   }
 }
+
+export async function updateStaffSelfProfileViaServer(params: {
+  businessId?: string;
+  cashierId?: string;
+  displayName?: string;
+  avatarColor?: string;
+  avatarUrl?: string;
+  avatarR2Key?: string;
+  firebaseIdToken?: string | null;
+  staffToken?: string | null;
+}): Promise<{
+  success: boolean;
+  error?: string;
+  profile?: {
+    displayName?: string;
+    avatarColor?: string;
+    avatarUrl?: string;
+    avatarR2Key?: string;
+  };
+}> {
+  const token = params.staffToken || getStaffTerminalToken() || params.firebaseIdToken;
+  if (!token) {
+    return { success: false, error: 'Authentication token unavailable.' };
+  }
+  try {
+    const response = await fetch(resolveApiUrl('/api/staff/self-profile'), {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({
+        ...(params.businessId ? { businessId: params.businessId } : {}),
+        ...(params.cashierId ? { cashierId: params.cashierId } : {}),
+        ...(params.displayName !== undefined ? { displayName: params.displayName } : {}),
+        ...(params.avatarColor !== undefined ? { avatarColor: params.avatarColor } : {}),
+        ...(params.avatarUrl !== undefined ? { avatarUrl: params.avatarUrl } : {}),
+        ...(params.avatarR2Key !== undefined ? { avatarR2Key: params.avatarR2Key } : {}),
+      }),
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok || !data?.success) {
+      return {
+        success: false,
+        error: data?.error || `Profile update returned HTTP ${response.status}`,
+      };
+    }
+    return { success: true, profile: data.profile };
+  } catch (err: any) {
+    return { success: false, error: err?.message || 'Network error updating staff profile.' };
+  }
+}
+
 
 
 

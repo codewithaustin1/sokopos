@@ -65,10 +65,15 @@ import {
   fetchPublicPlatformConfigManifest,
   isCdnHttpsUrl,
   isLegacyDataUri,
+  isValidAvatarR2Key,
   publishPlatformManifestToR2,
   sanitizeBrandingUrlForRead,
   syncCachedBrandingFromPlatformSettings,
 } from './r2StorageService';
+import {
+  normalizeAvatarColorClass,
+  sanitizeDisplayName,
+} from '../utils/avatarConfig';
 import {
   sanitizeEtimsDataPinsForFirestore,
   sanitizeKraPinForFirestore,
@@ -78,6 +83,30 @@ import {
   sanitizeManualMpesaForFirestore,
   sanitizeManualMpesaNumber,
 } from '../utils/manualMpesaConfig';
+
+function sanitizeCashierAvatarFields(
+  raw: Record<string, any>,
+  businessId?: string
+): Record<string, any> {
+  const next: Record<string, any> = { ...raw };
+  const effectiveBiz = String(businessId || next.businessId || '').trim();
+  if ('displayName' in next) {
+    next.displayName = sanitizeDisplayName(next.displayName);
+  }
+  if ('avatarColor' in next) {
+    next.avatarColor = normalizeAvatarColorClass(next.avatarColor);
+  }
+  if ('avatarUrl' in next) {
+    const rawUrl = String(next.avatarUrl || '').trim();
+    next.avatarUrl = rawUrl && isCdnHttpsUrl(rawUrl) ? rawUrl : '';
+  }
+  if ('avatarR2Key' in next) {
+    const rawKey = String(next.avatarR2Key || '').trim();
+    next.avatarR2Key =
+      rawKey && isValidAvatarR2Key(rawKey, effectiveBiz || undefined) ? rawKey : '';
+  }
+  return next;
+}
 
 function sanitizeBusinessTaxForFirestore(biz: Record<string, any>): Record<string, any> {
   const next: Record<string, any> = { ...biz };
@@ -457,6 +486,14 @@ async function fetchCollectionCursorPagesDetailed<T>(params: {
     let cursorDoc: QueryDocumentSnapshot<DocumentData> | null = null;
 
     while (collected.length < maxDocs) {
+      if (!auth.currentUser) {
+        return {
+          items: collected,
+          complete: false,
+          hitQuotaCooldown: false,
+          hitMaxDocsCap: false,
+        };
+      }
       if (isFirestoreQuotaCooldownActive()) {
         return {
           items: collected,
@@ -575,6 +612,9 @@ export async function getBusinessesDirectoryFromFirestore(
         : {}),
     };
   } catch (error) {
+    if (!auth.currentUser) {
+      return { businesses: [], complete: false, truncatedReason: 'not_authenticated' };
+    }
     if (isFirestoreQuotaError(error)) {
       markFirestoreQuotaExceeded();
       throw error instanceof Error ? error : new Error(String(error));
@@ -629,8 +669,12 @@ export async function getBusinessesByOwnerEmailFromFirestore(email: string): Pro
     return [];
   }
   const path = 'businesses';
+  const lowerEmail = cleanEmail.toLowerCase();
+  const callerEmail = (auth.currentUser.email || '').trim().toLowerCase();
+  if (!isCurrentUserSuperAdmin() && (!callerEmail || lowerEmail !== callerEmail)) {
+    return [];
+  }
   try {
-    const lowerEmail = cleanEmail.toLowerCase();
     const qLower = query(
       collection(db, path),
       where('ownerEmail', '==', lowerEmail),
@@ -652,6 +696,9 @@ export async function getBusinessesByOwnerEmailFromFirestore(email: string): Pro
     }
     return results;
   } catch (error) {
+    if (!auth.currentUser) {
+      return [];
+    }
     if (isFirestoreQuotaError(error)) {
       markFirestoreQuotaExceeded();
       return [];
@@ -1053,12 +1100,57 @@ export async function purgeTenantAllDataFromFirestore(businessId: string): Promi
   return { purgedRecords };
 }
 
+export interface UserProfileDoc {
+  uid: string;
+  email: string;
+  role: string;
+  businessId?: string | null;
+  displayName?: string;
+  avatarUrl?: string;
+  avatarR2Key?: string;
+  avatarColor?: string;
+  updatedAt?: string;
+}
+
+export async function getUserProfileFromFirestore(uid: string): Promise<UserProfileDoc | null> {
+  if (!db || !uid || !auth.currentUser || !isCurrentUserEmailVerifiedOrSuperAdmin()) return null;
+  const path = `users/${uid}`;
+  try {
+    const snap = await getDoc(doc(db, 'users', uid));
+    if (!snap.exists()) return null;
+    const data = snap.data() as Record<string, any>;
+    const rawUrl = typeof data.avatarUrl === 'string' ? data.avatarUrl.trim() : '';
+    const rawKey = typeof data.avatarR2Key === 'string' ? data.avatarR2Key.trim() : '';
+    return {
+      uid: String(data.uid || uid),
+      email: String(data.email || ''),
+      role: String(data.role || ''),
+      businessId: data.businessId ?? null,
+      displayName: typeof data.displayName === 'string' ? sanitizeDisplayName(data.displayName) : undefined,
+      avatarUrl: rawUrl && isCdnHttpsUrl(rawUrl) ? rawUrl : rawUrl === '' ? '' : undefined,
+      avatarR2Key: rawKey || undefined,
+      avatarColor:
+        typeof data.avatarColor === 'string' && data.avatarColor.trim()
+          ? normalizeAvatarColorClass(data.avatarColor)
+          : undefined,
+      updatedAt: typeof data.updatedAt === 'string' ? data.updatedAt : undefined,
+    };
+  } catch (error) {
+    logFirestoreErrorInfo(error, OperationType.GET, path);
+    return null;
+  }
+}
+
 export async function saveUserProfileToFirestore(user: {
   uid: string;
   email: string;
   role: string;
   businessId?: string | null;
   displayName?: string;
+  avatarUrl?: string;
+  avatarR2Key?: string;
+  avatarColor?: string;
+  isExplicitProfileUpdate?: boolean;
   referredByAffiliateId?: string;
   referredByCode?: string;
   referredAt?: string;
@@ -1067,21 +1159,28 @@ export async function saveUserProfileToFirestore(user: {
   const path = `users/${user.uid}`;
   const docRef = doc(db, 'users', user.uid);
   try {
-    let canWriteReferral = false;
-    if (user.referredByAffiliateId || user.referredByCode) {
+    let existingData: Record<string, any> | null = null;
+    const shouldInspectExisting =
+      !user.isExplicitProfileUpdate || Boolean(user.referredByAffiliateId || user.referredByCode);
+
+    if (shouldInspectExisting) {
       try {
         const snap = await getDoc(docRef);
-        if (!snap.exists()) {
-          canWriteReferral = true;
-        } else {
-          const data = snap.data() || {};
-          canWriteReferral =
-            !('referredByAffiliateId' in data) &&
-            !('referredByCode' in data) &&
-            !('referredAt' in data);
-        }
+        existingData = snap.exists() ? snap.data() || {} : null;
       } catch {
-        canWriteReferral = false;
+        existingData = null;
+      }
+    }
+
+    let canWriteReferral = false;
+    if (user.referredByAffiliateId || user.referredByCode) {
+      if (!existingData) {
+        canWriteReferral = true;
+      } else {
+        canWriteReferral =
+          !('referredByAffiliateId' in existingData) &&
+          !('referredByCode' in existingData) &&
+          !('referredAt' in existingData);
       }
     }
 
@@ -1098,6 +1197,32 @@ export async function saveUserProfileToFirestore(user: {
       }
     }
 
+    const existingDisplayName =
+      existingData && typeof existingData.displayName === 'string'
+        ? sanitizeDisplayName(existingData.displayName)
+        : '';
+
+    const profileUpdates: Record<string, any> = {};
+    if (user.isExplicitProfileUpdate) {
+      if (user.displayName !== undefined) {
+        profileUpdates.displayName = sanitizeDisplayName(user.displayName);
+      }
+      if (user.avatarUrl !== undefined) {
+        const cleanUrl = String(user.avatarUrl || '').trim();
+        profileUpdates.avatarUrl = cleanUrl && isCdnHttpsUrl(cleanUrl) ? cleanUrl : '';
+      }
+      if (user.avatarR2Key !== undefined) {
+        const cleanKey = String(user.avatarR2Key || '').trim();
+        profileUpdates.avatarR2Key =
+          cleanKey && isValidAvatarR2Key(cleanKey, user.businessId || undefined) ? cleanKey : '';
+      }
+      if (user.avatarColor !== undefined) {
+        profileUpdates.avatarColor = normalizeAvatarColorClass(user.avatarColor);
+      }
+    } else if (!existingData || !existingDisplayName) {
+      profileUpdates.displayName = sanitizeDisplayName(user.displayName || '');
+    }
+
     await setDoc(
       docRef,
       sanitizeForFirestore({
@@ -1105,7 +1230,7 @@ export async function saveUserProfileToFirestore(user: {
         email: user.email,
         role: user.role,
         businessId: user.businessId || null,
-        displayName: user.displayName || '',
+        ...profileUpdates,
         ...referralPayload,
         updatedAt: new Date().toISOString(),
       }),
@@ -2001,10 +2126,15 @@ export async function saveCashierToFirestore(cashier: Cashier): Promise<void> {
   const path = `cashiers/${cashier.id}`;
   try {
     // Sanitize public cashier document: Never expose raw bcrypt PIN hashes in public listings
-    const publicDoc = {
-      ...cashier,
-      pin: '••••••••',
-    };
+    const publicDoc = sanitizeCashierAvatarFields(
+      {
+        ...cashier,
+        pin: '••••••••',
+        assignedLocationId:
+          typeof cashier.assignedLocationId === 'string' ? cashier.assignedLocationId.trim() : '',
+      },
+      cashier.businessId
+    );
     await setDoc(doc(db, 'cashiers', cashier.id), sanitizeForFirestore(publicDoc));
     scheduleOwnerTenantDirtyPing({
       businessId: cashier.businessId,
@@ -2520,6 +2650,11 @@ function normalizeOutboxDocumentPayload(
 
   if (collectionName === 'cashiers') {
     rawPayload.pin = '••••••••';
+    rawPayload.assignedLocationId =
+      typeof rawPayload.assignedLocationId === 'string'
+        ? rawPayload.assignedLocationId.trim()
+        : '';
+    return sanitizeCashierAvatarFields(rawPayload, businessId);
   }
   return rawPayload;
 }

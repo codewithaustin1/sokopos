@@ -17,15 +17,18 @@ import {
   ShoppingBag,
   Undo2,
   Redo2,
+  UserCog,
 } from 'lucide-react';
 import { AnimatePresence, motion } from 'framer-motion';
 import { usePos } from '../context/PosContext';
 import { useCheckout } from '../context/CheckoutContext';
 import { ScannerStatusBadge } from './ScannerStatusBadge';
 import { AppLogo } from './common/AppLogo';
+import { UserAvatar } from './common/UserAvatar';
 import { PWAInstallButton } from './PWAInstallButton';
 import { GoogleTranslateWidget } from './common/GoogleTranslateWidget';
 import { SellingModeExitModal } from './SellingModeExitModal';
+import { EditProfileModal } from './settings/EditProfileModal';
 import {
   DropdownSurface,
   DROPDOWN_ENTER_TRANSITION,
@@ -83,6 +86,7 @@ export const Header: React.FC<HeaderProps> = ({
   const [isUtilitiesExpanded, setIsUtilitiesExpanded] = useState(false);
   const [isScannerDiagOpen, setIsScannerDiagOpen] = useState(false);
   const [isExitSellingModalOpen, setIsExitSellingModalOpen] = useState(false);
+  const [isEditProfileOpen, setIsEditProfileOpen] = useState(false);
   const [undoIconError, setUndoIconError] = useState(false);
 
   const handleOpenScanner = () => {
@@ -342,7 +346,7 @@ export const Header: React.FC<HeaderProps> = ({
           >
             <div className="hidden md:block text-right min-w-0">
               <div className="text-xs font-semibold text-slate-800 dark:text-slate-100 leading-tight truncate max-w-[140px]">
-                {currentUser?.name || 'Authorized User'}
+                {currentUser?.displayName || currentUser?.name || 'Authorized User'}
               </div>
               <div className="text-[11px] text-slate-400 dark:text-slate-400 font-normal truncate max-w-[140px]">
                 {isSuperAdmin
@@ -354,13 +358,18 @@ export const Header: React.FC<HeaderProps> = ({
                       : currentUser?.businessName) || 'Authorized Staff'}
               </div>
             </div>
-            <div
-              className={`w-8 h-8 ${
-                isSuperAdmin && !isDemoSession ? 'bg-slate-900 dark:bg-slate-800 text-white' : 'bg-blue-600 text-white'
-              } rounded-lg flex items-center justify-center text-xs font-bold shrink-0`}
-            >
-              {currentUser?.initials || 'U'}
-            </div>
+            <UserAvatar
+              name={currentUser?.name || 'Authorized User'}
+              displayName={currentUser?.displayName}
+              initials={currentUser?.initials}
+              avatarUrl={currentUser?.avatarUrl}
+              avatarColor={
+                currentUser?.avatarColor ||
+                (isSuperAdmin && !isDemoSession ? 'bg-slate-800' : 'bg-blue-600')
+              }
+              size="sm"
+              roundedClassName="rounded-lg"
+            />
             <ChevronDown
               className={`w-3.5 h-3.5 text-slate-400 dark:text-slate-500 hidden sm:block shrink-0 transition-transform duration-150 ${
                 isUserMenuOpen ? 'rotate-180' : ''
@@ -380,27 +389,67 @@ export const Header: React.FC<HeaderProps> = ({
             {currentUser && (
               <>
                 {/* User Summary */}
-                <div className="px-3 py-2.5 bg-slate-50 dark:bg-slate-950/70 rounded-lg mb-1.5 border border-transparent dark:border-slate-800/80">
-                  <div className="font-bold text-slate-900 dark:text-slate-100 truncate">{currentUser.name}</div>
-                  <div className="text-[11px] text-slate-500 dark:text-slate-400 break-all">
-                    {isSuperAdminEmail(currentUser.email) ? 'support@sokopos.co.ke' : currentUser.email}
-                  </div>
-                  <div className="mt-1 text-[11px] text-slate-500 dark:text-slate-400 capitalize">
-                    {currentUser.role === 'super_admin'
-                      ? isDemoSession
-                        ? 'Store Manager'
-                        : 'Platform Support'
-                      : currentUser.role.replace('_', ' ')}{' '}
-                    ·{' '}
-                    {(isSuperAdmin || currentBusiness?.id === currentUser.businessId
-                      ? currentBusiness?.name
-                      : currentUser.businessName) || 'Business Account'}
-                    {currentUser.firebaseUid ? ' · Verified' : ''}
+                <div className="px-3 py-2.5 bg-slate-50 dark:bg-slate-950/70 rounded-lg mb-1.5 border border-transparent dark:border-slate-800/80 flex items-center gap-2.5">
+                  <UserAvatar
+                    name={currentUser.name}
+                    displayName={currentUser.displayName}
+                    initials={currentUser.initials}
+                    avatarUrl={currentUser.avatarUrl}
+                    avatarColor={
+                      currentUser.avatarColor ||
+                      (isSuperAdmin && !isDemoSession ? 'bg-slate-800' : 'bg-blue-600')
+                    }
+                    size="md"
+                    roundedClassName="rounded-lg"
+                  />
+                  <div className="min-w-0 flex-1">
+                    <div className="font-bold text-slate-900 dark:text-slate-100 truncate">
+                      {currentUser.displayName || currentUser.name}
+                    </div>
+                    {currentUser.displayName &&
+                      currentUser.displayName.trim() !== currentUser.name && (
+                        <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                          Official: {currentUser.name}
+                        </div>
+                      )}
+                    <div className="text-[11px] text-slate-500 dark:text-slate-400 break-all">
+                      {isSuperAdminEmail(currentUser.email) ? 'support@sokopos.co.ke' : currentUser.email}
+                    </div>
+                    <div className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400 capitalize truncate">
+                      {currentUser.role === 'super_admin'
+                        ? isDemoSession
+                          ? 'Store Manager'
+                          : 'Platform Support'
+                        : currentUser.role.replace('_', ' ')}{' '}
+                      ·{' '}
+                      {(isSuperAdmin || currentBusiness?.id === currentUser.businessId
+                        ? currentBusiness?.name
+                        : currentUser.businessName) || 'Business Account'}
+                      {currentUser.firebaseUid ? ' · Verified' : ''}
+                    </div>
                   </div>
                 </div>
 
                 {/* Essential Account Actions */}
                 <div className="space-y-0.5 mb-1.5 pb-1.5 border-b border-slate-100 dark:border-slate-800">
+                  <button
+                    id="user-menu-edit-profile-btn"
+                    type="button"
+                    onClick={() => {
+                      setIsUserMenuOpen(false);
+                      setIsEditProfileOpen(true);
+                    }}
+                    className="w-full min-h-[40px] flex items-center gap-2.5 px-3 py-2 rounded-lg text-left font-semibold text-slate-800 dark:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800/80 transition-colors duration-150 cursor-pointer"
+                  >
+                    <UserCog className="w-4 h-4 text-slate-500 dark:text-slate-400 shrink-0" />
+                    <div className="min-w-0">
+                      <div className="leading-tight">Edit Profile</div>
+                      <div className="text-[11px] text-slate-400 dark:text-slate-500 font-normal">
+                        Photo, badge color &amp; display name
+                      </div>
+                    </div>
+                  </button>
+
                   {!isSellingMode && (
                     <button
                       id="user-menu-business-settings-btn"
@@ -634,6 +683,12 @@ export const Header: React.FC<HeaderProps> = ({
       <SellingModeExitModal
         isOpen={isExitSellingModalOpen}
         onClose={() => setIsExitSellingModalOpen(false)}
+      />
+
+      {/* Self-Service Profile Personalization Modal */}
+      <EditProfileModal
+        isOpen={isEditProfileOpen}
+        onClose={() => setIsEditProfileOpen(false)}
       />
     </header>
   );

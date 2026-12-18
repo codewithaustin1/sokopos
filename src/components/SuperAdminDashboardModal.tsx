@@ -27,6 +27,7 @@ import {
   Receipt,
   Download,
   KeyRound,
+  Star,
 } from 'lucide-react';
 import { usePos } from '../context/PosContext';
 import { triggerCsvDownload } from '../utils/inventoryCsv';
@@ -143,6 +144,7 @@ export const SuperAdminDashboardModal: React.FC<SuperAdminDashboardModalProps> =
     isOnline,
     showToast,
     isDemoSession,
+    appointedDemoCashier,
   } = usePos();
 
   const isSuperAdminUser = isSuperAdminEmail(currentUser?.email);
@@ -641,6 +643,41 @@ export const SuperAdminDashboardModal: React.FC<SuperAdminDashboardModalProps> =
                     </>
                   }
                 />
+
+                {isSuperAdminUser && (
+                  <div className="bg-gradient-to-r from-amber-50 via-amber-50/60 to-orange-50 dark:from-amber-950/30 dark:via-amber-950/20 dark:to-orange-950/20 border border-amber-200/80 dark:border-amber-800/60 rounded-2xl p-4 sm:p-5 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 shadow-2xs">
+                    <div className="flex items-start gap-3">
+                      <div className="w-9 h-9 rounded-xl bg-amber-500 text-white flex items-center justify-center shrink-0 shadow-xs">
+                        <Star className="w-5 h-5 fill-white" />
+                      </div>
+                      <div>
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <h4 className="font-bold text-xs sm:text-sm text-slate-800 dark:text-slate-100">
+                            Public Demo Appointed Profile
+                          </h4>
+                          <span className="bg-amber-200/80 dark:bg-amber-900/70 text-amber-900 dark:text-amber-200 text-[10px] font-black px-2 py-0.5 rounded-full uppercase tracking-wider">
+                            Platform Managed
+                          </span>
+                        </div>
+                        <p className="text-[11px] text-slate-600 dark:text-slate-300 mt-0.5 leading-relaxed">
+                          When visitors launch &quot;Try Live Demo&quot;, the staff login interface automatically prefills the appointed cashier profile. The demo session runs on an isolated sandbox dataset so real inventory and production accounts remain pristine.
+                        </p>
+                      </div>
+                    </div>
+                    <div className="shrink-0 bg-white dark:bg-slate-900 border border-amber-200 dark:border-amber-800 rounded-xl px-3 py-2 flex items-center gap-2.5 shadow-2xs">
+                      <div className="text-left">
+                        <div className="text-[10px] uppercase font-bold text-slate-400">
+                          Current Appointed Profile
+                        </div>
+                        <div className="text-xs font-black text-slate-800 dark:text-slate-100">
+                          {appointedDemoCashier
+                            ? `${appointedDemoCashier.name} (${appointedDemoCashier.code || appointedDemoCashier.username})`
+                            : 'Default Cashier (#7000)'}
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                )}
 
                 {tenantsLoadError && (
                   <div

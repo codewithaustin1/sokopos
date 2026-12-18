@@ -31,10 +31,16 @@ import {
   putJsonToR2,
   putJsonToR2Conditional,
   sanitizeArchiveYear,
+  sanitizeAvatarSubjectId,
   sanitizeBackupIdForR2,
   sanitizeBusinessIdForR2,
   uploadImageToR2,
 } from './src/server/r2Storage';
+import {
+  ALLOWED_AVATAR_COLOR_CLASSES,
+  DEFAULT_AVATAR_COLOR,
+  sanitizeDisplayName,
+} from './src/utils/avatarConfig';
 import {
   cleanDarajaEnvValue,
   DarajaAdapter,
@@ -1760,6 +1766,8 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
     }
 
     try {
+      const seenRemoteIds = new Set<string>();
+      let listSucceeded = false;
       let pageToken: string | undefined;
       do {
         if (getServerFirestoreQuotaStatus().active) break;
@@ -1779,8 +1787,10 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
               Date.now() + (resp.status === 403 ? 60 * 60_000 : GCP_FIRESTORE_DENIED_COOLDOWN_MS);
             markAdcFirestoreDenied(resp.status);
           }
+          listSucceeded = false;
           break;
         }
+        listSucceeded = true;
         const data: any = await resp.json();
         const docs = Array.isArray(data.documents) ? data.documents : [];
         for (const doc of docs) {
@@ -1790,6 +1800,7 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
           const businessId = f.businessId?.stringValue;
           if (!cashierId || !hash || !businessId) continue;
 
+          seenRemoteIds.add(String(cashierId));
           const remoteUpdatedAt = f.updatedAt?.stringValue || '';
           const localUpdatedAt = creds[cashierId]?.updatedAt || '';
           if (!creds[cashierId] || remoteUpdatedAt >= localUpdatedAt) {
@@ -1808,11 +1819,51 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
         pageToken = data.nextPageToken;
       } while (pageToken);
 
-      lastFirestoreHydrationAt = Date.now();
+      if (listSucceeded && !pageToken && !getServerFirestoreQuotaStatus().active) {
+        const protectedSeedIds = new Set(['user-cashier-7000', 'user-upfront-01']);
+        for (const cachedId of Object.keys(creds)) {
+          if (!protectedSeedIds.has(cachedId) && !seenRemoteIds.has(cachedId)) {
+            delete creds[cachedId];
+          }
+        }
+        lastFirestoreHydrationAt = Date.now();
+      }
     } catch (err: any) {
       console.warn('Firestore staff_credentials hydration notice:', err?.message || err);
     }
     return creds;
+  }
+
+  async function deleteStaffCredentialFromVault(
+    cashierId: string,
+    preferredBearerToken?: string
+  ): Promise<boolean> {
+    const cleanId = String(cashierId || '').trim();
+    if (!cleanId) return false;
+    delete staffCredentialsCache[cleanId];
+    lastFirestoreHydrationAt = 0;
+
+    if (getServerFirestoreQuotaStatus().active) return false;
+    const deletedViaAdmin = await deleteCloudDoc('staff_credentials', cleanId).catch(() => false);
+    if (deletedViaAdmin) return true;
+
+    const candidates = await resolveFirestoreCandidateTokens(preferredBearerToken);
+    const docUrl = `${firestoreDocBaseUrl()}/${encodeURIComponent(cleanId)}`;
+    for (const { token, source } of candidates) {
+      try {
+        const resp = await fetch(docUrl, {
+          method: 'DELETE',
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        if (resp.ok || resp.status === 404) return true;
+        if ((resp.status === 401 || resp.status === 403) && source === 'adc') {
+          markAdcFirestoreDenied(resp.status);
+        }
+      } catch {
+        // try next candidate
+      }
+    }
+    return false;
   }
 
   async function persistStaffCredentialToFirestore(cred: StoredStaffCredential, preferredBearerToken?: string): Promise<boolean> {
@@ -2172,6 +2223,48 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
     }
   });
 
+  // Delete Staff Credential from Server Vault when a store owner deletes a staff user
+  app.post('/api/auth/delete-staff-credential', async (req, res) => {
+    try {
+      const caller = await requireVerifiedCaller(req, res);
+      if (!caller) return;
+
+      const { cashierId, businessId } = req.body || {};
+      const cleanCashierId = String(cashierId || '').trim();
+      const cleanBizId = String(businessId || '').trim();
+      if (!cleanCashierId || !cleanBizId) {
+        return res.status(400).json({ success: false, error: 'cashierId and businessId are required' });
+      }
+
+      const { allowed: callerOwnsTenant } = await verifyTenantCallerAccess(caller, cleanBizId, true);
+      if (!callerOwnsTenant) {
+        return res.status(403).json({
+          success: false,
+          error: 'Unauthorized: Only the business owner, manager, or Super Admin can delete staff credentials.',
+        });
+      }
+
+      const creds = await hydrateStaffCredentialsFromFirestore();
+      const existingCred = creds[cleanCashierId];
+      if (existingCred && existingCred.businessId && existingCred.businessId !== cleanBizId) {
+        return res.status(403).json({
+          success: false,
+          error: 'Cross-tenant access denied: credential belongs to a different store.',
+        });
+      }
+
+      const deletedFromCloud = await deleteStaffCredentialFromVault(cleanCashierId, caller.bearerToken);
+      return res.json({
+        success: true,
+        cashierId: cleanCashierId,
+        cloudDeleted: deletedFromCloud,
+      });
+    } catch (err: any) {
+      console.error('Error in /api/auth/delete-staff-credential:', err);
+      return res.status(500).json({ success: false, error: 'Failed to remove staff credential' });
+    }
+  });
+
   // Sync Staff Credentials into Server Vault (tenant-scoped & authenticated)
   app.post('/api/auth/sync-credentials', async (req, res) => {
     try {
@@ -2509,13 +2602,33 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
         let sanitizedBusiness: Record<string, any> | undefined;
         let tenantLocations: Record<string, any>[] = [];
         let assignedLocationId: string | undefined;
+        let liveCashierDoc: Record<string, any> | null = null;
 
         if (targetCred.businessId && targetCred.businessId !== 'biz-demo') {
-          const [bizDoc, locs, cashierDoc] = await Promise.all([
+          const [bizDoc, locs, cashierMeta] = await Promise.all([
             getFirestoreDoc('businesses', targetCred.businessId).catch(() => null),
             queryFirestoreDocs('locations', 'businessId', targetCred.businessId, 100).catch(() => []),
-            getFirestoreDoc('cashiers', targetCred.cashierId).catch(() => null),
+            getCloudDocWithMeta('cashiers', targetCred.cashierId).catch(() => null),
           ]);
+          if (cashierMeta && cashierMeta.exists === false) {
+            delete staffCredentialsCache[targetCred.cashierId];
+            return res.status(401).json({
+              valid: false,
+              error: 'Staff account was removed or deactivated. Please contact your store administrator.',
+            });
+          }
+          if (cashierMeta?.exists && cashierMeta.data) {
+            if (
+              cashierMeta.data.businessId &&
+              String(cashierMeta.data.businessId).trim() !== targetCred.businessId
+            ) {
+              return res.status(403).json({
+                valid: false,
+                error: 'Access Blocked: Staff account does not belong to this business.',
+              });
+            }
+            liveCashierDoc = cashierMeta.data;
+          }
           if (bizDoc) {
             businessName = typeof bizDoc.name === 'string' ? bizDoc.name : undefined;
             businessStatus = typeof bizDoc.status === 'string' ? bizDoc.status : undefined;
@@ -2530,12 +2643,16 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
           if (Array.isArray(locs) && locs.length > 0) {
             tenantLocations = locs.filter((l) => l && l.businessId === targetCred.businessId);
           }
-          if (cashierDoc && typeof cashierDoc.assignedLocationId === 'string' && cashierDoc.assignedLocationId) {
-            assignedLocationId = cashierDoc.assignedLocationId;
+          if (
+            liveCashierDoc &&
+            typeof liveCashierDoc.assignedLocationId === 'string' &&
+            liveCashierDoc.assignedLocationId
+          ) {
+            assignedLocationId = liveCashierDoc.assignedLocationId;
           }
         }
 
-        const safeStaffRole = normalizeAllowedStaffRole(targetCred.role);
+        const safeStaffRole = normalizeAllowedStaffRole(liveCashierDoc?.role ?? targetCred.role);
 
         const staffToken =
           targetCred.businessId && targetCred.businessId !== 'biz-demo'
@@ -2559,10 +2676,10 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
           valid: true,
           cashierId: targetCred.cashierId,
           businessId: targetCred.businessId,
-          name: targetCred.name,
+          name: (liveCashierDoc?.name ? String(liveCashierDoc.name) : targetCred.name) || 'Staff Member',
           role: safeStaffRole,
-          code: targetCred.code,
-          username: targetCred.username,
+          code: (liveCashierDoc?.code ? String(liveCashierDoc.code) : targetCred.code),
+          username: (liveCashierDoc?.username ? String(liveCashierDoc.username) : targetCred.username),
           assignedLocationId,
           businessName,
           businessStatus,
@@ -2615,13 +2732,13 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
     }
   });
 
-  async function queryTenantCollectionWithCaller(
+  async function queryTenantCollectionWithCallerDetailed(
     collectionId: string,
     businessId: string,
     limitCount: number,
     fallbackBearerToken?: string,
     orderBy?: Array<{ field: { fieldPath: string }; direction: 'ASCENDING' | 'DESCENDING' }>
-  ): Promise<Record<string, any>[]> {
+  ): Promise<{ ok: boolean; docs: Record<string, any>[] }> {
     const baseWhere = {
       fieldFilter: {
         field: { fieldPath: 'businessId' },
@@ -2643,7 +2760,7 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
       docs: [] as Array<{ data: Record<string, any> }>,
     }));
     if (res.ok) {
-      return res.docs.map((d) => d.data);
+      return { ok: true, docs: res.docs.map((d) => d.data) };
     }
     if (res.indexMissing && orderBy && orderBy.length > 0) {
       const retryRes = await runCloudStructuredQuery(
@@ -2655,13 +2772,33 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
         fallbackBearerToken
       ).catch(() => ({ ok: false, docs: [] as Array<{ data: Record<string, any> }> }));
       if (retryRes.ok) {
-        return retryRes.docs.map((d) => d.data);
+        return { ok: true, docs: retryRes.docs.map((d) => d.data) };
       }
     }
-    if (!fallbackBearerToken) {
-      return queryFirestoreDocs(collectionId, 'businessId', businessId, limitCount).catch(() => []);
+    if (!fallbackBearerToken && !getServerFirestoreQuotaStatus().active) {
+      const fallbackDocs = await queryFirestoreDocs(collectionId, 'businessId', businessId, limitCount).catch(() => null);
+      if (Array.isArray(fallbackDocs)) {
+        return { ok: true, docs: fallbackDocs };
+      }
     }
-    return [];
+    return { ok: false, docs: [] };
+  }
+
+  async function queryTenantCollectionWithCaller(
+    collectionId: string,
+    businessId: string,
+    limitCount: number,
+    fallbackBearerToken?: string,
+    orderBy?: Array<{ field: { fieldPath: string }; direction: 'ASCENDING' | 'DESCENDING' }>
+  ): Promise<Record<string, any>[]> {
+    const res = await queryTenantCollectionWithCallerDetailed(
+      collectionId,
+      businessId,
+      limitCount,
+      fallbackBearerToken,
+      orderBy
+    );
+    return res.docs;
   }
 
   function sanitizeCashiersList(rawList: unknown, businessId: string): Record<string, any>[] {
@@ -2731,16 +2868,15 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
         const hasMirrorCategories = Array.isArray(mirror.categories) && mirror.categories.length > 0;
         const hasMirrorCashiers = Array.isArray(mirror.cashiers) && mirror.cashiers.length > 0;
 
-        const [fetchedLocations, fetchedCategories, fetchedCashiers] = await Promise.all([
+        const [fetchedLocations, fetchedCategories, cashiersQueryRes] = await Promise.all([
           hasMirrorLocations
             ? Promise.resolve(null)
             : queryTenantCollectionWithCaller('locations', targetBizId, 100, fallbackBearerToken),
           hasMirrorCategories
             ? Promise.resolve(null)
             : queryTenantCollectionWithCaller('categories', targetBizId, 200, fallbackBearerToken),
-          hasMirrorCashiers
-            ? Promise.resolve(null)
-            : queryTenantCollectionWithCaller('cashiers', targetBizId, 200, fallbackBearerToken),
+          // Always query Firestore cashiers authoritatively so created/edited/deleted store staff never get masked by stale R2 snapshots
+          queryTenantCollectionWithCallerDetailed('cashiers', targetBizId, 500, fallbackBearerToken),
         ]);
 
         const locations = (
@@ -2753,22 +2889,30 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
             ? fetchedCategories
             : []
         ).filter((c) => c && (!c.businessId || c.businessId === targetBizId));
+
+        const useMirrorCashiersFallback =
+          !cashiersQueryRes.ok && hasMirrorCashiers;
         const cashiers = sanitizeCashiersList(
-          hasMirrorCashiers ? mirror.cashiers! : Array.isArray(fetchedCashiers) ? fetchedCashiers : [],
+          useMirrorCashiersFallback ? mirror.cashiers! : cashiersQueryRes.docs,
           targetBizId
         );
+
+        const cashiersChangedInMirror =
+          cashiersQueryRes.ok &&
+          JSON.stringify(sanitizeCashiersList(mirror.cashiers || [], targetBizId)) !==
+            JSON.stringify(cashiers);
 
         if (
           (!hasMirrorLocations && locations.length > 0) ||
           (!hasMirrorCategories && categories.length > 0) ||
-          (!hasMirrorCashiers && cashiers.length > 0)
+          cashiersChangedInMirror
         ) {
           void upsertR2InventoryMirrorSnapshot({
             businessId: targetBizId,
             products: [],
             ...(locations.length > 0 && !hasMirrorLocations ? { locations } : {}),
             ...(categories.length > 0 && !hasMirrorCategories ? { categories } : {}),
-            ...(cashiers.length > 0 && !hasMirrorCashiers ? { cashiers } : {}),
+            ...(cashiersChangedInMirror ? { cashiers } : {}),
             source: 'server_firestore_warm',
           }).catch(() => {});
         }
@@ -3080,6 +3224,17 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
             continue;
           }
           try {
+            if (col === 'cashiers') {
+              const targetMeta = await getCloudDocWithMeta('cashiers', docId).catch(() => null);
+              if (targetMeta?.exists && targetMeta.data?.businessId && targetMeta.data.businessId !== targetBizId) {
+                failed.push({
+                  id: mutId,
+                  error: 'Cross-tenant cashier delete blocked.',
+                  retryable: false,
+                });
+                continue;
+              }
+            }
             const delResp = await fetch(
               `${firestoreCollectionUrl(col)}/${encodeURIComponent(docId)}`,
               {
@@ -3088,6 +3243,9 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
               }
             );
             if (delResp.ok || delResp.status === 404) {
+              if (col === 'cashiers') {
+                await deleteStaffCredentialFromVault(docId).catch(() => false);
+              }
               recordAck(mutId, col);
             } else {
               failed.push({ id: mutId, error: `Delete returned HTTP ${delResp.status}`, retryable: true });
@@ -3216,6 +3374,33 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
           }
           if (col === 'cashiers') {
             cleanDoc.pin = '••••••••';
+            cleanDoc.assignedLocationId =
+              typeof cleanDoc.assignedLocationId === 'string'
+                ? cleanDoc.assignedLocationId.trim()
+                : '';
+            if (cleanDoc.displayName !== undefined) {
+              cleanDoc.displayName = sanitizeDisplayName(cleanDoc.displayName);
+            }
+            if (cleanDoc.avatarColor !== undefined) {
+              const rawColor = String(cleanDoc.avatarColor || '').trim();
+              cleanDoc.avatarColor = ALLOWED_AVATAR_COLOR_CLASSES.has(rawColor)
+                ? rawColor
+                : DEFAULT_AVATAR_COLOR;
+            }
+            if (cleanDoc.avatarUrl !== undefined) {
+              const rawAvatarUrl = String(cleanDoc.avatarUrl || '').trim();
+              cleanDoc.avatarUrl =
+                rawAvatarUrl && rawAvatarUrl.startsWith('https://') && rawAvatarUrl.length <= 2048
+                  ? rawAvatarUrl
+                  : '';
+            }
+            if (cleanDoc.avatarR2Key !== undefined) {
+              const rawAvatarKey = String(cleanDoc.avatarR2Key || '').trim();
+              cleanDoc.avatarR2Key =
+                rawAvatarKey && isObjectKeyOwnedByScope(rawAvatarKey, 'avatar', targetBizId)
+                  ? rawAvatarKey
+                  : '';
+            }
             if (cleanDoc.role !== undefined && cleanDoc.role !== null && String(cleanDoc.role).trim() !== '') {
               if (!isAllowedStaffPinRole(cleanDoc.role)) {
                 failed.push({
@@ -3279,6 +3464,129 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
     }
   });
 
+  // Self-service profile personalization for PIN-authenticated staff (and Firebase fallback)
+  app.post('/api/staff/self-profile', async (req, res) => {
+    try {
+      const preQuotaStatus = getServerFirestoreQuotaStatus();
+      if (preQuotaStatus.active) {
+        return res.status(503).json({
+          success: false,
+          code: 'FIRESTORE_QUOTA_EXCEEDED',
+          retryAfterSeconds: preQuotaStatus.retryAfterSeconds,
+          error: 'Firestore quota cooldown active. Profile saved locally and will sync shortly.',
+        });
+      }
+
+      const staffCaller = await verifyStaffTerminalToken(req.headers.authorization);
+      let targetBizId = '';
+      let targetCashierId = '';
+
+      if (staffCaller) {
+        targetBizId = staffCaller.businessId;
+        targetCashierId = staffCaller.cashierId;
+      } else {
+        const fbCaller = await requireVerifiedCaller(req, res);
+        if (!fbCaller) return;
+        targetBizId = String(req.body?.businessId || '').trim();
+        targetCashierId = String(req.body?.cashierId || '').trim();
+        if (!targetBizId || targetBizId === 'biz-demo') {
+          return res.status(400).json({ success: false, error: 'Valid live businessId is required.' });
+        }
+        const access = await verifyTenantCallerAccess(fbCaller, targetBizId, false);
+        if (!access.allowed) {
+          return res.status(403).json({ success: false, error: 'Access denied for this business tenant.' });
+        }
+        const managerAccess = fbCaller.isSuperAdmin
+          ? { allowed: true }
+          : await verifyTenantCallerAccess(fbCaller, targetBizId, true, ['business_owner', 'manager', 'super_admin']);
+        const ownOwnerId = `user-owner-${targetBizId}`;
+        if (!managerAccess.allowed && targetCashierId !== ownOwnerId) {
+          return res.status(403).json({ success: false, error: 'You can only edit your own profile.' });
+        }
+      }
+
+      if (!targetBizId || targetBizId === 'biz-demo' || !targetCashierId) {
+        return res.status(400).json({ success: false, error: 'Profile updates are unavailable in demo mode.' });
+      }
+
+      const existingMeta = await getCloudDocWithMeta('cashiers', targetCashierId).catch(() => null);
+      if (existingMeta?.exists && existingMeta.data?.businessId && existingMeta.data.businessId !== targetBizId) {
+        return res.status(403).json({ success: false, error: 'Cross-tenant profile update blocked.' });
+      }
+
+      const body = req.body && typeof req.body === 'object' ? req.body : {};
+      const updates: Record<string, any> = {
+        updatedAt: new Date().toISOString(),
+      };
+      const fieldPaths: string[] = ['updatedAt'];
+
+      if ('displayName' in body) {
+        updates.displayName = sanitizeDisplayName(body.displayName);
+        fieldPaths.push('displayName');
+      }
+
+      if ('avatarColor' in body) {
+        const rawColor = String(body.avatarColor || '').trim();
+        if (!ALLOWED_AVATAR_COLOR_CLASSES.has(rawColor)) {
+          return res.status(400).json({ success: false, error: 'Invalid avatar accent color selection.' });
+        }
+        updates.avatarColor = rawColor;
+        fieldPaths.push('avatarColor');
+      }
+
+      if ('avatarUrl' in body) {
+        const rawUrl = String(body.avatarUrl || '').trim();
+        if (rawUrl && (!rawUrl.startsWith('https://') || rawUrl.length > 2048)) {
+          return res.status(400).json({ success: false, error: 'avatarUrl must be a valid HTTPS URL or empty.' });
+        }
+        updates.avatarUrl = rawUrl;
+        fieldPaths.push('avatarUrl');
+      }
+
+      if ('avatarR2Key' in body) {
+        const rawKey = String(body.avatarR2Key || '').trim();
+        if (rawKey && !isObjectKeyOwnedByScope(rawKey, 'avatar', targetBizId, targetCashierId)) {
+          return res.status(403).json({ success: false, error: 'avatarR2Key is outside your authorized avatar prefix.' });
+        }
+        updates.avatarR2Key = rawKey;
+        fieldPaths.push('avatarR2Key');
+      }
+
+      if (fieldPaths.length <= 1) {
+        return res.status(400).json({ success: false, error: 'No valid profile fields provided.' });
+      }
+
+      const ok = await patchFirestoreDoc('cashiers', targetCashierId, updates, fieldPaths);
+      if (!ok) {
+        return res.status(503).json({
+          success: false,
+          error: 'Cloud profile sync unavailable right now.',
+        });
+      }
+
+      void bumpTenantDirtyStamp({
+        businessId: targetBizId,
+        scopes: ['business'],
+        reason: 'staff_self_profile',
+      }).catch(() => {});
+
+      return res.json({
+        success: true,
+        businessId: targetBizId,
+        cashierId: targetCashierId,
+        profile: {
+          ...(updates.displayName !== undefined ? { displayName: updates.displayName } : {}),
+          ...(updates.avatarColor !== undefined ? { avatarColor: updates.avatarColor } : {}),
+          ...(updates.avatarUrl !== undefined ? { avatarUrl: updates.avatarUrl } : {}),
+          ...(updates.avatarR2Key !== undefined ? { avatarR2Key: updates.avatarR2Key } : {}),
+        },
+      });
+    } catch (err: any) {
+      console.error('Error in /api/staff/self-profile:', err);
+      return res.status(500).json({ success: false, error: 'Failed to update staff profile.' });
+    }
+  });
+
   async function resolveTenantSearchOrPosCaller(
     req: express.Request,
     res: express.Response,
@@ -3289,6 +3597,10 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
     fallbackBearerToken?: string;
     staffRole?: string;
     staffCashierId?: string;
+    firebaseUid?: string;
+    firebaseEmail?: string;
+    isSuperAdmin?: boolean;
+    bizDoc?: Record<string, any> | null;
   } | null> {
     const targetBizId = String(requestedBusinessId || '').trim();
     if (!targetBizId) {
@@ -3339,6 +3651,10 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
       businessId: targetBizId,
       authType: 'firebase',
       fallbackBearerToken: fbCaller.bearerToken,
+      firebaseUid: fbCaller.uid,
+      firebaseEmail: fbCaller.email,
+      isSuperAdmin: fbCaller.isSuperAdmin,
+      bizDoc: access.bizDoc,
     };
   }
 
@@ -3564,16 +3880,71 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
       const caller = await resolveTenantSearchOrPosCaller(req, res, targetBizId);
       if (!caller) return;
 
+      const isOfflineReplay = Boolean(body.isOfflineReplay);
+      const requestedCashierId = String(body.cashierId || '').trim();
+      const requestedCashierName = String(body.cashierName || '').trim();
+
+      let resolvedCashierId = requestedCashierId;
+      let resolvedCashierName = requestedCashierName;
+
+      if (caller.authType === 'staff_terminal' && caller.staffCashierId) {
+        resolvedCashierId = caller.staffCashierId;
+        resolvedCashierName = requestedCashierName || 'Cashier';
+      } else if (caller.authType === 'firebase') {
+        const canonicalOwnerId = `user-owner-${caller.businessId}`;
+        const saOperatorId = `super-admin-${caller.firebaseUid || 'platform'}`;
+        const defaultOwnerName =
+          String(caller.bizDoc?.ownerName || '').trim() ||
+          (caller.firebaseEmail ? caller.firebaseEmail.split('@')[0] : '') ||
+          'Business Owner';
+        const defaultOperatorId = caller.isSuperAdmin ? saOperatorId : canonicalOwnerId;
+        const defaultOperatorName = caller.isSuperAdmin ? 'Platform Support' : defaultOwnerName;
+
+        const isPlaceholderDemoCashier =
+          requestedCashierId === 'user-cashier-7000' && caller.businessId !== 'biz-upfront';
+
+        if (
+          !requestedCashierId ||
+          isPlaceholderDemoCashier ||
+          requestedCashierId === caller.firebaseUid ||
+          (caller.isSuperAdmin && requestedCashierId.startsWith('super-admin-'))
+        ) {
+          resolvedCashierId = defaultOperatorId;
+          resolvedCashierName =
+            isPlaceholderDemoCashier || !requestedCashierName
+              ? defaultOperatorName
+              : requestedCashierName;
+        } else if (requestedCashierId === canonicalOwnerId) {
+          resolvedCashierId = canonicalOwnerId;
+          resolvedCashierName = requestedCashierName || defaultOwnerName;
+        } else {
+          // Verify handed-over staff cashier belongs to this tenant before attributing
+          const staffDoc = await getFirestoreDoc(
+            'cashiers',
+            requestedCashierId,
+            caller.fallbackBearerToken
+          ).catch(() => null);
+          if (staffDoc && staffDoc.businessId !== caller.businessId) {
+            resolvedCashierId = defaultOperatorId;
+            resolvedCashierName = defaultOperatorName;
+          } else if (staffDoc && staffDoc.businessId === caller.businessId) {
+            resolvedCashierId = requestedCashierId;
+            resolvedCashierName = requestedCashierName || String(staffDoc.name || 'Cashier');
+          } else if (!isOfflineReplay) {
+            // Staff doc did not exist in Firestore; fall back to authenticated owner/admin identity
+            resolvedCashierId = defaultOperatorId;
+            resolvedCashierName = defaultOperatorName;
+          }
+        }
+      }
+
       const commitResult = await commitAtomicSaleServer({
         businessId: caller.businessId,
         locationId: String(body.locationId || ''),
         locationName: typeof body.locationName === 'string' ? body.locationName : undefined,
         terminalName: typeof body.terminalName === 'string' ? body.terminalName : undefined,
-        cashierId:
-          caller.authType === 'staff_terminal' && caller.staffCashierId
-            ? caller.staffCashierId
-            : String(body.cashierId || ''),
-        cashierName: String(body.cashierName || ''),
+        cashierId: resolvedCashierId,
+        cashierName: resolvedCashierName,
         shiftId: typeof body.shiftId === 'string' ? body.shiftId : undefined,
         customerId: typeof body.customerId === 'string' ? body.customerId : null,
         customerName: typeof body.customerName === 'string' ? body.customerName : null,
@@ -4109,28 +4480,26 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
           locationsUnchanged = false;
         }
 
-        // Staff / Cashiers (serve masked roster from R2 if dirty, else skip)
+        // Staff / Cashiers (authoritative Firestore roster when staffDirty, with R2 fallback only if Firestore query fails)
         let cashiers: Record<string, any>[] = [];
         let cashiersUnchanged = !staffDirty;
         if (staffDirty) {
-          if (Array.isArray(mirror.cashiers) && mirror.cashiers.length > 0) {
+          const cashiersQueryRes = await queryTenantCollectionWithCallerDetailed(
+            'cashiers',
+            targetBizId,
+            500,
+            fallbackBearerToken
+          );
+          if (cashiersQueryRes.ok) {
+            cashiers = sanitizeCashiersList(cashiersQueryRes.docs, targetBizId);
+            void upsertR2InventoryMirrorSnapshot({
+              businessId: targetBizId,
+              products: [],
+              cashiers,
+              source: 'server_firestore_warm',
+            }).catch(() => {});
+          } else if (Array.isArray(mirror.cashiers) && mirror.cashiers.length > 0) {
             cashiers = sanitizeCashiersList(mirror.cashiers, targetBizId);
-          } else {
-            const rawCashiers = await queryTenantCollectionWithCaller(
-              'cashiers',
-              targetBizId,
-              200,
-              fallbackBearerToken
-            );
-            cashiers = sanitizeCashiersList(rawCashiers, targetBizId);
-            if (cashiers.length > 0) {
-              void upsertR2InventoryMirrorSnapshot({
-                businessId: targetBizId,
-                products: [],
-                cashiers,
-                source: 'server_firestore_warm',
-              }).catch(() => {});
-            }
           }
           cashiersUnchanged = false;
         }
@@ -17995,6 +18364,76 @@ Extract:
     },
   });
 
+  async function authorizeR2AvatarCaller(
+    req: express.Request,
+    res: express.Response,
+    businessId: string,
+    subjectId: string
+  ): Promise<{ uploadedByUid: string } | null> {
+    try {
+      sanitizeBusinessIdForR2(businessId);
+      sanitizeAvatarSubjectId(subjectId);
+    } catch (err: any) {
+      res.status(400).json({ error: err?.message || 'Invalid tenant businessId or subjectId for avatar upload.' });
+      return null;
+    }
+
+    const staffCaller = await verifyStaffTerminalToken(req.headers.authorization);
+    if (staffCaller) {
+      if (staffCaller.businessId !== businessId) {
+        res.status(403).json({ error: 'Cross-tenant avatar upload is blocked.' });
+        return null;
+      }
+      const isSelf = staffCaller.cashierId === subjectId;
+      const isStaffManager =
+        (staffCaller.role === 'manager' || staffCaller.role === 'supervisor') &&
+        subjectId !== `user-owner-${businessId}`;
+      if (!isSelf && !isStaffManager) {
+        res.status(403).json({ error: 'You can only update your own profile picture.' });
+        return null;
+      }
+      return { uploadedByUid: `staff:${staffCaller.cashierId}` };
+    }
+
+    const caller = await requireVerifiedCaller(req, res);
+    if (!caller) return null;
+
+    const baseAccess = await verifyTenantCallerAccess(caller, businessId, false);
+    if (!baseAccess.allowed) {
+      res.status(403).json({
+        error:
+          baseAccess.reason === 'demo_store'
+            ? 'Demo store profile photos cannot be uploaded to cloud object storage.'
+            : 'Access denied for this business tenant.',
+      });
+      return null;
+    }
+
+    if (caller.isSuperAdmin) {
+      return { uploadedByUid: caller.uid };
+    }
+
+    const isSelfUidSubject = subjectId === caller.uid || subjectId === `uid-${caller.uid}`;
+    if (isSelfUidSubject) {
+      return { uploadedByUid: caller.uid };
+    }
+
+    const managerAccess = await verifyTenantCallerAccess(
+      caller,
+      businessId,
+      true,
+      ['business_owner', 'manager', 'super_admin']
+    );
+    if (!managerAccess.allowed) {
+      res.status(403).json({
+        error: 'Only store owners/managers can update other staff members’ profile pictures.',
+      });
+      return null;
+    }
+
+    return { uploadedByUid: caller.uid };
+  }
+
   app.post(
     '/api/storage/upload',
     r2StorageLimiter,
@@ -18011,9 +18450,6 @@ Extract:
     },
     async (req, res) => {
       try {
-        const caller = await requireVerifiedCaller(req, res);
-        if (!caller) return;
-
         const r2Config = getR2ConfigStatus();
         if (!r2Config.configured) {
           return res.status(503).json({
@@ -18029,53 +18465,65 @@ Extract:
         }
 
         const scopeRaw = String(req.body?.scope || '').trim().toLowerCase();
-        if (scopeRaw !== 'tenant' && scopeRaw !== 'platform' && scopeRaw !== 'product') {
-          return res.status(400).json({ error: 'Invalid upload scope. Expected "tenant", "product", or "platform".' });
+        if (scopeRaw !== 'tenant' && scopeRaw !== 'platform' && scopeRaw !== 'product' && scopeRaw !== 'avatar') {
+          return res.status(400).json({ error: 'Invalid upload scope. Expected "tenant", "product", "avatar", or "platform".' });
         }
-        const scope = scopeRaw as 'tenant' | 'platform' | 'product';
+        const scope = scopeRaw as 'tenant' | 'platform' | 'product' | 'avatar';
         const businessId = String(req.body?.businessId || '').trim();
         const slotIdRaw = String(req.body?.slotId || '').trim();
         const assetSlotRaw = String(req.body?.assetSlot || '').trim().toLowerCase();
         const productIdRaw = String(req.body?.productId || '').trim();
+        const subjectIdRaw = String(req.body?.subjectId || '').trim();
         const previousObjectKey = String(req.body?.previousObjectKey || '').trim();
 
-        if (scope === 'platform') {
-          if (!caller.isSuperAdmin) {
-            return res.status(403).json({ error: 'Super Admin privileges required for platform branding uploads.' });
-          }
-          if (!isValidPlatformSlotId(slotIdRaw)) {
-            return res.status(400).json({ error: 'Invalid platform branding slotId.' });
-          }
+        let uploadedByUid = '';
+        if (scope === 'avatar') {
+          const authCtx = await authorizeR2AvatarCaller(req, res, businessId, subjectIdRaw);
+          if (!authCtx) return;
+          uploadedByUid = authCtx.uploadedByUid;
         } else {
-          try {
-            sanitizeBusinessIdForR2(businessId);
-          } catch (bizErr: any) {
-            return res.status(400).json({ error: bizErr?.message || 'Invalid tenant businessId.' });
-          }
-          const isMpesaStickerSlot = scope === 'tenant' && assetSlotRaw === 'mpesa_sticker';
-          const allowedProductRoles = ['business_owner', 'manager', 'inventory_clerk', 'super_admin'];
-          const allowedRoles = isMpesaStickerSlot
-            ? ['business_owner', 'super_admin']
-            : scope === 'product'
-            ? allowedProductRoles
-            : ['business_owner', 'manager', 'super_admin'];
-          const access = await verifyTenantCallerAccess(
-            caller,
-            businessId,
-            true,
-            allowedRoles
-          );
-          if (!access.allowed) {
-            return res.status(403).json({
-              error:
-                access.reason === 'demo_store'
-                  ? 'Demo store images cannot be uploaded to cloud object storage.'
-                  : isMpesaStickerSlot
-                  ? 'Only the Business Owner can upload Safaricom M-Pesa payment stickers.'
-                  : scope === 'product'
-                  ? 'Only the store owner, manager, or authorized inventory clerk can upload product catalog photos.'
-                  : 'Only the store owner or an authorized manager can upload tenant branding assets.',
-            });
+          const caller = await requireVerifiedCaller(req, res);
+          if (!caller) return;
+          uploadedByUid = caller.uid;
+
+          if (scope === 'platform') {
+            if (!caller.isSuperAdmin) {
+              return res.status(403).json({ error: 'Super Admin privileges required for platform branding uploads.' });
+            }
+            if (!isValidPlatformSlotId(slotIdRaw)) {
+              return res.status(400).json({ error: 'Invalid platform branding slotId.' });
+            }
+          } else {
+            try {
+              sanitizeBusinessIdForR2(businessId);
+            } catch (bizErr: any) {
+              return res.status(400).json({ error: bizErr?.message || 'Invalid tenant businessId.' });
+            }
+            const isMpesaStickerSlot = scope === 'tenant' && assetSlotRaw === 'mpesa_sticker';
+            const allowedProductRoles = ['business_owner', 'manager', 'inventory_clerk', 'super_admin'];
+            const allowedRoles = isMpesaStickerSlot
+              ? ['business_owner', 'super_admin']
+              : scope === 'product'
+              ? allowedProductRoles
+              : ['business_owner', 'manager', 'super_admin'];
+            const access = await verifyTenantCallerAccess(
+              caller,
+              businessId,
+              true,
+              allowedRoles
+            );
+            if (!access.allowed) {
+              return res.status(403).json({
+                error:
+                  access.reason === 'demo_store'
+                    ? 'Demo store images cannot be uploaded to cloud object storage.'
+                    : isMpesaStickerSlot
+                    ? 'Only the Business Owner can upload Safaricom M-Pesa payment stickers.'
+                    : scope === 'product'
+                    ? 'Only the store owner, manager, or authorized inventory clerk can upload product catalog photos.'
+                    : 'Only the store owner or an authorized manager can upload tenant branding assets.',
+              });
+            }
           }
         }
 
@@ -18084,21 +18532,28 @@ Extract:
           businessId: scope !== 'platform' ? businessId : undefined,
           slotId: scope === 'platform' ? (slotIdRaw as any) : undefined,
           productId: scope === 'product' ? productIdRaw : undefined,
+          subjectId: scope === 'avatar' ? subjectIdRaw : undefined,
           buffer: file.buffer,
           declaredMime: file.mimetype,
           originalName: file.originalname,
-          uploadedByUid: caller.uid,
+          uploadedByUid,
         });
 
-        // Clean up previous object only if it is strictly owned by the exact same scope/tenant prefix
+        // Clean up previous object only if it is strictly owned by the exact same scope/tenant/subject prefix
         if (
           previousObjectKey &&
           previousObjectKey !== uploaded.objectKey &&
-          isObjectKeyOwnedByScope(previousObjectKey, scope, scope !== 'platform' ? businessId : undefined)
+          isObjectKeyOwnedByScope(
+            previousObjectKey,
+            scope,
+            scope !== 'platform' ? businessId : undefined,
+            scope === 'avatar' ? subjectIdRaw : undefined
+          )
         ) {
           deleteImageFromR2({
             scope,
             businessId: scope !== 'platform' ? businessId : undefined,
+            subjectId: scope === 'avatar' ? subjectIdRaw : undefined,
             objectKey: previousObjectKey,
           }).catch((cleanupErr) => {
             console.warn('Non-fatal R2 old object cleanup note:', cleanupErr?.message || cleanupErr);
@@ -18123,9 +18578,6 @@ Extract:
 
   const handleR2DeleteObject = async (req: express.Request, res: express.Response) => {
     try {
-      const caller = await requireVerifiedCaller(req, res);
-      if (!caller) return;
-
       const r2Config = getR2ConfigStatus();
       if (!r2Config.configured) {
         return res.status(503).json({
@@ -18136,17 +18588,39 @@ Extract:
       }
 
       const scopeRaw = String(req.body?.scope || req.query?.scope || '').trim().toLowerCase();
-      if (scopeRaw !== 'tenant' && scopeRaw !== 'platform' && scopeRaw !== 'product') {
-        return res.status(400).json({ error: 'Invalid scope. Expected "tenant", "product", or "platform".' });
+      if (scopeRaw !== 'tenant' && scopeRaw !== 'platform' && scopeRaw !== 'product' && scopeRaw !== 'avatar') {
+        return res.status(400).json({ error: 'Invalid scope. Expected "tenant", "product", "avatar", or "platform".' });
       }
-      const scope = scopeRaw as 'tenant' | 'platform' | 'product';
+      const scope = scopeRaw as 'tenant' | 'platform' | 'product' | 'avatar';
       const businessId = String(req.body?.businessId || req.query?.businessId || '').trim();
       const objectKey = String(req.body?.objectKey || req.query?.objectKey || '').trim();
+      const subjectIdRaw = String(req.body?.subjectId || req.query?.subjectId || '').trim();
       const assetSlotRaw = String(req.body?.assetSlot || req.query?.assetSlot || '').trim().toLowerCase();
 
       if (!objectKey) {
         return res.status(400).json({ error: 'objectKey is required.' });
       }
+
+      if (scope === 'avatar') {
+        const inferredSubject =
+          subjectIdRaw ||
+          (objectKey.startsWith(`${businessId}/avatars/`) ? objectKey.split('/')[2] || '' : '');
+        const authCtx = await authorizeR2AvatarCaller(req, res, businessId, inferredSubject);
+        if (!authCtx) return;
+        if (!isObjectKeyOwnedByScope(objectKey, 'avatar', businessId, inferredSubject)) {
+          return res.status(403).json({ error: 'Requested avatar objectKey is outside your authorized prefix.' });
+        }
+        const result = await deleteImageFromR2({
+          scope: 'avatar',
+          businessId,
+          subjectId: inferredSubject,
+          objectKey,
+        });
+        return res.json({ ok: true, ...result });
+      }
+
+      const caller = await requireVerifiedCaller(req, res);
+      if (!caller) return;
 
       if (scope === 'platform') {
         if (!caller.isSuperAdmin) {

@@ -7,7 +7,10 @@
       "properties": {
         "uid": { "type": "string" },
         "email": { "type": "string" },
-        "displayName": { "type": "string" },
+        "displayName": { "type": "string", "maxLength": 64 },
+        "avatarUrl": { "type": "string", "maxLength": 2048 },
+        "avatarR2Key": { "type": "string", "maxLength": 512 },
+        "avatarColor": { "type": "string", "maxLength": 32 },
         "role": { "type": "string", "enum": ["super_admin", "business_owner", "manager", "supervisor", "cashier", "inventory_clerk", "accountant", "partner"] },
         "businessId": { "type": "string" },
         "referredByAffiliateId": { "type": "string", "maxLength": 128 },
@@ -442,16 +445,19 @@
       "properties": {
         "id": { "type": "string" },
         "businessId": { "type": "string" },
-        "name": { "type": "string" },
-        "initials": { "type": "string" },
-        "code": { "type": "string" },
-        "username": { "type": "string" },
+        "name": { "type": "string", "maxLength": 120 },
+        "displayName": { "type": "string", "maxLength": 64 },
+        "initials": { "type": "string", "maxLength": 8 },
+        "code": { "type": "string", "maxLength": 32 },
+        "username": { "type": "string", "maxLength": 64 },
         "pin": { "type": "string" },
         "role": {
           "type": "string",
           "enum": ["business_owner", "manager", "supervisor", "cashier", "accountant", "inventory_clerk"]
         },
-        "avatarColor": { "type": "string" },
+        "avatarColor": { "type": "string", "maxLength": 32 },
+        "avatarUrl": { "type": "string", "maxLength": 2048 },
+        "avatarR2Key": { "type": "string", "maxLength": 512 },
         "shiftStartedAt": { "type": "string" },
         "assignedLocationId": { "type": "string" }
       },
