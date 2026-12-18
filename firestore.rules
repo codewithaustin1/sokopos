@@ -146,7 +146,7 @@ service cloud.firestore {
                val is string &&
                val.size() <= 512 &&
                !val.matches('.*\\.\\..*') &&
-               val.matches('^platform/(logo|favicon|hero|industry_retail|industry_bars|industry_supermarkets|industry_pharmacies|section_[a-z0-9_]{2,48})/[a-zA-Z0-9_.\\-]+$')
+               val.matches('^platform/(logo|favicon|hero|partner_logo|industry_retail|industry_bars|industry_supermarkets|industry_pharmacies|section_[a-z0-9_]{2,48})/[a-zA-Z0-9_.\\-]+$')
              );
     }
 
@@ -209,6 +209,14 @@ service cloud.firestore {
                    data.tiers.size() <= 12
                  ) ||
                  (
+                   settingId == 'partners' &&
+                   data.keys().hasAll(['id', 'partners', 'updatedAt']) &&
+                   data.keys().hasOnly(['id', 'partners', 'updatedAt', 'updatedBy']) &&
+                   data.id == 'partners' &&
+                   data.partners is list &&
+                   data.partners.size() <= 40
+                 ) ||
+                 (
                    settingId == 'auth_security' &&
                    data.keys().hasAll(['id', 'mandatoryEmailPasswordOtp', 'updatedAt']) &&
                    data.keys().hasOnly(['id', 'mandatoryEmailPasswordOtp', 'enforceScope', 'updatedAt', 'updatedBy']) &&
@@ -218,6 +226,7 @@ service cloud.firestore {
                  ) ||
                  (
                    settingId != 'pricing_tiers' &&
+                   settingId != 'partners' &&
                    settingId != 'auth_security' &&
                    data.keys().hasOnly([
                      'id',

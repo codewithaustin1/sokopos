@@ -11310,6 +11310,7 @@ Extract:
           industryImages: {},
           sectionMedia: {},
           ...(Array.isArray(existingManifest.tiers) ? { tiers: existingManifest.tiers } : {}),
+          ...(Array.isArray(existingManifest.partners) ? { partners: existingManifest.partners } : {}),
           updatedAt: nowIso,
           updatedBy: actor,
         };
@@ -11340,11 +11341,52 @@ Extract:
           }
         }
 
+        let sanitizedPartners: any[] | undefined = undefined;
+        if (Array.isArray(incomingSettings.partners)) {
+          sanitizedPartners = incomingSettings.partners
+            .slice(0, 40)
+            .map((rawItem: any, idx: number) => {
+              if (!rawItem || typeof rawItem !== 'object') return null;
+              const name = String(rawItem.name || '').trim().slice(0, 80);
+              if (!name) return null;
+              const id = String(rawItem.id || `partner-${idx + 1}`).trim().slice(0, 64) || `partner-${idx + 1}`;
+              const title = String(rawItem.title || '').trim().slice(0, 80);
+              const quote = String(rawItem.quote || '').trim().slice(0, 140);
+              const rawLogo = String(rawItem.logoUrl || '').trim();
+              const validLogo =
+                rawLogo &&
+                rawLogo.length <= 2048 &&
+                !rawLogo.toLowerCase().startsWith('data:') &&
+                (rawLogo.startsWith('https://') || rawLogo.startsWith('/assets/'))
+                  ? rawLogo
+                  : '';
+              const rawKey = String(rawItem.r2ObjectKey || '').trim();
+              const validR2Key =
+                validLogo &&
+                rawKey &&
+                rawKey.length <= 512 &&
+                !rawKey.includes('..') &&
+                /^platform\/partner_logo\/[a-zA-Z0-9_.-]{1,220}$/.test(rawKey)
+                  ? rawKey
+                  : '';
+              return {
+                id,
+                name,
+                ...(title ? { title } : {}),
+                ...(quote ? { quote } : {}),
+                ...(validLogo ? { logoUrl: validLogo } : {}),
+                ...(validR2Key ? { r2ObjectKey: validR2Key } : {}),
+              };
+            })
+            .filter(Boolean);
+        }
+
         nextManifest = {
           ...existingManifest,
           ...incomingSettings,
           industryImages: mergedIndustry,
           sectionMedia: mergedSectionMedia,
+          ...(sanitizedPartners !== undefined ? { partners: sanitizedPartners } : {}),
           version: Number(existingManifest.version || 0) + 1,
           updatedAt: incomingSettings.updatedAt || nowIso,
           updatedBy: incomingSettings.updatedBy || actor,

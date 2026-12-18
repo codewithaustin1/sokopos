@@ -37,6 +37,7 @@ import {
   StoreSalesBackup,
   PlatformSettings,
   PlatformPricingConfig,
+  PartnerLogoEntry,
   PricingTier,
   DEFAULT_PRICING_TIERS,
   BrandingSlotAsset,
@@ -2878,6 +2879,41 @@ async function getBrandingSlotDoc(
   }
 }
 
+const PARTNERS_DOC_ID = 'partners';
+
+export function normalizePartnerLogosArray(raw: unknown): PartnerLogoEntry[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const cleaned: PartnerLogoEntry[] = [];
+  for (let i = 0; i < Math.min(raw.length, 40); i++) {
+    const item = raw[i];
+    if (!item || typeof item !== 'object') continue;
+    const rec = item as Partial<PartnerLogoEntry>;
+    const name = String(rec.name || '').trim().slice(0, 80);
+    if (!name) continue;
+    const id = String(rec.id || `partner-${i + 1}`).trim().slice(0, 64) || `partner-${i + 1}`;
+    const title = String(rec.title || '').trim().slice(0, 80);
+    const quote = String(rec.quote || '').trim().slice(0, 140);
+    const cleanLogoUrl = sanitizeBrandingUrlForRead(rec.logoUrl || null) || '';
+    const rawKey = typeof rec.r2ObjectKey === 'string' ? rec.r2ObjectKey.trim() : '';
+    const cleanR2Key =
+      cleanLogoUrl &&
+      rawKey &&
+      !rawKey.includes('..') &&
+      /^platform\/partner_logo\/[a-zA-Z0-9_.-]{1,220}$/.test(rawKey)
+        ? rawKey
+        : extractR2KeyFromUrl(cleanLogoUrl);
+    const entry: PartnerLogoEntry = { id, name };
+    if (title) entry.title = title;
+    if (quote) entry.quote = quote;
+    if (cleanLogoUrl) entry.logoUrl = cleanLogoUrl;
+    if (cleanLogoUrl && cleanR2Key && /^platform\/partner_logo\//.test(cleanR2Key)) {
+      entry.r2ObjectKey = cleanR2Key;
+    }
+    cleaned.push(entry);
+  }
+  return cleaned;
+}
+
 async function getGlobalPlatformDoc(): Promise<BrandingDocReadResult<PlatformSettings>> {
   if (!db) return { status: 'error', error: new Error('Firestore not initialized') };
   try {
@@ -2885,6 +2921,21 @@ async function getGlobalPlatformDoc(): Promise<BrandingDocReadResult<PlatformSet
     return snap.exists()
       ? { status: 'exists', data: snap.data() as PlatformSettings }
       : { status: 'missing' };
+  } catch (error) {
+    if (isFirestoreQuotaError(error)) {
+      markFirestoreQuotaExceeded();
+    }
+    return { status: 'error', error };
+  }
+}
+
+async function getPartnersPlatformDoc(): Promise<BrandingDocReadResult<PartnerLogoEntry[]>> {
+  if (!db) return { status: 'error', error: new Error('Firestore not initialized') };
+  try {
+    const snap = await getDoc(doc(db, 'platform_settings', PARTNERS_DOC_ID));
+    if (!snap.exists()) return { status: 'missing' };
+    const data = snap.data() as { partners?: unknown };
+    return { status: 'exists', data: normalizePartnerLogosArray(data?.partners) || [] };
   } catch (error) {
     if (isFirestoreQuotaError(error)) {
       markFirestoreQuotaExceeded();
@@ -2955,6 +3006,8 @@ export async function getPlatformSettingsFromFirestore(forceRefresh = false): Pr
         const cleanFavicon = sanitizeBrandingUrlForRead(rawManifest.platformFavicon);
         const cleanHero = sanitizeBrandingUrlForRead(rawManifest.loginBgGraphic);
 
+        const cleanPartners = normalizePartnerLogosArray(rawManifest.partners);
+
         const normalizedManifest: PlatformSettings = {
           ...rawManifest,
           platformLogo: cleanLogo,
@@ -2968,6 +3021,7 @@ export async function getPlatformSettingsFromFirestore(forceRefresh = false): Pr
           loginBgGraphicR2Key: cleanHero ? (rawManifest.loginBgGraphicR2Key ?? extractR2KeyFromUrl(cleanHero)) : null,
           industryImages: cleanIndustry,
           sectionMedia: cleanSectionMedia,
+          ...(cleanPartners !== undefined ? { partners: cleanPartners } : {}),
         };
 
         syncCachedBrandingFromPlatformSettings(normalizedManifest);
@@ -2989,17 +3043,20 @@ export async function getPlatformSettingsFromFirestore(forceRefresh = false): Pr
         return forceRefresh ? null : readStalePlatformSettingsCache();
       }
 
-      const [globalRes, ...slotResults] = await Promise.all([
+      const [globalRes, partnersRes, ...slotResults] = await Promise.all([
         getGlobalPlatformDoc(),
+        getPartnersPlatformDoc(),
         ...ALL_BRANDING_SLOTS.map((slotId) => getBrandingSlotDoc(slotId)),
       ]);
 
       const anyReadError =
-        globalRes.status === 'error' || slotResults.some((res) => res.status === 'error');
+        globalRes.status === 'error' ||
+        partnersRes.status === 'error' ||
+        slotResults.some((res) => res.status === 'error');
       const globalData = globalRes.status === 'exists' ? globalRes.data : null;
 
       const slotResultMap = new Map<BrandingSlotId, BrandingDocReadResult<BrandingSlotAsset>>();
-      let existsCount = globalData ? 1 : 0;
+      let existsCount = (globalData ? 1 : 0) + (partnersRes.status === 'exists' ? 1 : 0);
       ALL_BRANDING_SLOTS.forEach((slotId, index) => {
         const res = slotResults[index];
         slotResultMap.set(slotId, res);
@@ -3142,10 +3199,16 @@ export async function getPlatformSettingsFromFirestore(forceRefresh = false): Pr
         }
       }
 
+      const resolvedPartners =
+        partnersRes.status === 'exists'
+          ? partnersRes.data
+          : normalizePartnerLogosArray(globalData?.partners);
+
       const merged: PlatformSettings = {
         ...(globalData || {}),
         industryImages,
         sectionMedia,
+        ...(resolvedPartners !== undefined ? { partners: resolvedPartners } : {}),
       };
 
       // Remove nulled legacy fields if their authoritative branding slot read errored
@@ -3767,6 +3830,76 @@ export async function savePricingTiersToFirestore(
   return {
     ok: false,
     error: r2Result.error || firestoreError || 'Failed to persist global pricing tiers to R2 or Firestore.',
+  };
+}
+
+export async function savePartnerLogosToFirestore(
+  partners: PartnerLogoEntry[],
+  updatedBy?: string
+): Promise<{ ok: boolean; error?: string; partners?: PartnerLogoEntry[] }> {
+  if (!auth.currentUser) {
+    return {
+      ok: false,
+      error: 'Sign in with a verified Platform Support Google account to sync partner logos globally.',
+    };
+  }
+
+  const sanitized = normalizePartnerLogosArray(partners) || [];
+  const nowIso = new Date().toISOString();
+  const actor = updatedBy || auth.currentUser.email || 'super_admin';
+
+  // 1. Primary write: Publish partners array to Cloudflare R2 public manifest
+  const r2Result = await publishPlatformManifestToR2({
+    settings: {
+      partners: sanitized,
+      updatedAt: nowIso,
+      updatedBy: actor,
+    },
+  }).catch(() => ({ ok: false, error: 'R2 partner manifest publish unavailable.' }));
+
+  // 2. Backup write: Mirror into Firestore platform_settings/partners
+  let firestoreOk = false;
+  let firestoreError: string | undefined;
+
+  if (db) {
+    try {
+      await setDoc(
+        doc(db, 'platform_settings', PARTNERS_DOC_ID),
+        sanitizeForFirestore({
+          id: PARTNERS_DOC_ID,
+          partners: sanitized,
+          updatedAt: nowIso,
+          updatedBy: actor,
+        })
+      );
+      firestoreOk = true;
+    } catch (error: any) {
+      logFirestoreErrorInfo(error, OperationType.WRITE, `platform_settings/${PARTNERS_DOC_ID}`);
+      firestoreError = error?.message || 'Failed to persist partner logos to Firestore.';
+    }
+  }
+
+  if (r2Result.ok || firestoreOk) {
+    if (typeof window !== 'undefined') {
+      try {
+        const cached = readStalePlatformSettingsCache() || {};
+        localStorage.setItem(
+          PLATFORM_SETTINGS_CACHE_KEY,
+          JSON.stringify({
+            data: { ...cached, partners: sanitized, updatedAt: nowIso, updatedBy: actor },
+            fetchedAt: Date.now(),
+          })
+        );
+      } catch {
+        // ignore storage errors
+      }
+    }
+    return { ok: true, partners: sanitized };
+  }
+
+  return {
+    ok: false,
+    error: r2Result.error || firestoreError || 'Failed to persist partner logos to R2 or Firestore.',
   };
 }
 

@@ -102,6 +102,7 @@ export type BrandingSlotId =
   | 'logo'
   | 'favicon'
   | 'hero'
+  | 'partner_logo'
   | 'industry_retail'
   | 'industry_bars'
   | 'industry_supermarkets'
@@ -132,6 +133,15 @@ export interface BrandingSlotAsset {
   updatedBy?: string;
 }
 
+export interface PartnerLogoEntry {
+  id: string;
+  name: string;
+  logoUrl?: string;
+  r2ObjectKey?: string | null;
+  title?: string;
+  quote?: string;
+}
+
 export interface PlatformSettings {
   id?: string;
   loginBgGraphic?: string | null;
@@ -146,6 +156,7 @@ export interface PlatformSettings {
   industryImages?: Partial<Record<IndustrySolutionId, { url: string | null; name?: string; r2ObjectKey?: string | null }>>;
   sectionMedia?: Record<string, SectionMediaEntry>;
   tiers?: PricingTier[];
+  partners?: PartnerLogoEntry[];
   updatedAt?: string;
   updatedBy?: string;
 }

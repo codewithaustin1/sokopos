@@ -19,6 +19,7 @@ export const ALLOWED_PLATFORM_BRANDING_SLOTS: readonly BrandingSlotId[] = [
   'logo',
   'favicon',
   'hero',
+  'partner_logo',
   'industry_retail',
   'industry_bars',
   'industry_supermarkets',
@@ -33,7 +34,7 @@ export type R2StorageScope = 'tenant' | 'platform' | 'product' | 'avatar';
 const SAFE_BUSINESS_ID_REGEX = /^[a-zA-Z0-9_-]{1,128}$/;
 const SAFE_AVATAR_SUBJECT_REGEX = /^[a-zA-Z0-9_.-]{1,128}$/;
 const PLATFORM_KEY_REGEX =
-  /^platform\/(logo|favicon|hero|industry_retail|industry_bars|industry_supermarkets|industry_pharmacies|section_[a-z0-9_]{2,48})\/[a-zA-Z0-9_.-]{1,220}$/;
+  /^platform\/(logo|favicon|hero|partner_logo|industry_retail|industry_bars|industry_supermarkets|industry_pharmacies|section_[a-z0-9_]{2,48})\/[a-zA-Z0-9_.-]{1,220}$/;
 const TENANT_KEY_REGEX = /^[a-zA-Z0-9_-]{1,128}\/branding\/[a-zA-Z0-9_.-]{1,220}$/;
 const PRODUCT_KEY_REGEX = /^[a-zA-Z0-9_-]{1,128}\/products\/[a-zA-Z0-9_.-]{1,220}$/;
 const AVATAR_KEY_REGEX =

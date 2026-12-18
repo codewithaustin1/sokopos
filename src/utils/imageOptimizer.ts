@@ -149,6 +149,22 @@ export const BRANDING_SLOT_SPECS: Record<string, BrandingSlotSpec> = {
     accept: 'image/png,image/jpeg,image/webp,image/svg+xml',
     formatsLabel: 'PNG, JPG, WebP · Max 5 MB',
   },
+  partner_logo: {
+    slotId: 'partner_logo',
+    docId: 'branding_partner_logo',
+    label: 'partner logo',
+    recommendedDimensions: '256 × 256 px or SVG',
+    aspectRatioLabel: '1:1 or flexible',
+    recommendedHint: 'Crisp transparent PNG, vector SVG, or high-resolution WebP/JPG logo',
+    maxWidth: 512,
+    maxHeight: 512,
+    quality: 0.96,
+    outputFormat: 'auto',
+    maxFileBytes: 3 * 1024 * 1024,
+    allowIco: false,
+    accept: 'image/png,image/jpeg,image/webp,image/svg+xml',
+    formatsLabel: 'PNG, SVG, WebP, JPG · Max 3 MB',
+  },
 };
 
 export function getBrandingSlotSpec(slotId: BrandingSlotId): BrandingSlotSpec {
@@ -1084,6 +1100,172 @@ export async function optimizeBrandingSlotToBlob(
         }
         stepQuality -= 0.1;
       }
+    }
+
+    const ext = targetMime === 'image/webp' ? 'webp' : targetMime === 'image/png' ? 'png' : 'jpg';
+    const format = targetMime === 'image/webp' ? 'WebP' : targetMime === 'image/png' ? 'PNG' : 'JPG';
+
+    return {
+      blob,
+      contentType: targetMime,
+      extension: ext,
+      metrics: {
+        valid: true,
+        width,
+        height,
+        aspectRatio: width / height,
+        format,
+      },
+    };
+  } finally {
+    URL.revokeObjectURL(sourceObjUrl);
+  }
+}
+
+export type PartnerLogoQualityMode = 'original' | 'high' | 'compact';
+
+/**
+ * Processes a partner logo file with explicit quality mode control:
+ * - 'original': preserves lossless original PNG/WebP/SVG/JPG bytes directly (only downscales above 1024px safety cap)
+ * - 'high': crisp 512px max retina export (95% quality, preserves transparency)
+ * - 'compact': lightweight 256px WebP/PNG export (84% quality) for fastest load
+ */
+export async function optimizePartnerLogoFile(
+  file: File,
+  qualityMode: PartnerLogoQualityMode = 'original'
+): Promise<OptimizedStorageBlobResult> {
+  const maxBytes = 3 * 1024 * 1024;
+  const validation = validateBrandingAssetFile(file, {
+    allowIco: false,
+    allowVideo: false,
+    maxBytes,
+    label: 'partner logo',
+  });
+  if (!validation.valid) {
+    throw new Error(validation.error || 'Invalid partner logo image file.');
+  }
+
+  const lowerName = (file.name || '').toLowerCase();
+
+  // Vector SVGs remain crisp at every resolution
+  if (file.type === 'image/svg+xml' || lowerName.endsWith('.svg')) {
+    const rawSvg = await file.text();
+    const safeSvg = sanitizeSvgTextIfNeeded(rawSvg);
+    const blob = new Blob([safeSvg], { type: 'image/svg+xml' });
+    if (blob.size > 1024 * 1024) {
+      throw new Error('SVG partner logo exceeds 1 MB. Simplify the vector or export as PNG.');
+    }
+    const objUrl = URL.createObjectURL(blob);
+    try {
+      const check = await inspectImageAsset(objUrl);
+      const dims = check.valid ? { width: check.width, height: check.height } : extractSvgDimensionsFromMarkup(safeSvg);
+      if (!dims || !dims.width || !dims.height) {
+        throw new Error(check.error || 'SVG logo has missing viewBox or width/height dimensions.');
+      }
+      return {
+        blob,
+        contentType: 'image/svg+xml',
+        extension: 'svg',
+        metrics: {
+          valid: true,
+          width: dims.width,
+          height: dims.height,
+          aspectRatio: dims.width / dims.height,
+          format: 'SVG',
+        },
+      };
+    } finally {
+      URL.revokeObjectURL(objUrl);
+    }
+  }
+
+  const sourceObjUrl = URL.createObjectURL(file);
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error('The selected partner image could not be decoded.'));
+      el.src = sourceObjUrl;
+    });
+
+    const origW = img.naturalWidth || img.width;
+    const origH = img.naturalHeight || img.height;
+    if (!origW || !origH) {
+      throw new Error('Image has invalid dimensions (0 × 0).');
+    }
+
+    const detectedFormat = detectImageFormatLabel('', file.name);
+    const origMime =
+      file.type ||
+      (lowerName.endsWith('.webp')
+        ? 'image/webp'
+        : lowerName.endsWith('.png')
+        ? 'image/png'
+        : 'image/jpeg');
+    const origExt = origMime === 'image/webp' ? 'webp' : origMime === 'image/png' ? 'png' : 'jpg';
+
+    // Original Quality mode: upload exact un-recompressed file if <= 1024px & <= 2 MB
+    if (qualityMode === 'original' && origW <= 1024 && origH <= 1024 && file.size <= 2 * 1024 * 1024) {
+      return {
+        blob: file,
+        contentType: origMime,
+        extension: origExt,
+        metrics: {
+          valid: true,
+          width: origW,
+          height: origH,
+          aspectRatio: origW / origH,
+          format: detectedFormat,
+        },
+      };
+    }
+
+    const maxBound = qualityMode === 'original' ? 1024 : qualityMode === 'high' ? 512 : 256;
+    const targetQuality = qualityMode === 'original' ? 0.98 : qualityMode === 'high' ? 0.95 : 0.84;
+
+    let width = origW;
+    let height = origH;
+    if (width > maxBound || height > maxBound) {
+      const ratio = Math.min(maxBound / width, maxBound / height);
+      width = Math.max(1, Math.round(width * ratio));
+      height = Math.max(1, Math.round(height * ratio));
+    }
+
+    const canvas = document.createElement('canvas');
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) {
+      throw new Error('Canvas 2D context is not available.');
+    }
+
+    ctx.clearRect(0, 0, width, height);
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(img, 0, 0, width, height);
+
+    const hasAlpha =
+      origMime === 'image/png' ||
+      origMime === 'image/webp' ||
+      lowerName.endsWith('.png') ||
+      lowerName.endsWith('.webp');
+
+    let targetMime =
+      qualityMode === 'original'
+        ? hasAlpha
+          ? 'image/png'
+          : 'image/jpeg'
+        : hasAlpha
+        ? 'image/webp'
+        : 'image/jpeg';
+
+    let blob = await canvasToBlob(canvas, targetMime, targetQuality);
+    if (!blob && targetMime === 'image/webp') {
+      targetMime = hasAlpha ? 'image/png' : 'image/jpeg';
+      blob = await canvasToBlob(canvas, targetMime, targetQuality);
+    }
+    if (!blob) {
+      throw new Error('Failed to encode partner logo for upload.');
     }
 
     const ext = targetMime === 'image/webp' ? 'webp' : targetMime === 'image/png' ? 'png' : 'jpg';

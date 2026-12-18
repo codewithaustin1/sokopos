@@ -2,6 +2,8 @@ import React, { useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
   AlertTriangle,
+  ArrowDown,
+  ArrowUp,
   Check,
   CheckCircle2,
   Copy,
@@ -39,6 +41,7 @@ import {
   normalizeCustomSectionSlug,
 } from '../../config/landingSectionRegistry';
 import { AppLogo } from '../common/AppLogo';
+import { InfiniteMovingCards, DEFAULT_PARTNERS, PartnerItem } from '../common/InfiniteMovingCards';
 import { SettingsSectionHeader } from '../common/SettingsSectionHeader';
 import { SectionResizer, useResizablePaneSize } from '../common/SectionResizer';
 import { RETAIL_INDUSTRIES } from '../landing/SolutionsGallery';
@@ -52,6 +55,8 @@ import {
   inspectMediaAsset,
   InspectedImageAsset,
   optimizeBrandingSlotToBlob,
+  optimizePartnerLogoFile,
+  PartnerLogoQualityMode,
   presetAssetUrlToBlob,
   validateBrandingAssetUrl,
 } from '../../utils/imageOptimizer';
@@ -71,7 +76,7 @@ import bgMinimalBoutique from '../../assets/images/bg_minimal_boutique_179474503
 import bgDarkTechPos from '../../assets/images/bg_dark_tech_pos_1794745035491.jpg';
 import heroKenyanPos from '../../assets/images/hero_kenyan_pos_1794857444336.jpg';
 
-type BrandingAssetTab = 'logo' | 'favicon' | 'login-bg' | 'industries' | 'sections';
+type BrandingAssetTab = 'logo' | 'favicon' | 'login-bg' | 'industries' | 'sections' | 'partners';
 
 const DEFAULT_FAVICON_SVG =
   'data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="8" fill="%232563eb"/><text x="16" y="23" font-size="20" font-family="sans-serif" font-weight="900" fill="white" text-anchor="middle">S</text></svg>';
@@ -305,6 +310,9 @@ export const SuperAdminBrandingTab: React.FC = () => {
     brandingDiagnostics,
     isCheckingBrandingHealth,
     verifyAndRepairBrandingLinks,
+    partnerLogos,
+    updatePartnerLogos,
+    uploadPartnerLogoFile,
     isRealGoogleAccount,
   } = usePos();
 
@@ -354,6 +362,25 @@ export const SuperAdminBrandingTab: React.FC = () => {
   const [newSectionError, setNewSectionError] = useState<string | null>(null);
   const [isCreatingSectionSlot, setIsCreatingSectionSlot] = useState(false);
   const [copiedSlotId, setCopiedSlotId] = useState<string | null>(null);
+  const [draftPartners, setDraftPartners] = useState<PartnerItem[]>(partnerLogos);
+  const [partnersDirty, setPartnersDirty] = useState(false);
+  const [isSavingPartners, setIsSavingPartners] = useState(false);
+  const [newPartnerName, setNewPartnerName] = useState('');
+  const [newPartnerTitle, setNewPartnerTitle] = useState('');
+  const [newPartnerLogoUrl, setNewPartnerLogoUrl] = useState('');
+  const [newPartnerR2Key, setNewPartnerR2Key] = useState<string | null>(null);
+  const [isUploadingNewPartnerLogo, setIsUploadingNewPartnerLogo] = useState(false);
+  const newPartnerFileInputRef = useRef<HTMLInputElement>(null);
+  const partnerFileInputRefs = useRef<Record<string, HTMLInputElement | null>>({});
+  const [partnerQualityMode, setPartnerQualityMode] = useState<PartnerLogoQualityMode>('original');
+  const [uploadingPartnerId, setUploadingPartnerId] = useState<string | null>(null);
+  const [draggingPartnerId, setDraggingPartnerId] = useState<string | null>(null);
+  const [partnerCardErrors, setPartnerCardErrors] = useState<Record<string, string | null>>({});
+  const [partnerUploadMeta, setPartnerUploadMeta] = useState<
+    Record<string, { width: number; height: number; format: string; bytes: number }>
+  >({});
+  const [partnerFormError, setPartnerFormError] = useState<string | null>(null);
+  const [brokenPartnerThumbs, setBrokenPartnerThumbs] = useState<Record<string, boolean>>({});
   const studioSplitRef = useRef<HTMLDivElement>(null);
   const [studioLeftPct, setStudioLeftPct, resetStudioLeftPct] = useResizablePaneSize({
     storageKey: 'sokopos_branding_studio_left_pct',
@@ -361,6 +388,231 @@ export const SuperAdminBrandingTab: React.FC = () => {
     min: 38,
     max: 72,
   });
+
+  useEffect(() => {
+    if (!partnersDirty) {
+      setDraftPartners(partnerLogos);
+    }
+  }, [partnerLogos, partnersDirty]);
+
+  const validatePartnerLogoUrl = (rawUrl: string): string | null => {
+    const trimmed = rawUrl.trim();
+    if (!trimmed) return null;
+    if (trimmed.toLowerCase().startsWith('data:')) {
+      return 'Inline Base64 data URIs are not allowed. Upload an image directly or paste an https:// URL.';
+    }
+    if (trimmed.startsWith('/assets/')) return null;
+    if (!trimmed.startsWith('https://')) {
+      return 'Logo image URL must start with https:// (or upload an image directly).';
+    }
+    if (trimmed.length > 2048) {
+      return 'Logo image URL is too long (maximum 2048 characters).';
+    }
+    return null;
+  };
+
+  const formatCompactBytes = (bytes: number): string => {
+    if (bytes < 1024) return `${bytes} B`;
+    if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  };
+
+  const handleUploadNewPartnerFile = async (file: File) => {
+    setPartnerFormError(null);
+    setIsUploadingNewPartnerLogo(true);
+    try {
+      const { blob, contentType, metrics } = await optimizePartnerLogoFile(file, partnerQualityMode);
+      const uploaded = await uploadPartnerLogoFile(blob, file.name, contentType, newPartnerR2Key);
+      setNewPartnerLogoUrl(uploaded.publicUrl);
+      setNewPartnerR2Key(uploaded.objectKey);
+      if (metrics.width && metrics.height) {
+        setPartnerUploadMeta((prev) => ({
+          ...prev,
+          __new_partner__: {
+            width: metrics.width,
+            height: metrics.height,
+            format: metrics.format || 'IMG',
+            bytes: uploaded.bytes || blob.size,
+          },
+        }));
+      }
+    } catch (err: any) {
+      setPartnerFormError(err?.message || 'Could not upload partner logo image.');
+    } finally {
+      setIsUploadingNewPartnerLogo(false);
+    }
+  };
+
+  const handleUploadPartnerCardFile = async (index: number, file: File) => {
+    const partner = draftPartners[index];
+    if (!partner) return;
+    const partnerId = partner.id;
+    setPartnerCardErrors((prev) => ({ ...prev, [partnerId]: null }));
+    setUploadingPartnerId(partnerId);
+    try {
+      const { blob, contentType, metrics } = await optimizePartnerLogoFile(file, partnerQualityMode);
+      const uploaded = await uploadPartnerLogoFile(
+        blob,
+        file.name,
+        contentType,
+        partner.r2ObjectKey || null
+      );
+      const nextList = draftPartners.map((item, idx) =>
+        idx === index
+          ? {
+              ...item,
+              logoUrl: uploaded.publicUrl,
+              r2ObjectKey: uploaded.objectKey,
+            }
+          : item
+      );
+      setDraftPartners(nextList);
+      setBrokenPartnerThumbs((prev) => ({
+        ...prev,
+        [`${partnerId}:${uploaded.publicUrl}`]: false,
+      }));
+      if (metrics.width && metrics.height) {
+        setPartnerUploadMeta((prev) => ({
+          ...prev,
+          [partnerId]: {
+            width: metrics.width,
+            height: metrics.height,
+            format: metrics.format || 'IMG',
+            bytes: uploaded.bytes || blob.size,
+          },
+        }));
+      }
+      await updatePartnerLogos(
+        nextList.map((item) => ({
+          id: item.id,
+          name: item.name.trim().slice(0, 80) || 'Partner',
+          title: (item.title || '').trim().slice(0, 80) || 'Trusted Partner',
+          ...(item.logoUrl?.trim() ? { logoUrl: item.logoUrl.trim() } : {}),
+          ...(item.logoUrl?.trim() && item.r2ObjectKey ? { r2ObjectKey: item.r2ObjectKey } : {}),
+        }))
+      );
+      setPartnersDirty(false);
+    } catch (err: any) {
+      setPartnerCardErrors((prev) => ({
+        ...prev,
+        [partnerId]: err?.message || 'Failed to upload partner logo image.',
+      }));
+    } finally {
+      setUploadingPartnerId(null);
+    }
+  };
+
+  const handleAddPartner = (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleanName = newPartnerName.trim();
+    if (!cleanName) {
+      setPartnerFormError('Enter a partner or merchant name.');
+      return;
+    }
+    if (draftPartners.length >= 40) {
+      setPartnerFormError('Maximum of 40 partner cards allowed.');
+      return;
+    }
+    const urlErr = validatePartnerLogoUrl(newPartnerLogoUrl);
+    if (urlErr) {
+      setPartnerFormError(urlErr);
+      return;
+    }
+    const newItem: PartnerItem = {
+      id: `partner-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+      name: cleanName.slice(0, 80),
+      title: newPartnerTitle.trim().slice(0, 80) || 'Trusted Partner',
+      ...(newPartnerLogoUrl.trim() ? { logoUrl: newPartnerLogoUrl.trim() } : {}),
+      ...(newPartnerLogoUrl.trim() && newPartnerR2Key ? { r2ObjectKey: newPartnerR2Key } : {}),
+    };
+    setDraftPartners((prev) => [...prev, newItem]);
+    setPartnersDirty(true);
+    setNewPartnerName('');
+    setNewPartnerTitle('');
+    setNewPartnerLogoUrl('');
+    setNewPartnerR2Key(null);
+    setPartnerUploadMeta((prev) => {
+      const next = { ...prev };
+      delete next.__new_partner__;
+      return next;
+    });
+    setPartnerFormError(null);
+  };
+
+  const handleUpdateDraftPartner = (index: number, field: keyof PartnerItem, value: string) => {
+    setDraftPartners((prev) =>
+      prev.map((item, idx) => {
+        if (idx !== index) return item;
+        if (field === 'logoUrl') {
+          return { ...item, logoUrl: value, r2ObjectKey: null };
+        }
+        return { ...item, [field]: value };
+      })
+    );
+    setPartnersDirty(true);
+    if (partnerFormError) setPartnerFormError(null);
+  };
+
+  const handleMoveDraftPartner = (index: number, delta: -1 | 1) => {
+    const targetIdx = index + delta;
+    if (targetIdx < 0 || targetIdx >= draftPartners.length) return;
+    setDraftPartners((prev) => {
+      const next = [...prev];
+      const [moved] = next.splice(index, 1);
+      next.splice(targetIdx, 0, moved);
+      return next;
+    });
+    setPartnersDirty(true);
+  };
+
+  const handleRemoveDraftPartner = (index: number) => {
+    setDraftPartners((prev) => prev.filter((_, idx) => idx !== index));
+    setPartnersDirty(true);
+    setPartnerFormError(null);
+  };
+
+  const handleSavePartners = async () => {
+    const invalidRow = draftPartners.find((item) => !item.name.trim());
+    if (invalidRow) {
+      setPartnerFormError('Every partner card must have a non-empty name.');
+      return;
+    }
+    for (const item of draftPartners) {
+      const urlErr = validatePartnerLogoUrl(item.logoUrl || '');
+      if (urlErr) {
+        setPartnerFormError(`${item.name}: ${urlErr}`);
+        return;
+      }
+    }
+    setPartnerFormError(null);
+    setIsSavingPartners(true);
+    try {
+      await updatePartnerLogos(
+        draftPartners.map((item) => ({
+          id: item.id,
+          name: item.name.trim().slice(0, 80),
+          title: (item.title || '').trim().slice(0, 80) || 'Trusted Partner',
+          ...(item.logoUrl?.trim() ? { logoUrl: item.logoUrl.trim() } : {}),
+          ...(item.logoUrl?.trim() && item.r2ObjectKey ? { r2ObjectKey: item.r2ObjectKey } : {}),
+        }))
+      );
+      setPartnersDirty(false);
+    } finally {
+      setIsSavingPartners(false);
+    }
+  };
+
+  const handleResetDefaultPartners = async () => {
+    setPartnerFormError(null);
+    setIsSavingPartners(true);
+    try {
+      setDraftPartners(DEFAULT_PARTNERS);
+      await updatePartnerLogos(DEFAULT_PARTNERS);
+      setPartnersDirty(false);
+    } finally {
+      setIsSavingPartners(false);
+    }
+  };
 
   const currentAssetUrl =
     subTab === 'logo'
@@ -831,7 +1083,8 @@ export const SuperAdminBrandingTab: React.FC = () => {
     ? validateBrandingAssetUrl(urlInput, { allowVideo: subTab === 'login-bg' })
     : null;
 
-  const coreTabKey = subTab === 'industries' || subTab === 'sections' ? 'login-bg' : subTab;
+  const coreTabKey =
+    subTab === 'industries' || subTab === 'sections' || subTab === 'partners' ? 'login-bg' : subTab;
   const tabMeta = {
     logo: {
       title: 'Platform Brand Logo',
@@ -1007,6 +1260,13 @@ export const SuperAdminBrandingTab: React.FC = () => {
                   ? `+${customSectionSlots.length}`
                   : undefined,
             },
+            {
+              id: 'partners' as const,
+              label: `Partners (${partnerLogos.length})`,
+              icon: Building2,
+              active: partnerLogos.length > 0,
+              countLabel: `${partnerLogos.length}`,
+            },
           ].map((item) => {
             const Icon = item.icon;
             const isSelected = subTab === item.id;
@@ -1035,7 +1295,7 @@ export const SuperAdminBrandingTab: React.FC = () => {
           })}
         </div>
 
-        {currentAssetUrl && subTab !== 'industries' && subTab !== 'sections' && (
+        {currentAssetUrl && subTab !== 'industries' && subTab !== 'sections' && subTab !== 'partners' && (
           <button
             id={subTab === 'login-bg' ? 'remove-login-bg-top-btn' : undefined}
             type="button"
@@ -1067,7 +1327,7 @@ export const SuperAdminBrandingTab: React.FC = () => {
       )}
 
       {/* Format / Resolution Advisory */}
-      {subTab !== 'industries' && subTab !== 'sections' && !assetError && advisoryWarning && (
+      {subTab !== 'industries' && subTab !== 'sections' && subTab !== 'partners' && !assetError && advisoryWarning && (
         <div className="bg-amber-50/80 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/60 rounded-xl p-3.5 flex items-start gap-2.5 text-xs text-amber-900 dark:text-amber-200">
           <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
           <div className="flex-1 leading-relaxed">{advisoryWarning}</div>
@@ -1206,8 +1466,408 @@ export const SuperAdminBrandingTab: React.FC = () => {
         </div>
       )}
 
-      {/* Landing Sections Adaptive Media Studio */}
-      {subTab === 'sections' ? (
+      {/* Partner Logos Infinite Moving Marquee Studio */}
+      {subTab === 'partners' ? (
+        <div className="space-y-6">
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 sm:p-5 space-y-4">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div>
+                <h4 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                  Our Partners &amp; Enterprise Merchants Marquee
+                </h4>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 max-w-2xl leading-relaxed">
+                  Upload crisp partner logos directly or paste verified <span className="font-mono">https://</span> URLs for the marquee beneath the &ldquo;Save the Ksh 80,000 POS hardware bundle&rdquo; section. Drop an image onto any card or choose an upload quality mode below.
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="flex items-center gap-1.5 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg px-2.5 py-1">
+                  <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400 whitespace-nowrap">
+                    Upload Quality:
+                  </span>
+                  <select
+                    aria-label="Partner logo upload quality"
+                    value={partnerQualityMode}
+                    onChange={(e) => setPartnerQualityMode(e.target.value as PartnerLogoQualityMode)}
+                    className="bg-transparent text-xs font-semibold text-slate-800 dark:text-slate-100 focus:outline-none cursor-pointer"
+                  >
+                    <option value="original">Original / Lossless (up to 1024px)</option>
+                    <option value="high">Retina 512px · 95%</option>
+                    <option value="compact">Compact 256px WebP · 84%</option>
+                  </select>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void handleResetDefaultPartners()}
+                  disabled={isSavingPartners}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium text-slate-700 dark:text-slate-300 bg-white dark:bg-slate-950 hover:bg-slate-50 dark:hover:bg-slate-800 border border-slate-200 dark:border-slate-800 transition cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  <span>Reset Defaults</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleSavePartners()}
+                  disabled={isSavingPartners || (!partnersDirty && draftPartners.length === partnerLogos.length)}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 transition cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                >
+                  {isSavingPartners ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Check className="w-3.5 h-3.5" />
+                  )}
+                  <span>{isSavingPartners ? 'Saving...' : partnersDirty ? 'Save & Publish Partners' : 'Published'}</span>
+                </button>
+              </div>
+            </div>
+
+            {partnerFormError && (
+              <div
+                role="alert"
+                className="bg-rose-50 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-800/60 rounded-lg px-3.5 py-2.5 flex items-center justify-between gap-2 text-xs text-rose-800 dark:text-rose-200"
+              >
+                <div className="flex items-center gap-2 font-medium">
+                  <AlertCircle className="w-4 h-4 text-rose-600 dark:text-rose-400 shrink-0" />
+                  <span>{partnerFormError}</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setPartnerFormError(null)}
+                  className="text-rose-600 dark:text-rose-400 hover:underline font-medium cursor-pointer"
+                >
+                  Dismiss
+                </button>
+              </div>
+            )}
+
+            {/* Live Marquee Preview */}
+            <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-950/60 py-4 px-2 overflow-hidden">
+              <div className="flex items-center justify-between px-3 pb-1">
+                <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                  Live Landing Marquee Preview ({draftPartners.length} cards)
+                </span>
+                <span className="text-[11px] text-slate-400 dark:text-slate-500">
+                  Hover to pause
+                </span>
+              </div>
+              {draftPartners.length > 0 ? (
+                <InfiniteMovingCards items={draftPartners} direction="left" speed="normal" />
+              ) : (
+                <div className="py-6 text-center text-xs text-slate-500 dark:text-slate-400">
+                  Add at least one partner below to display the marquee on the landing page.
+                </div>
+              )}
+            </div>
+
+            {/* Add Partner Form */}
+            <form
+              onSubmit={handleAddPartner}
+              className="pt-3 border-t border-slate-100 dark:border-slate-800 grid grid-cols-1 md:grid-cols-12 gap-2.5 items-end"
+            >
+              <input
+                ref={newPartnerFileInputRef}
+                type="file"
+                accept="image/png,image/jpeg,image/webp,image/svg+xml"
+                className="hidden"
+                onChange={(e) => {
+                  const file = e.target.files?.[0];
+                  if (file) void handleUploadNewPartnerFile(file);
+                  e.target.value = '';
+                }}
+              />
+              <div className="md:col-span-3">
+                <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                  Partner Name
+                </label>
+                <input
+                  type="text"
+                  value={newPartnerName}
+                  onChange={(e) => {
+                    setNewPartnerName(e.target.value);
+                    if (partnerFormError) setPartnerFormError(null);
+                  }}
+                  placeholder="e.g., Naivas Supermarket"
+                  className="w-full px-3 py-2 text-xs border border-slate-300 dark:border-slate-700 rounded-lg bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-500"
+                />
+              </div>
+              <div className="md:col-span-3">
+                <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                  Sector / Subtitle
+                </label>
+                <input
+                  type="text"
+                  value={newPartnerTitle}
+                  onChange={(e) => setNewPartnerTitle(e.target.value)}
+                  placeholder="e.g., Retail Chain Partner"
+                  className="w-full px-3 py-2 text-xs border border-slate-300 dark:border-slate-700 rounded-lg bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-500"
+                />
+              </div>
+              <div className="md:col-span-4">
+                <div className="flex items-center justify-between mb-1">
+                  <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-300">
+                    Partner Logo (Upload or URL)
+                  </label>
+                  {partnerUploadMeta.__new_partner__ && (
+                    <span className="text-[10px] font-mono text-emerald-600 dark:text-emerald-400">
+                      {partnerUploadMeta.__new_partner__.width}×{partnerUploadMeta.__new_partner__.height} · {partnerUploadMeta.__new_partner__.format}
+                    </span>
+                  )}
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => newPartnerFileInputRef.current?.click()}
+                    disabled={isUploadingNewPartnerLogo}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-2 rounded-lg text-xs font-medium text-blue-700 dark:text-blue-300 bg-blue-50 dark:bg-blue-950/50 hover:bg-blue-100 dark:hover:bg-blue-900/60 border border-blue-200 dark:border-blue-800/70 transition cursor-pointer disabled:opacity-50 whitespace-nowrap shrink-0"
+                  >
+                    {isUploadingNewPartnerLogo ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <UploadCloud className="w-3.5 h-3.5" />
+                    )}
+                    <span>{isUploadingNewPartnerLogo ? 'Uploading...' : 'Upload'}</span>
+                  </button>
+                  <input
+                    type="url"
+                    value={newPartnerLogoUrl}
+                    onChange={(e) => {
+                      setNewPartnerLogoUrl(e.target.value);
+                      setNewPartnerR2Key(null);
+                      if (partnerFormError) setPartnerFormError(null);
+                    }}
+                    placeholder="https://cdn.example.com/logo.png"
+                    className="min-w-0 flex-1 px-2.5 py-2 text-xs font-mono border border-slate-300 dark:border-slate-700 rounded-lg bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-500"
+                  />
+                </div>
+              </div>
+              <div className="md:col-span-2">
+                <button
+                  type="submit"
+                  disabled={isUploadingNewPartnerLogo}
+                  className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg text-xs font-semibold text-white bg-slate-900 dark:bg-blue-600 hover:bg-slate-800 dark:hover:bg-blue-700 transition cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>Add Partner</span>
+                </button>
+              </div>
+            </form>
+          </div>
+
+          {/* Partner Cards Editor List */}
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            {draftPartners.map((partner, index) => {
+              const thumbKey = `${partner.id}:${partner.logoUrl || ''}`;
+              const hasValidThumb = Boolean(partner.logoUrl?.trim() && !brokenPartnerThumbs[thumbKey]);
+              const initials = partner.name.trim().substring(0, 2).toUpperCase() || 'PT';
+              const isUploadingCard = uploadingPartnerId === partner.id;
+              const isDraggingCard = draggingPartnerId === partner.id;
+              const cardError = partnerCardErrors[partner.id];
+              const cardMeta = partnerUploadMeta[partner.id];
+              return (
+                <div
+                  key={partner.id}
+                  onDragOver={(e) => {
+                    e.preventDefault();
+                    if (draggingPartnerId !== partner.id) setDraggingPartnerId(partner.id);
+                  }}
+                  onDragLeave={(e) => {
+                    e.preventDefault();
+                    if (draggingPartnerId === partner.id) setDraggingPartnerId(null);
+                  }}
+                  onDrop={(e) => {
+                    e.preventDefault();
+                    setDraggingPartnerId(null);
+                    const file = e.dataTransfer.files?.[0];
+                    if (file) void handleUploadPartnerCardFile(index, file);
+                  }}
+                  className={`bg-white dark:bg-slate-900 rounded-xl p-4 space-y-3 border transition ${
+                    isDraggingCard
+                      ? 'border-blue-500 ring-2 ring-blue-500/20 bg-blue-50/30 dark:bg-blue-950/20'
+                      : 'border-slate-200 dark:border-slate-800'
+                  }`}
+                >
+                  <input
+                    ref={(el) => {
+                      partnerFileInputRefs.current[partner.id] = el;
+                    }}
+                    type="file"
+                    accept="image/png,image/jpeg,image/webp,image/svg+xml"
+                    className="hidden"
+                    onChange={(e) => {
+                      const file = e.target.files?.[0];
+                      if (file) void handleUploadPartnerCardFile(index, file);
+                      e.target.value = '';
+                    }}
+                  />
+
+                  <div className="flex items-center justify-between gap-3">
+                    <div className="flex items-center gap-3 min-w-0">
+                      <button
+                        type="button"
+                        onClick={() => partnerFileInputRefs.current[partner.id]?.click()}
+                        disabled={isUploadingCard}
+                        title="Click to upload partner logo image"
+                        className="group relative w-12 h-12 rounded-xl overflow-hidden shrink-0 border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 flex items-center justify-center cursor-pointer focus-visible:outline-2 focus-visible:outline-blue-600"
+                      >
+                        {isUploadingCard ? (
+                          <Loader2 className="w-5 h-5 animate-spin text-blue-600 dark:text-blue-400" />
+                        ) : hasValidThumb ? (
+                          <img
+                            src={partner.logoUrl}
+                            alt={partner.name}
+                            className="w-full h-full object-contain p-1"
+                            onError={() =>
+                              setBrokenPartnerThumbs((prev) => ({ ...prev, [thumbKey]: true }))
+                            }
+                          />
+                        ) : (
+                          <span className="font-black text-xs text-blue-600 dark:text-blue-400">
+                            {initials}
+                          </span>
+                        )}
+                        {!isUploadingCard && (
+                          <span className="absolute inset-0 bg-slate-900/55 opacity-0 group-hover:opacity-100 transition flex items-center justify-center text-white">
+                            <UploadCloud className="w-4 h-4" />
+                          </span>
+                        )}
+                      </button>
+                      <div className="min-w-0">
+                        <div className="text-xs font-semibold text-slate-900 dark:text-slate-100 truncate">
+                          {partner.name || 'Untitled Partner'}
+                        </div>
+                        <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                          Card #{index + 1} · {partner.title || 'Trusted Partner'}
+                        </div>
+                        {cardMeta && (
+                          <div className="text-[10px] font-mono text-emerald-600 dark:text-emerald-400 mt-0.5">
+                            {cardMeta.width}×{cardMeta.height} px · {cardMeta.format} · {formatCompactBytes(cardMeta.bytes)}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-1 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => handleMoveDraftPartner(index, -1)}
+                        disabled={index === 0}
+                        title="Move earlier"
+                        className="p-1.5 rounded-lg text-slate-500 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-30 cursor-pointer"
+                      >
+                        <ArrowUp className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleMoveDraftPartner(index, 1)}
+                        disabled={index === draftPartners.length - 1}
+                        title="Move later"
+                        className="p-1.5 rounded-lg text-slate-500 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-30 cursor-pointer"
+                      >
+                        <ArrowDown className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleRemoveDraftPartner(index)}
+                        title="Remove partner"
+                        className="p-1.5 rounded-lg text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 cursor-pointer"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+
+                  {cardError && (
+                    <div
+                      role="alert"
+                      className="rounded-lg bg-rose-50 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-800/60 px-2.5 py-1.5 flex items-center justify-between gap-2 text-[11px] text-rose-700 dark:text-rose-300"
+                    >
+                      <span>{cardError}</span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setPartnerCardErrors((prev) => ({ ...prev, [partner.id]: null }))
+                        }
+                        className="font-medium hover:underline shrink-0 cursor-pointer"
+                      >
+                        Dismiss
+                      </button>
+                    </div>
+                  )}
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    <div>
+                      <label className="block text-[10px] font-medium text-slate-500 dark:text-slate-400 mb-1">
+                        Partner Name
+                      </label>
+                      <input
+                        type="text"
+                        value={partner.name}
+                        onChange={(e) => handleUpdateDraftPartner(index, 'name', e.target.value)}
+                        className="w-full px-2.5 py-1.5 text-xs border border-slate-300 dark:border-slate-700 rounded-lg bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-500"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[10px] font-medium text-slate-500 dark:text-slate-400 mb-1">
+                        Subtitle / Category
+                      </label>
+                      <input
+                        type="text"
+                        value={partner.title || ''}
+                        onChange={(e) => handleUpdateDraftPartner(index, 'title', e.target.value)}
+                        placeholder="Trusted Partner"
+                        className="w-full px-2.5 py-1.5 text-xs border border-slate-300 dark:border-slate-700 rounded-lg bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-500"
+                      />
+                    </div>
+                  </div>
+
+                  <div>
+                    <div className="flex items-center justify-between gap-2 mb-1">
+                      <label className="block text-[10px] font-medium text-slate-500 dark:text-slate-400">
+                        Logo Image (Direct Upload or https:// URL)
+                      </label>
+                      <span className="text-[10px] text-slate-400 dark:text-slate-500">
+                        Drop image on card
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => partnerFileInputRefs.current[partner.id]?.click()}
+                        disabled={isUploadingCard}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium text-blue-700 dark:text-blue-300 bg-blue-50 dark:bg-blue-950/50 hover:bg-blue-100 dark:hover:bg-blue-900/60 border border-blue-200 dark:border-blue-800/70 transition cursor-pointer disabled:opacity-50 whitespace-nowrap shrink-0"
+                      >
+                        {isUploadingCard ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <UploadCloud className="w-3.5 h-3.5" />
+                        )}
+                        <span>{isUploadingCard ? 'Uploading...' : 'Upload Image'}</span>
+                      </button>
+                      <input
+                        type="text"
+                        value={partner.logoUrl || ''}
+                        onChange={(e) => handleUpdateDraftPartner(index, 'logoUrl', e.target.value)}
+                        placeholder="https://... (or upload directly)"
+                        className="min-w-0 flex-1 px-2.5 py-1.5 text-xs font-mono border border-slate-300 dark:border-slate-700 rounded-lg bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-500"
+                      />
+                      {partner.logoUrl && (
+                        <button
+                          type="button"
+                          onClick={() => handleUpdateDraftPartner(index, 'logoUrl', '')}
+                          title="Clear logo URL to use initials badge"
+                          className="p-1.5 rounded-lg text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-slate-100 dark:hover:bg-slate-800 transition cursor-pointer shrink-0"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      ) : /* Landing Sections Adaptive Media Studio */
+      subTab === 'sections' ? (
         <div className="space-y-6">
           <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 sm:p-5 space-y-4">
             <div className="flex flex-wrap items-start justify-between gap-3">

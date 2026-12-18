@@ -237,7 +237,9 @@ import {
   isCurrentUserSuperAdmin,
   seedInitialTenantDataToFirestore,
   getPlatformSettingsFromFirestore,
+  normalizePartnerLogosArray,
   saveBrandingSlotToFirestore,
+  savePartnerLogosToFirestore,
   clearAllBrandingSlotsInFirestore,
   deleteSectionSlotInCloud,
   getPricingTiersFromFirestore,
@@ -741,6 +743,12 @@ interface PosContextType {
   resetAllPlatformBranding: () => Promise<void>;
   partnerLogos: PartnerItem[];
   updatePartnerLogos: (items: PartnerItem[]) => Promise<void>;
+  uploadPartnerLogoFile: (
+    blob: Blob,
+    fileName: string,
+    contentType: string,
+    previousObjectKey?: string | null
+  ) => Promise<{ publicUrl: string; objectKey: string; bytes: number }>;
   r2StorageHealth: R2StorageHealthResult | null;
   brandingDiagnostics: Partial<Record<BrandingSlotId, BrandingSlotDiagnosticResult>>;
   isCheckingBrandingHealth: boolean;
@@ -3176,13 +3184,44 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     return DEFAULT_PARTNERS;
   });
 
-  const updatePartnerLogos = useCallback(async (items: PartnerItem[]): Promise<void> => {
-    setPartnerLogosState(items);
-    if (typeof window !== 'undefined') {
-      localStorage.setItem('sokopos_partner_logos', JSON.stringify(items));
-    }
-    showToast('Partner logos updated successfully', 'success');
-  }, [showToast]);
+  const updatePartnerLogos = useCallback(
+    async (items: PartnerItem[]): Promise<void> => {
+      const sanitized = normalizePartnerLogosArray(items) || [];
+      const prev = partnerLogos;
+      setPartnerLogosState(sanitized);
+      if (typeof window !== 'undefined') {
+        try {
+          localStorage.setItem('sokopos_partner_logos', JSON.stringify(sanitized));
+        } catch {
+          // ignore storage quota errors
+        }
+      }
+
+      const actor = currentUser?.email || (isSuperAdmin ? SUPER_ADMIN_EMAIL : 'super_admin');
+      const cloudResult = await savePartnerLogosToFirestore(sanitized, actor);
+
+      logSuperAdminAction(
+        'platform',
+        'business',
+        'platform-branding-partners',
+        'update',
+        `Updated partner marquee showcase (${sanitized.length} partner${sanitized.length === 1 ? '' : 's'})`,
+        { count: prev.length },
+        { count: sanitized.length }
+      );
+
+      if (!cloudResult.ok) {
+        showToast(
+          `Saved locally, but cloud partner sync could not complete: ${cloudResult.error || 'Verify Platform Support Google sign-in.'}`,
+          'warning'
+        );
+        return;
+      }
+
+      showToast('Partner logos synced globally across public landing pages', 'success');
+    },
+    [currentUser?.email, isSuperAdmin, logSuperAdminAction, partnerLogos, showToast]
+  );
 
   const [sectionMedia, setSectionMediaState] = useState<Record<string, SectionMediaEntry>>(() => {
     const next: Record<string, SectionMediaEntry> = {};
@@ -3398,6 +3437,20 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
           if (cleanUrl && !isVid) void warmBrandingAssetCache(cleanUrl);
         });
         setSectionMediaState(nextSections);
+      }
+
+      if (Array.isArray(settings.partners) && settings.partners.length > 0) {
+        const cleanPartners = normalizePartnerLogosArray(settings.partners);
+        if (cleanPartners && cleanPartners.length > 0) {
+          setPartnerLogosState(cleanPartners);
+          if (typeof window !== 'undefined') {
+            try {
+              localStorage.setItem('sokopos_partner_logos', JSON.stringify(cleanPartners));
+            } catch {
+              // ignore storage errors
+            }
+          }
+        }
       }
     },
     []
@@ -4061,6 +4114,36 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       }
     },
     [sectionMedia, setIndustryImage, setLoginBgGraphic, setPlatformFavicon, setPlatformLogo, setSectionMedia]
+  );
+
+  const uploadPartnerLogoFile = useCallback(
+    async (
+      blob: Blob,
+      fileName: string,
+      contentType: string,
+      previousObjectKey?: string | null
+    ): Promise<{ publicUrl: string; objectKey: string; bytes: number }> => {
+      const safePrevKey =
+        previousObjectKey && /^platform\/partner_logo\/[a-zA-Z0-9_.-]+$/.test(previousObjectKey)
+          ? previousObjectKey
+          : null;
+      const uploaded = await uploadPlatformSlotToR2({
+        slotId: 'partner_logo',
+        blob,
+        fileName,
+        contentType,
+        previousObjectKey: safePrevKey,
+      });
+      if (safePrevKey && safePrevKey !== uploaded.objectKey) {
+        void deleteR2Object({ scope: 'platform', objectKey: safePrevKey });
+      }
+      return {
+        publicUrl: uploaded.publicUrl,
+        objectKey: uploaded.objectKey,
+        bytes: uploaded.bytes,
+      };
+    },
+    []
   );
 
   const refreshPlatformSettings = useCallback(async (): Promise<boolean> => {
@@ -20888,6 +20971,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         resetAllPlatformBranding,
         partnerLogos,
         updatePartnerLogos,
+        uploadPartnerLogoFile,
         r2StorageHealth,
         brandingDiagnostics,
         isCheckingBrandingHealth,
