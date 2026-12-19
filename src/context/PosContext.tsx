@@ -12929,6 +12929,11 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     setAllSyncLogs((prev) => [logEvent, ...prev]);
 
     checkoutBridgeRef.current?.resetCartWith([]);
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(
+        new CustomEvent('sokopos-sale-completed', { detail: { transactionId: newTx.id } })
+      );
+    }
     if (!details.deferReceiptModal) {
       setActiveReceipt(newTx);
     }

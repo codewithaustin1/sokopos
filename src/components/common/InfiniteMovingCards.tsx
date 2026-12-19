@@ -14,37 +14,37 @@ export const DEFAULT_PARTNERS: PartnerItem[] = [
     id: 'p1',
     name: 'Naivas Supermarket',
     title: 'Retail Chain Partner',
-    logoUrl: 'https://images.unsplash.com/photo-1578916171728-46686eac8d58?w=100&h=100&fit=crop',
+    logoUrl: 'https://images.unsplash.com/photo-1578916171728-46686eac8d58?w=360&h=360&fit=crop',
   },
   {
     id: 'p2',
     name: 'Quickmart Retail',
     title: 'Supermarket Chain',
-    logoUrl: 'https://images.unsplash.com/photo-1542838132-92c53300491e?w=100&h=100&fit=crop',
+    logoUrl: 'https://images.unsplash.com/photo-1542838132-92c53300491e?w=360&h=360&fit=crop',
   },
   {
     id: 'p3',
     name: 'Chandaria Industries',
     title: 'FMCG Manufacturer',
-    logoUrl: 'https://images.unsplash.com/photo-1586528116311-ad8dd3c8310d?w=100&h=100&fit=crop',
+    logoUrl: 'https://images.unsplash.com/photo-1586528116311-ad8dd3c8310d?w=360&h=360&fit=crop',
   },
   {
     id: 'p4',
     name: 'Carrefour Kenya',
     title: 'Hypermarket Partner',
-    logoUrl: 'https://images.unsplash.com/photo-1607613009820-a29f7bb81c04?w=100&h=100&fit=crop',
+    logoUrl: 'https://images.unsplash.com/photo-1607613009820-a29f7bb81c04?w=360&h=360&fit=crop',
   },
   {
     id: 'p5',
     name: 'Twiga Foods',
     title: 'Agri-Tech Distribution',
-    logoUrl: 'https://images.unsplash.com/photo-1509440159596-0249088772ff?w=100&h=100&fit=crop',
+    logoUrl: 'https://images.unsplash.com/photo-1509440159596-0249088772ff?w=360&h=360&fit=crop',
   },
   {
     id: 'p6',
     name: 'M-Pesa Safaricom',
     title: 'Payment Integration',
-    logoUrl: 'https://images.unsplash.com/photo-1559526324-4b87b5e36e44?w=100&h=100&fit=crop',
+    logoUrl: 'https://images.unsplash.com/photo-1559526324-4b87b5e36e44?w=360&h=360&fit=crop',
   },
 ];
 
@@ -77,7 +77,7 @@ export const InfiniteMovingCards: React.FC<InfiniteMovingCardsProps> = ({
     const valid = (items || []).filter((item) => item && item.name && item.name.trim().length > 0);
     if (valid.length === 0) return [];
     const repeated: PartnerItem[] = [];
-    const minCount = 6;
+    const minCount = 8;
     while (repeated.length < minCount) {
       repeated.push(...valid);
     }
@@ -88,7 +88,7 @@ export const InfiniteMovingCards: React.FC<InfiniteMovingCardsProps> = ({
     return null;
   }
 
-  const duration = speed === 'fast' ? '20s' : speed === 'normal' ? '40s' : '80s';
+  const duration = speed === 'fast' ? '22s' : speed === 'normal' ? '42s' : '80s';
   const animationDirection = direction === 'left' ? 'forwards' : 'reverse';
 
   const renderCard = (item: PartnerItem, keySuffix: string) => {
@@ -97,31 +97,29 @@ export const InfiniteMovingCards: React.FC<InfiniteMovingCardsProps> = ({
     return (
       <div
         key={`${item.id}-${keySuffix}`}
-        className="w-[240px] sm:w-[280px] max-w-full relative rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-6 py-5 shadow-sm flex items-center gap-4 shrink-0 transition hover:shadow-md"
+        title={item.title ? `${item.name} — ${item.title}` : item.name}
+        className="w-[144px] sm:w-[168px] lg:w-[184px] aspect-square relative rounded-2xl border border-slate-200/90 dark:border-slate-800 bg-white dark:bg-slate-900 p-3.5 sm:p-4 shadow-xs flex flex-col items-center justify-between gap-2.5 text-center shrink-0 transition-all duration-200 hover:shadow-md hover:border-slate-300 dark:hover:border-slate-700 hover:-translate-y-0.5"
       >
-        {showLogo ? (
-          <img
-            src={item.logoUrl}
-            alt={item.name}
-            loading="lazy"
-            className="w-11 h-11 object-contain rounded-xl shrink-0 bg-slate-50 dark:bg-slate-800 p-1.5 border border-slate-100 dark:border-slate-700"
-            onError={() => {
-              setFailedLogos((prev) => (prev[failKey] ? prev : { ...prev, [failKey]: true }));
-            }}
-          />
-        ) : (
-          <div className="w-11 h-11 rounded-xl bg-blue-50 dark:bg-blue-950/60 border border-blue-200 dark:border-blue-800 text-blue-600 dark:text-blue-400 font-black text-sm flex items-center justify-center shrink-0">
-            {getPartnerInitials(item.name)}
-          </div>
-        )}
-        <div className="min-w-0 flex-1">
-          <h4 className="font-bold text-xs sm:text-sm text-slate-900 dark:text-slate-100 truncate">
-            {item.name}
-          </h4>
-          <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
-            {item.title || item.quote || 'Trusted Partner'}
-          </p>
+        <div className="flex-1 w-full min-h-0 flex items-center justify-center">
+          {showLogo ? (
+            <img
+              src={item.logoUrl}
+              alt={item.name}
+              loading="lazy"
+              className="w-full h-full object-contain rounded-xl"
+              onError={() => {
+                setFailedLogos((prev) => (prev[failKey] ? prev : { ...prev, [failKey]: true }));
+              }}
+            />
+          ) : (
+            <div className="w-16 h-16 sm:w-20 sm:h-20 rounded-2xl bg-blue-50 dark:bg-blue-950/60 border border-blue-200/80 dark:border-blue-800/80 text-blue-600 dark:text-blue-400 font-black text-xl sm:text-2xl flex items-center justify-center">
+              {getPartnerInitials(item.name)}
+            </div>
+          )}
         </div>
+        <h4 className="w-full font-semibold text-[11px] sm:text-xs text-slate-700 dark:text-slate-200 leading-tight truncate shrink-0">
+          {item.name}
+        </h4>
       </div>
     );
   };
@@ -134,10 +132,10 @@ export const InfiniteMovingCards: React.FC<InfiniteMovingCardsProps> = ({
           '--animation-direction': animationDirection,
         } as React.CSSProperties
       }
-      className={`relative z-20 mx-auto max-w-7xl overflow-hidden [mask-image:linear-gradient(to_right,transparent,white_10%,white_90%,transparent)] ${className}`}
+      className={`relative z-20 mx-auto max-w-7xl overflow-hidden [mask-image:linear-gradient(to_right,transparent,white_6%,white_94%,transparent)] sm:[mask-image:linear-gradient(to_right,transparent,white_10%,white_90%,transparent)] ${className}`}
     >
       <div
-        className={`flex min-w-max shrink-0 gap-6 py-4 w-max flex-nowrap animate-scroll ${
+        className={`flex min-w-max shrink-0 gap-6 py-4 w-max flex-nowrap animate-scroll motion-reduce:animate-none ${
           pauseOnHover ? 'hover:[animation-play-state:paused]' : ''
         }`}
       >

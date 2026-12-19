@@ -34,10 +34,13 @@ import {
   Lock,
   Award,
   Inbox,
+  Zap,
+  Pin,
+  SlidersHorizontal,
 } from 'lucide-react';
 import { usePos } from '../context/PosContext';
 import { useCheckout } from '../context/CheckoutContext';
-import { CartItem, DarajaC2BReceipt, PaymentMethod, Transaction } from '../types';
+import { CartItem, DarajaC2BReceipt, PaymentMethod, Product, Transaction } from '../types';
 import { matchesProductSearchTokens, tokenizeSearchQuery } from '../utils/productSearchIndex';
 import { ItemDiscountModal } from './ItemDiscountModal';
 import { VoidModal } from './VoidModal';
@@ -50,6 +53,7 @@ import { SectionResizer, useResizablePaneSize } from './common/SectionResizer';
 import { LiveC2BBanner } from './pos/LiveC2BBanner';
 import { SharedC2BInboxDrawer } from './pos/SharedC2BInboxDrawer';
 import { C2BSettlementOverlay } from './pos/MpesaCheckoutTransition';
+import { QuantityEditorPopover } from './pos/QuantityEditorPopover';
 import { AnimatePresence, motion } from 'framer-motion';
 import { Haptics } from '../utils/haptics';
 import { roundCashHalfUp, hasCents } from '../utils/cashRounding';
@@ -114,6 +118,7 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
     dismissBannerC2BReceipt,
     refreshC2BInbox,
     setPendingCheckoutC2BReceipt,
+    activeReceipt,
     setActiveReceipt,
     openReceiptAndPrint,
     showToast,
@@ -158,6 +163,98 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
   const [isHeldOrdersOpen, setIsHeldOrdersOpen] = useState<boolean>(false);
   const [isBreakdownOpen, setIsBreakdownOpen] = useState<boolean>(false);
   const [isPaceBannerDismissed, setIsPaceBannerDismissed] = useState<boolean>(false);
+  const [qtyEditorProductId, setQtyEditorProductId] = useState<string | null>(null);
+  const [selectedCartProductId, setSelectedCartProductId] = useState<string | null>(null);
+  const [isEditingQuickKeys, setIsEditingQuickKeys] = useState<boolean>(false);
+
+  const quickKeysStorageScope = `${currentBusiness?.id || 'default'}_${currentLocation.id}`;
+  const quickKeysOpenStorageKey = `sokopos_quick_keys_open_${quickKeysStorageScope}`;
+  const quickKeysPinsStorageKey = `sokopos_quick_keys_pins_${quickKeysStorageScope}`;
+
+  const [isQuickKeysOpen, setIsQuickKeysOpen] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem(quickKeysOpenStorageKey) === 'true';
+    } catch {
+      return false;
+    }
+  });
+
+  const [pinnedQuickKeyIds, setPinnedQuickKeyIds] = useState<string[]>(() => {
+    try {
+      const raw = localStorage.getItem(quickKeysPinsStorageKey);
+      if (!raw) return [];
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed)
+        ? parsed.filter((id): id is string => typeof id === 'string')
+        : [];
+    } catch {
+      return [];
+    }
+  });
+
+  useEffect(() => {
+    try {
+      setIsQuickKeysOpen(localStorage.getItem(quickKeysOpenStorageKey) === 'true');
+      const raw = localStorage.getItem(quickKeysPinsStorageKey);
+      const parsed = raw ? JSON.parse(raw) : [];
+      setPinnedQuickKeyIds(
+        Array.isArray(parsed)
+          ? parsed.filter((id): id is string => typeof id === 'string')
+          : []
+      );
+    } catch {
+      setIsQuickKeysOpen(false);
+      setPinnedQuickKeyIds([]);
+    }
+    setIsEditingQuickKeys(false);
+  }, [quickKeysOpenStorageKey, quickKeysPinsStorageKey]);
+
+  const toggleQuickKeysOpen = () => {
+    setIsQuickKeysOpen((prev) => {
+      const next = !prev;
+      if (!next) setIsEditingQuickKeys(false);
+      try {
+        localStorage.setItem(quickKeysOpenStorageKey, String(next));
+      } catch {
+        // Ignore storage errors
+      }
+      return next;
+    });
+  };
+
+  const togglePinQuickKey = (product: Product) => {
+    Haptics.light();
+    setPinnedQuickKeyIds((prev) => {
+      const exists = prev.includes(product.id);
+      const next = exists
+        ? prev.filter((id) => id !== product.id)
+        : [...prev, product.id].slice(0, 12);
+      try {
+        localStorage.setItem(quickKeysPinsStorageKey, JSON.stringify(next));
+      } catch {
+        // Ignore storage errors
+      }
+      showToast(
+        exists
+          ? `Removed "${product.name}" from Quick Keys`
+          : `Pinned "${product.name}" to Quick Keys`,
+        'info'
+      );
+      return next;
+    });
+  };
+
+  const resetQuickKeyPins = () => {
+    Haptics.light();
+    setPinnedQuickKeyIds([]);
+    try {
+      localStorage.removeItem(quickKeysPinsStorageKey);
+    } catch {
+      // Ignore storage errors
+    }
+    showToast('Quick Keys reset to top-selling staples', 'info');
+  };
+
   const workspaceRef = useRef<HTMLDivElement>(null);
   const [catalogWidthPct, setCatalogWidthPct, resetCatalogWidthPct] = useResizablePaneSize({
     storageKey: 'sokopos_register_catalog_width_pct',
@@ -469,12 +566,149 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
     };
   }, []);
 
+  const hasPendingPostSaleRefocusRef = useRef<boolean>(false);
+  const prevCartQtyRef = useRef<Map<string, number>>(new Map());
+
+  // Track active/selected line item for bottom Quick-Action Bar (auto-tracks newest/updated item)
+  useEffect(() => {
+    const nextMap = new Map<string, number>();
+    let newlyFocusedId: string | null = null;
+
+    for (const item of cart) {
+      nextMap.set(item.productId, item.quantity);
+      const prevQty = prevCartQtyRef.current.get(item.productId);
+      if (prevQty === undefined || prevQty !== item.quantity) {
+        newlyFocusedId = item.productId;
+      }
+    }
+
+    prevCartQtyRef.current = nextMap;
+
+    if (cart.length === 0) {
+      setSelectedCartProductId(null);
+      setQtyEditorProductId(null);
+      return;
+    }
+
+    if (newlyFocusedId) {
+      setSelectedCartProductId(newlyFocusedId);
+      return;
+    }
+
+    setSelectedCartProductId((prev) =>
+      prev && cart.some((item) => item.productId === prev)
+        ? prev
+        : cart[cart.length - 1].productId
+    );
+  }, [cart]);
+
+  const activeOrderLineItem = useMemo(() => {
+    if (cart.length === 0) return null;
+    return cart.find((i) => i.productId === selectedCartProductId) ?? cart[cart.length - 1];
+  }, [cart, selectedCartProductId]);
+
+  const qtyEditorItem = useMemo(
+    () => (qtyEditorProductId ? cart.find((i) => i.productId === qtyEditorProductId) ?? null : null),
+    [cart, qtyEditorProductId]
+  );
+
+  const qtyEditorMaxStock = useMemo(() => {
+    if (!qtyEditorItem) return 0;
+    const prod = (products || []).find((p) => p.id === qtyEditorItem.productId);
+    return prod ? (prod.stockByLocation?.[currentLocation.id] ?? 0) : 0;
+  }, [qtyEditorItem, products, currentLocation.id]);
+
+  // Listen for completed sales across Cash, Card, M-Pesa, Split, Credit & Live C2B
+  useEffect(() => {
+    const handleSaleCompleted = () => {
+      hasPendingPostSaleRefocusRef.current = true;
+      setSearchQuery('');
+      setIsSearchFocused(false);
+      setQtyEditorProductId(null);
+      setSelectedCartProductId(null);
+      setIsDiscountModalOpen(false);
+      setVoidModalState((prev) => ({ ...prev, isOpen: false, item: null, itemsToVoid: [] }));
+      setMobileActiveView('catalog');
+    };
+
+    window.addEventListener('sokopos-sale-completed', handleSaleCompleted);
+    return () => window.removeEventListener('sokopos-sale-completed', handleSaleCompleted);
+  }, []);
+
+  // Once receipt/settlement overlays close after a sale, guarantee mobile catalog view & refocus desktop search
+  useEffect(() => {
+    if (!hasPendingPostSaleRefocusRef.current) return;
+    if (
+      activeReceipt ||
+      c2bSettlementState.isOpen ||
+      isDiscountModalOpen ||
+      voidModalState.isOpen ||
+      isCustomerSelectOpen ||
+      isC2BInboxOpen ||
+      qtyEditorProductId
+    ) {
+      return;
+    }
+
+    hasPendingPostSaleRefocusRef.current = false;
+    setMobileActiveView('catalog');
+
+    if (typeof window !== 'undefined' && window.innerWidth >= 768) {
+      const timer = window.setTimeout(() => {
+        searchInputRef.current?.focus();
+      }, 65);
+      return () => window.clearTimeout(timer);
+    }
+  }, [
+    activeReceipt,
+    c2bSettlementState.isOpen,
+    isDiscountModalOpen,
+    voidModalState.isOpen,
+    isCustomerSelectOpen,
+    isC2BInboxOpen,
+    qtyEditorProductId,
+  ]);
+
+  // Auto-seed top-selling in-stock staples for Quick Keys when no manual pins are saved
+  const quickKeyProducts = useMemo(() => {
+    const productList = products || [];
+    if (pinnedQuickKeyIds.length > 0) {
+      const byId = new Map(productList.map((p) => [p.id, p]));
+      return pinnedQuickKeyIds
+        .map((id) => byId.get(id))
+        .filter((p): p is Product => Boolean(p));
+    }
+
+    const salesCount = new Map<string, number>();
+    (transactions || []).forEach((tx) => {
+      if (tx.locationId !== currentLocation.id || tx.status === 'refunded') return;
+      (tx.items || []).forEach((it) => {
+        salesCount.set(it.productId, (salesCount.get(it.productId) || 0) + it.quantity);
+      });
+    });
+
+    const inStock = productList.filter((p) => (p.stockByLocation?.[currentLocation.id] ?? 0) > 0);
+    inStock.sort((a, b) => (salesCount.get(b.id) || 0) - (salesCount.get(a.id) || 0));
+    return inStock.slice(0, 6);
+  }, [products, pinnedQuickKeyIds, transactions, currentLocation.id]);
+
+  // Support bulk multiplier search syntax: e.g. "12*5449000000996" or "12*bread"
+  const parsedSearchInput = useMemo(() => {
+    const raw = searchQuery.trim();
+    const match = raw.match(/^(\d{1,4})\s*\*\s*(.*)$/);
+    if (!match) {
+      return { bulkQty: null as number | null, term: raw };
+    }
+    const qty = Math.min(9999, Math.max(1, Number.parseInt(match[1], 10)));
+    return { bulkQty: qty, term: match[2].trim() };
+  }, [searchQuery]);
+
   // Filtered products:
   // - Browse Preview (empty search): strictly limit to in-stock items (stock > 0) at active branch.
   // - Active Search: surface all matching items including 0-stock so cashiers see an explicit Out of stock badge.
-  const isSearchingCatalog = searchQuery.trim().length > 0;
-  const isScopedServerQuery = searchQuery.trim().length >= 2 || selectedCategory !== 'All Items';
-  const activeServerSearchKey = `${currentLocation.id}::${selectedCategory}::${searchQuery.trim().toLowerCase()}`;
+  const isSearchingCatalog = parsedSearchInput.term.length > 0;
+  const isScopedServerQuery = parsedSearchInput.term.length >= 2 || selectedCategory !== 'All Items';
+  const activeServerSearchKey = `${currentLocation.id}::${selectedCategory}::${parsedSearchInput.term.toLowerCase()}`;
   const [serverSearchCursorByKey, setServerSearchCursorByKey] = useState<{
     key: string;
     cursor: string | null;
@@ -483,7 +717,7 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
   const [isLoadingServerSearchMore, setIsLoadingServerSearchMore] = useState(false);
 
   const filteredProducts = useMemo(() => {
-    const trimmed = searchQuery.trim();
+    const trimmed = parsedSearchInput.term;
     const lowered = trimmed.toLowerCase();
     const queryTokens = trimmed ? tokenizeSearchQuery(trimmed) : [];
     return (products || []).filter((p) => {
@@ -503,7 +737,7 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
         matchesProductSearchTokens(p, queryTokens, trimmed)
       );
     });
-  }, [products, selectedCategory, searchQuery, currentLocation.id]);
+  }, [products, selectedCategory, parsedSearchInput.term, currentLocation.id]);
 
   // Reset register page when category, search, view mode, or branch change
   useEffect(() => {
@@ -516,7 +750,7 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
       setServerSearchCursorByKey(null);
       return;
     }
-    const trimmed = searchQuery.trim();
+    const trimmed = parsedSearchInput.term;
     const categoryParam = selectedCategory !== 'All Items' ? selectedCategory : undefined;
     const controller = new AbortController();
     const delayMs = trimmed.length >= 2 ? 250 : 60;
@@ -544,7 +778,7 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
     };
   }, [
     isScopedServerQuery,
-    searchQuery,
+    parsedSearchInput.term,
     selectedCategory,
     currentLocation.id,
     activeServerSearchKey,
@@ -662,6 +896,21 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
     });
   };
 
+  const handleCatalogItemPress = (prod: Product) => {
+    if (isEditingQuickKeys) {
+      togglePinQuickKey(prod);
+      return;
+    }
+    const qtyToAdd = parsedSearchInput.bulkQty ?? 1;
+    if (parsedSearchInput.term) {
+      saveRecentSearch(parsedSearchInput.term);
+    }
+    addToCart(prod, qtyToAdd);
+    if (parsedSearchInput.bulkQty) {
+      setSearchQuery('');
+    }
+  };
+
   const handleSearchKeyDown = async (e: React.KeyboardEvent<HTMLInputElement>) => {
     if (e.key === 'Escape') {
       e.preventDefault();
@@ -674,11 +923,36 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
       return;
     }
     if (e.key === 'Enter') {
-      if (searchQuery.trim()) {
+      const term = parsedSearchInput.term;
+      const bulkQty = parsedSearchInput.bulkQty;
+
+      if (term) {
         e.preventDefault();
-        const term = searchQuery.trim();
         saveRecentSearch(term);
         setIsSearchFocused(false);
+
+        if (bulkQty && bulkQty > 1) {
+          const cleanCode = term.replace(/\s+/g, '');
+          const cleanLower = cleanCode.toLowerCase();
+          let bulkMatch = (products || []).find(
+            (p) =>
+              p.barcode === cleanCode ||
+              p.sku.toLowerCase() === cleanLower ||
+              p.barcode.replace(/\s+/g, '') === cleanCode
+          );
+          if (!bulkMatch && filteredProducts.length === 0) {
+            const cloudMatch = await lookupProductByCodeInCloud(term);
+            if (cloudMatch) bulkMatch = cloudMatch;
+          }
+          if (!bulkMatch && filteredProducts.length === 1) {
+            bulkMatch = filteredProducts[0];
+          }
+          if (bulkMatch) {
+            addToCart(bulkMatch, bulkQty);
+            setSearchQuery('');
+            return;
+          }
+        }
 
         // 1. Direct barcode or SKU lookup (local cache first, then targeted Firestore lookup)
         let res = handleBarcodeScanned(term);
@@ -706,7 +980,7 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
           const singleProd = filteredProducts[0];
           const singleStock = singleProd.stockByLocation?.[currentLocation.id] ?? 0;
           if (singleStock > 0) {
-            addToCart(singleProd, 1);
+            addToCart(singleProd, bulkQty ?? 1);
             setSearchQuery('');
           } else {
             showToast(
@@ -721,7 +995,7 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
         if (res.reason === 'not_found' && filteredProducts.length === 0) {
           openUnknownBarcodeModal(term, { source: 'search' });
         }
-      } else if (cart.length > 0) {
+      } else if (!searchQuery.trim() && cart.length > 0) {
         // Quick Settle on empty Enter
         e.preventDefault();
         onProceedToPayment();
@@ -923,6 +1197,11 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
               className="w-full min-h-[44px] bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-xl py-2 pl-9 pr-28 sm:pr-32 text-base sm:text-xs font-semibold text-slate-900 dark:text-slate-100 placeholder:text-slate-500 dark:placeholder:text-slate-400 focus:outline-none focus:border-[#1d4ed8] focus:ring-2 focus:ring-blue-100 dark:focus:ring-blue-900/40 transition"
             />
             <div className="absolute right-1.5 top-1/2 -translate-y-1/2 flex items-center gap-1">
+              {parsedSearchInput.bulkQty && (
+                <span className="px-1.5 text-[11px] font-mono font-bold text-[#1d4ed8] dark:text-blue-400 tabular-nums select-none">
+                  {parsedSearchInput.bulkQty}×
+                </span>
+              )}
               {searchQuery && (
                 <button
                   type="button"
@@ -1202,6 +1481,118 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
           </div>
         )}
 
+        {/* Subtle Toggleable Quick-Sell Bar */}
+        {quickKeyProducts.length > 0 && (
+          <div className="shrink-0 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl px-2.5 py-1.5">
+            <div className="flex items-center justify-between gap-2">
+              <button
+                id="register-quick-keys-toggle"
+                type="button"
+                aria-expanded={isQuickKeysOpen}
+                onClick={toggleQuickKeysOpen}
+                className="min-h-[34px] flex items-center gap-1.5 text-xs font-bold text-slate-800 dark:text-slate-200 hover:text-[#1d4ed8] dark:hover:text-blue-400 transition cursor-pointer whitespace-nowrap"
+              >
+                <Zap className="w-3.5 h-3.5 text-[#1d4ed8] dark:text-blue-400 shrink-0" />
+                <span>Quick Keys</span>
+                <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400 tabular-nums">
+                  · {pinnedQuickKeyIds.length > 0 ? `${quickKeyProducts.length} pinned` : `${quickKeyProducts.length} staples`}
+                </span>
+                <ChevronDown
+                  className={`w-3.5 h-3.5 text-slate-500 dark:text-slate-400 transition-transform duration-150 ${
+                    isQuickKeysOpen ? 'rotate-180' : ''
+                  }`}
+                />
+              </button>
+
+              {isQuickKeysOpen && (
+                <div className="flex items-center gap-1.5 shrink-0">
+                  {isEditingQuickKeys && pinnedQuickKeyIds.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={resetQuickKeyPins}
+                      className="min-h-[32px] px-2 rounded-lg text-[11px] font-semibold text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 transition cursor-pointer whitespace-nowrap"
+                    >
+                      Auto
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setIsEditingQuickKeys((prev) => !prev)}
+                    className={`min-h-[32px] px-2.5 rounded-lg text-[11px] font-bold inline-flex items-center gap-1 transition cursor-pointer whitespace-nowrap ${
+                      isEditingQuickKeys
+                        ? 'bg-[#1d4ed8] text-white'
+                        : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                    }`}
+                  >
+                    <Pin className="w-3 h-3 shrink-0" />
+                    <span>{isEditingQuickKeys ? 'Done' : 'Edit Pins'}</span>
+                  </button>
+                </div>
+              )}
+            </div>
+
+            {isQuickKeysOpen && (
+              <div className="mt-1.5 pt-1.5 border-t border-slate-200 dark:border-slate-800 space-y-1.5">
+                {isEditingQuickKeys && (
+                  <p className="text-[11px] text-[#1d4ed8] dark:text-blue-400 font-semibold">
+                    Tap any product card or row below to pin or unpin it from Quick Keys.
+                  </p>
+                )}
+                <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5 scrollbar-none touch-pan-x">
+                  {quickKeyProducts.map((prod) => {
+                    const stock = prod.stockByLocation?.[currentLocation.id] ?? 0;
+                    const isOut = stock <= 0;
+                    const inCart = cart.find((ci) => ci.productId === prod.id);
+
+                    return (
+                      <button
+                        key={prod.id}
+                        type="button"
+                        disabled={!isEditingQuickKeys && isOut}
+                        onClick={() => {
+                          if (isEditingQuickKeys) {
+                            togglePinQuickKey(prod);
+                          } else {
+                            addToCart(prod, parsedSearchInput.bulkQty ?? 1);
+                            if (parsedSearchInput.bulkQty) setSearchQuery('');
+                          }
+                        }}
+                        className={`min-h-[40px] px-2.5 py-1.5 rounded-lg border text-xs font-bold inline-flex items-center gap-1.5 shrink-0 whitespace-nowrap transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed touch-manipulation ${
+                          isEditingQuickKeys
+                            ? 'bg-blue-50/70 dark:bg-blue-950/35 border-[#1d4ed8]/40 dark:border-blue-500/40 text-slate-900 dark:text-slate-100'
+                            : inCart
+                            ? 'bg-blue-50/70 dark:bg-blue-950/40 border-[#1d4ed8] dark:border-blue-500 text-[#1d4ed8] dark:text-blue-300'
+                            : 'bg-slate-50 dark:bg-slate-800 border-slate-300 dark:border-slate-700 text-slate-900 dark:text-slate-100 hover:border-[#1d4ed8] dark:hover:border-blue-500'
+                        }`}
+                        title={
+                          isEditingQuickKeys
+                            ? `Toggle pin for ${prod.name}`
+                            : isOut
+                            ? `${prod.name} is out of stock`
+                            : `Quick add ${prod.name}`
+                        }
+                      >
+                        <span className="max-w-[130px] truncate">{prod.name}</span>
+                        <span className="font-mono text-[11px] font-semibold text-slate-500 dark:text-slate-400 tabular-nums">
+                          {prod.sellingPrice.toFixed(0)}
+                        </span>
+                        {inCart && !isEditingQuickKeys && (
+                          <span className="font-mono text-[11px] font-bold text-[#1d4ed8] dark:text-blue-400 tabular-nums">
+                            · {inCart.quantity}
+                          </span>
+                        )}
+                        {isEditingQuickKeys && (
+                          <X className="w-3 h-3 text-slate-500 dark:text-slate-400 shrink-0" />
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
         {/* Category Filter Tabs */}
         <div className="flex gap-2 overflow-x-auto pb-0.5 shrink-0 scrollbar-none touch-pan-x">
           {categories.map((cat) => (
@@ -1311,26 +1702,41 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
                   <FlipItem key={prod.id} className="h-full">
                     <button
                       type="button"
-                      disabled={isOutOfStock}
-                      onClick={() => {
-                        if (searchQuery.trim()) {
-                          saveRecentSearch(searchQuery.trim());
-                        }
-                        addToCart(prod);
-                      }}
-                      title={isOutOfStock ? `Cannot sell ${prod.name}: 0 stock available` : `Add ${prod.name} to cart`}
+                      disabled={!isEditingQuickKeys && isOutOfStock}
+                      onClick={() => handleCatalogItemPress(prod)}
+                      title={
+                        isEditingQuickKeys
+                          ? `Pin or unpin ${prod.name}`
+                          : isOutOfStock
+                          ? `Cannot sell ${prod.name}: 0 stock available`
+                          : `Add ${prod.name} to cart`
+                      }
                       className={`w-full h-full rounded-xl p-2.5 sm:p-3 flex flex-col justify-between text-left transition-all duration-150 select-none relative touch-manipulation ${
-                        isOutOfStock
+                        !isEditingQuickKeys && isOutOfStock
                           ? 'bg-slate-100 dark:bg-slate-900/60 border border-slate-300 dark:border-slate-800 opacity-65 cursor-not-allowed'
+                          : isEditingQuickKeys && pinnedQuickKeyIds.includes(prod.id)
+                          ? 'bg-blue-50/70 dark:bg-blue-950/40 border-2 border-[#1d4ed8] dark:border-blue-500 cursor-pointer'
                           : inCart
                           ? 'bg-blue-50/70 dark:bg-blue-950/40 border-2 border-[#1d4ed8] dark:border-blue-500 cursor-pointer hover:bg-blue-50 dark:hover:bg-blue-950/60 active:scale-[0.98]'
                           : 'bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-800 cursor-pointer hover:border-[#1d4ed8] dark:hover:border-blue-500 active:scale-[0.98] group'
                       }`}
                     >
-                      {inCart && (
-                        <div className="absolute top-3.5 right-3.5 z-10 bg-[#1d4ed8] text-white text-[11px] font-mono font-bold tabular-nums min-w-[24px] h-[24px] px-1.5 rounded-md flex items-center justify-center shadow-xs">
-                          {inCart.quantity}
+                      {isEditingQuickKeys ? (
+                        <div
+                          className={`absolute top-3.5 right-3.5 z-10 w-6 h-6 rounded-md flex items-center justify-center ${
+                            pinnedQuickKeyIds.includes(prod.id)
+                              ? 'bg-[#1d4ed8] text-white'
+                              : 'bg-white/90 dark:bg-slate-800/90 border border-slate-300 dark:border-slate-600 text-slate-600 dark:text-slate-300'
+                          }`}
+                        >
+                          <Pin className="w-3.5 h-3.5" />
                         </div>
+                      ) : (
+                        inCart && (
+                          <div className="absolute top-3.5 right-3.5 z-10 bg-[#1d4ed8] text-white text-[11px] font-mono font-bold tabular-nums min-w-[24px] h-[24px] px-1.5 rounded-md flex items-center justify-center shadow-xs">
+                            {inCart.quantity}
+                          </div>
+                        )
                       )}
 
                       <div className="w-full space-y-2">
@@ -1430,13 +1836,8 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
                           <td className="py-2 px-3 align-middle">
                             <button
                               type="button"
-                              disabled={isOutOfStock}
-                              onClick={() => {
-                                if (searchQuery.trim()) {
-                                  saveRecentSearch(searchQuery.trim());
-                                }
-                                addToCart(prod);
-                              }}
+                              disabled={!isEditingQuickKeys && isOutOfStock}
+                              onClick={() => handleCatalogItemPress(prod)}
                               className="w-full text-left min-h-[44px] flex items-center gap-2.5 cursor-pointer disabled:cursor-not-allowed"
                             >
                               <ProductThumbnail
@@ -1486,9 +1887,18 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
                                 >
                                   <Minus className="w-4 h-4" />
                                 </button>
-                                <span className="min-w-[28px] px-1 text-center font-mono font-bold tabular-nums text-[#1d4ed8] dark:text-blue-400">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    Haptics.light();
+                                    setQtyEditorProductId(prod.id);
+                                  }}
+                                  className="min-w-[38px] h-11 px-1.5 flex items-center justify-center font-mono font-bold tabular-nums text-[#1d4ed8] dark:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-950/50 underline decoration-dotted underline-offset-4 transition cursor-pointer touch-manipulation"
+                                  aria-label={`Edit exact quantity of ${prod.name}, currently ${inCart.quantity}`}
+                                  title="Tap to enter exact count or bulk pack"
+                                >
                                   {inCart.quantity}
-                                </span>
+                                </button>
                                 <button
                                   type="button"
                                   onClick={() => {
@@ -1505,17 +1915,21 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
                             ) : (
                               <button
                                 type="button"
-                                onClick={() => {
-                                  if (searchQuery.trim()) {
-                                    saveRecentSearch(searchQuery.trim());
-                                  }
-                                  addToCart(prod, 1);
-                                }}
+                                onClick={() => handleCatalogItemPress(prod)}
                                 className="min-h-[44px] px-3 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 hover:border-[#1d4ed8] dark:hover:border-blue-500 hover:text-[#1d4ed8] dark:hover:text-blue-400 text-slate-900 dark:text-slate-100 text-xs font-bold inline-flex items-center justify-center gap-1 transition cursor-pointer touch-manipulation whitespace-nowrap"
-                                aria-label={`Add ${prod.name} to order`}
+                                aria-label={isEditingQuickKeys ? `Pin ${prod.name}` : `Add ${prod.name} to order`}
                               >
-                                <Plus className="w-3.5 h-3.5" />
-                                <span>Add</span>
+                                {isEditingQuickKeys ? (
+                                  <>
+                                    <Pin className="w-3.5 h-3.5" />
+                                    <span>{pinnedQuickKeyIds.includes(prod.id) ? 'Pinned' : 'Pin'}</span>
+                                  </>
+                                ) : (
+                                  <>
+                                    <Plus className="w-3.5 h-3.5" />
+                                    <span>{parsedSearchInput.bulkQty ? `Add ${parsedSearchInput.bulkQty}` : 'Add'}</span>
+                                  </>
+                                )}
                               </button>
                             )}
                           </td>
@@ -1838,6 +2252,9 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
                   <CartLineItem
                     item={item}
                     currency={currentLocation.currency}
+                    isSelected={activeOrderLineItem?.productId === item.productId}
+                    onSelect={(it) => setSelectedCartProductId(it.productId)}
+                    onOpenQtyEditor={(it) => setQtyEditorProductId(it.productId)}
                     onUpdateQuantity={updateCartQuantity}
                     onOpenDiscountModal={(it) => {
                       setSelectedDiscountItem(it);
@@ -1850,6 +2267,77 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
             </FlipList>
           )}
         </div>
+
+        {/* Contextual Line-Item Quick-Action Bar (Ergonomic mobile & touch line editing) */}
+        {cart.length > 0 && activeOrderLineItem && (
+          <div className="shrink-0 bg-slate-50 dark:bg-slate-950 border-t border-slate-200 dark:border-slate-800 px-3 py-1.5 flex items-center justify-between gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                if (cart.length <= 1) return;
+                Haptics.light();
+                const currentIdx = cart.findIndex((i) => i.productId === activeOrderLineItem.productId);
+                const nextIdx = (currentIdx + 1) % cart.length;
+                setSelectedCartProductId(cart[nextIdx].productId);
+              }}
+              className={`min-w-0 flex-1 min-h-[40px] flex items-center gap-1.5 text-left ${
+                cart.length > 1 ? 'cursor-pointer hover:text-[#1d4ed8] dark:hover:text-blue-400' : 'cursor-default'
+              }`}
+              title={cart.length > 1 ? 'Tap to cycle selected order line' : activeOrderLineItem.productName}
+            >
+              <span className="text-xs font-bold text-slate-900 dark:text-slate-100 truncate">
+                {activeOrderLineItem.productName}
+              </span>
+              {cart.length > 1 && (
+                <span className="text-[11px] font-mono text-slate-500 dark:text-slate-400 tabular-nums shrink-0">
+                  · {cart.findIndex((i) => i.productId === activeOrderLineItem.productId) + 1}/{cart.length}
+                </span>
+              )}
+            </button>
+
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                onClick={() => {
+                  Haptics.light();
+                  setQtyEditorProductId(activeOrderLineItem.productId);
+                }}
+                className="min-h-[44px] px-3 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 hover:border-[#1d4ed8] dark:hover:border-blue-500 text-xs font-bold text-[#1d4ed8] dark:text-blue-400 inline-flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap touch-manipulation"
+                title="Edit exact quantity or bulk pack"
+              >
+                <SlidersHorizontal className="w-3.5 h-3.5 shrink-0" />
+                <span className="font-mono tabular-nums">Qty {activeOrderLineItem.quantity}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  Haptics.light();
+                  setSelectedDiscountItem(activeOrderLineItem);
+                  setIsDiscountModalOpen(true);
+                }}
+                className="min-h-[44px] px-3 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 text-xs font-bold text-slate-800 dark:text-slate-200 inline-flex items-center gap-1 transition cursor-pointer whitespace-nowrap touch-manipulation"
+                title="Apply or edit line item discount"
+              >
+                <Tag className="w-3.5 h-3.5 shrink-0" />
+                <span>Disc</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  Haptics.warning();
+                  handleOpenLineItemVoid(activeOrderLineItem);
+                }}
+                className="min-h-[44px] px-3 rounded-lg border border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/35 hover:bg-red-100 dark:hover:bg-red-900/50 text-xs font-bold text-[#b91c1c] dark:text-red-400 inline-flex items-center gap-1 transition cursor-pointer whitespace-nowrap touch-manipulation"
+                title="Void selected line item"
+              >
+                <Trash2 className="w-3.5 h-3.5 shrink-0" />
+                <span>Void</span>
+              </button>
+            </div>
+          </div>
+        )}
 
         {/* Totals & 2-Tier Tender Keys - Permanently Sticky at Bottom */}
         <div className="shrink-0 sticky bottom-0 z-20 bg-white dark:bg-slate-900 border-t border-slate-300 dark:border-slate-800 p-3 sm:p-4 space-y-2.5">
@@ -2117,6 +2605,16 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
           </div>
         </div>
       </div>
+
+      {/* Exact Quantity & Bulk Multiplier Popover */}
+      <QuantityEditorPopover
+        item={qtyEditorItem}
+        currency={currentLocation.currency}
+        maxStock={qtyEditorMaxStock}
+        onClose={() => setQtyEditorProductId(null)}
+        onApplyQuantity={updateCartQuantity}
+        onRequestVoid={handleOpenLineItemVoid}
+      />
 
       {/* Line Item Discount Modal */}
       <ItemDiscountModal

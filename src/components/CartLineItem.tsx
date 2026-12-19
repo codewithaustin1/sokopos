@@ -7,6 +7,9 @@ import { getItemLineTotal, formatDiscountBadge } from '../utils/discountUtils';
 interface CartLineItemProps {
   item: CartItem;
   currency: string;
+  isSelected?: boolean;
+  onSelect?: (item: CartItem) => void;
+  onOpenQtyEditor?: (item: CartItem) => void;
   onUpdateQuantity: (productId: string, quantity: number) => void;
   onOpenDiscountModal: (item: CartItem) => void;
   onOpenLineItemVoid: (item: CartItem) => void;
@@ -15,6 +18,9 @@ interface CartLineItemProps {
 export const CartLineItem: React.FC<CartLineItemProps> = ({
   item,
   currency,
+  isSelected = false,
+  onSelect,
+  onOpenQtyEditor,
   onUpdateQuantity,
   onOpenDiscountModal,
   onOpenLineItemVoid,
@@ -88,10 +94,12 @@ export const CartLineItem: React.FC<CartLineItemProps> = ({
     if (swipeOffset !== 0) {
       setSwipeOffset(0);
     }
+    onSelect?.(item);
   };
 
   const handleMinusClick = (e: React.MouseEvent) => {
     e.stopPropagation();
+    onSelect?.(item);
     if (item.quantity <= 1) {
       Haptics.warning();
       onOpenLineItemVoid(item);
@@ -103,12 +111,21 @@ export const CartLineItem: React.FC<CartLineItemProps> = ({
 
   const handlePlusClick = (e: React.MouseEvent) => {
     e.stopPropagation();
+    onSelect?.(item);
     Haptics.light();
     onUpdateQuantity(item.productId, item.quantity + 1);
   };
 
+  const handleQtyNumberClick = (e: React.MouseEvent) => {
+    e.stopPropagation();
+    Haptics.light();
+    onSelect?.(item);
+    onOpenQtyEditor?.(item);
+  };
+
   const handleVoidClick = (e: React.MouseEvent) => {
     e.stopPropagation();
+    onSelect?.(item);
     Haptics.warning();
     setSwipeOffset(0);
     onOpenLineItemVoid(item);
@@ -141,11 +158,18 @@ export const CartLineItem: React.FC<CartLineItemProps> = ({
           transform: `translateX(${swipeOffset}px)`,
           transition: isDragging ? 'none' : 'transform 0.2s cubic-bezier(0.25, 1, 0.5, 1)',
         }}
-        className="relative z-10 bg-white dark:bg-slate-900 py-3 px-1.5 flex items-center justify-between gap-2 transition-colors group-hover:bg-slate-50 dark:group-hover:bg-slate-800/70"
+        className={`relative z-10 py-3 px-2 flex items-center justify-between gap-2 transition-colors ${
+          isSelected
+            ? 'bg-blue-50/75 dark:bg-blue-950/35 ring-1 ring-inset ring-[#1d4ed8]/25 dark:ring-blue-500/35 rounded-lg'
+            : 'bg-white dark:bg-slate-900 group-hover:bg-slate-50 dark:group-hover:bg-slate-800/70'
+        }`}
       >
         {/* Left: Product Name, Price, and Active Discount */}
         <div
-          onClick={() => onOpenDiscountModal(item)}
+          onClick={() => {
+            onSelect?.(item);
+            onOpenDiscountModal(item);
+          }}
           className="flex-1 min-w-0 pr-1 cursor-pointer group/item select-none"
           title="Tap to add or edit discount"
         >
@@ -161,6 +185,7 @@ export const CartLineItem: React.FC<CartLineItemProps> = ({
                 type="button"
                 onClick={(e) => {
                   e.stopPropagation();
+                  onSelect?.(item);
                   onOpenDiscountModal(item);
                 }}
                 className="inline-flex items-center gap-1 text-[11px] text-[#047857] dark:text-emerald-400 hover:text-emerald-900 dark:hover:text-emerald-300 font-bold transition-colors cursor-pointer whitespace-nowrap"
@@ -188,7 +213,7 @@ export const CartLineItem: React.FC<CartLineItemProps> = ({
           </div>
         </div>
 
-        {/* Right: >=44x44px Touch Steppers + Tabular Line Total + Void Button */}
+        {/* Right: >=44x44px Touch Steppers + Tap-to-Edit Quantity + Tabular Line Total + Void Button */}
         <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
           <div className="flex items-center border border-slate-300 dark:border-slate-700 rounded-lg bg-[#f8fafc] dark:bg-slate-800 overflow-hidden">
             <button
@@ -201,9 +226,15 @@ export const CartLineItem: React.FC<CartLineItemProps> = ({
               <Minus className="w-4 h-4" />
             </button>
 
-            <span className="min-w-[30px] text-center text-xs sm:text-sm font-bold text-slate-900 dark:text-slate-100 font-mono tabular-nums select-none px-1">
+            <button
+              type="button"
+              onClick={handleQtyNumberClick}
+              className="min-w-[40px] h-11 px-1.5 flex items-center justify-center text-xs sm:text-sm font-bold text-[#1d4ed8] dark:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-950/50 active:bg-blue-100 dark:active:bg-blue-900/50 font-mono tabular-nums underline decoration-dotted underline-offset-4 transition-colors cursor-pointer touch-manipulation select-none"
+              title="Tap to enter exact count or bulk pack"
+              aria-label={`Edit quantity for ${item.productName}, currently ${item.quantity}`}
+            >
               {item.quantity}
-            </span>
+            </button>
 
             <button
               type="button"

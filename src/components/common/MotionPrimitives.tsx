@@ -19,6 +19,23 @@ export const QUICK_EXIT_TRANSITION: Transition = {
   ease: EXIT_EASE,
 };
 
+/** Tactile spring enter for high-focus checkout/payment dialogs (~190ms settle, minimal overshoot). */
+export const MODAL_SPRING_ENTER: Transition = {
+  type: 'spring',
+  stiffness: 460,
+  damping: 34,
+  mass: 0.8,
+};
+
+/** Brisk overdamped spring exit so modals retract cleanly without wobble or lingering click blocks. */
+export const MODAL_SPRING_EXIT: Transition = {
+  type: 'spring',
+  stiffness: 560,
+  damping: 44,
+  mass: 0.7,
+  restDelta: 0.002,
+};
+
 export const FLIP_LAYOUT_TRANSITION: Transition = {
   duration: 0.18,
   ease: SPRING_EASE,
@@ -35,6 +52,12 @@ interface ModalOverlayProps {
   containerClassName?: string;
   backdropClassName?: string;
   panelClassName?: string;
+  backdropInitial?: React.ComponentProps<typeof motion.div>['initial'];
+  backdropAnimate?: React.ComponentProps<typeof motion.div>['animate'];
+  backdropExit?: React.ComponentProps<typeof motion.div>['exit'];
+  panelInitial?: React.ComponentProps<typeof motion.div>['initial'];
+  panelAnimate?: React.ComponentProps<typeof motion.div>['animate'];
+  panelExit?: React.ComponentProps<typeof motion.div>['exit'];
   children: React.ReactNode;
 }
 
@@ -52,6 +75,12 @@ export const ModalOverlay: React.FC<ModalOverlayProps> = ({
   containerClassName = 'fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 overflow-y-auto',
   backdropClassName = 'bg-slate-950/55 dark:bg-slate-950/75 soko-frosted-backdrop',
   panelClassName = 'relative z-10 w-full flex items-center justify-center',
+  backdropInitial = { opacity: 0 },
+  backdropAnimate = { opacity: 1, transition: SPRING_ENTER_TRANSITION },
+  backdropExit = { opacity: 0, transition: QUICK_EXIT_TRANSITION },
+  panelInitial = { opacity: 0, scale: 0.96, y: 8 },
+  panelAnimate = { opacity: 1, scale: 1, y: 0, transition: SPRING_ENTER_TRANSITION },
+  panelExit = { opacity: 0, scale: 0.97, y: 4, transition: QUICK_EXIT_TRANSITION },
   children,
 }) => {
   return (
@@ -68,17 +97,17 @@ export const ModalOverlay: React.FC<ModalOverlayProps> = ({
             key="soko-modal-backdrop"
             aria-hidden="true"
             onClick={onBackdropClick}
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1, transition: SPRING_ENTER_TRANSITION }}
-            exit={{ opacity: 0, transition: QUICK_EXIT_TRANSITION }}
+            initial={backdropInitial}
+            animate={backdropAnimate}
+            exit={backdropExit}
             className={`soko-overlay-backdrop no-print fixed inset-0 ${backdropClassName}`}
           />
           <motion.div
             key="soko-modal-panel"
             id={panelId}
-            initial={{ opacity: 0, scale: 0.96, y: 8 }}
-            animate={{ opacity: 1, scale: 1, y: 0, transition: SPRING_ENTER_TRANSITION }}
-            exit={{ opacity: 0, scale: 0.97, y: 4, transition: QUICK_EXIT_TRANSITION }}
+            initial={panelInitial}
+            animate={panelAnimate}
+            exit={panelExit}
             className={`soko-print-static ${panelClassName}`}
           >
             {children}

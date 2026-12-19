@@ -2664,12 +2664,9 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
         {/* OUR PARTNERS INFINITE MOVING CARDS */}
         <section className="py-12 bg-slate-50/70 dark:bg-slate-900/50 border-y border-slate-200/80 dark:border-slate-800 overflow-hidden" id="partners">
           <div className="sp-wrap text-center mb-6">
-            <h2 className="text-xs font-black tracking-widest uppercase text-blue-600 dark:text-blue-400 mb-1">
-              Trusted By Leading Retailers &amp; Brands
+            <h2 className="text-xl sm:text-2xl font-black text-slate-900 dark:text-slate-100">
+              Our Partners
             </h2>
-            <h3 className="text-xl sm:text-2xl font-black text-slate-900 dark:text-slate-100">
-              Our Partners &amp; Enterprise Merchants
-            </h3>
           </div>
           <InfiniteMovingCards items={partnerLogos} direction="left" speed="normal" />
         </section>

@@ -27,7 +27,7 @@ import {
   Radio,
 } from 'lucide-react';
 import { safeConfetti } from '../utils/confetti';
-import { AnimatePresence } from 'framer-motion';
+import { AnimatePresence, useReducedMotion } from 'framer-motion';
 import QRCode from 'qrcode';
 import {
   DarajaC2BReceipt,
@@ -46,7 +46,13 @@ import { CustomerFacingMpesaQrModal } from './CustomerFacingMpesaQrModal';
 import { CustomerSelectModal } from './CustomerSelectModal';
 import { initiateServerPayment, verifyServerPayment } from '../lib/paymentService';
 import { HardenedKenyanPhoneInput } from './common/HardenedKenyanPhoneInput';
-import { ModalOverlay } from './common/MotionPrimitives';
+import {
+  MODAL_SPRING_ENTER,
+  MODAL_SPRING_EXIT,
+  ModalOverlay,
+  QUICK_EXIT_TRANSITION,
+  SPRING_ENTER_TRANSITION,
+} from './common/MotionPrimitives';
 import { MpesaStickerLightboxModal } from './common/MpesaStickerLightboxModal';
 import { useCachedBrandingAsset } from '../hooks/useCachedBrandingAsset';
 import {
@@ -62,6 +68,7 @@ interface PaymentModalProps {
 }
 
 export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, initialMethod }) => {
+  const prefersReducedMotion = useReducedMotion();
   const {
     currentBusiness,
     currentLocation,
@@ -1268,6 +1275,22 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
       containerClassName="fixed inset-0 z-50 flex items-center justify-center p-2 sm:p-4"
       backdropClassName="bg-slate-950/55 dark:bg-slate-950/75 soko-frosted-backdrop"
       panelClassName="relative z-10 w-full max-w-3xl"
+      backdropInitial={{ opacity: 0 }}
+      backdropAnimate={{ opacity: 1, transition: SPRING_ENTER_TRANSITION }}
+      backdropExit={{ opacity: 0, transition: QUICK_EXIT_TRANSITION }}
+      panelInitial={
+        prefersReducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.94, y: 18 }
+      }
+      panelAnimate={
+        prefersReducedMotion
+          ? { opacity: 1, transition: { duration: 0.12 } }
+          : { opacity: 1, scale: 1, y: 0, transition: MODAL_SPRING_ENTER }
+      }
+      panelExit={
+        prefersReducedMotion
+          ? { opacity: 0, transition: { duration: 0.08 } }
+          : { opacity: 0, scale: 0.96, y: 12, transition: MODAL_SPRING_EXIT }
+      }
     >
       <div className="bg-white dark:bg-slate-900 w-full max-w-3xl rounded-2xl shadow-lg overflow-hidden border border-slate-200 dark:border-slate-800 flex flex-col max-h-[96vh] sm:max-h-[92vh]">
         {/* Header */}

@@ -472,6 +472,57 @@ html.dark .bg-black\/60 {
     color: #0f172a !important;
   }
 
+  /* Supplier Restock Sheet Printing Isolation */
+  body.printing-restock-sheet > *:not(:has(#restock-printable-sheet)),
+  body.printing-restock-sheet *:not(#restock-printable-sheet):not(#restock-printable-sheet *):not(:has(#restock-printable-sheet)) {
+    display: none !important;
+  }
+
+  body.printing-restock-sheet :has(#restock-printable-sheet) {
+    position: static !important;
+    display: block !important;
+    width: 100% !important;
+    max-width: 100% !important;
+    height: auto !important;
+    max-height: none !important;
+    overflow: visible !important;
+    transform: none !important;
+    padding: 0 !important;
+    margin: 0 !important;
+    background: #ffffff !important;
+    box-shadow: none !important;
+    border: none !important;
+  }
+
+  body.printing-restock-sheet #restock-printable-sheet,
+  body.printing-restock-sheet #restock-printable-sheet > div {
+    position: static !important;
+    display: block !important;
+    width: 100% !important;
+    max-width: 100% !important;
+    height: auto !important;
+    max-height: none !important;
+    overflow: visible !important;
+    box-shadow: none !important;
+    border: none !important;
+    background: #ffffff !important;
+    color: #0f172a !important;
+  }
+
+  body.printing-restock-sheet #restock-printable-sheet section {
+    break-inside: avoid !important;
+    page-break-inside: avoid !important;
+    margin-bottom: 16px !important;
+    background: #ffffff !important;
+    border-color: #cbd5e1 !important;
+  }
+
+  body.printing-restock-sheet #restock-printable-sheet input {
+    border: none !important;
+    background: transparent !important;
+    color: #0f172a !important;
+  }
+
   #report-print-modal-backdrop {
     position: static !important;
     display: block !important;
