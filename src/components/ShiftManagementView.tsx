@@ -21,6 +21,7 @@ import {
   MessageSquare,
   Send,
   Loader2,
+  Download,
 } from 'lucide-react';
 import { usePos } from '../context/PosContext';
 import { ShiftSession, ExpenseCategory } from '../types';
@@ -51,6 +52,24 @@ const DENOMINATIONS = [
   { value: 5, label: '5 Coins', type: 'coin' },
   { value: 1, label: '1 Coins', type: 'coin' },
 ];
+
+const VARIANCE_REASON_CHIPS = [
+  'Rounding / loose coins',
+  'Change error',
+  'Unlogged petty cash',
+  'M-Pesa mix-up',
+  'Prior shift carryover',
+];
+
+const DEFAULT_SAFE_DROP_THRESHOLD = 15000;
+
+const escapeCsvField = (value: string | number | undefined | null): string => {
+  const str = String(value ?? '');
+  if (/[",\n\r]/.test(str)) {
+    return `"${str.replace(/"/g, '""')}"`;
+  }
+  return str;
+};
 
 export const ShiftManagementView: React.FC = () => {
   const {
@@ -112,18 +131,71 @@ export const ShiftManagementView: React.FC = () => {
   // End of Shift Reconciliation Modal State
   const [isCloseModalOpen, setIsCloseModalOpen] = useState<boolean>(false);
   const [countedCashInput, setCountedCashInput] = useState<string>('');
+  const [nextShiftFloatInput, setNextShiftFloatInput] = useState<string>('');
   const [closingNotes, setClosingNotes] = useState<string>('');
   const [handoverCashierId, setHandoverCashierId] = useState<string>('');
   const [closeDenoms, setCloseDenoms] = useState<Record<string, number>>({});
   const [isCloseDenomActive, setIsCloseDenomActive] = useState<boolean>(true);
+
+  // Branch-local Safe Drop Threshold Nudge (no schema change)
+  const thresholdStorageKey = `sokopos_safe_drop_threshold_${currentLocation.id}`;
+  const [safeDropThreshold, setSafeDropThreshold] = useState<number>(() => {
+    try {
+      const saved = window.localStorage.getItem(`sokopos_safe_drop_threshold_${currentLocation.id}`);
+      if (saved !== null) {
+        const parsed = parseFloat(saved);
+        if (!Number.isNaN(parsed) && parsed >= 0) return parsed;
+      }
+    } catch {
+      // ignore storage errors
+    }
+    return DEFAULT_SAFE_DROP_THRESHOLD;
+  });
+  const [isEditingThreshold, setIsEditingThreshold] = useState<boolean>(false);
+  const [thresholdDraft, setThresholdDraft] = useState<string>('');
+
+  useEffect(() => {
+    try {
+      const saved = window.localStorage.getItem(thresholdStorageKey);
+      if (saved !== null) {
+        const parsed = parseFloat(saved);
+        if (!Number.isNaN(parsed) && parsed >= 0) {
+          setSafeDropThreshold(parsed);
+          return;
+        }
+      }
+    } catch {
+      // ignore storage errors
+    }
+    setSafeDropThreshold(DEFAULT_SAFE_DROP_THRESHOLD);
+  }, [thresholdStorageKey]);
+
+  const handleSaveSafeDropThreshold = () => {
+    const parsed = parseFloat(thresholdDraft);
+    const nextVal = Number.isNaN(parsed) || parsed < 0 ? 0 : Math.round(parsed);
+    setSafeDropThreshold(nextVal);
+    try {
+      window.localStorage.setItem(thresholdStorageKey, String(nextVal));
+    } catch {
+      // ignore storage errors
+    }
+    setIsEditingThreshold(false);
+    showToast(
+      nextVal > 0
+        ? `Safe-drop alert set to ${currency} ${nextVal.toLocaleString()}`
+        : 'Safe-drop alert turned off for this branch',
+      'success'
+    );
+  };
 
   // Reconciliation Slip Modal State
   const [selectedSlipShift, setSelectedSlipShift] = useState<ShiftSession | null>(null);
   const [isSlipModalOpen, setIsSlipModalOpen] = useState<boolean>(false);
   const [isMidShiftAuditSlip, setIsMidShiftAuditSlip] = useState<boolean>(false);
 
-  // Search in History
+  // Search & Variance Filters in History
   const [historySearchQuery, setHistorySearchQuery] = useState<string>('');
+  const [historyVarianceFilter, setHistoryVarianceFilter] = useState<'all' | 'balanced' | 'short' | 'over'>('all');
   const [isSummarySettingsOpen, setIsSummarySettingsOpen] = useState<boolean>(false);
   const [isSendingDailyEod, setIsSendingDailyEod] = useState<boolean>(false);
   const [sendingShiftId, setSendingShiftId] = useState<string | null>(null);
@@ -305,8 +377,8 @@ export const ShiftManagementView: React.FC = () => {
   // Open Close Shift Modal
   const handleStartCloseShift = () => {
     if (!liveStats) return;
-    // Default counted to expected if blank, or empty for blind count
     setCountedCashInput('');
+    setNextShiftFloatInput(activeShift ? String(activeShift.openingFloat) : '0');
     setCloseDenoms({});
     setClosingNotes('');
     setIsCloseModalOpen(true);
@@ -322,15 +394,26 @@ export const ShiftManagementView: React.FC = () => {
     }
 
     const variance = liveStats ? counted - liveStats.expectedCash : 0;
-    if (Math.abs(variance) > 0.01 && !closingNotes.trim()) {
-      showToast('Please provide an explanation note for the drawer variance.', 'error');
+    const rawNote = closingNotes.trim();
+    if (Math.abs(variance) > 0.01 && !rawNote) {
+      showToast('Please select a variance reason or add a closing note.', 'error');
       return;
     }
+
+    const parsedNextFloat = parseFloat(nextShiftFloatInput);
+    const hasFloatSplit =
+      nextShiftFloatInput.trim() !== '' && !Number.isNaN(parsedNextFloat) && parsedNextFloat >= 0;
+    const keptFloat = hasFloatSplit ? Math.min(counted, Math.max(0, parsedNextFloat)) : 0;
+    const depositToSafe = hasFloatSplit ? Math.max(0, Number((counted - keptFloat).toFixed(2))) : 0;
+    const splitSummary = hasFloatSplit
+      ? `Safe deposit: ${currency} ${depositToSafe.toFixed(2)} · Next float kept: ${currency} ${keptFloat.toFixed(2)}`
+      : '';
+    const finalNote = [rawNote, splitSummary].filter(Boolean).join(' | ');
 
     try {
       const closed = closeShift({
         closingCountedCash: counted,
-        notes: closingNotes.trim() || undefined,
+        notes: finalNote || undefined,
         denominations: Object.keys(closeDenoms).length > 0 ? closeDenoms : undefined,
         handoverToCashierId: handoverCashierId || undefined,
       });
@@ -372,8 +455,8 @@ export const ShiftManagementView: React.FC = () => {
     setIsSlipModalOpen(true);
   };
 
-  // Filtered History
-  const filteredHistory = useMemo(() => {
+  // Search-filtered history + variance counts
+  const searchMatchedHistory = useMemo(() => {
     return shiftHistory.filter((s) => {
       if (!historySearchQuery.trim()) return true;
       const q = historySearchQuery.toLowerCase();
@@ -385,6 +468,138 @@ export const ShiftManagementView: React.FC = () => {
       );
     });
   }, [shiftHistory, historySearchQuery]);
+
+  const historyCounts = useMemo(() => {
+    let balanced = 0;
+    let short = 0;
+    let over = 0;
+    for (const s of searchMatchedHistory) {
+      const v = s.cashVariance !== undefined ? s.cashVariance : 0;
+      if (Math.abs(v) < 0.01) balanced += 1;
+      else if (v < 0) short += 1;
+      else over += 1;
+    }
+    return {
+      all: searchMatchedHistory.length,
+      balanced,
+      short,
+      over,
+    };
+  }, [searchMatchedHistory]);
+
+  const filteredHistory = useMemo(() => {
+    return searchMatchedHistory.filter((s) => {
+      const v = s.cashVariance !== undefined ? s.cashVariance : 0;
+      if (historyVarianceFilter === 'balanced') return Math.abs(v) < 0.01;
+      if (historyVarianceFilter === 'short') return v <= -0.01;
+      if (historyVarianceFilter === 'over') return v >= 0.01;
+      return true;
+    });
+  }, [searchMatchedHistory, historyVarianceFilter]);
+
+  const historySummary = useMemo(() => {
+    let totalSales = 0;
+    let totalDrops = 0;
+    let netVariance = 0;
+    let shortCount = 0;
+    let overCount = 0;
+
+    for (const s of filteredHistory) {
+      const sales =
+        typeof s.totalSales === 'number'
+          ? s.totalSales
+          : Number(s.cashSales || 0) + Number(s.mpesaSales || 0) + Number(s.cardSales || 0);
+      totalSales += sales;
+      totalDrops += (s.cashDrops || []).reduce((acc, d) => acc + d.amount, 0);
+      const v = s.cashVariance !== undefined ? s.cashVariance : 0;
+      netVariance += v;
+      if (v <= -0.01) shortCount += 1;
+      else if (v >= 0.01) overCount += 1;
+    }
+
+    return {
+      count: filteredHistory.length,
+      totalSales: Number(totalSales.toFixed(2)),
+      totalDrops: Number(totalDrops.toFixed(2)),
+      netVariance: Number(netVariance.toFixed(2)),
+      shortCount,
+      overCount,
+    };
+  }, [filteredHistory]);
+
+  const handleExportHistoryCsv = () => {
+    if (filteredHistory.length === 0) {
+      showToast('No shifts to export for the current filter.', 'warning');
+      return;
+    }
+    const headers = [
+      'Shift Number',
+      'Status',
+      'Branch',
+      'Terminal',
+      'Cashier',
+      'Opened At',
+      'Closed At',
+      'Opening Float',
+      'Cash Sales',
+      'Cash Refunds',
+      'Cash Drops',
+      'Expenses',
+      'Expected Cash',
+      'Counted Cash',
+      'Cash Variance',
+      'M-Pesa Sales',
+      'Card Sales',
+      'Total Sales',
+      'Transactions',
+      'Closing Notes',
+    ];
+    const rows = filteredHistory.map((s) => {
+      const drops = (s.cashDrops || []).reduce((acc, d) => acc + d.amount, 0);
+      const expenses = (s.expenses || []).reduce((acc, e) => acc + e.amount, 0);
+      const sales =
+        typeof s.totalSales === 'number'
+          ? s.totalSales
+          : Number(s.cashSales || 0) + Number(s.mpesaSales || 0) + Number(s.cardSales || 0);
+      return [
+        s.shiftNumber,
+        s.status,
+        s.locationName || currentLocation.name,
+        s.terminalName,
+        s.cashierName,
+        new Date(s.openedAt).toISOString(),
+        s.closedAt ? new Date(s.closedAt).toISOString() : '',
+        s.openingFloat.toFixed(2),
+        (s.cashSales || 0).toFixed(2),
+        (s.cashRefunds || 0).toFixed(2),
+        drops.toFixed(2),
+        expenses.toFixed(2),
+        (s.expectedCash ?? 0).toFixed(2),
+        (s.closingCountedCash ?? 0).toFixed(2),
+        (s.cashVariance ?? 0).toFixed(2),
+        (s.mpesaSales || 0).toFixed(2),
+        (s.cardSales || 0).toFixed(2),
+        sales.toFixed(2),
+        s.transactionCount || 0,
+        s.closingNotes || '',
+      ]
+        .map(escapeCsvField)
+        .join(',');
+    });
+
+    const csv = [headers.map(escapeCsvField).join(','), ...rows].join('\n');
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    const safeBranch = currentLocation.name.toLowerCase().replace(/[^a-z0-9]+/g, '-');
+    link.href = url;
+    link.download = `shift-reconciliations-${safeBranch}-${new Date().toISOString().slice(0, 10)}.csv`;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    URL.revokeObjectURL(url);
+    showToast(`Exported ${filteredHistory.length} shifts to CSV`, 'success');
+  };
 
   const canSendSummaries = can('sendShiftSummaries') || isSuperAdmin;
   const canManageSummarySettings = can('manageStoreSettings') || isSuperAdmin;
@@ -616,6 +831,9 @@ export const ShiftManagementView: React.FC = () => {
                       type="button"
                       onClick={() => {
                         setCountedCashInput('');
+                        setNextShiftFloatInput(String(interruptedSession.openingFloat));
+                        setCloseDenoms({});
+                        setClosingNotes('');
                         setIsCloseModalOpen(true);
                       }}
                       className="px-4 py-2 bg-amber-700 hover:bg-amber-800 text-white font-bold text-xs rounded-xl shadow-xs transition flex items-center gap-1.5 cursor-pointer"
@@ -828,10 +1046,97 @@ export const ShiftManagementView: React.FC = () => {
                         </>
                       )}
                     </div>
-                    <div className="text-slate-500">
-                      {activeShift.cashDrops.length} {activeShift.cashDrops.length === 1 ? 'drop' : 'drops'} · {activeShift.expenses.length} {activeShift.expenses.length === 1 ? 'expense' : 'expenses'}
+                    <div className="flex flex-wrap items-center gap-3 text-slate-500">
+                      <span>
+                        {activeShift.cashDrops.length} {activeShift.cashDrops.length === 1 ? 'drop' : 'drops'} · {activeShift.expenses.length} {activeShift.expenses.length === 1 ? 'expense' : 'expenses'}
+                      </span>
+                      <span aria-hidden="true" className="text-slate-300">·</span>
+                      {isEditingThreshold ? (
+                        <div className="inline-flex items-center gap-1.5">
+                          <label htmlFor="safe-drop-threshold-input" className="text-[11px] text-slate-600">
+                            Alert at {currency}:
+                          </label>
+                          <input
+                            id="safe-drop-threshold-input"
+                            type="number"
+                            min="0"
+                            step="500"
+                            value={thresholdDraft}
+                            onChange={(e) => setThresholdDraft(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter') handleSaveSafeDropThreshold();
+                              if (e.key === 'Escape') setIsEditingThreshold(false);
+                            }}
+                            placeholder="0 = off"
+                            className="w-24 px-2 py-0.5 rounded-md border border-blue-500 bg-white text-xs font-mono text-slate-900 focus:outline-hidden"
+                            autoFocus
+                          />
+                          <button
+                            type="button"
+                            onClick={handleSaveSafeDropThreshold}
+                            className="px-2 py-0.5 rounded-md bg-slate-900 text-white text-[11px] font-semibold cursor-pointer"
+                          >
+                            Save
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setIsEditingThreshold(false)}
+                            className="px-1.5 py-0.5 text-[11px] text-slate-500 hover:text-slate-800 cursor-pointer"
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setThresholdDraft(String(safeDropThreshold));
+                            setIsEditingThreshold(true);
+                          }}
+                          className="text-[11px] font-medium text-slate-500 hover:text-slate-900 hover:underline cursor-pointer tabular-nums"
+                          title="Set drawer cash level for gentle safe-drop reminder (0 to turn off)"
+                        >
+                          {safeDropThreshold > 0
+                            ? `Drop alert: ${currency} ${safeDropThreshold.toLocaleString()}`
+                            : 'Drop alert: Off'}
+                        </button>
+                      )}
                     </div>
                   </div>
+
+                  {/* Gentle Safe-Drop Nudge when drawer cash passes threshold */}
+                  {safeDropThreshold > 0 && liveStats && liveStats.expectedCash >= safeDropThreshold && (() => {
+                    const suggestedDrop = Math.max(
+                      0,
+                      Math.floor(liveStats.expectedCash - activeShift.openingFloat)
+                    );
+                    return (
+                      <div className="bg-amber-50/90 border-t border-amber-200/80 px-5 py-3 sm:px-6 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+                        <div className="flex items-start sm:items-center gap-2.5 min-w-0">
+                          <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5 sm:mt-0" />
+                          <p className="text-xs text-amber-950 leading-relaxed">
+                            Drawer cash is <strong className="font-mono tabular-nums">{currency} {liveStats.expectedCash.toLocaleString(undefined, { maximumFractionDigits: 0 })}</strong> (above your {currency} {safeDropThreshold.toLocaleString()} alert level). Consider moving excess cash to the safe.
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setDropAmount(suggestedDrop > 0 ? String(suggestedDrop) : '');
+                            setDropWarningConfirmed(false);
+                            setIsDropModalOpen(true);
+                          }}
+                          className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 min-h-[38px] rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-semibold transition cursor-pointer whitespace-nowrap shrink-0"
+                        >
+                          <ArrowDownRight className="w-3.5 h-3.5 shrink-0" />
+                          <span>
+                            {suggestedDrop > 0
+                              ? `Record Drop (${currency} ${suggestedDrop.toLocaleString()})`
+                              : 'Record Safe Drop'}
+                          </span>
+                        </button>
+                      </div>
+                    );
+                  })()}
                 </section>
 
                 {/* Activity Ledgers Grid: Expenses & Cash Drops */}
@@ -962,32 +1267,257 @@ export const ShiftManagementView: React.FC = () => {
         ) : (
           <div className="space-y-6">
           {/* ================= SHIFT AUDIT HISTORY TAB ================= */}
-          <div className="bg-white rounded-2xl p-5 sm:p-6 border border-slate-200 space-y-4">
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+          <div className="bg-white rounded-2xl p-4 sm:p-6 border border-slate-200 space-y-4">
+            <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
               <div>
                 <h2 className="text-base sm:text-lg font-bold text-slate-900 tracking-tight">
-                  Past Shift Reconciliations & Z-Reports
+                  Past Shift Reconciliations &amp; Z-Reports
                 </h2>
                 <p className="text-xs text-slate-500">
                   Archived cash register sessions, operator variances, and verified Z-reports.
                 </p>
               </div>
 
-              {/* Search Bar */}
-              <div className="relative max-w-xs w-full">
-                <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-                <input
-                  type="text"
-                  value={historySearchQuery}
-                  onChange={(e) => setHistorySearchQuery(e.target.value)}
-                  placeholder="Search shift #, cashier, terminal..."
-                  className="w-full pl-9 pr-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-800 focus:bg-white focus:outline-hidden focus:border-blue-600"
-                />
+              <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+                {/* Search Bar */}
+                <div className="relative sm:w-64 w-full">
+                  <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    type="text"
+                    value={historySearchQuery}
+                    onChange={(e) => setHistorySearchQuery(e.target.value)}
+                    placeholder="Search shift #, cashier, note..."
+                    className="w-full pl-9 pr-3 py-2 min-h-[38px] bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-800 focus:bg-white focus:outline-hidden focus:border-blue-600"
+                  />
+                </div>
+
+                {/* CSV Export */}
+                <button
+                  type="button"
+                  onClick={handleExportHistoryCsv}
+                  disabled={filteredHistory.length === 0}
+                  className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 min-h-[38px] rounded-xl border border-slate-200 bg-white hover:bg-slate-50 disabled:opacity-40 text-xs font-semibold text-slate-700 transition cursor-pointer whitespace-nowrap shrink-0"
+                >
+                  <Download className="w-3.5 h-3.5 shrink-0" />
+                  <span>Export CSV</span>
+                </button>
               </div>
             </div>
 
-            {/* Shifts Table */}
-            <div className="overflow-x-auto rounded-xl border border-slate-200">
+            {/* Variance Summary Strip */}
+            <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 bg-slate-50 border border-slate-200/80 rounded-xl p-3.5 sm:p-4">
+              <div>
+                <div className="text-[11px] font-medium text-slate-500">Shifts Shown</div>
+                <div className="text-lg font-bold font-mono tabular-nums text-slate-900 mt-0.5">
+                  {historySummary.count}
+                </div>
+                <div className="text-[11px] text-slate-500 tabular-nums">
+                  {historySummary.shortCount} short · {historySummary.overCount} over
+                </div>
+              </div>
+
+              <div>
+                <div className="text-[11px] font-medium text-slate-500">Gross Sales</div>
+                <div className="text-lg font-bold font-mono tabular-nums text-slate-900 mt-0.5 truncate">
+                  {currency} {historySummary.totalSales.toLocaleString(undefined, { maximumFractionDigits: 0 })}
+                </div>
+                <div className="text-[11px] text-slate-500">Filtered period</div>
+              </div>
+
+              <div>
+                <div className="text-[11px] font-medium text-slate-500">Total Cash Drops</div>
+                <div className="text-lg font-bold font-mono tabular-nums text-slate-900 mt-0.5 truncate">
+                  {currency} {historySummary.totalDrops.toLocaleString(undefined, { maximumFractionDigits: 0 })}
+                </div>
+                <div className="text-[11px] text-slate-500">Moved to safe</div>
+              </div>
+
+              <div>
+                <div className="text-[11px] font-medium text-slate-500">Net Variance</div>
+                <div
+                  className={`text-lg font-bold font-mono tabular-nums mt-0.5 truncate ${
+                    Math.abs(historySummary.netVariance) < 0.01
+                      ? 'text-emerald-700'
+                      : historySummary.netVariance < 0
+                      ? 'text-rose-700'
+                      : 'text-blue-700'
+                  }`}
+                >
+                  {historySummary.netVariance > 0 ? '+' : ''}
+                  {currency} {historySummary.netVariance.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                </div>
+                <div className="text-[11px] text-slate-500">
+                  {Math.abs(historySummary.netVariance) < 0.01
+                    ? 'Balanced overall'
+                    : historySummary.netVariance < 0
+                    ? 'Net shortage'
+                    : 'Net overage'}
+                </div>
+              </div>
+            </div>
+
+            {/* Variance Filter Tabs */}
+            <div className="flex items-center gap-1 overflow-x-auto bg-slate-100 rounded-xl p-1 border border-slate-200 w-full sm:w-fit text-xs font-semibold">
+              {(
+                [
+                  { id: 'all', label: `All (${historyCounts.all})`, activeClass: 'bg-white text-slate-900 border border-slate-200 shadow-xs' },
+                  { id: 'balanced', label: `Balanced (${historyCounts.balanced})`, activeClass: 'bg-white text-emerald-700 border border-emerald-200 shadow-xs' },
+                  { id: 'short', label: `Short (${historyCounts.short})`, activeClass: 'bg-white text-rose-700 border border-rose-200 shadow-xs' },
+                  { id: 'over', label: `Over (${historyCounts.over})`, activeClass: 'bg-white text-blue-700 border border-blue-200 shadow-xs' },
+                ] as const
+              ).map((tab) => (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => setHistoryVarianceFilter(tab.id)}
+                  className={`min-h-[34px] px-3 rounded-lg transition cursor-pointer shrink-0 whitespace-nowrap tabular-nums ${
+                    historyVarianceFilter === tab.id
+                      ? tab.activeClass
+                      : 'text-slate-600 hover:text-slate-900 border border-transparent'
+                  }`}
+                >
+                  {tab.label}
+                </button>
+              ))}
+            </div>
+
+            {/* Mobile Shift History Cards (< md) */}
+            <div className="md:hidden space-y-2.5">
+              {filteredHistory.length === 0 ? (
+                <div className="py-10 text-center text-xs text-slate-500 border border-slate-200 rounded-xl bg-slate-50/50">
+                  {historySearchQuery.trim() || historyVarianceFilter !== 'all'
+                    ? 'No shift records match your current filter.'
+                    : 'Completed shifts and Z-reports will appear here after your first shift is closed.'}
+                </div>
+              ) : (
+                filteredHistory.map((s) => {
+                  const variance = s.cashVariance !== undefined ? s.cashVariance : 0;
+                  const isBalanced = Math.abs(variance) < 0.01;
+                  const totalSales =
+                    typeof s.totalSales === 'number'
+                      ? s.totalSales
+                      : Number(s.cashSales || 0) + Number(s.mpesaSales || 0) + Number(s.cardSales || 0);
+                  return (
+                    <div
+                      key={s.id}
+                      className="rounded-xl border border-slate-200 p-3.5 bg-white space-y-2.5"
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0">
+                          <div className="text-sm font-bold text-slate-900 tabular-nums">
+                            #{s.shiftNumber}
+                            {s.status === 'interrupted' && (
+                              <span className="ml-1.5 text-[11px] font-medium text-amber-700">· Interrupted</span>
+                            )}
+                          </div>
+                          <div className="text-[11px] text-slate-500 truncate mt-0.5">
+                            {s.cashierName} · {s.terminalName}
+                          </div>
+                          <div className="text-[11px] text-slate-400 tabular-nums mt-0.5">
+                            {new Date(s.openedAt).toLocaleDateString()}{' '}
+                            {new Date(s.openedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                            {' – '}
+                            {s.closedAt ? new Date(s.closedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : 'Open'}
+                          </div>
+                        </div>
+
+                        <div className="text-right shrink-0">
+                          <div className="text-[10px] font-medium text-slate-400 uppercase">Variance</div>
+                          {isBalanced ? (
+                            <span className="inline-flex items-center gap-1 text-xs font-bold text-emerald-700">
+                              <CheckCircle2 className="w-3.5 h-3.5" />
+                              <span>Balanced</span>
+                            </span>
+                          ) : (
+                            <span className={`text-sm font-bold font-mono tabular-nums ${variance < 0 ? 'text-rose-700' : 'text-blue-700'}`}>
+                              {variance > 0 ? '+' : ''}
+                              {currency} {variance.toFixed(2)}
+                            </span>
+                          )}
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-3 gap-2 pt-2 border-t border-slate-100 text-[11px] tabular-nums">
+                        <div>
+                          <span className="text-slate-400 block">Total Sales</span>
+                          <span className="font-mono font-semibold text-slate-900">
+                            {currency} {totalSales.toLocaleString(undefined, { maximumFractionDigits: 0 })}
+                          </span>
+                        </div>
+                        <div>
+                          <span className="text-slate-400 block">Cash Sales</span>
+                          <span className="font-mono font-semibold text-emerald-700">
+                            {currency} {(s.cashSales || 0).toLocaleString(undefined, { maximumFractionDigits: 0 })}
+                          </span>
+                        </div>
+                        <div className="text-right">
+                          <span className="text-slate-400 block">Counted</span>
+                          <span className="font-mono font-semibold text-slate-900">
+                            {currency} {(s.closingCountedCash || 0).toLocaleString(undefined, { maximumFractionDigits: 0 })}
+                          </span>
+                        </div>
+                      </div>
+
+                      {s.closingNotes && (
+                        <p className="text-[11px] text-slate-600 bg-slate-50 rounded-lg px-2.5 py-1.5 leading-snug">
+                          {s.closingNotes}
+                        </p>
+                      )}
+
+                      <div className="flex items-center justify-end gap-1.5 pt-1 border-t border-slate-100">
+                        <a
+                          href={buildWhatsAppShareUrl(
+                            buildShiftSummarySnapshotFromShift({
+                              shift: s,
+                              businessName: currentBusiness?.name || 'SokoPoS Store',
+                              locationName: s.locationName || currentLocation.name,
+                            }),
+                            managerWhatsappPhone,
+                            currency,
+                            false
+                          )}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="min-h-[38px] px-2.5 rounded-lg text-emerald-700 hover:bg-emerald-50 inline-flex items-center gap-1 text-xs font-semibold transition"
+                        >
+                          <MessageSquare className="w-3.5 h-3.5" />
+                          <span>WhatsApp</span>
+                        </a>
+                        {canSendSummaries && (
+                          <button
+                            type="button"
+                            disabled={sendingShiftId === s.id}
+                            onClick={() => handleEmailSingleShift(s)}
+                            className="min-h-[38px] px-2.5 rounded-lg text-indigo-600 hover:bg-indigo-50 inline-flex items-center gap-1 text-xs font-semibold transition cursor-pointer disabled:opacity-50"
+                          >
+                            {sendingShiftId === s.id ? (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            ) : (
+                              <Mail className="w-3.5 h-3.5" />
+                            )}
+                            <span>Email</span>
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSelectedSlipShift(s);
+                            setIsMidShiftAuditSlip(s.status === 'open');
+                            setIsSlipModalOpen(true);
+                          }}
+                          className="min-h-[38px] px-3 rounded-lg bg-blue-50 text-blue-700 hover:bg-blue-100 text-xs font-semibold transition cursor-pointer whitespace-nowrap"
+                        >
+                          View Slip
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })
+              )}
+            </div>
+
+            {/* Desktop Shifts Table (md+) */}
+            <div className="hidden md:block overflow-x-auto rounded-xl border border-slate-200">
               <table className="w-full text-left text-xs">
                 <thead className="bg-slate-50 text-[11px] font-semibold text-slate-600 border-b border-slate-200">
                   <tr>
@@ -1006,8 +1536,8 @@ export const ShiftManagementView: React.FC = () => {
                   {filteredHistory.length === 0 ? (
                     <FlipTableRow key="empty-shifts">
                       <td colSpan={9} className="py-10 text-center text-slate-500">
-                        {historySearchQuery.trim()
-                          ? 'No shift records match your search query.'
+                        {historySearchQuery.trim() || historyVarianceFilter !== 'all'
+                          ? 'No shift records match your current filter.'
                           : 'Completed shifts and Z-reports will appear here after your first shift is closed.'}
                       </td>
                     </FlipTableRow>
@@ -1598,18 +2128,30 @@ export const ShiftManagementView: React.FC = () => {
 
               {/* Physical Cash Count Input */}
               <div>
-                <div className="flex items-center justify-between mb-1.5">
+                <div className="flex flex-wrap items-center justify-between gap-2 mb-1.5">
                   <label className="text-xs font-black uppercase tracking-wider text-slate-800">
                     Actual Physical Counted Cash ({currency})
                   </label>
-                  <button
-                    type="button"
-                    onClick={() => setIsCloseDenomActive(!isCloseDenomActive)}
-                    className="text-xs font-bold text-blue-600 hover:text-blue-700 cursor-pointer flex items-center gap-1"
-                  >
-                    <Calculator className="w-3.5 h-3.5" />
-                    <span>{isCloseDenomActive ? 'Hide Denominations' : 'Count Notes & Coins'}</span>
-                  </button>
+                  <div className="flex items-center gap-3">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setCountedCashInput(liveStats.expectedCash.toFixed(2));
+                        setCloseDenoms({});
+                      }}
+                      className="text-xs font-bold text-emerald-700 hover:text-emerald-800 cursor-pointer whitespace-nowrap"
+                    >
+                      Match Expected
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setIsCloseDenomActive(!isCloseDenomActive)}
+                      className="text-xs font-bold text-blue-600 hover:text-blue-700 cursor-pointer flex items-center gap-1 whitespace-nowrap"
+                    >
+                      <Calculator className="w-3.5 h-3.5" />
+                      <span>{isCloseDenomActive ? 'Hide Denominations' : 'Count Notes & Coins'}</span>
+                    </button>
+                  </div>
                 </div>
 
                 <div className="relative">
@@ -1624,7 +2166,7 @@ export const ShiftManagementView: React.FC = () => {
                     value={countedCashInput}
                     onChange={(e) => setCountedCashInput(e.target.value)}
                     placeholder="Enter physical cash in drawer"
-                    className="w-full pl-14 pr-4 py-3 bg-white border-2 border-slate-300 rounded-2xl text-lg font-black text-slate-900 focus:outline-hidden focus:border-blue-600 focus:ring-4 focus:ring-blue-100 transition"
+                    className="w-full pl-14 pr-4 py-3 bg-white border-2 border-slate-300 rounded-2xl text-lg font-black text-slate-900 font-mono tabular-nums focus:outline-hidden focus:border-blue-600 focus:ring-4 focus:ring-blue-100 transition"
                   />
                 </div>
               </div>
@@ -1633,7 +2175,7 @@ export const ShiftManagementView: React.FC = () => {
               {isCloseDenomActive && (
                 <div className="bg-slate-50 p-4 rounded-2xl border border-slate-200 space-y-2">
                   <div className="text-[11px] font-bold text-slate-600 mb-1">
-                    Count Notes & Coins (Sums directly into counted cash):
+                    Count Notes &amp; Coins (Sums directly into counted cash):
                   </div>
                   <div className="grid grid-cols-3 gap-2">
                     {DENOMINATIONS.map((d) => (
@@ -1645,7 +2187,7 @@ export const ShiftManagementView: React.FC = () => {
                           value={closeDenoms[String(d.value)] || ''}
                           onChange={(e) => handleCloseDenomChange(String(d.value), parseInt(e.target.value) || 0)}
                           placeholder="0"
-                          className="w-full px-2 py-1 bg-slate-50 border border-slate-300 rounded-lg text-xs font-black text-right"
+                          className="w-full px-2 py-1 bg-slate-50 border border-slate-300 rounded-lg text-xs font-black font-mono tabular-nums text-right"
                         />
                       </div>
                     ))}
@@ -1656,7 +2198,7 @@ export const ShiftManagementView: React.FC = () => {
               {/* Real-time Variance Feedback Card */}
               {countedCashInput !== '' && (
                 <div
-                  className={`p-4 rounded-2xl border text-xs flex items-center justify-between ${
+                  className={`p-4 rounded-2xl border text-xs flex items-center justify-between gap-3 ${
                     Math.abs(parseFloat(countedCashInput) - liveStats.expectedCash) < 0.01
                       ? 'bg-emerald-50 border-emerald-300 text-emerald-900'
                       : parseFloat(countedCashInput) < liveStats.expectedCash
@@ -1664,13 +2206,13 @@ export const ShiftManagementView: React.FC = () => {
                       : 'bg-blue-50 border-blue-300 text-blue-900'
                   }`}
                 >
-                  <div className="flex items-center gap-2">
+                  <div className="flex items-center gap-2 min-w-0">
                     {Math.abs(parseFloat(countedCashInput) - liveStats.expectedCash) < 0.01 ? (
                       <CheckCircle2 className="w-5 h-5 text-emerald-600 shrink-0" />
                     ) : (
                       <AlertTriangle className="w-5 h-5 text-amber-600 shrink-0" />
                     )}
-                    <div>
+                    <div className="min-w-0">
                       <div className="font-bold text-sm">
                         {Math.abs(parseFloat(countedCashInput) - liveStats.expectedCash) < 0.01
                           ? 'Zero Variance (Perfect Balance)'
@@ -1681,14 +2223,14 @@ export const ShiftManagementView: React.FC = () => {
                       <div className="text-[11px] opacity-80">
                         {Math.abs(parseFloat(countedCashInput) - liveStats.expectedCash) < 0.01
                           ? 'Drawer matches expected cash balance to the cent.'
-                          : 'Explanation note required before closing.'}
+                          : 'Pick a quick reason below or explain in closing notes.'}
                       </div>
                     </div>
                   </div>
 
-                  <div className="text-right">
+                  <div className="text-right shrink-0">
                     <span className="text-[10px] uppercase font-bold block opacity-70">Variance</span>
-                    <span className="font-mono font-black text-base">
+                    <span className="font-mono font-black text-base tabular-nums">
                       {parseFloat(countedCashInput) - liveStats.expectedCash >= 0 ? '+' : ''}
                       {currency} {(parseFloat(countedCashInput) - liveStats.expectedCash).toFixed(2)}
                     </span>
@@ -1696,11 +2238,109 @@ export const ShiftManagementView: React.FC = () => {
                 </div>
               )}
 
-              {/* Variance explanation note if variance exists */}
+              {/* Next-Shift Float Kept vs Safe Deposit Calculator */}
+              {countedCashInput !== '' && !Number.isNaN(parseFloat(countedCashInput)) && (() => {
+                const countedNum = Math.max(0, parseFloat(countedCashInput));
+                const rawFloat = parseFloat(nextShiftFloatInput);
+                const floatKept = Number.isNaN(rawFloat) ? 0 : Math.min(countedNum, Math.max(0, rawFloat));
+                const safeDeposit = Math.max(0, Number((countedNum - floatKept).toFixed(2)));
+                const openingVal = activeShift?.openingFloat ?? 0;
+
+                return (
+                  <div className="bg-slate-50 p-4 rounded-2xl border border-slate-200 space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <h4 className="text-xs font-bold text-slate-900">
+                          Next-Shift Float vs Safe Deposit
+                        </h4>
+                        <p className="text-[11px] text-slate-500">
+                          Split counted cash into tomorrow&apos;s drawer float and tonight&apos;s safe deposit.
+                        </p>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1">
+                        {[
+                          { label: '0', value: 0 },
+                          ...(openingVal > 0 ? [{ label: `Opening`, value: openingVal }] : []),
+                          { label: '2k', value: 2000 },
+                          { label: '5k', value: 5000 },
+                        ].map((preset) => (
+                          <button
+                            key={preset.label}
+                            type="button"
+                            onClick={() => setNextShiftFloatInput(String(preset.value))}
+                            className={`px-2 py-1 rounded-lg text-[11px] font-semibold transition cursor-pointer ${
+                              Math.abs(floatKept - preset.value) < 0.01
+                                ? 'bg-slate-900 text-white'
+                                : 'bg-white border border-slate-200 text-slate-700 hover:bg-slate-100'
+                            }`}
+                          >
+                            {preset.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <div className="bg-white rounded-xl border border-slate-200 p-3">
+                        <label
+                          htmlFor="next-shift-float-input"
+                          className="block text-[11px] font-semibold text-slate-500 mb-1"
+                        >
+                          Keep in Drawer (Next Float)
+                        </label>
+                        <div className="flex items-center gap-1.5">
+                          <span className="text-xs font-bold text-slate-400">{currency}</span>
+                          <input
+                            id="next-shift-float-input"
+                            type="number"
+                            min="0"
+                            step="10"
+                            value={nextShiftFloatInput}
+                            onChange={(e) => setNextShiftFloatInput(e.target.value)}
+                            className="w-full font-mono text-sm font-bold text-slate-900 tabular-nums focus:outline-hidden"
+                          />
+                        </div>
+                      </div>
+
+                      <div className="bg-emerald-50 rounded-xl border border-emerald-200 p-3 flex flex-col justify-center">
+                        <span className="text-[11px] font-semibold text-emerald-800">
+                          Deposit to Safe / Bank
+                        </span>
+                        <span className="font-mono text-lg font-black text-emerald-900 tabular-nums mt-0.5">
+                          {currency} {safeDeposit.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })()}
+
+              {/* Quick Variance Reason Chips + Closing Notes */}
               <div>
-                <label className="block text-xs font-bold text-slate-700 mb-1">
-                  Closing Notes / Variance Reason {Math.abs(parseFloat(countedCashInput || '0') - liveStats.expectedCash) > 0.01 && <span className="text-rose-600">*</span>}
+                <label className="block text-xs font-bold text-slate-700 mb-1.5">
+                  Closing Notes / Variance Reason {countedCashInput !== '' && Math.abs(parseFloat(countedCashInput || '0') - liveStats.expectedCash) > 0.01 && <span className="text-rose-600">*</span>}
                 </label>
+                {countedCashInput !== '' && Math.abs(parseFloat(countedCashInput || '0') - liveStats.expectedCash) > 0.01 && (
+                  <div className="flex flex-wrap gap-1.5 mb-2">
+                    {VARIANCE_REASON_CHIPS.map((reason) => {
+                      const isSelected = closingNotes.trim() === reason;
+                      return (
+                        <button
+                          key={reason}
+                          type="button"
+                          onClick={() => setClosingNotes(reason)}
+                          className={`min-h-[32px] px-2.5 rounded-lg text-[11px] font-semibold transition cursor-pointer ${
+                            isSelected
+                              ? 'bg-slate-900 text-white'
+                              : 'bg-slate-100 hover:bg-slate-200 text-slate-700'
+                          }`}
+                        >
+                          {reason}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
                 <textarea
                   rows={2}
                   value={closingNotes}

@@ -1,7 +1,6 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
 import {
   Check,
-  Zap,
   ShieldCheck,
   AlertCircle,
   Phone,
@@ -786,54 +785,24 @@ export const SubscriptionActivationModal: React.FC<SubscriptionActivationModalPr
       backdropClassName="bg-slate-950/65 dark:bg-slate-950/85 soko-frosted-backdrop"
       panelClassName="relative z-10 w-full max-w-2xl my-auto"
     >
-      <div className="bg-white rounded-3xl w-full max-w-2xl shadow-2xl border border-slate-200 flex flex-col max-h-[94vh] overflow-hidden text-slate-800">
-        {/* Modal Header */}
-        <div className="px-6 py-4.5 bg-gradient-to-r from-slate-900 via-indigo-950 to-slate-900 text-white flex items-center justify-between shrink-0">
-          <div className="flex items-center gap-3">
-            <div className="p-2.5 bg-indigo-500/20 text-indigo-300 rounded-2xl border border-indigo-500/30">
-              {paymentStep === 'success' ? (
-                <CheckCircle2 className="w-5 h-5 text-emerald-400" />
-              ) : (
-                <Zap className="w-5 h-5 text-amber-400" />
-              )}
-            </div>
-            <div>
-              <div className="flex items-center gap-2">
-                <h2 className="text-base sm:text-lg font-black tracking-tight text-white">
-                  {paymentStep === 'success'
-                    ? `${currentBusiness?.name || 'Store'} Activated`
-                    : `Activate ${currentBusiness?.name || 'Store'}`}
-                </h2>
-                {paymentStep !== 'success' && (
-                  <span className="px-2 py-0.5 rounded-full text-[10px] font-black uppercase bg-amber-400 text-slate-950 tracking-wider">
-                    Required to Ring Sales
-                  </span>
-                )}
-              </div>
-              <p className="text-xs text-slate-300">
-                {paymentStep === 'success'
-                  ? 'Your subscription payment has been verified and synced across registers.'
-                  : 'Setup is complete! Select a package to tender live sales, print KRA receipts, and sync registers.'}
-              </p>
-            </div>
-          </div>
-
-          <button
-            type="button"
-            onClick={handleCloseModal}
-            className="p-1.5 text-slate-400 hover:text-white hover:bg-white/10 rounded-xl transition cursor-pointer"
-            title={
-              paymentStep === 'pending'
-                ? 'Minimize to banner (payment verification continues live)'
-                : 'Close modal'
-            }
-          >
-            <X className="w-5 h-5" />
-          </button>
-        </div>
+      <div className="relative bg-white rounded-3xl w-full max-w-2xl shadow-2xl border border-slate-200 flex flex-col max-h-[94vh] overflow-hidden text-slate-800">
+        {/* Close Button */}
+        <button
+          type="button"
+          onClick={handleCloseModal}
+          aria-label="Close modal"
+          className="absolute top-3.5 right-3.5 z-10 p-2 text-slate-500 hover:text-slate-900 hover:bg-slate-100 rounded-xl transition cursor-pointer"
+          title={
+            paymentStep === 'pending'
+              ? 'Minimize to banner (payment verification continues live)'
+              : 'Close modal'
+          }
+        >
+          <X className="w-5 h-5" />
+        </button>
 
         {/* Modal Body */}
-        <div className="p-5 sm:p-6 overflow-y-auto space-y-5 flex-1 text-xs">
+        <div className="px-5 pb-5 pt-12 sm:px-6 sm:pb-6 sm:pt-12 overflow-y-auto space-y-5 flex-1 text-xs">
           {paymentStep === 'pending' ? (
             <div className="py-8 px-4 text-center space-y-4">
               <div className="relative inline-flex items-center justify-center">
