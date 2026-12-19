@@ -19,7 +19,6 @@ const SECTION_NAV_ITEMS: { id: string; label: string }[] = [
   { id: 'solutions', label: 'Solutions' },
   { id: 'payments', label: 'Platform' },
   { id: 'hardware', label: 'Hardware' },
-  { id: 'compare', label: 'Compare' },
 ];
 
 export const PublicSiteHeader: React.FC<PublicSiteHeaderProps> = ({
@@ -112,7 +111,7 @@ export const PublicSiteHeader: React.FC<PublicSiteHeaderProps> = ({
         <div className="flex items-center gap-2 sm:gap-2.5 shrink-0">
           <PWAInstallButton variant="compact" className="hidden sm:inline-flex" />
 
-          {isLoggedIn ? (
+          {isLoggedIn && (
             <button
               type="button"
               id={terminalButtonId}
@@ -123,15 +122,6 @@ export const PublicSiteHeader: React.FC<PublicSiteHeaderProps> = ({
               <span className="hidden sm:inline">Open Till</span>
               <span className="sm:hidden">Till</span>
               <ArrowRight className="w-3.5 h-3.5 shrink-0" />
-            </button>
-          ) : (
-            <button
-              type="button"
-              id={loginButtonId}
-              onClick={onAuthAction}
-              className="inline-flex items-center px-3.5 sm:px-4 py-2 min-h-[40px] rounded-xl bg-[#28a745] hover:bg-[#218838] text-white font-bold text-xs shadow-md shadow-emerald-500/20 transition cursor-pointer whitespace-nowrap shrink-0"
-            >
-              Sign In
             </button>
           )}
 

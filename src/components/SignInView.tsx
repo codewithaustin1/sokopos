@@ -2467,11 +2467,10 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
 
                     <button
                       type="button"
-                      className="inline-flex items-center justify-center gap-2 px-6 py-3 min-h-[44px] rounded-full bg-white/90 hover:bg-white text-[#090d16] border border-[#090d16] text-sm font-bold transition cursor-pointer whitespace-nowrap shrink-0 w-full sm:w-auto"
+                      className="inline-flex items-center justify-center px-6 py-3 min-h-[44px] rounded-full bg-white/90 hover:bg-white text-[#090d16] border border-[#090d16] text-sm font-bold transition cursor-pointer whitespace-nowrap shrink-0 w-full sm:w-auto"
                       onClick={() => openAuthModal('owner')}
                     >
-                      <span>Create free shop account</span>
-                      <ArrowRight className="w-4 h-4 shrink-0" />
+                      <span>Log in</span>
                     </button>
                   </div>
 
