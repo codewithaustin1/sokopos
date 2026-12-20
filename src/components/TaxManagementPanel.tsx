@@ -18,6 +18,7 @@ import {
 import { usePos } from '../context/PosContext';
 import { TaxRule, BusinessTaxSettings, TaxScope } from '../types';
 import { DEFAULT_TAX_SETTINGS, DEFAULT_TAX_RULES, resolveDynamicTaxRate } from '../utils/taxResolver';
+import { safeExternalHttpUrl } from '../utils/urlSafety';
 import {
   digitaxService,
   DigitaxApiError,
@@ -1169,9 +1170,9 @@ export const TaxManagementPanel: React.FC = () => {
                       {sale.customer_tin ? ` · Buyer ${sale.customer_tin}` : ''}
                     </div>
                   </div>
-                  {sale.etims_url && (
+                  {safeExternalHttpUrl(sale.etims_url) && (
                     <a
-                      href={sale.etims_url}
+                      href={safeExternalHttpUrl(sale.etims_url) || '#'}
                       target="_blank"
                       rel="noopener noreferrer"
                       className="inline-flex items-center gap-1 text-xs font-medium text-blue-600 dark:text-blue-400 hover:underline shrink-0 whitespace-nowrap"

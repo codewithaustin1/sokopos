@@ -16,6 +16,11 @@ import {
   RefreshCw,
   Lock,
   ShieldCheck,
+  Copy,
+  Check,
+  MessageCircle,
+  ClipboardList,
+  Clock,
 } from 'lucide-react';
 import { Customer } from '../types';
 import { usePos } from '../context/PosContext';
@@ -23,6 +28,7 @@ import { useCheckout } from '../context/CheckoutContext';
 import { CustomerFormModal } from './CustomerFormModal';
 import { CustomerCreditAdjustmentModal } from './CustomerCreditAdjustmentModal';
 import { CustomerDetailModal } from './CustomerDetailModal';
+import { DebtCollectionDrawer } from './customers/DebtCollectionDrawer';
 import {
   FlipList,
   FlipItem,
@@ -37,6 +43,15 @@ import {
   maskAddress,
   maskKraPin,
 } from '../utils/privacyAndKraSecurity';
+import { resolveEffectiveManualMpesa } from '../utils/manualMpesaConfig';
+import {
+  buildDebtPlansAndSummary,
+  buildWhatsAppDebtUrl,
+  formatDebtAlertLabel,
+  formatPaymentInstructions,
+  formatSingleDebtReminderText,
+} from '../utils/debtReminderPlanner';
+import { Haptics } from '../utils/haptics';
 
 interface CustomerManagementViewProps {
   onAssignCustomerToCart?: (customer: Customer) => void;
@@ -86,7 +101,43 @@ export const CustomerManagementView: React.FC<CustomerManagementViewProps> = ({
   const [isDetailModalOpen, setIsDetailModalOpen] = useState(false);
   const [customerForDetail, setCustomerForDetail] = useState<Customer | null>(null);
 
+  const [isDebtDrawerOpen, setIsDebtDrawerOpen] = useState(false);
+  const [copiedCustomerId, setCopiedCustomerId] = useState<string | null>(null);
+
   const customerList = customers || [];
+
+  const effectiveManualMpesa = useMemo(
+    () => resolveEffectiveManualMpesa(currentBusiness, currentLocation),
+    [currentBusiness, currentLocation]
+  );
+
+  const paymentInstructions = useMemo(
+    () =>
+      formatPaymentInstructions(
+        effectiveManualMpesa,
+        currentLocation?.phone || currentBusiness?.phone
+      ),
+    [effectiveManualMpesa, currentLocation?.phone, currentBusiness?.phone]
+  );
+
+  const { plans: debtPlans, planById: debtPlanById, summary: debtSummary } = useMemo(
+    () => buildDebtPlansAndSummary(customerList),
+    [customerList]
+  );
+
+  const handleCopyReminder = async (cust: Customer, message: string) => {
+    try {
+      await navigator.clipboard.writeText(message);
+      Haptics.light();
+      setCopiedCustomerId(cust.id);
+      showToast(`Copied reminder for ${cust.name}`, 'success');
+      window.setTimeout(() => {
+        setCopiedCustomerId((prev) => (prev === cust.id ? null : prev));
+      }, 1800);
+    } catch {
+      showToast('Could not copy reminder automatically.', 'warning');
+    }
+  };
 
   // Always resolve latest customer data from list so modals stay in sync after actions
   const activeCustomerForDetail = useMemo(() => {
@@ -150,6 +201,9 @@ export const CustomerManagementView: React.FC<CustomerManagementViewProps> = ({
         if (selectedTagFilter === 'has_debt') {
           return (c.storeCreditBalance || 0) < 0;
         }
+        if (selectedTagFilter === 'over_limit') {
+          return Boolean(debtPlanById.get(c.id)?.isOverLimit);
+        }
         if (selectedTagFilter === 'prepaid_credit') {
           return (c.storeCreditBalance || 0) > 0;
         }
@@ -184,7 +238,7 @@ export const CustomerManagementView: React.FC<CustomerManagementViewProps> = ({
             return 0;
         }
       });
-  }, [customers, searchQuery, selectedTagFilter, sortBy]);
+  }, [customers, debtPlanById, searchQuery, selectedTagFilter, sortBy]);
 
   const handleAssignAndCheckout = (cust: Customer) => {
     setSelectedCustomer(cust);
@@ -328,6 +382,27 @@ export const CustomerManagementView: React.FC<CustomerManagementViewProps> = ({
 
             <button
               type="button"
+              id="customer-view-debt-collection-btn"
+              onClick={() => {
+                if (!requireCapability('loyaltyAndStoreCredit')) return;
+                setIsDebtDrawerOpen(true);
+              }}
+              className={`min-h-[40px] px-3 py-2 font-semibold text-xs rounded-lg border transition inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap tabular-nums ${
+                debtSummary.overLimitCount > 0
+                  ? 'bg-red-50 hover:bg-red-100 text-red-800 border-red-200'
+                  : 'bg-white hover:bg-slate-50 text-slate-700 border-slate-300'
+              }`}
+              title="Open Debt Collection list with Copy, Print, and WhatsApp reminders"
+            >
+              <ClipboardList className="w-3.5 h-3.5 shrink-0" />
+              <span>
+                Debt List{debtSummary.debtCount > 0 ? ` (${debtSummary.debtCount})` : ''}
+              </span>
+              {!hasLoyaltyAndCredit && <Lock className="w-3 h-3 text-slate-400 shrink-0" />}
+            </button>
+
+            <button
+              type="button"
               id="customer-view-loyalty-settings-btn"
               onClick={() => {
                 if (!requireCapability('loyaltyAndStoreCredit')) return;
@@ -386,8 +461,10 @@ export const CustomerManagementView: React.FC<CustomerManagementViewProps> = ({
               <div className="text-base sm:text-xl font-bold font-mono tabular-nums text-red-700 mt-0.5 truncate">
                 {currentLocation.currency} {stats.totalDebt.toFixed(2)}
               </div>
-              <div className="text-[11px] text-slate-500 mt-0.5 truncate">
-                {stats.debtCustomerCount} client{stats.debtCustomerCount !== 1 ? 's' : ''} on tab
+              <div className="text-[11px] text-slate-500 mt-0.5 truncate tabular-nums">
+                {stats.debtCustomerCount} on tab
+                {debtSummary.overLimitCount > 0 ? ` · ${debtSummary.overLimitCount} over/at limit` : ''}
+                {debtSummary.nearLimitCount > 0 ? ` · ${debtSummary.nearLimitCount} near` : ''}
               </div>
             </div>
             <div className="w-8 h-8 rounded-lg bg-red-50 text-red-600 flex items-center justify-center shrink-0" aria-hidden="true">
@@ -463,6 +540,17 @@ export const CustomerManagementView: React.FC<CustomerManagementViewProps> = ({
               }`}
             >
               Has Debt{stats.debtCustomerCount > 0 ? ` (${stats.debtCustomerCount})` : ''}
+            </button>
+            <button
+              type="button"
+              onClick={() => setSelectedTagFilter('over_limit')}
+              className={`min-h-[34px] px-2.5 py-1 rounded-md transition cursor-pointer whitespace-nowrap tabular-nums ${
+                selectedTagFilter === 'over_limit'
+                  ? 'bg-white text-rose-700 border border-slate-200'
+                  : 'text-slate-600 hover:text-rose-700 border border-transparent'
+              }`}
+            >
+              Over Limit{debtSummary.overLimitCount > 0 ? ` (${debtSummary.overLimitCount})` : ''}
             </button>
             <button
               type="button"
@@ -631,6 +719,26 @@ export const CustomerManagementView: React.FC<CustomerManagementViewProps> = ({
                         : isPiiRevealed
                         ? cust.phone
                         : maskPhoneNumber(cust.phone);
+                      const debtPlan = debtPlanById.get(cust.id);
+                      const alertLabel = debtPlan ? formatDebtAlertLabel(debtPlan) : null;
+                      const barWidth =
+                        debtPlan?.utilizationPct !== null && debtPlan?.utilizationPct !== undefined
+                          ? Math.min(100, Math.max(4, debtPlan.utilizationPct))
+                          : 0;
+                      const reminderMessage =
+                        hasDebt && debtPlan && !anonymized
+                          ? formatSingleDebtReminderText({
+                              plan: debtPlan,
+                              businessName: currentBusiness.name,
+                              branchName: currentLocation.name,
+                              currency: currentLocation.currency,
+                              paymentInstructions,
+                            })
+                          : '';
+                      const whatsappUrl =
+                        hasDebt && !anonymized && canRevealPii && reminderMessage
+                          ? buildWhatsAppDebtUrl(cust.phone, reminderMessage)
+                          : null;
 
                       return (
                         <FlipTableRow
@@ -658,11 +766,28 @@ export const CustomerManagementView: React.FC<CustomerManagementViewProps> = ({
                                 </span>
                               )}
                             </div>
-                            {cust.tags && cust.tags.length > 0 && (
-                              <div className="text-[11px] text-slate-500 mt-0.5 truncate max-w-[220px]">
-                                {cust.tags.join(' · ')}
-                              </div>
-                            )}
+                            <div className="flex items-center gap-1.5 text-[11px] text-slate-500 mt-0.5 truncate max-w-[240px]">
+                              {cust.tags && cust.tags.length > 0 && (
+                                <span className="truncate">{cust.tags.join(' · ')}</span>
+                              )}
+                              {hasDebt && debtPlan && (
+                                <>
+                                  {cust.tags && cust.tags.length > 0 && (
+                                    <span aria-hidden="true">·</span>
+                                  )}
+                                  <span
+                                    className={`inline-flex items-center gap-0.5 shrink-0 tabular-nums ${
+                                      debtPlan.isIdle14Plus
+                                        ? 'text-amber-700 font-semibold'
+                                        : 'text-slate-500'
+                                    }`}
+                                  >
+                                    <Clock className="w-3 h-3 shrink-0" />
+                                    {debtPlan.lastVisitLabel}
+                                  </span>
+                                </>
+                              )}
+                            </div>
                           </td>
 
                           <td className="py-2.5 px-3 align-middle font-mono tabular-nums text-slate-700 whitespace-nowrap">
@@ -679,13 +804,38 @@ export const CustomerManagementView: React.FC<CustomerManagementViewProps> = ({
                             )}
                           </td>
 
-                          <td className="py-2.5 px-3 align-middle text-right font-mono tabular-nums font-semibold whitespace-nowrap">
+                          <td className="py-2.5 px-3 align-middle text-right font-mono tabular-nums whitespace-nowrap">
                             {hasDebt ? (
-                              <span className="text-red-700">
-                                Owes {currentLocation.currency} {Math.abs(balance).toFixed(2)}
-                              </span>
+                              <div className="inline-flex flex-col items-end gap-1 min-w-[130px]">
+                                <span className="text-red-700 font-semibold">
+                                  Owes {currentLocation.currency} {Math.abs(balance).toFixed(2)}
+                                </span>
+                                {debtPlan && debtPlan.creditLimit > 0 && (
+                                  <div className="w-28 h-1.5 rounded-full bg-slate-200 overflow-hidden">
+                                    <div
+                                      className={`h-full rounded-full ${
+                                        debtPlan.isOverLimit
+                                          ? 'bg-red-600'
+                                          : debtPlan.isNearLimit
+                                          ? 'bg-amber-500'
+                                          : 'bg-blue-600'
+                                      }`}
+                                      style={{ width: `${barWidth}%` }}
+                                    />
+                                  </div>
+                                )}
+                                {alertLabel && (
+                                  <span
+                                    className={`text-[10px] font-sans font-semibold ${
+                                      debtPlan?.isOverLimit ? 'text-red-700' : 'text-amber-700'
+                                    }`}
+                                  >
+                                    {alertLabel}
+                                  </span>
+                                )}
+                              </div>
                             ) : balance > 0 ? (
-                              <span className="text-emerald-700">
+                              <span className="text-emerald-700 font-semibold">
                                 +{currentLocation.currency} {balance.toFixed(2)}
                               </span>
                             ) : (
@@ -721,6 +871,33 @@ export const CustomerManagementView: React.FC<CustomerManagementViewProps> = ({
                                   <ShoppingCart className="w-3.5 h-3.5 shrink-0" />
                                   <span>{isSelected ? 'Active' : 'Assign'}</span>
                                 </button>
+                              )}
+                              {hasDebt && !anonymized && reminderMessage && (
+                                <button
+                                  type="button"
+                                  onClick={() => void handleCopyReminder(cust, reminderMessage)}
+                                  className="min-w-[34px] min-h-[34px] inline-flex items-center justify-center rounded-md text-slate-500 hover:text-slate-900 hover:bg-slate-100 transition cursor-pointer"
+                                  title="Copy friendly debt reminder"
+                                  aria-label={`Copy debt reminder for ${cust.name}`}
+                                >
+                                  {copiedCustomerId === cust.id ? (
+                                    <Check className="w-3.5 h-3.5 text-emerald-600" />
+                                  ) : (
+                                    <Copy className="w-3.5 h-3.5" />
+                                  )}
+                                </button>
+                              )}
+                              {whatsappUrl && (
+                                <a
+                                  href={whatsappUrl}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="min-w-[34px] min-h-[34px] inline-flex items-center justify-center rounded-md text-emerald-700 hover:bg-emerald-50 transition"
+                                  title={`Send WhatsApp debt reminder to ${cust.name}`}
+                                  aria-label={`Send WhatsApp reminder to ${cust.name}`}
+                                >
+                                  <MessageCircle className="w-3.5 h-3.5" />
+                                </a>
                               )}
                               <button
                                 type="button"
@@ -784,6 +961,26 @@ export const CustomerManagementView: React.FC<CustomerManagementViewProps> = ({
                   : isPiiRevealed
                   ? cust.phone
                   : maskPhoneNumber(cust.phone);
+                const debtPlan = debtPlanById.get(cust.id);
+                const alertLabel = debtPlan ? formatDebtAlertLabel(debtPlan) : null;
+                const barWidth =
+                  debtPlan?.utilizationPct !== null && debtPlan?.utilizationPct !== undefined
+                    ? Math.min(100, Math.max(4, debtPlan.utilizationPct))
+                    : 0;
+                const reminderMessage =
+                  hasDebt && debtPlan && !anonymized
+                    ? formatSingleDebtReminderText({
+                        plan: debtPlan,
+                        businessName: currentBusiness.name,
+                        branchName: currentLocation.name,
+                        currency: currentLocation.currency,
+                        paymentInstructions,
+                      })
+                    : '';
+                const whatsappUrl =
+                  hasDebt && !anonymized && canRevealPii && reminderMessage
+                    ? buildWhatsAppDebtUrl(cust.phone, reminderMessage)
+                    : null;
 
                 return (
                   <FlipItem key={cust.id}>
@@ -791,6 +988,10 @@ export const CustomerManagementView: React.FC<CustomerManagementViewProps> = ({
                       className={`bg-white border rounded-xl p-3.5 space-y-3 ${
                         isSelected
                           ? 'border-blue-500 bg-blue-50/20'
+                          : debtPlan?.isOverLimit
+                          ? 'border-red-200'
+                          : debtPlan?.isNearLimit
+                          ? 'border-amber-200'
                           : 'border-slate-200'
                       }`}
                     >
@@ -835,9 +1036,20 @@ export const CustomerManagementView: React.FC<CustomerManagementViewProps> = ({
 
                       <div className="text-right shrink-0 font-mono tabular-nums text-xs font-bold">
                         {hasDebt ? (
-                          <span className="text-red-700">
-                            Owes {currentLocation.currency} {Math.abs(balance).toFixed(2)}
-                          </span>
+                          <div>
+                            <span className="text-red-700 block">
+                              Owes {currentLocation.currency} {Math.abs(balance).toFixed(2)}
+                            </span>
+                            {alertLabel && (
+                              <span
+                                className={`text-[10px] font-sans font-semibold block mt-0.5 ${
+                                  debtPlan?.isOverLimit ? 'text-red-700' : 'text-amber-700'
+                                }`}
+                              >
+                                {alertLabel}
+                              </span>
+                            )}
+                          </div>
                         ) : balance > 0 ? (
                           <span className="text-emerald-700">
                             +{currentLocation.currency} {balance.toFixed(2)}
@@ -847,6 +1059,64 @@ export const CustomerManagementView: React.FC<CustomerManagementViewProps> = ({
                         )}
                       </div>
                     </div>
+
+                    {hasDebt && debtPlan && (
+                      <div className="space-y-1.5 pt-1">
+                        {debtPlan.creditLimit > 0 && (
+                          <div className="w-full h-1.5 rounded-full bg-slate-100 overflow-hidden">
+                            <div
+                              className={`h-full rounded-full ${
+                                debtPlan.isOverLimit
+                                  ? 'bg-red-600'
+                                  : debtPlan.isNearLimit
+                                  ? 'bg-amber-500'
+                                  : 'bg-blue-600'
+                              }`}
+                              style={{ width: `${barWidth}%` }}
+                            />
+                          </div>
+                        )}
+                        <div className="flex items-center justify-between gap-2 text-[11px]">
+                          <span
+                            className={`inline-flex items-center gap-1 tabular-nums ${
+                              debtPlan.isIdle14Plus
+                                ? 'text-amber-700 font-semibold'
+                                : 'text-slate-500'
+                            }`}
+                          >
+                            <Clock className="w-3 h-3 shrink-0" />
+                            Last visit: {debtPlan.lastVisitLabel}
+                          </span>
+                          {!anonymized && reminderMessage && (
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              <button
+                                type="button"
+                                onClick={() => void handleCopyReminder(cust, reminderMessage)}
+                                className="min-h-[34px] px-2.5 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 text-[11px] font-semibold text-slate-700 inline-flex items-center gap-1 cursor-pointer"
+                              >
+                                {copiedCustomerId === cust.id ? (
+                                  <Check className="w-3 h-3 text-emerald-600 shrink-0" />
+                                ) : (
+                                  <Copy className="w-3 h-3 shrink-0" />
+                                )}
+                                <span>{copiedCustomerId === cust.id ? 'Copied' : 'Copy'}</span>
+                              </button>
+                              {whatsappUrl && (
+                                <a
+                                  href={whatsappUrl}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="min-h-[34px] px-2.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-[11px] font-semibold text-white inline-flex items-center gap-1"
+                                >
+                                  <MessageCircle className="w-3 h-3 shrink-0" />
+                                  <span>Remind</span>
+                                </a>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    )}
 
                     <div className="grid grid-cols-3 gap-2 pt-2.5 border-t border-slate-100 text-xs">
                       <div>
@@ -978,6 +1248,26 @@ export const CustomerManagementView: React.FC<CustomerManagementViewProps> = ({
           setIsDetailModalOpen(false);
           handleAssignAndCheckout(cust);
         }}
+      />
+
+      {/* Debt Collection List Drawer */}
+      <DebtCollectionDrawer
+        isOpen={isDebtDrawerOpen}
+        onClose={() => setIsDebtDrawerOpen(false)}
+        plans={debtPlans}
+        businessName={currentBusiness.name}
+        branchName={currentLocation.name}
+        currency={currentLocation.currency}
+        paymentInstructions={paymentInstructions}
+        canSendReminder={canRevealPii}
+        isPiiRevealed={isPiiRevealed}
+        onRecordPayment={(cust) => {
+          if (!requireCapability('loyaltyAndStoreCredit')) return;
+          setIsDebtDrawerOpen(false);
+          setCustomerForCreditAdjustment(cust);
+          setIsCreditAdjustmentModalOpen(true);
+        }}
+        onShowToast={showToast}
       />
     </div>
   );

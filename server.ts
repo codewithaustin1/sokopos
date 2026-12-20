@@ -124,6 +124,7 @@ import {
   getServerFirestoreQuotaStatus,
   isAdcFirestoreDenied,
   isServerFirestoreQuotaError,
+  listCloudDocs,
   markAdcFirestoreDenied,
   queryCloudDocs,
   readLegacyJsonFileSafe,
@@ -187,6 +188,14 @@ import {
   dispatchShiftSummaryEmailServer,
   invalidateDailyShiftSummaryScheduleCache,
 } from './src/server/shiftSummaryService';
+import {
+  SubscriptionExpiryEmailScheduler,
+  buildPublicExpiryAlertConfig,
+  loadSubscriptionExpiryAlertConfig,
+  runSubscriptionExpiryEmailSweep,
+  saveSubscriptionExpiryAlertConfig,
+  EmailVerificationResult,
+} from './src/server/subscriptionExpiryEmailService';
 import { ShiftSummarySnapshot } from './src/types';
 
 async function startServer() {
@@ -2483,12 +2492,58 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
 
       let creds = await hydrateStaffCredentialsFromFirestore();
 
-      // 1. Manager Override verification mode
+      // 1. Manager Override verification mode (requires authenticated session & tenant scope)
       if (managerOverride) {
+        const staffCaller = await verifyStaffTerminalToken(req.headers.authorization);
+        const bearerToken = extractBearerToken(req);
+        const firebaseCaller = !staffCaller && bearerToken ? await verifyFirebaseIdToken(bearerToken) : null;
+        if (!staffCaller && !firebaseCaller) {
+          return res.status(401).json({
+            valid: false,
+            error: 'Authentication required for manager override verification.',
+          });
+        }
+
+        const requestedBizId = String(businessId || (staffCaller ? staffCaller.businessId : '')).trim();
+        if (!requestedBizId) {
+          return res.status(400).json({
+            valid: false,
+            error: 'businessId is required for manager override verification.',
+          });
+        }
+
+        if (staffCaller) {
+          if (staffCaller.businessId !== requestedBizId) {
+            return res.status(403).json({
+              valid: false,
+              error: 'Cross-tenant manager override is blocked.',
+            });
+          }
+        } else if (firebaseCaller) {
+          const isSuperAdminCaller =
+            firebaseCaller.uid === SUPER_ADMIN_UID ||
+            (firebaseCaller.email === SUPER_ADMIN_EMAIL && firebaseCaller.emailVerified);
+          const tenantCheck = await verifyTenantCallerAccess(
+            {
+              ...firebaseCaller,
+              bearerToken: bearerToken!,
+              isSuperAdmin: isSuperAdminCaller,
+            },
+            requestedBizId,
+            false
+          );
+          if (!tenantCheck.allowed) {
+            return res.status(403).json({
+              valid: false,
+              error: 'Access denied for this business tenant.',
+            });
+          }
+        }
+
         const candidates = Object.values(creds).filter((c) => {
           const safeRole = normalizeAllowedStaffRole(c.role);
           return (
-            (!businessId || c.businessId === businessId) &&
+            c.businessId === requestedBizId &&
             (safeRole === 'manager' || safeRole === 'supervisor')
           );
         });
@@ -6518,7 +6573,29 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
         return res.status(400).json({ error: 'imageBase64 string is required' });
       }
 
+      const rawMime = String(mimeType || 'image/jpeg').trim().toLowerCase();
+      const normalizedMime = rawMime === 'image/jpg' ? 'image/jpeg' : rawMime;
+      const allowedInvoiceMimes = new Set([
+        'image/jpeg',
+        'image/png',
+        'image/webp',
+        'image/heic',
+        'image/heif',
+        'application/pdf',
+      ]);
+      if (!allowedInvoiceMimes.has(normalizedMime)) {
+        return res.status(400).json({
+          error: 'Unsupported file type. Upload a JPEG, PNG, WebP, HEIC image, or PDF document.',
+        });
+      }
+
       const cleanBase64 = imageBase64.replace(/^data:[^;]+;base64,/, '');
+      const estimatedBytes = Math.floor((cleanBase64.length * 3) / 4);
+      if (estimatedBytes > 15 * 1024 * 1024) {
+        return res.status(413).json({
+          error: 'Uploaded invoice exceeds the 15 MB processing limit.',
+        });
+      }
 
       const productsCatalogSummary = Array.isArray(existingProducts)
         ? existingProducts
@@ -6559,7 +6636,7 @@ Instructions:
       try {
         const imagePart = {
           inlineData: {
-            mimeType: mimeType === 'image/jpg' ? 'image/jpeg' : (mimeType || 'image/jpeg'),
+            mimeType: normalizedMime,
             data: cleanBase64,
           },
         };
@@ -6651,7 +6728,28 @@ Instructions:
         return res.status(400).json({ error: 'imageBase64 string is required' });
       }
 
+      const rawMime = String(mimeType || 'image/jpeg').trim().toLowerCase();
+      const normalizedMime = rawMime === 'image/jpg' ? 'image/jpeg' : rawMime;
+      const allowedPackageMimes = new Set([
+        'image/jpeg',
+        'image/png',
+        'image/webp',
+        'image/heic',
+        'image/heif',
+      ]);
+      if (!allowedPackageMimes.has(normalizedMime)) {
+        return res.status(400).json({
+          error: 'Unsupported image type. Upload a JPEG, PNG, WebP, or HEIC photo.',
+        });
+      }
+
       const cleanBase64 = imageBase64.replace(/^data:[^;]+;base64,/, '');
+      const estimatedBytes = Math.floor((cleanBase64.length * 3) / 4);
+      if (estimatedBytes > 15 * 1024 * 1024) {
+        return res.status(413).json({
+          error: 'Uploaded image exceeds the 15 MB processing limit.',
+        });
+      }
 
       const prompt = `You are an expert retail vision packaging and barcode analyst for modern East African and global retail.
 Examine the photo of the product package, label, box, can, or jar.
@@ -6674,7 +6772,7 @@ Extract:
       try {
         const imagePart = {
           inlineData: {
-            mimeType: mimeType || 'image/jpeg',
+            mimeType: normalizedMime,
             data: cleanBase64,
           },
         };
@@ -10855,6 +10953,136 @@ Extract:
 
   const dailyShiftSummaryScheduler = new DailyShiftSummaryScheduler();
   dailyShiftSummaryScheduler.start();
+
+  const lookupFirebaseEmailVerified = async (email: string): Promise<EmailVerificationResult> => {
+    const cleanEmail = String(email || '').trim().toLowerCase();
+    if (!cleanEmail) return { status: 'not_found' };
+    const adminToken = await getIdentityToolkitAccessToken();
+    if (!adminToken) {
+      return { status: 'unavailable', reason: 'identity_toolkit_auth_unavailable' };
+    }
+    const projectBase = `https://identitytoolkit.googleapis.com/v1/projects/${encodeURIComponent(firebaseProjectId)}`;
+    try {
+      const lookupResp = await fetch(`${projectBase}/accounts:lookup`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${adminToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ email: [cleanEmail] }),
+      });
+      if (!lookupResp.ok) {
+        return { status: 'unavailable', reason: `lookup_http_${lookupResp.status}` };
+      }
+      const lookupData: any = await lookupResp.json().catch(() => ({}));
+      const user = Array.isArray(lookupData?.users) ? lookupData.users[0] : null;
+      if (!user) return { status: 'not_found' };
+      if (Boolean(user.emailVerified)) {
+        return { status: 'verified', uid: user.localId ? String(user.localId) : undefined };
+      }
+      return { status: 'unverified' };
+    } catch {
+      return { status: 'unavailable', reason: 'lookup_network_error' };
+    }
+  };
+
+  const subscriptionExpiryEmailScheduler = new SubscriptionExpiryEmailScheduler({
+    lookupEmailVerified: lookupFirebaseEmailVerified,
+  });
+  subscriptionExpiryEmailScheduler.start();
+
+  app.get('/api/superadmin/subscription-alerts/config', async (req, res) => {
+    try {
+      const caller = await requireSuperAdminCaller(req, res);
+      if (!caller) return;
+      const config = await loadSubscriptionExpiryAlertConfig(true);
+      return res.json(buildPublicExpiryAlertConfig(config));
+    } catch (err: any) {
+      console.error('GET /api/superadmin/subscription-alerts/config error:', err);
+      return res.status(500).json({ error: 'Could not load automated expiry email settings.' });
+    }
+  });
+
+  app.patch('/api/superadmin/subscription-alerts/config', async (req, res) => {
+    try {
+      const caller = await requireSuperAdminCaller(req, res);
+      if (!caller) return;
+      const body = req.body && typeof req.body === 'object' ? req.body : {};
+      const config = await loadSubscriptionExpiryAlertConfig(true);
+      let changed = false;
+
+      if (typeof body.globalEnabled === 'boolean') {
+        config.globalEnabled = body.globalEnabled;
+        config.updatedBy = caller.email || caller.uid;
+        changed = true;
+      }
+
+      if (body.businessId !== undefined) {
+        const cleanBizId = String(body.businessId || '').trim();
+        if (!cleanBizId || cleanBizId.length > 120 || !/^[a-zA-Z0-9_-]+$/.test(cleanBizId)) {
+          return res.status(400).json({ error: 'Invalid businessId provided.' });
+        }
+        if (typeof body.enabled !== 'boolean') {
+          return res.status(400).json({ error: 'enabled boolean is required with businessId.' });
+        }
+        config.tenantToggles = {
+          ...(config.tenantToggles || {}),
+          [cleanBizId]: {
+            enabled: body.enabled,
+            updatedAt: new Date().toISOString(),
+            updatedBy: caller.email || caller.uid,
+          },
+        };
+        config.updatedBy = caller.email || caller.uid;
+        changed = true;
+      }
+
+      if (!changed) {
+        return res.status(400).json({ error: 'Provide globalEnabled or (businessId + enabled).' });
+      }
+
+      await saveSubscriptionExpiryAlertConfig(config);
+      return res.json(buildPublicExpiryAlertConfig(config));
+    } catch (err: any) {
+      console.error('PATCH /api/superadmin/subscription-alerts/config error:', err);
+      return res.status(500).json({ error: 'Could not save automated expiry email toggle.' });
+    }
+  });
+
+  app.post('/api/superadmin/subscription-alerts/run', async (req, res) => {
+    try {
+      const caller = await requireSuperAdminCaller(req, res);
+      if (!caller) return;
+      const body = req.body && typeof req.body === 'object' ? req.body : {};
+      const dryRun = Boolean(body.dryRun);
+      const targetBusinessId =
+        typeof body.businessId === 'string' && body.businessId.trim()
+          ? body.businessId.trim()
+          : undefined;
+      if (targetBusinessId && !/^[a-zA-Z0-9_-]{1,120}$/.test(targetBusinessId)) {
+        return res.status(400).json({ error: 'Invalid businessId.' });
+      }
+
+      const rawBusinesses = await listCloudDocs('businesses', 250).catch(() => []);
+      const appBaseUrl =
+        process.env.APP_URL && process.env.APP_URL !== 'MY_APP_URL'
+          ? process.env.APP_URL
+          : undefined;
+
+      const summary = await runSubscriptionExpiryEmailSweep({
+        businesses: rawBusinesses as any[],
+        lookupEmailVerified: lookupFirebaseEmailVerified,
+        triggeredBy: 'superadmin_manual',
+        dryRun,
+        targetBusinessId,
+        appBaseUrl,
+      });
+      return res.json(summary);
+    } catch (err: any) {
+      console.error('POST /api/superadmin/subscription-alerts/run error:', err);
+      return res.status(500).json({ error: 'Failed to run automated expiry email check.' });
+    }
+  });
 
   app.get('/api/payments/config', (req, res) => {
     const subscriptionMpesaAdapter = resolveAdapterForPayment();

@@ -169,89 +169,14 @@ export async function handleApiRequest(request: Request, env: WorkerEnv = {}): P
         return jsonResponse({ error: 'PIN is required' }, 400, request, env);
       }
 
-      const defaultHash = '$2b$10$g925CNtpaFfvsV/TNlwblucRcqdLXBHj5NsDDYiXvKkgByQUBVoGq';
-      const defaultCreds: Record<string, any> = {
-        'user-cashier-7000': {
-          cashierId: 'user-cashier-7000',
-          businessId: 'biz-upfront',
-          hash: defaultHash,
-          role: 'cashier',
-          name: 'Cashier A',
-          code: '#7000',
-          username: 'cashier.a',
-        },
-        'user-upfront-01': {
-          cashierId: 'user-upfront-01',
-          businessId: 'biz-upfront',
-          hash: defaultHash,
-          role: 'manager',
-          name: 'Administrator Staff',
-          code: '#1000',
-          username: 'admin.staff',
-        },
-      };
-
-      if (managerOverride) {
-        const candidates = Object.values(defaultCreds).filter(
-          (c) =>
-            (!businessId || c.businessId === businessId) &&
-            (c.role === 'manager' || c.role === 'supervisor' || c.role === 'business_owner')
-        );
-
-        for (const mgr of candidates) {
-          const isMatch = await bcrypt.compare(String(pin), mgr.hash).catch(() => false);
-          if (isMatch) {
-            return jsonResponse(
-              {
-                valid: true,
-                managerId: mgr.cashierId,
-                managerName: mgr.name,
-                managerRole: mgr.role,
-              },
-              200,
-              request,
-              env
-            );
-          }
-        }
-        return jsonResponse({ valid: false, error: 'Invalid manager override PIN.' }, 401, request, env);
-      }
-
-      let targetCred = cashierId ? defaultCreds[cashierId] : undefined;
-      if (!targetCred && usernameOrCode) {
-        const clean = String(usernameOrCode).trim().toLowerCase().replace(/^#/, '');
-        targetCred = Object.values(defaultCreds).find(
-          (c) =>
-            c.cashierId.toLowerCase() === clean ||
-            c.username?.toLowerCase() === clean ||
-            c.code?.toLowerCase().replace(/^#/, '') === clean ||
-            c.name?.toLowerCase() === clean
-        );
-      }
-
-      if (targetCred) {
-        const isBcrypt =
-          targetCred.hash.startsWith('$2a$') ||
-          targetCred.hash.startsWith('$2b$') ||
-          targetCred.hash.startsWith('$2y$');
-        if (!isBcrypt) {
-          return jsonResponse({ valid: false, error: 'Staff credential requires hash upgrade.' }, 401, request, env);
-        }
-        const isValid = await bcrypt.compare(String(pin), targetCred.hash).catch(() => false);
-        if (!isValid) {
-          return jsonResponse({ valid: false, error: 'Invalid PIN entered.' }, 401, request, env);
-        }
+      if (managerOverride || cashierId || usernameOrCode) {
         return jsonResponse(
           {
-            valid: true,
-            cashierId: targetCred.cashierId,
-            businessId: targetCred.businessId,
-            name: targetCred.name,
-            role: targetCred.role,
-            code: targetCred.code,
-            username: targetCred.username,
+            valid: false,
+            error: 'Staff and manager PIN verification requires the Node.js Express runtime (server.ts) with vault-backed credentials and rate limiting.',
+            code: 'EXPRESS_RUNTIME_REQUIRED',
           },
-          200,
+          501,
           request,
           env
         );

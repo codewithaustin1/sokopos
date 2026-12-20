@@ -18,6 +18,7 @@ import {
 } from 'lucide-react';
 import { usePos } from '../context/PosContext';
 import { DEFAULT_PRICING_TIERS } from '../types/pricing';
+import { safeExternalHttpUrl } from '../utils/urlSafety';
 import {
   getPaymentGatewayConfig,
   initiateServerPayment,
@@ -849,9 +850,10 @@ export const SubscriptionActivationModal: React.FC<SubscriptionActivationModalPr
               )}
 
               <div className="flex flex-wrap items-center justify-center gap-2.5 pt-2">
-                {selectedChannel === 'card' && pendingAuthorizationUrl && (
+                {selectedChannel === 'card' && safeExternalHttpUrl(pendingAuthorizationUrl) && (
                   <a
-                    href={pendingAuthorizationUrl}
+                    href={safeExternalHttpUrl(pendingAuthorizationUrl) || '#'}
+                    rel="noopener noreferrer"
                     id="btn-modal-open-intasend-checkout"
                     className="px-4 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white font-bold text-xs inline-flex items-center gap-1.5"
                   >

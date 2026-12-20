@@ -1,103 +1,134 @@
 # Security Summary
 
-**Reviewed Files**: 9 (`server.ts`, `functions/api/[[route]].ts`, `src/context/PosContext.tsx`, `src/lib/pinSecurityService.ts`, `src/types/storage.ts`, `src/App.tsx`, `src/components/SignInView.tsx`, `src/components/SignOutConfirmModal.tsx`, `src/components/PinLockModal.tsx`, `src/components/Header.tsx`)
-**Issues Resolved**: 9
+**Reviewed Files**: 11 (`firestore.rules`, `server.ts`, `functions/api/[[route]].ts`, `src/server/r2Storage.ts`, `src/utils/urlSafety.ts`, `src/components/ReceiptModal.tsx`, `src/components/TaxManagementPanel.tsx`, `src/components/SubscriptionActivationModal.tsx`, `src/components/common/PendingSubscriptionBanner.tsx`, `src/lib/pinSecurityService.ts`, `package.json` / `bun.lock`)
+**Issues Resolved**: 5 (plus 4 follow-up hardening items noted below)
 
 ### Issues Resolved
 | Area | File | Line | What Was Happening | Impact | Status | How It Was Fixed |
 |---|---|---|---|---|---|---|
-| Unauthenticated Hash Oracle | `server.ts` / `functions/api/[[route]].ts` | 2179 / 261 | The `/api/auth/verify-pin` endpoint evaluated any caller-supplied bcrypt `$2a$`/`$2b$`/`$2y$` hash without checking who made the request, letting an anonymous caller probe arbitrary PIN hashes against the server. | High | Fixed | Required verified Bearer authentication (`verifyStaffTerminalToken` or `verifyFirebaseIdToken` in Node, `verifyEdgeCaller` on Cloudflare) before accepting client-supplied hash verification; unauthenticated requests now fail with HTTP 401. |
-| Offline Owner Brute-Force | `src/context/PosContext.tsx` | 1094 | `verifyOfflineOwnerPassword` checked cached PBKDF2 owner credentials in `localStorage` with zero attempt limits or lockout cooldown, enabling unlimited offline password guessing. | High | Fixed | Added per-email attempt tracking (`OFFLINE_OWNER_ATTEMPTS_KEY`) enforcing a 5-attempt limit and 15-minute lockout cooldown, plus immediate cleanup of cached offline owner verifiers when `forceLogoutSession` triggers for `'admin_action'`. |
-| Unclosed Shift Data Loss on Logout | `src/context/PosContext.tsx` | 10228 | `logout` and `forceLogoutSession` wiped local IndexedDB tenant stores immediately after queueing React state updates, discarding open-shift sales totals, OPFS snapshots, and durable cloud sync entries if the user closed the tab or was offline. | High | Fixed | Added `preserveShiftBeforeTeardown` to compute exact shift cash/sales totals, snapshot OPFS records, enqueue a `'sync_logs'` entry into persistent `sync_outbox` (`src/types/storage.ts:15`), and attempt a 1.5s online dispatch before resetting state. |
-| Destructive State Wipe Before Credential Check | `src/context/PosContext.tsx` | 11992 | Google popup, email/password, OTP, and staff PIN login flows wiped existing tenant caches and signed out sessions before validating the incoming popup, password, OTP, or business status, leaving operators logged out on cancel or wrong password. | High | Fixed | Deferred `resetClientSessionState` across all four sign-in handlers until after remote credentials, suspension checks, and verification checks succeed, and preserved cached tenant data during offline owner fallback. |
-| Auth Race Conditions & Unbounded Boot Hang | `src/context/PosContext.tsx` | 1195 | Concurrent login/logout triggers raced with `onAuthStateChanged` and unbounded Firestore queries (`getUserProfileFromFirestore`, `prioritizeAccountAndPurgeConflicts`) or hanging `signInWithPopup` calls, corrupting state or stalling boot indefinitely offline. | Medium | Fixed | Serialized all login/logout transitions through `runSerializedAuthOp` mutex and `isAuthTransitioning` UI lock, wrapped remote startup calls with `withTimeout`, raised the boot watchdog to 4.5s, and cleared popup timeout handles safely. |
-| Active Listener Leaks on Sign Out | `src/context/PosContext.tsx` | 15195 | Firestore `onSnapshot` listeners remained alive across `firebaseSignOut(auth)` until async unmount completed, firing permission errors and stale callbacks into newly reset state. | Medium | Fixed | Tracked every active listener via `registerActiveListener` and synchronously unsubscribed and cleared `activeListenersRef`, `staffToken`, `currentUser`, and pagination/search cursors before invoking `firebaseSignOut(auth)`. |
-| Stale Error Masking & Double-Submit UI | `src/components/SignInView.tsx` | 1147 | `submitStaffLogin` overwrote real lockout or suspended-business errors with a generic PIN mismatch message, and auth forms (OTP, verification, password reset, Sign Out, Switch Cashier) allowed rapid double submissions during transitions. | Medium | Fixed | Guarded auth forms, keypad inputs, `SignOutConfirmModal`, `PinLockModal`, and `Header` with `isAuthTransitioning` / in-flight flags and surfaced `lastStaffLoginError` directly in `#perr`. |
-| Lost Deep Route on Boot Refresh | `src/App.tsx` | 181 | Hardcoded logout storage key lookup and transient boot state normalized `/pos/*` URLs to `/` before async Firebase session restoration settled. | Low | Fixed | Shared `STORAGE_KEYS.IS_LOGGED_OUT` from `PosContext` and tracked `intendedPrivatePathRef` to restore the original `/pos/*` path as soon as session hydration completes. |
-| Client Cached Hash Round-Trips | `src/lib/pinSecurityService.ts` | 212 | Client helper sent cached bcrypt hashes unauthenticated to `/api/auth/verify-pin` instead of evaluating them locally or sending caller Bearer auth headers. | Medium | Fixed | Evaluated cached hashes locally via `bcryptjs` inside `verifyPinOnServer` and attached Firebase or staff terminal Bearer tokens to `verifyStaffPinViaServer` / `verifyManagerOverrideViaServer`. |
+| Staff Role Self-Escalation | `firestore.rules` | 1059, 1071 | Any PIN-authenticated staff member (including a `cashier`) passed `isStaffPinForTenant(...)` on `cashiers/{cashierId}` create/update rules, while `canAssignCashierRole` only blocked assigning `business_owner`. | High | Fixed | Removed `isStaffPinForTenant(...)` from `cashiers` create and update rules so only verified owner/email sessions (`isEmailVerified()`) or PIN managers (`isStaffPinManager(...)`) and Super Admin can manage staff records; self-profile avatars continue to run through `/api/staff/self-profile`. Rules linted with zero errors and deployed. |
+| Unauthenticated Manager Override PIN Check | `server.ts` | 2487 | `POST /api/auth/verify-pin` with `managerOverride: true` did not verify caller authentication and iterated all businesses when `businessId` was omitted. | High | Fixed | Required a valid staff terminal token or verified Firebase ID token, enforced `businessId` presence, blocked cross-tenant requests with HTTP `403`, and scoped candidate lookups strictly to the caller's tenant. |
+| Hardcoded Default Manager Credential at Edge | `functions/api/[[route]].ts` | 172 | The Cloudflare Worker edge adapter embedded a hardcoded `bcrypt('1234')` fallback credential for `biz-upfront` (`user-cashier-7000` and manager `user-upfront-01`) with no rate limiter. | High | Fixed | Removed the hardcoded staff and manager credentials from the edge adapter; staff and manager PIN checks now return `501 EXPRESS_RUNTIME_REQUIRED` so they execute strictly against the rate-limited Express server vault. |
+| SVG Upload Sanitizer Bypasses | `src/server/r2Storage.ts` | 270 | `validateSafeSvgText` checked a small blocklist that could miss DTD/entity declarations, SVG animation tags (`<animate>`, `<set>`), external `<use>`/`href` references, numeric HTML entities, or unsafe CSS `@import`/`url(...)` rules. | Medium | Fixed | Expanded the sanitizer to reject `<!DOCTYPE`, `<!ENTITY`, `<animate*`, `<set`, `<use`, `<feImage`, `<applet`, non-fragment `href`/`xlink:href`, SVG data URIs, numeric HTML entities, `@import`, `expression(`, and external CSS `url(...)`. |
+| AI Vision File Type & Size Validation | `server.ts` | 6520, 6670 | `/api/ai/parse-invoice` and `/api/ai/parse-package` forwarded client-supplied `mimeType` values directly to Gemini without an allowlist or a per-request decoded payload cap. | Medium | Fixed | Added strict MIME allowlists (images + PDF for invoices; images only for product packaging) and enforced a 15 MB decoded base64 size cap before calling Gemini. |
+| Dynamic External Link Validation | `src/utils/urlSafety.ts`, `ReceiptModal.tsx`, `TaxManagementPanel.tsx`, `SubscriptionActivationModal.tsx`, `PendingSubscriptionBanner.tsx` | — | Dynamic external `href` values (`etimsUrl`, `offlineUrl`, `etims_url`, `authorizationUrl`) were rendered without verifying their URL scheme. | Low | Fixed | Added `safeExternalHttpUrl` to allow only `http:` and `https:` URLs and applied `rel="noopener noreferrer"` on checkout and verification links. |
+
+### Follow-Up Items Requiring Owner / Operational Action
+| Area | Location | Why It Matters | Status | Recommended Next Step |
+|---|---|---|---|---|
+| Seeded Default PIN on Platform Store | `server.ts` | `buildDefaultStaffCredentialsSeed()` still seeds `#7000` (`cashier`) and `#1000` (`manager`) on `biz-upfront` with PIN `1234` in memory if not overridden in Firestore. | Needs Follow-Up | Rotate PINs for `#1000` and `#7000` in your live store (or disable default seed IDs in production) and confirm staff credentials are stored in Firestore. |
+| Content-Security-Policy Script Directives | `server.ts` (line 225) | `script-src` currently permits `'unsafe-inline'` and `'unsafe-eval'`, reducing browser-side script containment if a rendering bug ever occurs. | Needs Follow-Up | Plan a nonce- or hash-based CSP tightening pass when ready to test strictly against Vite production builds and Firebase Auth. |
+| C2B Validation Error Behavior | `server.ts` (line 12913) | `/api/c2b/validation` returns `ResultCode: '0'` (Accepted) if an unexpected error throws; `/api/c2b/confirmation` still rejects unsigned callbacks with HTTP `403`. | Needs Follow-Up | Monitor C2B error logs and switch `/api/c2b/validation` to fail closed if Safaricom retry behavior matches your operational needs. |
+| Transitive Package Advisories (`bun audit`) | `package.json` / `bun.lock` | `bun audit` reported 6 advisories: 1 high and 1 low in `@grpc/grpc-js` (under `firebase`), plus 4 moderate in `glob`/`minimatch` (under build/lint tools `vite-plugin-pwa`, `eslint`, and `@firebase/eslint-plugin-security-rules`). | Needs Follow-Up | Schedule a lockfile upgrade (`firebase` and dev tooling) with regression testing before broad enterprise rollout. |
+| External Production Secrets & MFA | Cloud Run / Secrets / Vendor Dashboards | Code protections rely on live secrets and account controls configured outside source control. | Needs Follow-Up | Verify `DARAJA_CALLBACK_SECRET`, `INTASEND_WEBHOOK_CHALLENGE`, `DARAJA_CREDENTIALS_MASTER_KEY`, and `DIGITAX_CREDENTIALS_MASTER_KEY` are set in production Secrets, and enable MFA on your owner email, GCP, Cloudflare, and Daraja accounts. |
 
 ### Safeguards Verified
 | Area | File | How It's Protected |
 |---|---|---|
-| Server Signing Secrets & Env Vars | `server.ts` | Reads signing secrets (`STAFF_TERMINAL_SECRET`, `EMAIL_OTP_HMAC_KEY`, `DARAJA_CALLBACK_HMAC_KEY`) from `process.env` with ephemeral per-boot random fallbacks, never exposing secrets to the browser. |
-| Server-Side Rate Limiting & Lockouts | `server.ts` | Enforces sliding-window PIN rate limits and 15-minute account lockouts on staff credential lookups before evaluating bcrypt hashes. |
-| Outbox Durability Across Account Switches | `src/lib/localTerminalDb.ts` | `clearTenantTerminalCacheKeepOutbox` wipes operational tenant caches on logout while preserving `sync_outbox` mutations so closed-shift records sync reliably once connectivity returns. |
-| Demo Sandbox Continuity | `src/context/PosContext.tsx` | Preserves instant `1234` sandbox login on `biz-demo` and admin-appointed demo cashiers without blocking preview sessions. |
-| Dependency Security Check (`bun audit`) | `package.json` / `bun.lock` | `bun audit` reported 28 transitive advisories across `jspdf > dompurify`, `express > qs`, Firebase gRPC sub-dependencies, `@google/genai > ws`, and dev-only ESLint/PWA build tools; none introduce unauthenticated login or logout bypasses, though periodic dependency upgrades remain recommended (`Needs Follow-Up` for upstream lockfile bumps). |
+| Tenant & Secrets Isolation | `firestore.rules` | Server-only vaults (`system_secrets`, `email_otp_challenges`, `password_reset_tokens`, `daraja_pos_intents`, `subscription_*`, `tenant_daraja_configs`, `tenant_intasend_configs`) deny all client reads and writes (`if false`). `staff_credentials` denies all client writes. |
+| Payment Callback Verification | `server.ts` | Daraja STK callbacks check `DARAJA_CALLBACK_SECRET` / HMAC signature or re-query Safaricom STK status directly before marking paid; IntaSend webhooks re-verify transaction state live with IntaSend and validate amount/currency. |
+| Credential Hashing & Lockouts | `server.ts` / `src/context/PosContext.tsx` | Staff PINs use bcrypt with 5-attempt / 15-minute rate limits; offline owner unlocks enforce a 5-attempt / 15-minute lockout; email OTPs use constant-time HMAC comparisons. |
+| Private Cloud Storage Boundaries | `server.ts` / `src/server/r2Storage.ts` | R2 upload/delete routes verify caller authentication, tenant ownership, role permissions (e.g., Business Owner only for M-Pesa stickers), file magic bytes, and strict tenant key prefixes. |
+| Browser Security Headers | `server.ts` | Sends `X-Content-Type-Options: nosniff`, `Referrer-Policy: strict-origin-when-cross-origin`, `Permissions-Policy`, `X-Permitted-Cross-Domain-Policies: none`, and HTTPS `Strict-Transport-Security`. |
+| PII Masking & DPA 2019 | `src/components/CustomerManagementView.tsx` | Customer contact fields remain masked by default for unauthorized roles, reveal actions are audit-logged, and anonymized customer records block direct outreach and edits. |
 
 ---
 
 ## PoC Verification
 
-### 1. Unauthenticated Client-Hash Oracle Rejected on `/api/auth/verify-pin`
+### 1. Cashier Self-Promotion to Manager Blocked in Firestore Rules
 
 #### Summary
 | Field | Value |
 |---|---|
-| Issue Type | Missing Caller Authentication on Cryptographic Verification Fallback |
+| Issue Type | Missing Role Check on Staff Collection Write Rules |
 | Impact | High |
-| Affected File | `server.ts:2179` and `functions/api/[[route]].ts:261` |
-| Test Scenario | `POST /api/auth/verify-pin` with `{"pin":"1234","hash":"$2a$10$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy"}` and no `Authorization: Bearer` header |
+| Affected File | `firestore.rules:1059, 1071` |
+| Test Scenario | A PIN-authenticated `cashier` session attempts to send a Firestore `update` on `/cashiers/{ownId}` changing `role` from `'cashier'` to `'manager'`. |
 
 #### How It Was Fixed
-Added explicit verification of either a valid staff terminal Bearer token (`verifyStaffTerminalToken`) or Firebase ID token (`verifyFirebaseIdToken` / `verifyEdgeCaller`) before entering Step 3 client-hash bcrypt comparison.
+Removed `isStaffPinForTenant(...)` from both `allow create` and `allow update` on `/cashiers/{cashierId}`, permitting only `isSuperAdmin()`, `isEmailVerified()` tenant users, or `isStaffPinManager(...)` sessions.
 
 #### Step-by-Step Trace
 | Step | What Happens in the Code | Outcome |
 |---|---|---|
-| 1 | Anonymous `POST /api/auth/verify-pin` arrives with `pin` and client-supplied `hash`, omitting `cashierId` and `Authorization` header | Request bypasses Step 1/2 staff lookup (`server.ts:2071–2171`) and enters Step 3 (`server.ts:2174`) |
-| 2 | `verifyStaffTerminalToken(req.headers.authorization)` returns `null` and `extractBearerToken(req)` is empty (`server.ts:2179–2181`) | Both `staffCaller` and `firebaseCaller` evaluate to `null` |
-| 3 | Guard at `server.ts:2182` rejects the request before calling `bcrypt.compare` | Returns HTTP `401` (`Authentication required to verify client-supplied PIN hash.`) — **Handled Safely** |
+| 1 | Cashier PIN token (`role: 'cashier'`, `staff_pin: true`) attempts `update` on `/cashiers/{ownId}` | Rules evaluate `match /cashiers/{cashierId}` `allow update` (`firestore.rules:1064`) |
+| 2 | `isSuperAdmin()` is false; `isEmailVerified()` is false (`!isStaffPinSession()`); `isStaffPinManager(businessId)` is false (`role` not in `['manager', 'supervisor']`) | All permitted identity predicates evaluate to `false` |
+| 3 | Firestore denies the write before checking field-level rules | **Handled Safely** (`PERMISSION_DENIED`) |
 
 #### Conclusion
-**Fix Verified** - Unauthenticated callers can no longer abuse `/api/auth/verify-pin` as a remote bcrypt oracle to test arbitrary PIN hashes.
+**Fix Verified** - Non-manager PIN sessions can no longer create staff accounts or promote themselves to manager directly in Firestore.
 
 ---
 
-### 2. Offline Owner Password Guessing Stopped by Persistent Attempt Lockout
+### 2. Unauthenticated Cross-Tenant Manager Override Probe Rejected
 
 #### Summary
 | Field | Value |
 |---|---|
-| Issue Type | Unthrottled Local Credential Verification |
+| Issue Type | Missing Authentication and Tenant Scope on PIN Verification |
 | Impact | High |
-| Affected File | `src/context/PosContext.tsx:1094` |
-| Test Scenario | Six consecutive failed calls to `verifyOfflineOwnerPassword('owner@shop.co.ke', 'wrong-pass-01' ... 'wrong-pass-06')` while `navigator.onLine === false` |
+| Affected File | `server.ts:2487` |
+| Test Scenario | Anonymous `POST /api/auth/verify-pin` with `{"pin":"1234","managerOverride":true}` and no `Authorization` header (or with a token from `biz-A` targeting `businessId: "biz-B"`). |
 
 #### How It Was Fixed
-Implemented per-email attempt counters and lockout timestamps persisted under `sokopos_offline_owner_attempts_v1`, locking offline owner unlocks for 15 minutes after 5 wrong guesses and wiping the offline verifier during `'admin_action'` forced sign-outs.
+Added caller authentication (`verifyStaffTerminalToken` or `verifyFirebaseIdToken`), mandatory `businessId` resolution, and tenant membership enforcement before querying manager credential candidates.
 
 #### Step-by-Step Trace
 | Step | What Happens in the Code | Outcome |
 |---|---|---|
-| 1 | Attempts 1–4 fail PBKDF2 constant-time comparison (`diff !== 0` at `PosContext.tsx:1143`) | Increments `attemptsMap[normalized].count` (`PosContext.tsx:1148–1152`) |
-| 2 | Attempt 5 fails comparison (`nextCount === 5`) | Sets `lockedUntil = now + 900_000` (`PosContext.tsx:1149`) and returns pause error (`PosContext.tsx:1158`) |
-| 3 | Attempt 6 (or any guess during the next 15 minutes) enters `verifyOfflineOwnerPassword` (`PosContext.tsx:1118`) | Returns locked error immediately without running PBKDF2 derivation (`PosContext.tsx:1120`) — **Handled Safely** |
+| 1 | Anonymous request enters `if (managerOverride)` (`server.ts:2487`) | `staffCaller` and `firebaseCaller` both resolve to `null` |
+| 2 | Guard returns HTTP `401` (`Authentication required for manager override verification.`) | No bcrypt comparisons run |
+| 3 | Foreign-tenant token sends `businessId: "biz-B"` | `staffCaller.businessId !== requestedBizId` or `verifyTenantCallerAccess` returns HTTP `403` — **Handled Safely** |
 
 #### Conclusion
-**Fix Verified** - Offline owner credential checks strictly enforce a 5-attempt threshold with a 15-minute cooldown instead of allowing unbounded brute-force guessing.
+**Fix Verified** - Unauthenticated and cross-tenant callers can no longer probe store manager override PINs.
 
 ---
 
-### 3. Open-Shift Totals Preserved Across Immediate Offline Logout
+### 3. Hardcoded Default Manager Credential Removed from Edge Worker
 
 #### Summary
 | Field | Value |
 |---|---|
-| Issue Type | Race Condition / Shift & Ledger Data Loss on Sign Out |
+| Issue Type | Embedded Default Credential |
 | Impact | High |
-| Affected File | `src/context/PosContext.tsx:10228` and `src/types/storage.ts:15` |
-| Test Scenario | Cashier with active open shift and completed M-Pesa/cash sales clicks `"Sign out now"` in `SignOutConfirmModal` while offline (`isOnline === false`), closing the browser tab right after teardown completes |
+| Affected File | `functions/api/[[route]].ts:172` |
+| Test Scenario | `POST /api/auth/verify-pin` on the Cloudflare Worker with `{"cashierId":"user-upfront-01","pin":"1234"}` or `{"managerOverride":true,"pin":"1234"}`. |
 
 #### How It Was Fixed
-Before `logout` (`PosContext.tsx:13408`) invokes `resetClientSessionState` and clears tenant IndexedDB stores (`clearTenantTerminalCacheKeepOutbox`), `preserveShiftBeforeTeardown` aggregates shift sales/cash totals, attempts a bounded OPFS backup, and writes a `'sync_logs'` outbox mutation that survives tenant store clearing.
+Removed the embedded `defaultHash` and `defaultCreds` dictionary from the edge Worker so staff and manager lookups return `501 EXPRESS_RUNTIME_REQUIRED` and delegate strictly to the rate-limited Express server vault.
 
 #### Step-by-Step Trace
 | Step | What Happens in the Code | Outcome |
 |---|---|---|
-| 1 | `SignOutConfirmModal` calls `logout()` (`SignOutConfirmModal.tsx:31`), acquired inside `runSerializedAuthOp` | Active open shift and shift transactions are captured synchronously (`PosContext.tsx:13426–13456`) |
-| 2 | `preserveShiftBeforeTeardown` creates closed-shift record + OPFS snapshot (`withTimeout(..., 1200)`) and calls `enqueueOutboxMutations([syncOutboxEntry])` (`PosContext.tsx:10275–10285`) | `'sync_logs'` entry is committed to `sync_outbox` before any IndexedDB wipe |
-| 3 | `resetClientSessionState` unsubscribes Firestore listeners (`PosContext.tsx:15195`), signs out Firebase, and runs `clearTenantTerminalCacheKeepOutbox` | Operational stores clear cleanly while `'sync_logs'` remains in `sync_outbox` for automatic cloud flush on reconnect — **Handled Safely** |
+| 1 | Request reaches `/api/auth/verify-pin` on the Worker (`functions/api/[[route]].ts:164`) | `managerOverride \|\| cashierId \|\| usernameOrCode` evaluates `true` |
+| 2 | Handler returns HTTP `501` (`EXPRESS_RUNTIME_REQUIRED`) immediately | Zero credential comparison against embedded hashes — **Handled Safely** |
 
 #### Conclusion
-**Fix Verified** - Open-shift financial totals and closing audit records remain durably persisted across immediate offline sign-outs without being erased by session teardown.
+**Fix Verified** - The Cloudflare edge worker no longer accepts hardcoded default `1234` credentials for `biz-upfront` staff or managers.
+
+---
+
+### 4. Malicious SVG Upload Blocked Before R2 Storage
+
+#### Summary
+| Field | Value |
+|---|---|
+| Issue Type | Incomplete Active-Content Filtering in SVG Uploads |
+| Impact | Medium |
+| Affected File | `src/server/r2Storage.ts:270` |
+| Test Scenario | Uploading an SVG containing `<animate attributeName="href" values="javascript:alert(1)" />`, `<!ENTITY>`, or `<use href="https://evil.example/x.svg#a" />`. |
+
+#### How It Was Fixed
+Expanded `validateSafeSvgText` regex checks to reject DTD/entity declarations, animation/use/foreignObject elements, non-fragment `href`/`xlink:href`, SVG data URIs, numeric HTML entities, and active CSS directives.
+
+#### Step-by-Step Trace
+| Step | What Happens in the Code | Outcome |
+|---|---|---|
+| 1 | SVG buffer reaches `validateImageUploadPayload` → `validateSafeSvgText` (`src/server/r2Storage.ts:270`) | Scans buffer text against expanded `dangerousPatterns` |
+| 2 | Matches `/<\s*(...animate...|use...)\b/i` and `/\b(?:xlink:)?href\s*=\s*["']\s*(?!#)/i` | Returns `false`, throwing sanitization error |
+| 3 | Route returns HTTP `400` without uploading to R2 | **Handled Safely** |
+
+#### Conclusion
+**Fix Verified** - SVG uploads containing DTDs, animation vectors, entities, or external references are rejected before reaching R2 storage.

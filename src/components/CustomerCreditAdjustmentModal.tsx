@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   X,
   CreditCard,
@@ -11,6 +11,9 @@ import {
 import { Customer } from '../types';
 import { usePos } from '../context/PosContext';
 import { ModalOverlay } from './common/MotionPrimitives';
+import { Haptics } from '../utils/haptics';
+
+const PAYMENT_METHOD_CHIPS = ['Cash', 'M-Pesa', 'Bank Transfer', 'Cheque'] as const;
 
 interface CustomerCreditAdjustmentModalProps {
   isOpen: boolean;
@@ -29,8 +32,20 @@ export const CustomerCreditAdjustmentModal: React.FC<CustomerCreditAdjustmentMod
   const [amount, setAmount] = useState('');
   const [referenceId, setReferenceId] = useState('');
   const [notes, setNotes] = useState('');
+  const [selectedMethod, setSelectedMethod] = useState<string>('');
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [errorMessage, setErrorMessage] = useState('');
+
+  useEffect(() => {
+    if (!isOpen || !customer) return;
+    const bal = customer.storeCreditBalance || 0;
+    setOperationType(bal < 0 ? 'repayment' : 'deposit');
+    setAmount('');
+    setReferenceId('');
+    setNotes('');
+    setSelectedMethod('');
+    setErrorMessage('');
+  }, [isOpen, customer?.id]);
 
   const lastCustomerRef = useRef<Customer | null>(customer);
   if (customer) {
@@ -53,10 +68,51 @@ export const CustomerCreditAdjustmentModal: React.FC<CustomerCreditAdjustmentMod
   }
   const projectedBalance = Number((currentBalance + simulatedBalanceChange).toFixed(2));
 
+  const formatPresetValue = (value: number) => {
+    const rounded = Math.round(value * 100) / 100;
+    return Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(2);
+  };
+
+  const applyAmountPreset = (nextAmount: number) => {
+    Haptics.light();
+    setAmount(formatPresetValue(nextAmount));
+    setErrorMessage('');
+  };
+
+  const handleApplyMethodChip = (method: string) => {
+    Haptics.light();
+    const isSame = selectedMethod === method;
+    if (isSame) {
+      setSelectedMethod('');
+      setNotes((prev) =>
+        prev.startsWith(`${method} payment`)
+          ? prev.replace(`${method} payment`, '').replace(/^\s*—\s*/, '')
+          : prev.startsWith(`${method} — `)
+          ? prev.slice(`${method} — `.length)
+          : prev === method
+          ? ''
+          : prev
+      );
+      return;
+    }
+    setSelectedMethod(method);
+    setNotes((prev) => {
+      const trimmed = prev.trim();
+      const withoutOldMethod = PAYMENT_METHOD_CHIPS.reduce((acc, chip) => {
+        if (acc === `${chip} payment` || acc === chip) return '';
+        if (acc.startsWith(`${chip} — `)) return acc.slice(`${chip} — `.length);
+        return acc;
+      }, trimmed);
+      return withoutOldMethod ? `${method} — ${withoutOldMethod}` : `${method} payment`;
+    });
+  };
+
   const handleQuickFillDebt = () => {
     if (isDebt) {
-      setAmount(debtAmount.toString());
+      Haptics.light();
+      setAmount(formatPresetValue(debtAmount));
       setOperationType('repayment');
+      setErrorMessage('');
     }
   };
 
@@ -224,10 +280,10 @@ export const CustomerCreditAdjustmentModal: React.FC<CustomerCreditAdjustmentMod
 
           {/* Amount */}
           <div>
-            <label className="block text-xs font-bold text-slate-700 mb-1 flex items-center justify-between">
+            <label className="block text-xs font-bold text-slate-700 mb-1 flex items-center justify-between gap-2">
               <span>Amount ({currentLocation.currency}) *</span>
               {parsedAmount > 0 && (
-                <span className="text-[10px] text-slate-500 font-mono">
+                <span className="text-[10px] text-slate-500 font-mono tabular-nums">
                   Projected New Balance:{' '}
                   <strong className={projectedBalance < 0 ? 'text-red-600' : 'text-emerald-600'}>
                     {currentLocation.currency} {projectedBalance.toFixed(2)}
@@ -243,8 +299,55 @@ export const CustomerCreditAdjustmentModal: React.FC<CustomerCreditAdjustmentMod
               value={amount}
               onChange={(e) => setAmount(e.target.value)}
               placeholder="0.00"
-              className="w-full px-3 py-2 text-base font-black font-mono rounded-xl border border-slate-300 focus:outline-none focus:border-blue-600 focus:ring-1 focus:ring-blue-600"
+              className="w-full px-3 py-2 text-base font-black font-mono tabular-nums rounded-xl border border-slate-300 focus:outline-none focus:border-blue-600 focus:ring-1 focus:ring-blue-600"
             />
+            {operationType === 'repayment' && isDebt && debtAmount > 0 && (
+              <div className="flex flex-wrap items-center gap-1.5 mt-2">
+                {debtAmount >= 4 && (
+                  <button
+                    type="button"
+                    onClick={() => applyAmountPreset(debtAmount * 0.25)}
+                    className="min-h-[34px] px-2.5 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 text-[11px] font-semibold text-slate-700 font-mono tabular-nums transition cursor-pointer whitespace-nowrap"
+                  >
+                    25% ({formatPresetValue(debtAmount * 0.25)})
+                  </button>
+                )}
+                {debtAmount >= 2 && (
+                  <button
+                    type="button"
+                    onClick={() => applyAmountPreset(debtAmount * 0.5)}
+                    className="min-h-[34px] px-2.5 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 text-[11px] font-semibold text-slate-700 font-mono tabular-nums transition cursor-pointer whitespace-nowrap"
+                  >
+                    50% ({formatPresetValue(debtAmount * 0.5)})
+                  </button>
+                )}
+                {debtAmount > 500 && (
+                  <button
+                    type="button"
+                    onClick={() => applyAmountPreset(500)}
+                    className="min-h-[34px] px-2.5 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 text-[11px] font-semibold text-slate-700 font-mono tabular-nums transition cursor-pointer whitespace-nowrap"
+                  >
+                    500
+                  </button>
+                )}
+                {debtAmount > 1000 && (
+                  <button
+                    type="button"
+                    onClick={() => applyAmountPreset(1000)}
+                    className="min-h-[34px] px-2.5 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 text-[11px] font-semibold text-slate-700 font-mono tabular-nums transition cursor-pointer whitespace-nowrap"
+                  >
+                    1,000
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => applyAmountPreset(debtAmount)}
+                  className="min-h-[34px] px-2.5 rounded-lg border border-emerald-300 bg-emerald-50 hover:bg-emerald-100 text-[11px] font-bold text-emerald-800 font-mono tabular-nums transition cursor-pointer whitespace-nowrap"
+                >
+                  Full ({formatPresetValue(debtAmount)})
+                </button>
+              </div>
+            )}
           </div>
 
           {/* Reference / M-Pesa / Receipt Number */}
@@ -261,11 +364,32 @@ export const CustomerCreditAdjustmentModal: React.FC<CustomerCreditAdjustmentMod
             />
           </div>
 
-          {/* Notes */}
+          {/* Notes + Quick Payment Method Chips */}
           <div>
-            <label className="block text-xs font-bold text-slate-700 mb-1">
+            <label className="block text-xs font-bold text-slate-700 mb-1.5">
               Ledger Note / Reason
             </label>
+            {operationType !== 'charge' && (
+              <div className="flex flex-wrap items-center gap-1.5 mb-2">
+                {PAYMENT_METHOD_CHIPS.map((method) => {
+                  const isActive = selectedMethod === method;
+                  return (
+                    <button
+                      key={method}
+                      type="button"
+                      onClick={() => handleApplyMethodChip(method)}
+                      className={`min-h-[34px] px-2.5 rounded-lg border text-[11px] font-semibold transition cursor-pointer whitespace-nowrap ${
+                        isActive
+                          ? 'bg-blue-600 text-white border-blue-600'
+                          : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
+                      }`}
+                    >
+                      {method}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
             <textarea
               rows={2}
               value={notes}

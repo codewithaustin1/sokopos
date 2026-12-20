@@ -11,6 +11,7 @@ import { usePos } from '../../context/PosContext';
 import { verifyServerPayment } from '../../lib/paymentService';
 import { auth } from '../../lib/firebase';
 import { formatTierDisplayName, normalizePlanTier } from '../../utils/subscriptionEntitlements';
+import { safeExternalHttpUrl } from '../../utils/urlSafety';
 
 export const PendingSubscriptionBanner: React.FC = () => {
   const {
@@ -132,9 +133,10 @@ export const PendingSubscriptionBanner: React.FC = () => {
         {!isConfirmed &&
           !isFailed &&
           pendingSubscriptionCheckout.channel === 'card' &&
-          pendingSubscriptionCheckout.authorizationUrl && (
+          safeExternalHttpUrl(pendingSubscriptionCheckout.authorizationUrl) && (
             <a
-              href={pendingSubscriptionCheckout.authorizationUrl}
+              href={safeExternalHttpUrl(pendingSubscriptionCheckout.authorizationUrl) || '#'}
+              rel="noopener noreferrer"
               id="btn-banner-open-checkout"
               className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-white dark:bg-slate-900 border border-amber-300 dark:border-amber-700 text-amber-900 dark:text-amber-200 hover:bg-amber-100/70 dark:hover:bg-amber-900/40 font-semibold transition whitespace-nowrap"
             >

@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import {
   ArrowLeft,
   Building2,
@@ -46,6 +46,29 @@ import { SuperAdminEtimsOutboxTab } from './superadmin/SuperAdminEtimsOutboxTab'
 import { SuperAdminAccountSecurityTab } from './superadmin/SuperAdminAccountSecurityTab';
 import { PackageTierId } from '../types/pricing';
 import { normalizePlanTier } from '../utils/subscriptionEntitlements';
+import {
+  computeSubscriptionHealth,
+  summarizeSubscriptionHealth,
+  matchesSubscriptionUrgencyFilter,
+  sortBusinessesBySubscriptionHealth,
+  SubscriptionUrgencyFilter,
+  SubscriptionSortKey,
+} from '../utils/subscriptionHealth';
+import {
+  SubscriptionValidityStrip,
+  SubscriptionRemindActions,
+} from './superadmin/SubscriptionValidityStrip';
+import {
+  SubscriptionExpiryAlertsPanel,
+  TenantAutoAlertToggle,
+} from './superadmin/SubscriptionExpiryAlertsPanel';
+import {
+  PublicSubscriptionExpiryAlertConfig,
+  SubscriptionAlertSweepSummary,
+  fetchSubscriptionExpiryAlertConfig,
+  updateSubscriptionExpiryAlertConfig,
+  runSubscriptionExpiryAlertsSweep,
+} from '../utils/subscriptionExpiryAlertsApi';
 
 export type SuperAdminTabId =
   | 'tenants'
@@ -166,13 +189,17 @@ export const SuperAdminDashboardModal: React.FC<SuperAdminDashboardModalProps> =
   const [newFeatureText, setNewFeatureText] = useState<{ [tierId: string]: string }>({});
   const [confirmResetPricing, setConfirmResetPricing] = useState(false);
 
-  // Business Tenants Search State
+  // Business Tenants Search, Filter & Sort State
   const [tenantSearchQuery, setTenantSearchQuery] = useState('');
+  const [tenantUrgencyFilter, setTenantUrgencyFilter] = useState<SubscriptionUrgencyFilter>('all');
+  const [tenantSortBy, setTenantSortBy] = useState<SubscriptionSortKey>('urgency');
 
   // Subscriptions & Plan Override State
   const [subSearchQuery, setSubSearchQuery] = useState('');
   const [subStatusFilter, setSubStatusFilter] = useState<'all' | 'active' | 'suspended'>('all');
   const [subPlanFilter, setSubPlanFilter] = useState<'all' | 'free' | 'starter' | 'business' | 'premium'>('all');
+  const [subUrgencyFilter, setSubUrgencyFilter] = useState<SubscriptionUrgencyFilter>('all');
+  const [subSortBy, setSubSortBy] = useState<SubscriptionSortKey>('urgency');
   const [togglingBizId, setTogglingBizId] = useState<string | null>(null);
   const [overrideBizId, setOverrideBizId] = useState<string | null>(null);
   const [overrideTargetPlan, setOverrideTargetPlan] = useState<PackageTierId>('business');
@@ -195,9 +222,34 @@ export const SuperAdminDashboardModal: React.FC<SuperAdminDashboardModalProps> =
   if (selectedDigitaxBiz) lastDigitaxBizRef.current = selectedDigitaxBiz;
   const activeDigitaxBiz = selectedDigitaxBiz || lastDigitaxBizRef.current;
 
+  const [expiryAlertConfig, setExpiryAlertConfig] =
+    useState<PublicSubscriptionExpiryAlertConfig | null>(null);
+  const [isLoadingExpiryAlerts, setIsLoadingExpiryAlerts] = useState(false);
+  const [expiryAlertsError, setExpiryAlertsError] = useState<string | null>(null);
+  const [isUpdatingGlobalAlert, setIsUpdatingGlobalAlert] = useState(false);
+  const [savingTenantAlertBizId, setSavingTenantAlertBizId] = useState<string | null>(null);
+  const [isRunningAlertSweep, setIsRunningAlertSweep] = useState(false);
+  const [lastAlertSweepSummary, setLastAlertSweepSummary] =
+    useState<SubscriptionAlertSweepSummary | null>(null);
+
+  const loadExpiryAlertSettings = React.useCallback(async () => {
+    if (!isSuperAdminUser || isFirebaseAuthLoading || !firebaseUid || !isOnline) return;
+    setIsLoadingExpiryAlerts(true);
+    setExpiryAlertsError(null);
+    try {
+      const cfg = await fetchSubscriptionExpiryAlertConfig();
+      setExpiryAlertConfig(cfg);
+    } catch (err: any) {
+      setExpiryAlertsError(err?.message || 'Unable to load automated expiry email settings.');
+    } finally {
+      setIsLoadingExpiryAlerts(false);
+    }
+  }, [isSuperAdminUser, isFirebaseAuthLoading, firebaseUid, isOnline]);
+
   useEffect(() => {
     if (isOpen !== false && isSuperAdminUser && !isFirebaseAuthLoading && firebaseUid && isOnline) {
       refreshAllBusinessesForSuperAdmin(true).catch(() => {});
+      void loadExpiryAlertSettings();
     }
   }, [
     isOpen,
@@ -206,7 +258,91 @@ export const SuperAdminDashboardModal: React.FC<SuperAdminDashboardModalProps> =
     firebaseUid,
     isOnline,
     refreshAllBusinessesForSuperAdmin,
+    loadExpiryAlertSettings,
   ]);
+
+  const handleToggleGlobalExpiryAlerts = async (nextEnabled: boolean) => {
+    setIsUpdatingGlobalAlert(true);
+    setExpiryAlertsError(null);
+    try {
+      const updated = await updateSubscriptionExpiryAlertConfig({ globalEnabled: nextEnabled });
+      setExpiryAlertConfig(updated);
+      showToast(
+        nextEnabled
+          ? 'Automated expiry emails turned ON globally'
+          : 'Automated expiry emails paused globally',
+        'success'
+      );
+    } catch (err: any) {
+      const msg = err?.message || 'Could not update master expiry email toggle.';
+      setExpiryAlertsError(msg);
+      showToast(msg, 'error');
+    } finally {
+      setIsUpdatingGlobalAlert(false);
+    }
+  };
+
+  const handleToggleTenantExpiryAlerts = async (
+    businessId: string,
+    businessName: string,
+    nextEnabled: boolean
+  ) => {
+    setSavingTenantAlertBizId(businessId);
+    setExpiryAlertsError(null);
+    try {
+      const updated = await updateSubscriptionExpiryAlertConfig({
+        businessId,
+        enabled: nextEnabled,
+      });
+      setExpiryAlertConfig(updated);
+      showToast(
+        nextEnabled
+          ? `Automated expiry emails enabled for ${businessName}`
+          : `Automated expiry emails paused for ${businessName}`,
+        'success'
+      );
+    } catch (err: any) {
+      const msg = err?.message || 'Could not update tenant expiry email toggle.';
+      setExpiryAlertsError(msg);
+      showToast(msg, 'error');
+    } finally {
+      setSavingTenantAlertBizId(null);
+    }
+  };
+
+  const handleRunExpiryAlertsSweep = async (dryRun: boolean) => {
+    setIsRunningAlertSweep(true);
+    setExpiryAlertsError(null);
+    try {
+      const summary = await runSubscriptionExpiryAlertsSweep({ dryRun });
+      setLastAlertSweepSummary(summary);
+      if (dryRun) {
+        showToast(
+          `Preview ready: ${summary.wouldSendCount} eligible, ${summary.skippedCount} skipped`,
+          'info'
+        );
+      } else {
+        showToast(
+          `Sweep complete: ${summary.sentCount} sent, ${summary.skippedCount} skipped${
+            summary.failedCount > 0 ? `, ${summary.failedCount} failed` : ''
+          }`,
+          summary.failedCount > 0 ? 'warning' : 'success'
+        );
+        await loadExpiryAlertSettings();
+      }
+    } catch (err: any) {
+      const msg = err?.message || 'Could not run expiry email check.';
+      setExpiryAlertsError(msg);
+      showToast(msg, 'error');
+    } finally {
+      setIsRunningAlertSweep(false);
+    }
+  };
+
+  const getTenantAutoAlertEnabled = (businessId: string): boolean => {
+    const entry = expiryAlertConfig?.tenantToggles?.[businessId];
+    return entry && typeof entry.enabled === 'boolean' ? entry.enabled : true;
+  };
 
   useEffect(() => {
     if (isOpen !== false && activeTab === 'pricing') {
@@ -239,6 +375,20 @@ export const SuperAdminDashboardModal: React.FC<SuperAdminDashboardModalProps> =
     min: 200,
     max: 420,
   });
+
+  const subscriptionHealthMap = useMemo(() => {
+    const map = new Map<string, ReturnType<typeof computeSubscriptionHealth>>();
+    const nowMs = Date.now();
+    for (const biz of businesses) {
+      map.set(biz.id, computeSubscriptionHealth(biz, pricingTiers, nowMs));
+    }
+    return map;
+  }, [businesses, pricingTiers]);
+
+  const subscriptionSummary = useMemo(
+    () => summarizeSubscriptionHealth(subscriptionHealthMap),
+    [subscriptionHealthMap]
+  );
 
   if (isOpen === false || isDemoSession) return null;
 
@@ -308,7 +458,18 @@ export const SuperAdminDashboardModal: React.FC<SuperAdminDashboardModalProps> =
           </span>
         );
       case 'subscriptions':
-        return (
+        return subscriptionSummary.attentionCount > 0 ? (
+          <span
+            className={`text-[11px] font-mono tabular-nums font-semibold ${
+              subscriptionSummary.expiredCount > 0
+                ? 'text-rose-600 dark:text-rose-400'
+                : 'text-amber-600 dark:text-amber-400'
+            }`}
+            title={`${subscriptionSummary.attentionCount} tenant(s) need renewal attention`}
+          >
+            {subscriptionSummary.attentionCount} due
+          </span>
+        ) : (
           <span className="text-[11px] font-mono tabular-nums text-slate-400 dark:text-slate-500">
             {businesses.filter((b) => b.status === 'active').length}/{businesses.length}
           </span>
@@ -340,45 +501,72 @@ export const SuperAdminDashboardModal: React.FC<SuperAdminDashboardModalProps> =
     }
   };
 
-  const filteredSubscriptionBusinesses = businesses.filter((biz) => {
-    const q = subSearchQuery.trim().toLowerCase();
-    const matchQuery =
-      !q ||
-      (biz.name || '').toLowerCase().includes(q) ||
-      (biz.code || '').toLowerCase().includes(q) ||
-      (biz.ownerEmail || '').toLowerCase().includes(q) ||
-      (biz.ownerName || '').toLowerCase().includes(q) ||
-      (biz.taxNumber || '').toLowerCase().includes(q);
+  const filteredSubscriptionBusinesses = sortBusinessesBySubscriptionHealth(
+    businesses.filter((biz) => {
+      const q = subSearchQuery.trim().toLowerCase();
+      const health = subscriptionHealthMap.get(biz.id);
+      const matchQuery =
+        !q ||
+        (biz.name || '').toLowerCase().includes(q) ||
+        (biz.code || '').toLowerCase().includes(q) ||
+        (biz.ownerEmail || '').toLowerCase().includes(q) ||
+        (biz.ownerName || '').toLowerCase().includes(q) ||
+        (biz.taxNumber || '').toLowerCase().includes(q) ||
+        (health?.receiptCode || '').toLowerCase().includes(q) ||
+        (health?.paymentReference || '').toLowerCase().includes(q);
 
-    const matchStatus =
-      subStatusFilter === 'all' ||
-      (subStatusFilter === 'active' && biz.status === 'active') ||
-      (subStatusFilter === 'suspended' && biz.status === 'suspended');
+      const matchStatus =
+        subStatusFilter === 'all' ||
+        (subStatusFilter === 'active' && biz.status === 'active') ||
+        (subStatusFilter === 'suspended' && biz.status === 'suspended');
 
-    const cleanPlan = String(biz.plan || '').toLowerCase();
-    const normalizedBizPlan =
-      cleanPlan === 'enterprise' || cleanPlan === 'premium'
-        ? 'premium'
-        : cleanPlan === 'professional' || cleanPlan === 'business' || cleanPlan === 'pro'
-        ? 'business'
-        : cleanPlan === 'starter' || cleanPlan === 'basic'
-        ? 'starter'
-        : 'free';
+      const cleanPlan = String(biz.plan || '').toLowerCase();
+      const normalizedBizPlan =
+        cleanPlan === 'enterprise' || cleanPlan === 'premium'
+          ? 'premium'
+          : cleanPlan === 'professional' || cleanPlan === 'business' || cleanPlan === 'pro'
+          ? 'business'
+          : cleanPlan === 'starter' || cleanPlan === 'basic'
+          ? 'starter'
+          : 'free';
 
-    const matchPlan = subPlanFilter === 'all' || normalizedBizPlan === subPlanFilter;
+      const matchPlan = subPlanFilter === 'all' || normalizedBizPlan === subPlanFilter;
+      const matchUrgency = health
+        ? matchesSubscriptionUrgencyFilter(health, subUrgencyFilter)
+        : true;
 
-    return matchQuery && matchStatus && matchPlan;
-  });
+      return matchQuery && matchStatus && matchPlan && matchUrgency;
+    }),
+    subscriptionHealthMap,
+    subSortBy
+  );
 
   const cleanTenantQuery = tenantSearchQuery.trim().toLowerCase();
-  const filteredTenants = businesses.filter((biz) => {
-    if (!cleanTenantQuery) return true;
-    return (
-      (biz.name || '').toLowerCase().includes(cleanTenantQuery) ||
-      (biz.code || '').toLowerCase().includes(cleanTenantQuery) ||
-      (biz.ownerEmail || '').toLowerCase().includes(cleanTenantQuery)
-    );
-  });
+  const hasTenantFilters = Boolean(cleanTenantQuery) || tenantUrgencyFilter !== 'all';
+  const filteredTenants = sortBusinessesBySubscriptionHealth(
+    businesses.filter((biz) => {
+      const health = subscriptionHealthMap.get(biz.id);
+      const matchQuery =
+        !cleanTenantQuery ||
+        (biz.name || '').toLowerCase().includes(cleanTenantQuery) ||
+        (biz.code || '').toLowerCase().includes(cleanTenantQuery) ||
+        (biz.ownerEmail || '').toLowerCase().includes(cleanTenantQuery) ||
+        (biz.ownerName || '').toLowerCase().includes(cleanTenantQuery) ||
+        (health?.receiptCode || '').toLowerCase().includes(cleanTenantQuery);
+      const matchUrgency = health
+        ? matchesSubscriptionUrgencyFilter(health, tenantUrgencyFilter)
+        : true;
+      return matchQuery && matchUrgency;
+    }),
+    subscriptionHealthMap,
+    tenantSortBy
+  );
+
+  const hasSubFilters =
+    Boolean(subSearchQuery.trim()) ||
+    subStatusFilter !== 'all' ||
+    subPlanFilter !== 'all' ||
+    subUrgencyFilter !== 'all';
 
   const escapeAuditCsvCell = (val: unknown): string => {
     const raw = val === null || val === undefined ? '' : String(val);
@@ -407,7 +595,14 @@ export const SuperAdminDashboardModal: React.FC<SuperAdminDashboardModalProps> =
       'Daraja M-Pesa Shortcode',
       'Daraja Status',
       'Subscription Status',
+      'Validity State',
+      'Days Remaining',
       'Subscription Expires At',
+      'Billing Cycle',
+      'Payment Provider',
+      'Last Amount (KES)',
+      'Simulated Test',
+      'Last Receipt / Ref',
       'Created At',
       'Last Login At',
     ];
@@ -417,6 +612,7 @@ export const SuperAdminDashboardModal: React.FC<SuperAdminDashboardModalProps> =
         : isValidBusinessOwnerEmail(biz.ownerEmail) || isRealGoogleAccount(biz.ownerEmail)
           ? 'Email Account'
           : 'Invalid Email';
+      const health = subscriptionHealthMap.get(biz.id);
       return [
         biz.id,
         biz.code,
@@ -432,7 +628,16 @@ export const SuperAdminDashboardModal: React.FC<SuperAdminDashboardModalProps> =
         biz.darajaConfig?.partyB || biz.darajaConfig?.shortCode || '',
         biz.darajaConfig?.status || 'unconfigured',
         biz.subscription?.status || '',
+        health?.statusLabel || '',
+        health?.daysRemaining !== null && health?.daysRemaining !== undefined
+          ? health.daysRemaining
+          : '',
         biz.subscription?.expiresAt || '',
+        health?.billingCycleLabel || '',
+        health?.providerLabel || '',
+        health?.lastAmountKes ?? '',
+        health?.isSimulated ? 'Yes' : 'No',
+        health?.receiptCode || health?.paymentReference || '',
         biz.createdAt || '',
         biz.lastLoginAt || '',
       ];
@@ -729,64 +934,226 @@ export const SuperAdminDashboardModal: React.FC<SuperAdminDashboardModalProps> =
                   </div>
                 )}
 
-                {/* Search Toolbar */}
-                <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                  <div className="relative flex-1">
-                    <Search className="w-3.5 h-3.5 absolute left-3 top-1/2 -translate-y-1/2 text-slate-400 dark:text-slate-500 pointer-events-none" />
-                    <input
-                      id="tenant-search-input"
-                      type="text"
-                      value={tenantSearchQuery}
-                      onChange={(e) => setTenantSearchQuery(e.target.value)}
-                      placeholder="Search tenants by store name, business code, or owner email..."
-                      aria-label="Search tenants by store name, business code, or owner email"
-                      className="pl-8 pr-8 py-2 text-xs bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-slate-100 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500 w-full"
-                    />
-                    {tenantSearchQuery && (
-                      <button
-                        type="button"
-                        onClick={() => setTenantSearchQuery('')}
-                        aria-label="Clear tenant search"
-                        className="absolute right-2 top-1/2 -translate-y-1/2 p-1 rounded text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 transition cursor-pointer"
-                      >
-                        <X className="w-3.5 h-3.5" />
-                      </button>
-                    )}
-                  </div>
-                  <div className="flex items-center justify-between sm:justify-end gap-3 shrink-0">
-                    {cleanTenantQuery && (
-                      <div className="flex items-center gap-3 text-xs text-slate-500 dark:text-slate-400 px-1 shrink-0 whitespace-nowrap">
-                        <span className="font-mono tabular-nums">
-                          {filteredTenants.length} {filteredTenants.length === 1 ? 'match' : 'matches'}
-                        </span>
-                        <span className="text-slate-300 dark:text-slate-700" aria-hidden="true">·</span>
+                {/* Clickable Subscription Health KPI Strip */}
+                <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden grid grid-cols-2 lg:grid-cols-4 divide-y lg:divide-y-0 sm:divide-x divide-slate-200 dark:divide-slate-800">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setTenantUrgencyFilter((prev) => (prev === 'healthy' ? 'all' : 'healthy'))
+                    }
+                    className={`p-4 text-left transition cursor-pointer ${
+                      tenantUrgencyFilter === 'healthy'
+                        ? 'bg-emerald-50/70 dark:bg-emerald-950/30'
+                        : 'hover:bg-slate-50 dark:hover:bg-slate-800/50'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
+                      <span className="font-medium">Paid &amp; Healthy</span>
+                      <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                    </div>
+                    <div className="text-xl font-semibold font-mono tabular-nums text-emerald-700 dark:text-emerald-400 mt-1.5">
+                      {subscriptionSummary.healthyCount}
+                    </div>
+                    <span className="text-[11px] text-slate-400 dark:text-slate-500">
+                      More than 7 days left
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setTenantUrgencyFilter((prev) => (prev === 'expiring' ? 'all' : 'expiring'))
+                    }
+                    className={`p-4 text-left transition cursor-pointer ${
+                      tenantUrgencyFilter === 'expiring'
+                        ? 'bg-amber-50/80 dark:bg-amber-950/30'
+                        : 'hover:bg-slate-50 dark:hover:bg-slate-800/50'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
+                      <span className="font-medium">Expiring in 7 Days</span>
+                      <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
+                    </div>
+                    <div className="text-xl font-semibold font-mono tabular-nums text-amber-700 dark:text-amber-400 mt-1.5">
+                      {subscriptionSummary.expiringCount}
+                    </div>
+                    <span className="text-[11px] text-slate-400 dark:text-slate-500">
+                      {subscriptionSummary.graceTrialCount > 0
+                        ? `+ ${subscriptionSummary.graceTrialCount} grace/trial`
+                        : 'Due for renewal soon'}
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setTenantUrgencyFilter((prev) => (prev === 'expired' ? 'all' : 'expired'))
+                    }
+                    className={`p-4 text-left transition cursor-pointer ${
+                      tenantUrgencyFilter === 'expired'
+                        ? 'bg-rose-50/80 dark:bg-rose-950/30'
+                        : 'hover:bg-slate-50 dark:hover:bg-slate-800/50'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
+                      <span className="font-medium">Expired / Past Due</span>
+                      <AlertTriangle className="w-4 h-4 text-rose-600 dark:text-rose-400 shrink-0" />
+                    </div>
+                    <div className="text-xl font-semibold font-mono tabular-nums text-rose-700 dark:text-rose-400 mt-1.5">
+                      {subscriptionSummary.expiredCount}
+                    </div>
+                    <span className="text-[11px] text-slate-400 dark:text-slate-500">
+                      Fell back to Free limits
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setTenantUrgencyFilter((prev) => (prev === 'free' ? 'all' : 'free'))
+                    }
+                    className={`p-4 text-left transition cursor-pointer ${
+                      tenantUrgencyFilter === 'free'
+                        ? 'bg-slate-100 dark:bg-slate-800/80'
+                        : 'hover:bg-slate-50 dark:hover:bg-slate-800/50'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
+                      <span className="font-medium">Free / Unscheduled</span>
+                      <Building2 className="w-4 h-4 text-slate-400 dark:text-slate-500 shrink-0" />
+                    </div>
+                    <div className="text-xl font-semibold font-mono tabular-nums text-slate-900 dark:text-slate-100 mt-1.5">
+                      {subscriptionSummary.freeCount +
+                        subscriptionSummary.unscheduledCount +
+                        subscriptionSummary.exemptCount}
+                    </div>
+                    <span className="text-[11px] text-slate-400 dark:text-slate-500">
+                      Free, exempt, or no term
+                    </span>
+                  </button>
+                </div>
+
+                {/* Search, Urgency Filter & Sort Toolbar */}
+                <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-3 space-y-2.5">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <div className="relative flex-1">
+                      <Search className="w-3.5 h-3.5 absolute left-3 top-1/2 -translate-y-1/2 text-slate-400 dark:text-slate-500 pointer-events-none" />
+                      <input
+                        id="tenant-search-input"
+                        type="text"
+                        value={tenantSearchQuery}
+                        onChange={(e) => setTenantSearchQuery(e.target.value)}
+                        placeholder="Search by store name, code, owner email, or receipt..."
+                        aria-label="Search tenants by store name, business code, owner email, or receipt"
+                        className="pl-8 pr-8 py-2 text-xs bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-slate-100 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500 w-full"
+                      />
+                      {tenantSearchQuery && (
                         <button
                           type="button"
                           onClick={() => setTenantSearchQuery('')}
+                          aria-label="Clear tenant search"
+                          className="absolute right-2 top-1/2 -translate-y-1/2 p-1 rounded text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 transition cursor-pointer"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                    </div>
+                    <div className="flex items-center justify-between sm:justify-end gap-2.5 shrink-0">
+                      <select
+                        value={tenantSortBy}
+                        onChange={(e) => setTenantSortBy(e.target.value as SubscriptionSortKey)}
+                        aria-label="Sort tenants"
+                        className="bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg px-2.5 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-blue-500 cursor-pointer"
+                      >
+                        <option value="urgency">Sort: Expiring Soonest</option>
+                        <option value="name">Sort: Store Name</option>
+                        <option value="newest">Sort: Newest Signup</option>
+                        <option value="fee_desc">Sort: Highest Fee</option>
+                      </select>
+                      <button
+                        id="btn-export-tenants-csv"
+                        type="button"
+                        onClick={() =>
+                          exportTenantsAuditCsv(filteredTenants, hasTenantFilters ? 'filtered' : 'all')
+                        }
+                        disabled={filteredTenants.length === 0}
+                        className="px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 disabled:opacity-50 disabled:cursor-not-allowed text-slate-700 dark:text-slate-200 text-xs font-medium transition inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
+                        title={
+                          hasTenantFilters
+                            ? `Download CSV of ${filteredTenants.length} filtered tenant(s) for auditing`
+                            : `Download CSV of all ${filteredTenants.length} tenant(s) for auditing`
+                        }
+                      >
+                        <Download className="w-3.5 h-3.5 text-slate-500 dark:text-slate-400 shrink-0" />
+                        <span>Export CSV</span>
+                        <span className="font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                          ({filteredTenants.length})
+                        </span>
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div
+                      className="flex flex-wrap items-center gap-1 bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 p-1 rounded-lg text-xs font-medium"
+                      role="group"
+                      aria-label="Filter tenants by subscription urgency"
+                    >
+                      {(
+                        [
+                          { id: 'all', label: `All (${businesses.length})` },
+                          { id: 'expiring', label: `Expiring (${subscriptionSummary.expiringCount})` },
+                          { id: 'expired', label: `Expired (${subscriptionSummary.expiredCount})` },
+                          {
+                            id: 'grace_trial',
+                            label: `Grace / Trial (${subscriptionSummary.graceTrialCount})`,
+                          },
+                          { id: 'healthy', label: `Healthy (${subscriptionSummary.healthyCount})` },
+                          {
+                            id: 'free',
+                            label: `Free (${
+                              subscriptionSummary.freeCount +
+                              subscriptionSummary.unscheduledCount +
+                              subscriptionSummary.exemptCount
+                            })`,
+                          },
+                        ] as Array<{ id: SubscriptionUrgencyFilter; label: string }>
+                      ).map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => setTenantUrgencyFilter(opt.id)}
+                          className={`px-2.5 py-1 rounded-md transition cursor-pointer whitespace-nowrap ${
+                            tenantUrgencyFilter === opt.id
+                              ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-2xs font-semibold'
+                              : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+
+                    {hasTenantFilters && (
+                      <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400 shrink-0 whitespace-nowrap">
+                        <span className="font-mono tabular-nums">
+                          {filteredTenants.length} {filteredTenants.length === 1 ? 'match' : 'matches'}
+                        </span>
+                        <span className="text-slate-300 dark:text-slate-700" aria-hidden="true">
+                          ·
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setTenantSearchQuery('');
+                            setTenantUrgencyFilter('all');
+                          }}
                           className="font-medium text-blue-600 dark:text-blue-400 hover:underline cursor-pointer whitespace-nowrap shrink-0"
                         >
-                          Clear
+                          Clear Filters
                         </button>
                       </div>
                     )}
-                    <button
-                      id="btn-export-tenants-csv"
-                      type="button"
-                      onClick={() => exportTenantsAuditCsv(filteredTenants, cleanTenantQuery ? 'filtered' : 'all')}
-                      disabled={filteredTenants.length === 0}
-                      className="px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 disabled:opacity-50 disabled:cursor-not-allowed text-slate-700 dark:text-slate-200 text-xs font-medium transition inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
-                      title={
-                        cleanTenantQuery
-                          ? `Download CSV of ${filteredTenants.length} filtered tenant(s) for auditing`
-                          : `Download CSV of all ${filteredTenants.length} tenant(s) for auditing`
-                      }
-                    >
-                      <Download className="w-3.5 h-3.5 text-slate-500 dark:text-slate-400 shrink-0" />
-                      <span>Export CSV</span>
-                      <span className="font-mono tabular-nums text-slate-500 dark:text-slate-400">
-                        ({filteredTenants.length})
-                      </span>
-                    </button>
                   </div>
                 </div>
 
@@ -794,23 +1161,26 @@ export const SuperAdminDashboardModal: React.FC<SuperAdminDashboardModalProps> =
                   <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-8 text-center">
                     <Search className="w-6 h-6 text-slate-400 dark:text-slate-500 mx-auto mb-2.5" />
                     <h4 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                      {cleanTenantQuery
-                        ? `No tenants match "${tenantSearchQuery.trim()}"`
+                      {hasTenantFilters
+                        ? 'No tenants match the current filters'
                         : 'No registered tenants found'}
                     </h4>
                     <p className="text-xs text-slate-500 dark:text-slate-400 mt-1 max-w-md mx-auto">
-                      {cleanTenantQuery
-                        ? 'Try searching by a different store name, business code, or owner email address.'
+                      {hasTenantFilters
+                        ? 'Try a different search term or reset the subscription urgency filter to view all stores.'
                         : 'Provision a new business tenant to manage it from this console.'}
                     </p>
                     <div className="mt-4">
-                      {cleanTenantQuery ? (
+                      {hasTenantFilters ? (
                         <button
                           type="button"
-                          onClick={() => setTenantSearchQuery('')}
+                          onClick={() => {
+                            setTenantSearchQuery('');
+                            setTenantUrgencyFilter('all');
+                          }}
                           className="px-4 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-medium transition cursor-pointer whitespace-nowrap shrink-0"
                         >
-                          Clear Search
+                          Clear Filters
                         </button>
                       ) : (
                         <button
@@ -830,13 +1200,18 @@ export const SuperAdminDashboardModal: React.FC<SuperAdminDashboardModalProps> =
                     const isActive = biz.id === activeBusinessId;
                     const isGoogleAccount = isGoogleEmailAccount(biz.ownerEmail);
                     const isValidOwner = isValidBusinessOwnerEmail(biz.ownerEmail) || isRealGoogleAccount(biz.ownerEmail);
+                    const health = subscriptionHealthMap.get(biz.id);
                     return (
                       <FlipItem
                         key={biz.id}
                         className={`bg-white dark:bg-slate-900 rounded-xl p-5 border transition ${
                           isActive
                             ? 'border-blue-600 dark:border-blue-500 ring-1 ring-blue-600/20'
-                            : 'border-slate-200 dark:border-slate-800 hover:border-slate-300 dark:hover:border-slate-700'
+                            : health?.state === 'expired'
+                              ? 'border-rose-300 dark:border-rose-800/70'
+                              : health?.state === 'expiring'
+                                ? 'border-amber-300 dark:border-amber-800/70'
+                                : 'border-slate-200 dark:border-slate-800 hover:border-slate-300 dark:hover:border-slate-700'
                         }`}
                       >
                         <div className="flex items-start justify-between gap-3">
@@ -880,7 +1255,18 @@ export const SuperAdminDashboardModal: React.FC<SuperAdminDashboardModalProps> =
                           )}
                         </div>
 
-                        <div className="mt-4 pt-3 border-t border-slate-100 dark:border-slate-800 space-y-2 text-xs text-slate-600 dark:text-slate-400">
+                        {health && (
+                          <div className="mt-3.5 pt-3 border-t border-slate-100 dark:border-slate-800">
+                            <SubscriptionValidityStrip
+                              health={health}
+                              onCopyProof={(code, label) =>
+                                showToast(`Copied ${label.toLowerCase()} ${code}`, 'success')
+                              }
+                            />
+                          </div>
+                        )}
+
+                        <div className="mt-3 pt-3 border-t border-slate-100 dark:border-slate-800 space-y-2 text-xs text-slate-600 dark:text-slate-400">
                           <div className="flex items-center justify-between gap-2">
                             <span className="text-slate-500 dark:text-slate-400 shrink-0">Owner Account</span>
                             <div className="flex items-center gap-1.5 min-w-0">
@@ -921,7 +1307,7 @@ export const SuperAdminDashboardModal: React.FC<SuperAdminDashboardModalProps> =
                             <span className="font-mono text-[11px] text-slate-400 dark:text-slate-500">{biz.id}</span>
                           </div>
 
-                          <div className="flex items-center justify-between pt-2.5 mt-1 border-t border-slate-100 dark:border-slate-800 gap-2">
+                          <div className="flex flex-wrap items-center justify-between pt-2.5 mt-1 border-t border-slate-100 dark:border-slate-800 gap-2">
                             <div className="text-xs text-slate-600 dark:text-slate-400 flex items-center gap-1.5 min-w-0">
                               <Smartphone className="w-3.5 h-3.5 text-slate-400 dark:text-slate-500 shrink-0" />
                               {biz.darajaConfig?.status === 'verified' ||
@@ -960,7 +1346,7 @@ export const SuperAdminDashboardModal: React.FC<SuperAdminDashboardModalProps> =
                             </div>
 
                             {biz.id !== 'biz-demo' && (
-                              <div className="flex items-center gap-2">
+                              <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
                                 <button
                                   type="button"
                                   onClick={() => setSelectedDigitaxBizId(biz.id)}
@@ -979,6 +1365,43 @@ export const SuperAdminDashboardModal: React.FC<SuperAdminDashboardModalProps> =
                               </div>
                             )}
                           </div>
+
+                          {health && !health.isExempt && (
+                            <>
+                              {isSuperAdminUser && health.tierId !== 'free' && (
+                                <div className="pt-2 border-t border-slate-100 dark:border-slate-800">
+                                  <TenantAutoAlertToggle
+                                    businessId={biz.id}
+                                    businessName={biz.name}
+                                    expiresAtIso={health.expiresAtIso}
+                                    globalEnabled={expiryAlertConfig?.globalEnabled ?? true}
+                                    tenantEnabled={getTenantAutoAlertEnabled(biz.id)}
+                                    isSaving={savingTenantAlertBizId === biz.id}
+                                    sentMarkers={
+                                      expiryAlertConfig?.sentMilestonesByBusiness?.[biz.id]
+                                    }
+                                    compact
+                                    onToggle={(next) =>
+                                      void handleToggleTenantExpiryAlerts(biz.id, biz.name, next)
+                                    }
+                                  />
+                                </div>
+                              )}
+                              <div className="flex items-center justify-between pt-2 border-t border-slate-100 dark:border-slate-800 gap-2">
+                                <span className="text-[11px] text-slate-400 dark:text-slate-500 truncate">
+                                  {biz.phone ? `Renewal contact: ${biz.phone}` : 'No phone on file'}
+                                </span>
+                                <SubscriptionRemindActions
+                                  health={health}
+                                  businessName={biz.name}
+                                  compact
+                                  onCopied={() =>
+                                    showToast(`Copied renewal reminder for ${biz.name}`, 'success')
+                                  }
+                                />
+                              </div>
+                            </>
+                          )}
                         </div>
                       </FlipItem>
                     );
@@ -1016,9 +1439,7 @@ export const SuperAdminDashboardModal: React.FC<SuperAdminDashboardModalProps> =
                           onClick={() =>
                             exportTenantsAuditCsv(
                               filteredSubscriptionBusinesses,
-                              subSearchQuery.trim() || subStatusFilter !== 'all' || subPlanFilter !== 'all'
-                                ? 'filtered'
-                                : 'all'
+                              hasSubFilters ? 'filtered' : 'all'
                             )
                           }
                           disabled={filteredSubscriptionBusinesses.length === 0}
@@ -1069,114 +1490,253 @@ export const SuperAdminDashboardModal: React.FC<SuperAdminDashboardModalProps> =
                     </div>
                   )}
 
-                  {/* Hairline KPI Strip */}
-                  <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden grid grid-cols-2 lg:grid-cols-4 divide-y lg:divide-y-0 sm:divide-x divide-slate-200 dark:divide-slate-800">
-                    <div className="p-4">
+                  {/* Extended Hairline KPI Strip */}
+                  <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden grid grid-cols-2 lg:grid-cols-5 divide-y lg:divide-y-0 sm:divide-x divide-slate-200 dark:divide-slate-800">
+                    <button
+                      type="button"
+                      onClick={() => setSubUrgencyFilter('all')}
+                      className={`p-4 text-left transition cursor-pointer ${
+                        subUrgencyFilter === 'all'
+                          ? 'bg-slate-50 dark:bg-slate-800/40'
+                          : 'hover:bg-slate-50 dark:hover:bg-slate-800/50'
+                      }`}
+                    >
                       <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
                         <span className="font-medium">Total Subscribed</span>
-                        <Building2 className="w-4 h-4 text-slate-400 dark:text-slate-500" />
+                        <Building2 className="w-4 h-4 text-slate-400 dark:text-slate-500 shrink-0" />
                       </div>
                       <div className="text-xl font-semibold font-mono tabular-nums text-slate-900 dark:text-slate-100 mt-1.5">
                         {businesses.length}
                       </div>
                       <span className="text-[11px] text-slate-400 dark:text-slate-500">Registered POS tenants</span>
-                    </div>
+                    </button>
 
                     <div className="p-4">
                       <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
                         <span className="font-medium">Access Active</span>
-                        <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
+                        <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
                       </div>
                       <div className="text-xl font-semibold font-mono tabular-nums text-emerald-600 dark:text-emerald-400 mt-1.5">
                         {businesses.filter((b) => b.status === 'active').length}
                       </div>
-                      <span className="text-[11px] text-slate-400 dark:text-slate-500">Terminals trading online</span>
+                      <span className="text-[11px] text-slate-400 dark:text-slate-500">
+                        {businesses.filter((b) => b.status === 'suspended').length} suspended
+                      </span>
                     </div>
 
-                    <div className="p-4">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setSubUrgencyFilter((prev) => (prev === 'expiring' ? 'all' : 'expiring'))
+                      }
+                      className={`p-4 text-left transition cursor-pointer ${
+                        subUrgencyFilter === 'expiring'
+                          ? 'bg-amber-50/80 dark:bg-amber-950/30'
+                          : 'hover:bg-slate-50 dark:hover:bg-slate-800/50'
+                      }`}
+                    >
                       <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
-                        <span className="font-medium">Access Suspended</span>
-                        <AlertTriangle className="w-4 h-4 text-rose-600 dark:text-rose-400" />
+                        <span className="font-medium">Expiring &le; 7d</span>
+                        <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
+                      </div>
+                      <div className="text-xl font-semibold font-mono tabular-nums text-amber-700 dark:text-amber-400 mt-1.5">
+                        {subscriptionSummary.expiringCount}
+                      </div>
+                      <span className="text-[11px] text-slate-400 dark:text-slate-500">
+                        {subscriptionSummary.graceTrialCount > 0
+                          ? `+ ${subscriptionSummary.graceTrialCount} grace/trial`
+                          : 'Renewal approaching'}
+                      </span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setSubUrgencyFilter((prev) => (prev === 'expired' ? 'all' : 'expired'))
+                      }
+                      className={`p-4 text-left transition cursor-pointer ${
+                        subUrgencyFilter === 'expired'
+                          ? 'bg-rose-50/80 dark:bg-rose-950/30'
+                          : 'hover:bg-slate-50 dark:hover:bg-slate-800/50'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
+                        <span className="font-medium">Expired</span>
+                        <AlertTriangle className="w-4 h-4 text-rose-600 dark:text-rose-400 shrink-0" />
                       </div>
                       <div className="text-xl font-semibold font-mono tabular-nums text-rose-600 dark:text-rose-400 mt-1.5">
-                        {businesses.filter((b) => b.status === 'suspended').length}
+                        {subscriptionSummary.expiredCount}
                       </div>
-                      <span className="text-[11px] text-slate-400 dark:text-slate-500">Missed payment or hold</span>
-                    </div>
+                      <span className="text-[11px] text-slate-400 dark:text-slate-500">Past billing term</span>
+                    </button>
 
-                    <div className="p-4">
+                    <div className="p-4 col-span-2 lg:col-span-1">
                       <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
                         <span className="font-medium">Est. MRR (KES)</span>
-                        <TrendingUp className="w-4 h-4 text-slate-400 dark:text-slate-500" />
+                        <TrendingUp className="w-4 h-4 text-slate-400 dark:text-slate-500 shrink-0" />
                       </div>
                       <div className="text-xl font-semibold font-mono tabular-nums text-slate-900 dark:text-slate-100 mt-1.5">
                         KES {totalEstMrr.toLocaleString()}
                       </div>
-                      <span className="text-[11px] text-slate-400 dark:text-slate-500">Monthly recurring revenue</span>
+                      <span
+                        className={`text-[11px] font-mono tabular-nums ${
+                          subscriptionSummary.atRiskMrrKes > 0
+                            ? 'text-amber-700 dark:text-amber-400 font-medium'
+                            : 'text-slate-400 dark:text-slate-500'
+                        }`}
+                      >
+                        {subscriptionSummary.atRiskMrrKes > 0
+                          ? `KES ${subscriptionSummary.atRiskMrrKes.toLocaleString()} at renewal risk`
+                          : 'All paid terms current'}
+                      </span>
                     </div>
                   </div>
 
-                  {/* Search & Filter Toolbar */}
-                  <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-3 flex flex-col md:flex-row items-stretch md:items-center justify-between gap-3">
-                    <div className="relative flex-1">
-                      <Search className="w-3.5 h-3.5 absolute left-3 top-1/2 -translate-y-1/2 text-slate-400 dark:text-slate-500" />
-                      <input
-                        type="text"
-                        value={subSearchQuery}
-                        onChange={(e) => setSubSearchQuery(e.target.value)}
-                        placeholder="Search by business name, code, owner email, or PIN..."
-                        className="pl-8 pr-3 py-1.5 text-xs bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-slate-100 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500 w-full"
-                      />
-                    </div>
+                  {/* Automated Expiry Emails via Resend */}
+                  <SubscriptionExpiryAlertsPanel
+                    config={expiryAlertConfig}
+                    isLoading={isLoadingExpiryAlerts}
+                    error={expiryAlertsError}
+                    isUpdatingGlobal={isUpdatingGlobalAlert}
+                    isRunningSweep={isRunningAlertSweep}
+                    lastSweepSummary={lastAlertSweepSummary}
+                    onRefresh={() => void loadExpiryAlertSettings()}
+                    onToggleGlobal={(next) => void handleToggleGlobalExpiryAlerts(next)}
+                    onRunSweep={(dryRun) => void handleRunExpiryAlertsSweep(dryRun)}
+                  />
 
-                    <div className="flex flex-wrap items-center gap-2">
-                      <div className="flex items-center gap-1 bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 p-1 rounded-lg text-xs font-medium">
-                        <button
-                          type="button"
-                          onClick={() => setSubStatusFilter('all')}
-                          className={`px-2.5 py-1 rounded-md transition cursor-pointer whitespace-nowrap ${
-                            subStatusFilter === 'all'
-                              ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-2xs font-semibold'
-                              : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
-                          }`}
-                        >
-                          All ({businesses.length})
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setSubStatusFilter('active')}
-                          className={`px-2.5 py-1 rounded-md transition cursor-pointer whitespace-nowrap ${
-                            subStatusFilter === 'active'
-                              ? 'bg-white dark:bg-slate-900 text-emerald-700 dark:text-emerald-400 shadow-2xs font-semibold'
-                              : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
-                          }`}
-                        >
-                          Active ({businesses.filter((b) => b.status === 'active').length})
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setSubStatusFilter('suspended')}
-                          className={`px-2.5 py-1 rounded-md transition cursor-pointer whitespace-nowrap ${
-                            subStatusFilter === 'suspended'
-                              ? 'bg-white dark:bg-slate-900 text-rose-700 dark:text-rose-400 shadow-2xs font-semibold'
-                              : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
-                          }`}
-                        >
-                          Suspended ({businesses.filter((b) => b.status === 'suspended').length})
-                        </button>
+                  {/* Search, Status, Urgency, Tier & Sort Toolbar */}
+                  <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-3 space-y-2.5">
+                    <div className="flex flex-col md:flex-row items-stretch md:items-center justify-between gap-3">
+                      <div className="relative flex-1">
+                        <Search className="w-3.5 h-3.5 absolute left-3 top-1/2 -translate-y-1/2 text-slate-400 dark:text-slate-500" />
+                        <input
+                          type="text"
+                          value={subSearchQuery}
+                          onChange={(e) => setSubSearchQuery(e.target.value)}
+                          placeholder="Search by business name, code, owner email, PIN, or receipt..."
+                          className="pl-8 pr-3 py-1.5 text-xs bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-slate-100 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500 w-full"
+                        />
                       </div>
 
-                      <select
-                        value={subPlanFilter}
-                        onChange={(e) => setSubPlanFilter(e.target.value as any)}
-                        className="bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-blue-500 cursor-pointer"
+                      <div className="flex flex-wrap items-center gap-2">
+                        <div className="flex items-center gap-1 bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 p-1 rounded-lg text-xs font-medium">
+                          <button
+                            type="button"
+                            onClick={() => setSubStatusFilter('all')}
+                            className={`px-2.5 py-1 rounded-md transition cursor-pointer whitespace-nowrap ${
+                              subStatusFilter === 'all'
+                                ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-2xs font-semibold'
+                                : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
+                            }`}
+                          >
+                            All ({businesses.length})
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setSubStatusFilter('active')}
+                            className={`px-2.5 py-1 rounded-md transition cursor-pointer whitespace-nowrap ${
+                              subStatusFilter === 'active'
+                                ? 'bg-white dark:bg-slate-900 text-emerald-700 dark:text-emerald-400 shadow-2xs font-semibold'
+                                : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
+                            }`}
+                          >
+                            Active ({businesses.filter((b) => b.status === 'active').length})
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setSubStatusFilter('suspended')}
+                            className={`px-2.5 py-1 rounded-md transition cursor-pointer whitespace-nowrap ${
+                              subStatusFilter === 'suspended'
+                                ? 'bg-white dark:bg-slate-900 text-rose-700 dark:text-rose-400 shadow-2xs font-semibold'
+                                : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
+                            }`}
+                          >
+                            Suspended ({businesses.filter((b) => b.status === 'suspended').length})
+                          </button>
+                        </div>
+
+                        <select
+                          value={subPlanFilter}
+                          onChange={(e) => setSubPlanFilter(e.target.value as any)}
+                          className="bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-blue-500 cursor-pointer"
+                        >
+                          <option value="all">All Plan Tiers</option>
+                          <option value="free">Free Advisory</option>
+                          <option value="starter">Starter</option>
+                          <option value="business">Business / Pro</option>
+                          <option value="premium">Premium / Enterprise</option>
+                        </select>
+
+                        <select
+                          value={subSortBy}
+                          onChange={(e) => setSubSortBy(e.target.value as SubscriptionSortKey)}
+                          aria-label="Sort subscriptions"
+                          className="bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-blue-500 cursor-pointer"
+                        >
+                          <option value="urgency">Sort: Expiring Soonest</option>
+                          <option value="name">Sort: Store Name</option>
+                          <option value="newest">Sort: Newest Signup</option>
+                          <option value="fee_desc">Sort: Highest Fee</option>
+                        </select>
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div
+                        className="flex flex-wrap items-center gap-1 bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 p-1 rounded-lg text-xs font-medium"
+                        role="group"
+                        aria-label="Filter subscriptions by validity urgency"
                       >
-                        <option value="all">All Plan Tiers</option>
-                        <option value="free">Free Advisory</option>
-                        <option value="starter">Starter</option>
-                        <option value="business">Business / Pro</option>
-                        <option value="premium">Premium / Enterprise</option>
-                      </select>
+                        {(
+                          [
+                            { id: 'all', label: 'All Terms' },
+                            { id: 'expiring', label: `Expiring (${subscriptionSummary.expiringCount})` },
+                            { id: 'expired', label: `Expired (${subscriptionSummary.expiredCount})` },
+                            {
+                              id: 'grace_trial',
+                              label: `Grace / Trial (${subscriptionSummary.graceTrialCount})`,
+                            },
+                            { id: 'healthy', label: `Healthy (${subscriptionSummary.healthyCount})` },
+                            {
+                              id: 'free',
+                              label: `Free (${
+                                subscriptionSummary.freeCount +
+                                subscriptionSummary.unscheduledCount +
+                                subscriptionSummary.exemptCount
+                              })`,
+                            },
+                          ] as Array<{ id: SubscriptionUrgencyFilter; label: string }>
+                        ).map((opt) => (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            onClick={() => setSubUrgencyFilter(opt.id)}
+                            className={`px-2.5 py-1 rounded-md transition cursor-pointer whitespace-nowrap ${
+                              subUrgencyFilter === opt.id
+                                ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-2xs font-semibold'
+                                : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
+                            }`}
+                          >
+                            {opt.label}
+                          </button>
+                        ))}
+                      </div>
+
+                      {hasSubFilters && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSubSearchQuery('');
+                            setSubStatusFilter('all');
+                            setSubPlanFilter('all');
+                            setSubUrgencyFilter('all');
+                          }}
+                          className="text-xs font-medium text-blue-600 dark:text-blue-400 hover:underline cursor-pointer whitespace-nowrap shrink-0"
+                        >
+                          Clear Filters
+                        </button>
+                      )}
                     </div>
                   </div>
 
@@ -1185,18 +1745,21 @@ export const SuperAdminDashboardModal: React.FC<SuperAdminDashboardModalProps> =
                     {filteredSubscriptionBusinesses.map((biz) => {
                       const isBizActive = biz.status === 'active';
                       const planFee = `KES ${getTierMonthlyFee(biz.plan).toLocaleString()} / month`;
+                      const health = subscriptionHealthMap.get(biz.id);
 
                       return (
                         <FlipItem
                           key={biz.id}
                           className={`bg-white dark:bg-slate-900 rounded-xl border overflow-hidden transition ${
-                            isBizActive
-                              ? 'border-slate-200 dark:border-slate-800 hover:border-slate-300 dark:hover:border-slate-700'
-                              : 'border-rose-300 dark:border-rose-800/70'
+                            !isBizActive || health?.state === 'expired'
+                              ? 'border-rose-300 dark:border-rose-800/70'
+                              : health?.state === 'expiring'
+                                ? 'border-amber-300 dark:border-amber-800/70'
+                                : 'border-slate-200 dark:border-slate-800 hover:border-slate-300 dark:hover:border-slate-700'
                           }`}
                         >
-                          <div className="p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
-                            <div className="space-y-1.5 min-w-0">
+                          <div className="p-5 flex flex-col lg:flex-row lg:items-start justify-between gap-4">
+                            <div className="space-y-2 min-w-0 flex-1">
                               <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs">
                                 <span className="font-mono font-semibold text-blue-600 dark:text-blue-400">
                                   {biz.code}
@@ -1238,9 +1801,43 @@ export const SuperAdminDashboardModal: React.FC<SuperAdminDashboardModalProps> =
                                   Subscribed: {new Date(biz.createdAt).toLocaleDateString()}
                                 </span>
                               </div>
+
+                              {health && (
+                                <div className="pt-2.5 mt-1 border-t border-slate-100 dark:border-slate-800 max-w-2xl space-y-2.5">
+                                  <SubscriptionValidityStrip
+                                    health={health}
+                                    onCopyProof={(code, label) =>
+                                      showToast(`Copied ${label.toLowerCase()} ${code}`, 'success')
+                                    }
+                                  />
+                                  {!health.isExempt && health.tierId !== 'free' && (
+                                    <div className="pt-2 border-t border-slate-100 dark:border-slate-800">
+                                      <TenantAutoAlertToggle
+                                        businessId={biz.id}
+                                        businessName={biz.name}
+                                        expiresAtIso={health.expiresAtIso}
+                                        globalEnabled={expiryAlertConfig?.globalEnabled ?? true}
+                                        tenantEnabled={getTenantAutoAlertEnabled(biz.id)}
+                                        isSaving={savingTenantAlertBizId === biz.id}
+                                        sentMarkers={
+                                          expiryAlertConfig?.sentMilestonesByBusiness?.[biz.id]
+                                        }
+                                        compact
+                                        onToggle={(next) =>
+                                          void handleToggleTenantExpiryAlerts(
+                                            biz.id,
+                                            biz.name,
+                                            next
+                                          )
+                                        }
+                                      />
+                                    </div>
+                                  )}
+                                </div>
+                              )}
                             </div>
 
-                            <div className="flex flex-wrap items-center gap-3 shrink-0">
+                            <div className="flex flex-wrap items-center gap-2.5 shrink-0">
                               <div className="bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 rounded-lg px-3.5 py-2 flex items-center gap-3">
                                 <div className="text-right">
                                   <div className="text-xs font-semibold text-slate-800 dark:text-slate-200">
@@ -1279,6 +1876,16 @@ export const SuperAdminDashboardModal: React.FC<SuperAdminDashboardModalProps> =
                                   />
                                 </button>
                               </div>
+
+                              {health && !health.isExempt && (
+                                <SubscriptionRemindActions
+                                  health={health}
+                                  businessName={biz.name}
+                                  onCopied={() =>
+                                    showToast(`Copied renewal reminder for ${biz.name}`, 'success')
+                                  }
+                                />
+                              )}
 
                               <button
                                 type="button"
@@ -1506,6 +2113,20 @@ export const SuperAdminDashboardModal: React.FC<SuperAdminDashboardModalProps> =
                         <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
                           No business accounts match the current filter or search criteria.
                         </p>
+                        {hasSubFilters && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSubSearchQuery('');
+                              setSubStatusFilter('all');
+                              setSubPlanFilter('all');
+                              setSubUrgencyFilter('all');
+                            }}
+                            className="mt-4 px-4 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-medium transition cursor-pointer"
+                          >
+                            Clear Filters
+                          </button>
+                        )}
                       </div>
                     )}
                 </div>

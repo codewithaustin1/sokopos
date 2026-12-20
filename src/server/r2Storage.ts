@@ -272,15 +272,18 @@ function validateSafeSvgText(buf: Buffer): boolean {
   const trimmed = sample.trimStart();
   if (!trimmed.includes('<svg')) return false;
   const dangerousPatterns = [
+    /<!\s*(doctype|entity)\b/i,
     /<\s*script\b/i,
+    /<\s*(foreignObject|iframe|object|embed|applet|animate|animateTransform|animateMotion|set|use|feImage)\b/i,
     /\bon[a-z]+\s*=/i,
     /javascript\s*:/i,
     /vbscript\s*:/i,
-    /data\s*:\s*text\/html/i,
-    /<\s*foreignObject\b/i,
-    /<\s*iframe\b/i,
-    /<\s*object\b/i,
-    /<\s*embed\b/i,
+    /data\s*:\s*(text\/html|application\/xhtml|image\/svg)/i,
+    /\b(?:xlink:)?href\s*=\s*["']\s*(?!#)/i,
+    /&#x?[0-9a-f]+;/i,
+    /@import\b/i,
+    /expression\s*\(/i,
+    /url\s*\(\s*["']?\s*(?!#)/i,
   ];
   return !dangerousPatterns.some((re) => re.test(sample));
 }

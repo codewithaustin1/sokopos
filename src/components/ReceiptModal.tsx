@@ -21,6 +21,7 @@ import { getItemDiscountedUnitPrice, formatDiscountBadge } from '../utils/discou
 import { ReceiptShareModal } from './ReceiptShareModal';
 import { generateReceiptPdf } from '../utils/receiptPdfGenerator';
 import { bluetoothPrinterService } from '../services/bluetoothPrinterService';
+import { safeExternalHttpUrl } from '../utils/urlSafety';
 import {
   isEtimsRelayEnabled,
   isKraQrEnabled,
@@ -1051,9 +1052,9 @@ export const ReceiptModal: React.FC = () => {
             )}
 
             {/* Direct External Link to KRA / Digitax portal verification */}
-            {isEtimsVerified && (etims?.etimsUrl || etims?.offlineUrl) && (
+            {isEtimsVerified && safeExternalHttpUrl(etims?.etimsUrl || etims?.offlineUrl) && (
               <a
-                href={etims.etimsUrl || etims.offlineUrl}
+                href={safeExternalHttpUrl(etims?.etimsUrl || etims?.offlineUrl) || '#'}
                 target="_blank"
                 rel="noopener noreferrer"
                 className="mt-1.5 inline-flex items-center gap-1 text-[9px] font-bold text-blue-600 hover:text-blue-700 underline cursor-pointer"
