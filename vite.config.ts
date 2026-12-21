@@ -20,7 +20,7 @@ export default defineConfig(() => {
           theme_color: '#1565d8',
           background_color: '#f4f7f6',
           display: 'standalone',
-          start_url: '/',
+          start_url: '/?source=pwa',
           scope: '/',
           icons: [
             {

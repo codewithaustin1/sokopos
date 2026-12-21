@@ -33,6 +33,8 @@ import { auth } from './lib/firebase';
 import { prefetchEssentialPosChunks, schedulePosBackgroundPrefetch } from './utils/chunkPrefetch';
 import { lazyWithRetry, SilentLazyBoundary } from './utils/lazyWithRetry';
 import { WorkspaceTabErrorBoundary } from './components/common/WorkspaceTabErrorBoundary';
+import { isInstalledAppLaunch } from './utils/appLaunchMode';
+import { AppLaunchExperience } from './components/app/AppLaunchExperience';
 
 // Lazy-loaded Public Landing & POS Workspace Chrome / Feature Modules (split out of initial entry bundle)
 const SignInView = lazyWithRetry(() => import('./components/SignInView').then((m) => ({ default: m.SignInView })));
@@ -132,6 +134,7 @@ function PosAppContent() {
   } = usePos();
 
   const [pwaUpdateReady, setPwaUpdateReady] = useState(false);
+  const [isInstalledApp] = useState<boolean>(() => isInstalledAppLaunch());
 
   useEffect(() => {
     const onPwaUpdateReady = () => setPwaUpdateReady(true);
@@ -152,8 +155,8 @@ function PosAppContent() {
     return '/';
   });
 
-  // Path-based routing: Public SEO routes render public views; authenticated sessions open /pos
-  const isAtLandingPage = isPublicSeoPath(currentPath) || !currentUser;
+  // Path-based routing: Public SEO routes render public views on web; authenticated installed-app launches go straight to /pos
+  const isAtLandingPage = (!isInstalledApp && isPublicSeoPath(currentPath)) || !currentUser;
 
   useEffect(() => {
     const syncPath = () => {
@@ -201,6 +204,14 @@ function PosAppContent() {
       setCurrentPath(targetPath);
       return;
     }
+    if (currentUser && isInstalledApp && isPublicSeoPath(currentPath)) {
+      intendedPrivatePathRef.current = null;
+      if (typeof window !== 'undefined') {
+        window.history.replaceState(null, '', '/pos');
+      }
+      setCurrentPath('/pos');
+      return;
+    }
     if (currentUser && !isPublicSeoPath(currentPath)) {
       intendedPrivatePathRef.current = null;
     }
@@ -213,7 +224,7 @@ function PosAppContent() {
       }
       setCurrentPath('/');
     }
-  }, [currentUser, currentPath, isFirebaseAuthLoading, isExplicitlyLoggedOut]);
+  }, [currentUser, currentPath, isFirebaseAuthLoading, isExplicitlyLoggedOut, isInstalledApp]);
 
   // Synchronize <title>, <meta description>, canonical, robots, and JSON-LD on route transitions
   useEffect(() => {
@@ -830,6 +841,21 @@ function PosAppContent() {
           </SilentLazyBoundary>
         )}
       </div>
+    );
+  }
+
+  // Installed app experience (standalone PWA / iOS Home Screen / Android TWA / ?source=pwa):
+  // Signed-out launches play the deep-navy logo reveal once per cold launch, then show the clean light login card.
+  // Signed-in cold launches hold the navy frame briefly while auth resolves, then skip straight to POS.
+  if (isInstalledApp && !currentUser) {
+    return (
+      <>
+        <ToastContainer toasts={toasts} onDismiss={dismissToast} topOffsetClass="top-6" />
+        <AppLaunchExperience
+          isAuthLoading={isFirebaseAuthLoading}
+          onLoginSuccess={navigateToTerminal}
+        />
+      </>
     );
   }
 

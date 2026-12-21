@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { isStandaloneAppMode } from '../utils/appLaunchMode';
 
 interface BeforeInstallPromptEvent extends Event {
   prompt: () => Promise<void>;
@@ -11,12 +12,8 @@ export function usePWAInstall() {
   const [isIOS, setIsIOS] = useState(false);
 
   useEffect(() => {
-    // Detect standalone mode (already installed or running as standalone app)
-    const isStandalone =
-      typeof window !== 'undefined' &&
-      (window.matchMedia('(display-mode: standalone)').matches ||
-        (window.navigator as unknown as { standalone?: boolean }).standalone === true);
-    setIsInstalled(isStandalone);
+    // Detect standalone mode (already installed or running as standalone app / TWA)
+    setIsInstalled(isStandaloneAppMode());
 
     // Detect iOS devices
     const userAgent = typeof window !== 'undefined' ? window.navigator.userAgent.toLowerCase() : '';
