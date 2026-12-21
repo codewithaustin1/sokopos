@@ -115,7 +115,7 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({
     {
       id: 'shifts',
       tab: 'shifts' as const,
-      label: t('nav_shifts', 'Shifts & Till'),
+      label: t('nav_shifts', 'Shifts'),
       icon: Clock,
       badge: null,
       allowed: can('openShift') || can('viewShiftTotals'),
@@ -156,7 +156,7 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({
     {
       id: 'cloud-sync',
       tab: 'cloud-sync' as const,
-      label: t('nav_cloud_sync', 'Cloud Sync'),
+      label: t('nav_cloud_sync', 'Sync'),
       icon: Radio,
       badge: pendingOfflineCount > 0 ? `${pendingOfflineCount}` : null,
       badgeTone: 'warning' as const,
@@ -303,12 +303,12 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({
                 className={`w-full min-h-[40px] flex items-center gap-3 px-3 py-2 rounded-lg text-xs font-medium transition-colors duration-150 cursor-pointer text-slate-600 hover:text-slate-900 hover:bg-slate-100 group whitespace-nowrap focus-visible:outline-2 focus-visible:outline-blue-600 focus-visible:outline-offset-1 ${
                   isCollapsed ? 'justify-center px-2' : ''
                 }`}
-                title="Returns & Refunds"
+                title="Returns"
               >
                 <RotateCcw className="w-4 h-4 shrink-0 text-slate-400 group-hover:text-slate-700 transition-colors duration-150" />
                 {!isCollapsed && (
                   <span className="flex-1 text-left truncate">
-                    {t('nav_returns', 'Returns & Refunds')}
+                    {t('nav_returns', 'Returns')}
                   </span>
                 )}
                 {!isCollapsed && !isSuperAdmin && !entitlements.capabilities.returnsAndRefunds && (

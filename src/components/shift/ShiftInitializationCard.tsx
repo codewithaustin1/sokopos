@@ -284,7 +284,7 @@ export const ShiftInitializationCard: React.FC<ShiftInitializationCardProps> = (
           >
             <div className="flex items-center gap-2">
               <AlignLeft className="w-4 h-4 text-slate-500 dark:text-slate-400" />
-              <span>Interactive Denomination Counter (Optional)</span>
+              <span>Denomination (Optional)</span>
             </div>
             <ChevronDown
               className={`w-4 h-4 text-slate-500 dark:text-slate-400 transition-transform duration-150 ${
@@ -326,7 +326,7 @@ export const ShiftInitializationCard: React.FC<ShiftInitializationCardProps> = (
           >
             <div className="flex items-center gap-2">
               <AlignLeft className="w-4 h-4 text-slate-500 dark:text-slate-400" />
-              <span>Add Opening Notes / Handover Reference (Optional)</span>
+              <span>Opening Notes (Optional)</span>
             </div>
             <ChevronDown
               className={`w-4 h-4 text-slate-500 dark:text-slate-400 transition-transform duration-150 ${
