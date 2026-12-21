@@ -7,7 +7,7 @@ import {
   getReceiptLogoMmDimensions,
   resolveReceiptCustomization,
 } from './receiptLayout';
-import { formatTaxBreakdownLabel } from './taxResolver';
+import { formatTaxBreakdownLabel, resolveDisplayKraTaxCode } from './taxResolver';
 
 export interface GenerateReceiptPdfOptions {
   transaction?: Transaction | null;
@@ -311,7 +311,12 @@ export function generateReceiptPdf({
     printRow(`${taxTitle} (${taxMode}):`, `${currency} ${transaction.taxAmount.toFixed(2)}`, 8, false);
     if (transaction.taxBreakdown && transaction.taxBreakdown.length > 0) {
       transaction.taxBreakdown.forEach((tb) => {
-        printRow(`[${tb.code}] ${formatTaxBreakdownLabel(tb.name, tb.ratePercent)}:`, `${currency} ${tb.taxAmount.toFixed(2)}`, 7, false);
+        const displayCode = resolveDisplayKraTaxCode({
+          code: tb.code,
+          rate: tb.rate,
+          name: tb.name,
+        });
+        printRow(`[${displayCode}] ${formatTaxBreakdownLabel(tb.name, tb.ratePercent)}:`, `${currency} ${tb.taxAmount.toFixed(2)}`, 7, false);
       });
     }
 

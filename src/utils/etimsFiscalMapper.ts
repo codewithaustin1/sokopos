@@ -81,10 +81,12 @@ export interface DigitaxSaleItemPayload {
   discount_amount: number;
 }
 
+export type KraPaymentTypeCode = '01' | '02' | '03' | '04' | '05' | '06' | '07';
+
 export interface DigitaxSalePayload {
   sale_date: string;
   trader_invoice_number: string;
-  payment_type_code: '01' | '02' | '03' | '04' | '05';
+  payment_type_code: KraPaymentTypeCode;
   invoice_status_code?: string;
   customer_pin?: string;
   customer_tin?: string;
@@ -257,28 +259,50 @@ export function getExpectedTaxRateForCode(code: KraTaxTypeCode): number | null {
   }
 }
 
+/**
+ * Maps SokoPoS payment methods to official KRA eTIMS / DigiTax Kenya v2 payment_type_code:
+ * - 01: CASH
+ * - 02: CREDIT
+ * - 03: CASH/CREDIT
+ * - 04: BANK CHECK
+ * - 05: DEBIT & CREDIT CARD
+ * - 06: MOBILE MONEY (M-Pesa / Airtel Money / etc.)
+ * - 07: OTHER
+ */
 export function mapPaymentMethodToKraCode(
   paymentMethod: PaymentMethod | string,
   splitBreakdown?: SplitPaymentTender[]
-): '01' | '02' | '03' | '04' | '05' {
+): KraPaymentTypeCode {
   if (paymentMethod === 'split' && Array.isArray(splitBreakdown) && splitBreakdown.length > 0) {
+    const activeTenders = splitBreakdown.filter((t) => Number(t.amount || 0) > 0);
+    const hasCash = activeTenders.some((t) => t.method === 'cash');
+    const hasCredit = activeTenders.some((t) => t.method === 'store_credit');
+    if (hasCash && hasCredit) {
+      return '03'; // CASH/CREDIT
+    }
     const primary = [...splitBreakdown].sort((a, b) => Number(b.amount || 0) - Number(a.amount || 0))[0];
     if (primary) {
       return mapPaymentMethodToKraCode(primary.method);
     }
   }
-  switch (paymentMethod) {
+  switch (String(paymentMethod || '').toLowerCase()) {
     case 'mpesa':
-      return '04';
+    case 'mobile_money':
+      return '06'; // MOBILE MONEY (M-Pesa)
     case 'card':
-      return '02';
+      return '05'; // DEBIT & CREDIT CARD
+    case 'cheque':
+    case 'bank_check':
+    case 'bank_cheque':
+      return '04'; // BANK CHECK
     case 'store_credit':
-      return '03'; // Credit / Store Tab
+    case 'credit':
+      return '02'; // CREDIT
     case 'loyalty_points':
-      return '05'; // Other / Loyalty Points Redemption
+      return '07'; // OTHER
     case 'cash':
     default:
-      return '01';
+      return '01'; // CASH
   }
 }
 

@@ -4,56 +4,56 @@ export const DEFAULT_TAX_RULES: TaxRule[] = [
   {
     id: 'rule-std-vat',
     name: 'Standard VAT (16%)',
-    code: 'A',
+    code: 'B',
     rate: 0.16,
     scope: 'all',
     isDefault: true,
     isActive: true,
-    description: 'Standard VAT applicable to general commodities, manufactured goods, and services (KRA Class A)',
+    description: 'Standard VAT applicable to general commodities, manufactured goods, and services (KRA Class B)',
   },
   {
     id: 'rule-zero-flour-grains',
     name: 'Zero-Rated Food Staples (0%)',
-    code: 'B',
+    code: 'C',
     rate: 0.0,
     scope: 'category',
     targetCategory: 'Flour & Grains',
     isDefault: false,
     isActive: true,
-    description: 'Zero-rated staple foods under KRA VAT Act Schedule 2 (Maize meal, wheat flour, basic grains)',
+    description: 'Zero-rated staple foods under KRA VAT Act Schedule 2 (KRA Class C: maize meal, wheat flour, basic grains)',
   },
   {
     id: 'rule-zero-fresh-produce',
     name: 'Zero-Rated Agricultural Produce (0%)',
-    code: 'B',
+    code: 'C',
     rate: 0.0,
     scope: 'category',
     targetCategory: 'Fresh Produce',
     isDefault: false,
     isActive: true,
-    description: 'Unprocessed agricultural fresh vegetables, fruits, and raw farm produce',
+    description: 'Unprocessed agricultural fresh vegetables, fruits, and raw farm produce (KRA Class C)',
   },
   {
     id: 'rule-special-concession',
     name: 'Concession / Fuel Rate (8%)',
-    code: 'C',
+    code: 'E',
     rate: 0.08,
     scope: 'category',
     targetCategory: 'Automotive & Fuel',
     isDefault: false,
     isActive: false,
-    description: 'Special 8% tax concession rate for petroleum and energy inputs',
+    description: 'Special 8% tax concession rate for petroleum and energy inputs (KRA Class E)',
   },
   {
     id: 'rule-region-coast-sez',
     name: 'Special Economic Zone / Export (0%)',
-    code: 'E',
+    code: 'D',
     rate: 0.0,
     scope: 'region',
     targetLocationId: 'loc-msa',
     isDefault: false,
     isActive: false,
-    description: 'Duty-free export processing zone and bonded warehouse supplies (Mombasa Coastal Hub)',
+    description: 'Duty-free export processing zone and bonded warehouse supplies (KRA Class D - Non-VAT)',
   },
 ];
 
@@ -91,6 +91,56 @@ export function formatTaxBreakdownLabel(name: string, ratePercent: number): stri
   return alreadyHasPct ? cleanName : `${cleanName} (${pctToken})`;
 }
 
+/**
+ * Aligns single-letter KRA eTIMS tax codes (A-E) with the authoritative KRA rate table
+ * so receipts and tax previews always match KRA eTIMS even for legacy saved rules:
+ * - A: Exempt (0%)
+ * - B: Standard VAT (16%)
+ * - C: Zero-Rated (0%)
+ * - D: Non-VAT / Duty-Free (0%)
+ * - E: Special / Concession Rate (8%)
+ * Non-KRA custom scheme codes (e.g. "GST-10", "FREE") are returned unchanged.
+ */
+export function resolveDisplayKraTaxCode(params: {
+  code?: string;
+  rate?: number;
+  name?: string;
+}): string {
+  const cleanCode = String(params.code || '').trim().toUpperCase();
+  const isKraLetterOrEmpty = !cleanCode || /^[A-E]$/.test(cleanCode);
+  if (!isKraLetterOrEmpty) {
+    return cleanCode;
+  }
+
+  const rate = Number(params.rate ?? 0);
+  if (Math.abs(rate - 0.16) < 0.001) {
+    return 'B';
+  }
+  if (Math.abs(rate - 0.08) < 0.001) {
+    return 'E';
+  }
+  if (Math.abs(rate) < 0.0001) {
+    const label = `${params.name || ''}`.toLowerCase();
+    if (
+      label.includes('non-vat') ||
+      label.includes('non vat') ||
+      label.includes('duty-free') ||
+      label.includes('special economic zone')
+    ) {
+      return 'D';
+    }
+    if (label.includes('exempt')) {
+      return 'A';
+    }
+    if (label.includes('zero-rated') || label.includes('zero rated')) {
+      return 'C';
+    }
+    return cleanCode && ['A', 'C', 'D'].includes(cleanCode) ? cleanCode : 'C';
+  }
+
+  return cleanCode || 'B';
+}
+
 export type { TaxBreakdownEntry } from '../types';
 
 /**
@@ -119,7 +169,11 @@ export function resolveDynamicTaxRate(
         rate: regionalRule.rate,
         ratePercent: Math.round(regionalRule.rate * 100),
         ruleName: regionalRule.name,
-        code: regionalRule.code,
+        code: resolveDisplayKraTaxCode({
+          code: regionalRule.code,
+          rate: regionalRule.rate,
+          name: regionalRule.name,
+        }),
         scope: 'region',
         isZeroRated: regionalRule.rate === 0,
         ruleId: regionalRule.id,
@@ -139,7 +193,11 @@ export function resolveDynamicTaxRate(
         rate: categoryRule.rate,
         ratePercent: Math.round(categoryRule.rate * 100),
         ruleName: categoryRule.name,
-        code: categoryRule.code,
+        code: resolveDisplayKraTaxCode({
+          code: categoryRule.code,
+          rate: categoryRule.rate,
+          name: categoryRule.name,
+        }),
         scope: 'category',
         isZeroRated: categoryRule.rate === 0,
         ruleId: categoryRule.id,
@@ -158,7 +216,11 @@ export function resolveDynamicTaxRate(
         rate: matchingRule.rate,
         ratePercent: Math.round(matchingRule.rate * 100),
         ruleName: matchingRule.name,
-        code: matchingRule.code,
+        code: resolveDisplayKraTaxCode({
+          code: matchingRule.code,
+          rate: matchingRule.rate,
+          name: matchingRule.name,
+        }),
         scope: 'product',
         isZeroRated: matchingRule.rate === 0,
         ruleId: matchingRule.id,
@@ -174,7 +236,11 @@ export function resolveDynamicTaxRate(
       rate: defaultRule.rate,
       ratePercent: Math.round(defaultRule.rate * 100),
       ruleName: defaultRule.name,
-      code: defaultRule.code,
+      code: resolveDisplayKraTaxCode({
+        code: defaultRule.code,
+        rate: defaultRule.rate,
+        name: defaultRule.name,
+      }),
       scope: 'all',
       isZeroRated: defaultRule.rate === 0,
       ruleId: defaultRule.id,
@@ -184,11 +250,12 @@ export function resolveDynamicTaxRate(
 
   // Fallback safe 16% VAT
   const fallbackRate = settings.defaultTaxRate ?? 0.16;
+  const fallbackName = `${settings.taxLabel || 'VAT'} (${Math.round(fallbackRate * 100)}%)`;
   return {
     rate: fallbackRate,
     ratePercent: Math.round(fallbackRate * 100),
-    ruleName: `${settings.taxLabel || 'VAT'} (${Math.round(fallbackRate * 100)}%)`,
-    code: 'A',
+    ruleName: fallbackName,
+    code: resolveDisplayKraTaxCode({ rate: fallbackRate, name: fallbackName }),
     scope: 'fallback',
     isZeroRated: fallbackRate === 0,
   };

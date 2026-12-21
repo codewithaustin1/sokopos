@@ -20,7 +20,7 @@ import { isDemoBusinessId } from '../lib/firestoreService';
 import { getItemDiscountedUnitPrice, formatDiscountBadge } from '../utils/discountUtils';
 import { ReceiptShareModal } from './ReceiptShareModal';
 import { generateReceiptPdf } from '../utils/receiptPdfGenerator';
-import { formatTaxBreakdownLabel } from '../utils/taxResolver';
+import { formatTaxBreakdownLabel, resolveDisplayKraTaxCode } from '../utils/taxResolver';
 import { bluetoothPrinterService } from '../services/bluetoothPrinterService';
 import { safeExternalHttpUrl } from '../utils/urlSafety';
 import {
@@ -750,16 +750,23 @@ export const ReceiptModal: React.FC = () => {
                 <div className="text-[10px] font-semibold text-slate-600">
                   Fiscal Tax Breakdown:
                 </div>
-                {displayReceipt.taxBreakdown.map((tb) => (
-                  <div key={`${tb.code}-${tb.rate}`} className="flex justify-between text-[10px] text-slate-600">
+                {displayReceipt.taxBreakdown.map((tb) => {
+                  const displayCode = resolveDisplayKraTaxCode({
+                    code: tb.code,
+                    rate: tb.rate,
+                    name: tb.name,
+                  });
+                  return (
+                  <div key={`${displayCode}-${tb.rate}`} className="flex justify-between text-[10px] text-slate-600">
                     <span>
-                      <strong className="font-mono text-slate-800">[{tb.code}]</strong> {formatTaxBreakdownLabel(tb.name, tb.ratePercent)}:
+                      <strong className="font-mono text-slate-800">[{displayCode}]</strong> {formatTaxBreakdownLabel(tb.name, tb.ratePercent)}:
                     </span>
                     <span className="font-mono">
                       {currentLocation.currency} {tb.taxAmount.toFixed(2)}
                     </span>
                   </div>
-                ))}
+                  );
+                })}
               </div>
             )}
             {displayReceipt.rawTotal !== undefined && displayReceipt.roundingAmount !== undefined && displayReceipt.roundingAmount !== 0 && (

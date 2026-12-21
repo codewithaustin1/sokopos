@@ -17,7 +17,12 @@ import {
 } from 'lucide-react';
 import { usePos } from '../context/PosContext';
 import { TaxRule, BusinessTaxSettings, TaxScope } from '../types';
-import { DEFAULT_TAX_SETTINGS, DEFAULT_TAX_RULES, resolveDynamicTaxRate } from '../utils/taxResolver';
+import {
+  DEFAULT_TAX_SETTINGS,
+  DEFAULT_TAX_RULES,
+  resolveDisplayKraTaxCode,
+  resolveDynamicTaxRate,
+} from '../utils/taxResolver';
 import {
   DEFAULT_KRA_ITEM_CLASS_CODE,
   isValidKraItemClassCode,
@@ -74,7 +79,7 @@ export const TaxManagementPanel: React.FC = () => {
 
   // Rule Form State
   const [ruleName, setRuleName] = useState('');
-  const [ruleCode, setRuleCode] = useState('A');
+  const [ruleCode, setRuleCode] = useState('B');
   const [ruleRate, setRuleRate] = useState('16');
   const [ruleScope, setRuleScope] = useState<TaxScope>('category');
   const [ruleTargetCategory, setRuleTargetCategory] = useState(categories[0] || 'Flour & Grains');
@@ -273,7 +278,7 @@ export const TaxManagementPanel: React.FC = () => {
       const payload = {
         sale_date: today,
         trader_invoice_number: invNum,
-        payment_type_code: '04' as const, // M-Pesa
+        payment_type_code: '06' as const, // M-Pesa / Mobile Money
         invoice_status_code: '02',
         customer_name: 'Walk-in Diagnostic Verification',
         pricing_type: 'inclusive' as const,
@@ -331,7 +336,7 @@ export const TaxManagementPanel: React.FC = () => {
     if (!requireCapability('advancedTaxRules')) return;
     setRuleToEdit(null);
     setRuleName('');
-    setRuleCode('B');
+    setRuleCode('C');
     setRuleRate('0');
     setRuleScope('category');
     setRuleTargetCategory(categories.find((c) => c !== 'All') || 'Flour & Grains');
@@ -346,7 +351,9 @@ export const TaxManagementPanel: React.FC = () => {
     if (!requireCapability('advancedTaxRules')) return;
     setRuleToEdit(rule);
     setRuleName(rule.name);
-    setRuleCode(rule.code);
+    setRuleCode(
+      resolveDisplayKraTaxCode({ code: rule.code, rate: rule.rate, name: rule.name })
+    );
     setRuleRate((rule.rate * 100).toString());
     setRuleScope(rule.scope);
     setRuleTargetCategory(rule.targetCategory || categories[0] || 'Flour & Grains');
@@ -665,7 +672,7 @@ export const TaxManagementPanel: React.FC = () => {
               type="button"
               onClick={() => handleApplyPresetTemplate('kra_standard')}
               className="px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 font-medium text-xs transition cursor-pointer whitespace-nowrap"
-              title="Load standard KRA ETR Class A (16%) and Class B (0% Zero-Rated Staples)"
+              title="Load standard KRA eTIMS Class B (16% VAT) and Class C (0% Zero-Rated Staples)"
             >
               KRA ETR (16%)
             </button>
@@ -1256,7 +1263,11 @@ export const TaxManagementPanel: React.FC = () => {
                     <td className="py-2.5 px-3">
                       <div className="flex items-center gap-2">
                         <span className="font-mono text-[11px] font-semibold text-slate-700 dark:text-slate-300 bg-slate-100 dark:bg-slate-800 px-1.5 py-0.5 rounded">
-                          {rule.code}
+                          {resolveDisplayKraTaxCode({
+                            code: rule.code,
+                            rate: rule.rate,
+                            name: rule.name,
+                          })}
                         </span>
                         <span className="font-medium text-slate-900 dark:text-slate-100">
                           {rule.name}
@@ -1527,7 +1538,7 @@ export const TaxManagementPanel: React.FC = () => {
                     required
                     value={ruleCode}
                     onChange={(e) => setRuleCode(e.target.value.toUpperCase())}
-                    placeholder="e.g. A, B, E"
+                    placeholder="e.g. A, B, C, D, E"
                     className="w-full bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg px-3 py-2 text-xs font-mono font-semibold text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-500"
                   />
                 </div>

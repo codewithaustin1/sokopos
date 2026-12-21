@@ -27,7 +27,7 @@ import {
   Radio,
 } from 'lucide-react';
 import { safeConfetti } from '../utils/confetti';
-import { formatTaxBreakdownLabel } from '../utils/taxResolver';
+import { formatTaxBreakdownLabel, resolveDisplayKraTaxCode } from '../utils/taxResolver';
 import { AnimatePresence, useReducedMotion } from 'framer-motion';
 import QRCode from 'qrcode';
 import {
@@ -3403,10 +3403,16 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
                   {/* Dynamic Category & Regional Tax Breakdown */}
                   {!stkConfirmedTx && cartTaxBreakdown && cartTaxBreakdown.length > 0 && (
                     <div className="space-y-1 pt-1">
-                      {cartTaxBreakdown.map((tb) => (
-                        <div key={`${tb.code}-${tb.rate}`} className="flex justify-between items-center text-[11px]">
+                      {cartTaxBreakdown.map((tb) => {
+                        const displayCode = resolveDisplayKraTaxCode({
+                          code: tb.code,
+                          rate: tb.rate,
+                          name: tb.name,
+                        });
+                        return (
+                        <div key={`${displayCode}-${tb.rate}`} className="flex justify-between items-center text-[11px]">
                           <span className="text-slate-600 flex items-center gap-1 min-w-0">
-                            <span className="font-mono font-semibold text-slate-700">{tb.code}</span>
+                            <span className="font-mono font-semibold text-slate-700">{displayCode}</span>
                             <span aria-hidden="true">·</span>
                             <span className="truncate max-w-[165px]">
                               {formatTaxBreakdownLabel(tb.name, tb.ratePercent)}
@@ -3416,7 +3422,8 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
                             {currentLocation.currency} {tb.taxAmount.toFixed(2)}
                           </span>
                         </div>
-                      ))}
+                        );
+                      })}
                     </div>
                   )}
 
