@@ -13,12 +13,17 @@ import {
   RefreshCw,
 } from 'lucide-react';
 import { usePos } from '../../context/PosContext';
+import {
+  initiatePasswordOtpLogin,
+  requestLoginOtp,
+  verifyLoginOtp,
+} from '../../lib/affiliateService';
 
 interface AppLoginCardProps {
   onLoginSuccess?: () => void;
 }
 
-type CardViewMode = 'signin' | 'forgot';
+type CardViewMode = 'signin' | 'otp' | 'forgot';
 
 const EASE_OUT_EXPO: [number, number, number, number] = [0.16, 1, 0.3, 1];
 
@@ -47,11 +52,29 @@ export const AppLoginCard: React.FC<AppLoginCardProps> = ({ onLoginSuccess }) =>
   const [isCheckingVerify, setIsCheckingVerify] = useState(false);
   const [isResendingVerify, setIsResendingVerify] = useState(false);
 
+  // 6-digit email OTP state (kept strictly in memory)
+  const [otpEmail, setOtpEmail] = useState('');
+  const [otpChallengeToken, setOtpChallengeToken] = useState<string | null>(null);
+  const [otpPassword, setOtpPassword] = useState('');
+  const [otpCode, setOtpCode] = useState('');
+  const [otpRemainingAttempts, setOtpRemainingAttempts] = useState<number | null>(null);
+  const [otpResendCooldown, setOtpResendCooldown] = useState(0);
+  const [isVerifyingOtp, setIsVerifyingOtp] = useState(false);
+  const [isResendingOtp, setIsResendingOtp] = useState(false);
+
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
   const [isOnline, setIsOnline] = useState<boolean>(
     typeof navigator !== 'undefined' ? navigator.onLine : true
   );
+
+  useEffect(() => {
+    if (mode !== 'otp' || otpResendCooldown <= 0) return;
+    const timer = window.setInterval(() => {
+      setOtpResendCooldown((prev) => (prev > 1 ? prev - 1 : 0));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [mode, otpResendCooldown]);
 
   useEffect(() => {
     const onOnline = () => setIsOnline(true);
@@ -64,7 +87,12 @@ export const AppLoginCard: React.FC<AppLoginCardProps> = ({ onLoginSuccess }) =>
     };
   }, []);
 
-  const isBusy = isSubmittingEmail || isSubmittingGoogle || isSendingReset;
+  const isBusy =
+    isSubmittingEmail ||
+    isSubmittingGoogle ||
+    isSendingReset ||
+    isVerifyingOtp ||
+    isResendingOtp;
   const activeView: CardViewMode | 'verify' = pendingVerificationEmail ? 'verify' : mode;
 
   const clearFeedback = () => {
@@ -72,8 +100,20 @@ export const AppLoginCard: React.FC<AppLoginCardProps> = ({ onLoginSuccess }) =>
     setSuccessMsg(null);
   };
 
+  const clearOtpState = () => {
+    setOtpEmail('');
+    setOtpChallengeToken(null);
+    setOtpPassword('');
+    setOtpCode('');
+    setOtpRemainingAttempts(null);
+    setOtpResendCooldown(0);
+  };
+
   const handleSwitchMode = (next: CardViewMode) => {
     clearFeedback();
+    if (next !== 'otp') {
+      clearOtpState();
+    }
     setMode(next);
   };
 
@@ -103,6 +143,32 @@ export const AppLoginCard: React.FC<AppLoginCardProps> = ({ onLoginSuccess }) =>
 
     setIsSubmittingEmail(true);
     try {
+      const initRes = await initiatePasswordOtpLogin(cleanEmail, cleanPassword);
+      if (!initRes.success) {
+        setErrorMsg(
+          initRes.error || 'Could not sign you in. Please check your credentials and try again.'
+        );
+        soundFx?.playError?.();
+        return;
+      }
+
+      if (initRes.otpRequired) {
+        const targetEmail = initRes.email || cleanEmail.toLowerCase();
+        setOtpEmail(targetEmail);
+        setOtpChallengeToken(initRes.challengeToken || null);
+        setOtpPassword(cleanPassword);
+        setOtpCode('');
+        setOtpRemainingAttempts(null);
+        setOtpResendCooldown(initRes.resendCooldownSeconds || 60);
+        setMode('otp');
+        setSuccessMsg(
+          initRes.reusedActiveChallenge
+            ? `Enter the active 6-digit code sent to ${targetEmail}.`
+            : `We sent a 6-digit verification code to ${targetEmail}.`
+        );
+        return;
+      }
+
       const res = await loginWithFirebaseEmailPassword(cleanEmail, cleanPassword, false);
       if (res.success) {
         soundFx?.playSuccess?.();
@@ -120,6 +186,115 @@ export const AppLoginCard: React.FC<AppLoginCardProps> = ({ onLoginSuccess }) =>
       soundFx?.playError?.();
     } finally {
       setIsSubmittingEmail(false);
+    }
+  };
+
+  const handleVerifyOtpSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (isBusy) return;
+    clearFeedback();
+
+    const cleanOtp = otpCode.replace(/\D/g, '').slice(0, 6);
+    if (cleanOtp.length !== 6) {
+      setErrorMsg('Enter the 6-digit verification code from your email.');
+      return;
+    }
+    if (!otpEmail || !otpPassword) {
+      setErrorMsg('Your verification session expired. Please sign in again.');
+      handleSwitchMode('signin');
+      return;
+    }
+    if (!isOnline) {
+      setErrorMsg('You appear to be offline. Reconnect to verify your code.');
+      return;
+    }
+
+    setIsVerifyingOtp(true);
+    try {
+      const verifyRes = await verifyLoginOtp(
+        otpEmail,
+        cleanOtp,
+        'email_password_2fa',
+        otpChallengeToken || undefined
+      );
+      if (!verifyRes.success) {
+        if (typeof verifyRes.remainingAttempts === 'number') {
+          setOtpRemainingAttempts(verifyRes.remainingAttempts);
+        }
+        setErrorMsg(verifyRes.error || 'Incorrect 6-digit verification code. Please try again.');
+        soundFx?.playError?.();
+        return;
+      }
+
+      if (!verifyRes.verified || !verifyRes.otpGrantToken) {
+        setErrorMsg('Your verification session expired. Please go back and re-enter your password.');
+        soundFx?.playError?.();
+        return;
+      }
+
+      const sessionRes = await loginWithFirebaseEmailPassword(
+        otpEmail,
+        otpPassword,
+        false,
+        undefined,
+        verifyRes.otpGrantToken
+      );
+      if (sessionRes.success) {
+        clearOtpState();
+        setPassword('');
+        soundFx?.playSuccess?.();
+        onLoginSuccess?.();
+      } else if (sessionRes.requiresVerification) {
+        const verifyTarget = sessionRes.email || otpEmail;
+        clearOtpState();
+        setSuccessMsg(
+          `Your email address has not been verified yet. Check ${verifyTarget} and click the verification link.`
+        );
+      } else {
+        setErrorMsg(sessionRes.error || 'Could not complete sign-in. Please try again.');
+        soundFx?.playError?.();
+      }
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'Verification failed. Please check the code and try again.');
+      soundFx?.playError?.();
+    } finally {
+      setIsVerifyingOtp(false);
+    }
+  };
+
+  const handleResendOtp = async () => {
+    if (!otpEmail || otpResendCooldown > 0 || isBusy) return;
+    clearFeedback();
+    if (!isOnline) {
+      setErrorMsg('You appear to be offline. Reconnect to resend the code.');
+      return;
+    }
+
+    setIsResendingOtp(true);
+    try {
+      const res = await requestLoginOtp(
+        otpEmail,
+        'email_password_2fa',
+        otpChallengeToken || undefined
+      );
+      if (res.success) {
+        setOtpCode('');
+        setOtpRemainingAttempts(null);
+        setOtpResendCooldown(res.resendCooldownSeconds || 60);
+        setSuccessMsg(`A new 6-digit verification code was sent to ${otpEmail}.`);
+        soundFx?.playSuccess?.();
+      } else {
+        if (typeof res.retryAfterSeconds === 'number' && res.retryAfterSeconds > 0) {
+          setOtpResendCooldown(res.retryAfterSeconds);
+        }
+        setErrorMsg(res.error || 'Could not resend verification code. Please try again.');
+        soundFx?.playError?.();
+      }
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'Could not resend verification code.');
+      soundFx?.playError?.();
+    } finally {
+      setIsResendingOtp(false);
     }
   };
 
@@ -259,7 +434,7 @@ export const AppLoginCard: React.FC<AppLoginCardProps> = ({ onLoginSuccess }) =>
           initial={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, y: 18, scale: 0.985 }}
           animate={{ opacity: 1, y: 0, scale: 1 }}
           transition={{ duration: prefersReducedMotion ? 0.18 : 0.42, ease: EASE_OUT_EXPO }}
-          className="w-full max-w-[420px] rounded-2xl bg-white border border-slate-200/90 shadow-[0_20px_50px_-20px_rgba(11,25,48,0.22)] p-6 sm:p-8"
+          className="w-full max-w-[420px] mx-auto rounded-2xl bg-white border border-slate-200/90 shadow-[0_20px_50px_-20px_rgba(11,25,48,0.22)] p-6 sm:p-8"
         >
           {/* Brand Header */}
           <div className="flex flex-col items-center text-center mb-6">
@@ -269,14 +444,18 @@ export const AppLoginCard: React.FC<AppLoginCardProps> = ({ onLoginSuccess }) =>
               className="w-12 h-12 rounded-xl shadow-sm"
             />
             <h1 className="mt-3.5 font-display text-2xl font-bold tracking-tight text-slate-900">
-              {activeView === 'forgot'
+              {activeView === 'otp'
+                ? 'Enter Verification Code'
+                : activeView === 'forgot'
                 ? 'Reset Password'
                 : activeView === 'verify'
                 ? 'Verify Your Email'
                 : 'Sign in to SokoPoS'}
             </h1>
             <p className="mt-1 text-[13px] text-slate-500 leading-relaxed max-w-[320px]">
-              {activeView === 'forgot'
+              {activeView === 'otp'
+                ? `Enter the 6-digit code sent to ${otpEmail}.`
+                : activeView === 'forgot'
                 ? 'Enter your email and we will send you a password reset link.'
                 : activeView === 'verify'
                 ? `Confirm ${pendingVerificationEmail} to open your store terminal.`
@@ -362,6 +541,79 @@ export const AppLoginCard: React.FC<AppLoginCardProps> = ({ onLoginSuccess }) =>
                   <span>Use Another Account</span>
                 </button>
               </motion.div>
+            ) : activeView === 'otp' ? (
+              <motion.form
+                key="otp"
+                onSubmit={handleVerifyOtpSubmit}
+                initial={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, y: 6 }}
+                animate={{ opacity: 1, y: 0 }}
+                exit={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, y: -6 }}
+                transition={{ duration: 0.18, ease: EASE_OUT_EXPO }}
+                className="space-y-4"
+                noValidate
+              >
+                <div>
+                  <label
+                    htmlFor="app-login-otp"
+                    className="block text-xs font-semibold text-slate-700 mb-1.5"
+                  >
+                    6-Digit Code
+                  </label>
+                  <input
+                    id="app-login-otp"
+                    type="text"
+                    inputMode="numeric"
+                    autoComplete="one-time-code"
+                    autoFocus
+                    maxLength={6}
+                    value={otpCode}
+                    onChange={(e) => setOtpCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                    placeholder="000000"
+                    disabled={isVerifyingOtp}
+                    className="w-full h-12 rounded-xl border border-slate-300 bg-white px-4 text-center font-mono text-xl font-bold tracking-[0.45em] text-slate-900 placeholder:text-slate-300 transition focus:outline-none focus:border-[#132c54] focus:ring-2 focus:ring-[#132c54]/15 disabled:bg-slate-50 tabular-nums"
+                  />
+                  <div className="mt-2 flex items-center justify-between text-xs text-slate-500">
+                    <span>
+                      {otpRemainingAttempts !== null
+                        ? `${otpRemainingAttempts} attempt${otpRemainingAttempts === 1 ? '' : 's'} remaining`
+                        : 'Check your inbox or spam folder'}
+                    </span>
+                    <button
+                      type="button"
+                      id="app-resend-otp-btn"
+                      onClick={handleResendOtp}
+                      disabled={otpResendCooldown > 0 || isResendingOtp || !isOnline}
+                      className="font-semibold text-[#132c54] hover:text-[#2563eb] disabled:text-slate-400 disabled:cursor-not-allowed transition cursor-pointer whitespace-nowrap py-1 tabular-nums"
+                    >
+                      {isResendingOtp
+                        ? 'Sending...'
+                        : otpResendCooldown > 0
+                        ? `Resend in ${otpResendCooldown}s`
+                        : 'Resend code'}
+                    </button>
+                  </div>
+                </div>
+
+                <button
+                  type="submit"
+                  id="app-verify-otp-submit-btn"
+                  disabled={isVerifyingOtp || otpCode.length !== 6 || !isOnline}
+                  className="w-full h-12 rounded-xl bg-[#132c54] hover:bg-[#0e2140] active:bg-[#0a1830] disabled:opacity-60 disabled:cursor-not-allowed text-white text-sm font-semibold shadow-sm transition flex items-center justify-center gap-2 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#132c54] focus-visible:ring-offset-2"
+                >
+                  {isVerifyingOtp && <Loader2 className="w-4 h-4 animate-spin" />}
+                  <span>{isVerifyingOtp ? 'Verifying...' : 'Verify & Sign In'}</span>
+                </button>
+
+                <button
+                  type="button"
+                  id="app-otp-back-btn"
+                  onClick={() => handleSwitchMode('signin')}
+                  className="w-full min-h-[44px] text-xs font-medium text-slate-600 hover:text-slate-900 transition flex items-center justify-center gap-1.5 cursor-pointer focus-visible:outline-none focus-visible:underline"
+                >
+                  <ArrowLeft className="w-3.5 h-3.5" />
+                  <span>Back to Sign In</span>
+                </button>
+              </motion.form>
             ) : activeView === 'forgot' ? (
               <motion.form
                 key="forgot"
