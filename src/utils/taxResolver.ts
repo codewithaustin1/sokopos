@@ -75,6 +75,20 @@ export interface ResolvedTaxInfo {
   scope: TaxScope | 'product' | 'fallback';
   isZeroRated: boolean;
   ruleId?: string;
+  itemClassCode?: string;
+}
+
+/**
+ * Formats a tax breakdown line label without duplicating the percentage
+ * when the rule name already includes it (e.g. "Standard VAT (16%)").
+ */
+export function formatTaxBreakdownLabel(name: string, ratePercent: number): string {
+  const cleanName = String(name || '').trim();
+  const pctToken = `${ratePercent}%`;
+  const alreadyHasPct =
+    cleanName.includes(pctToken) ||
+    new RegExp(`\\b${ratePercent}(?:\\.0+)?\\s*%`).test(cleanName);
+  return alreadyHasPct ? cleanName : `${cleanName} (${pctToken})`;
 }
 
 export type { TaxBreakdownEntry } from '../types';
@@ -109,6 +123,7 @@ export function resolveDynamicTaxRate(
         scope: 'region',
         isZeroRated: regionalRule.rate === 0,
         ruleId: regionalRule.id,
+        itemClassCode: regionalRule.itemClassCode,
       };
     }
   }
@@ -128,6 +143,7 @@ export function resolveDynamicTaxRate(
         scope: 'category',
         isZeroRated: categoryRule.rate === 0,
         ruleId: categoryRule.id,
+        itemClassCode: categoryRule.itemClassCode,
       };
     }
   }
@@ -146,6 +162,7 @@ export function resolveDynamicTaxRate(
         scope: 'product',
         isZeroRated: matchingRule.rate === 0,
         ruleId: matchingRule.id,
+        itemClassCode: matchingRule.itemClassCode,
       };
     }
   }
@@ -161,6 +178,7 @@ export function resolveDynamicTaxRate(
       scope: 'all',
       isZeroRated: defaultRule.rate === 0,
       ruleId: defaultRule.id,
+      itemClassCode: defaultRule.itemClassCode,
     };
   }
 

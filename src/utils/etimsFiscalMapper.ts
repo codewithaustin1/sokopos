@@ -15,6 +15,57 @@ export const VALID_KRA_TAX_CODES: readonly KraTaxTypeCode[] = ['A', 'B', 'C', 'D
 export const VALID_CREDIT_NOTE_REASONS = ['01', '02', '03', '04', '05', '06'] as const;
 export type KraCreditNoteReasonCode = (typeof VALID_CREDIT_NOTE_REASONS)[number];
 
+/**
+ * Valid 10-digit KRA/DigiTax Kenya v2 UNSPSC item_class_code fallback
+ * (replaces legacy 8-digit header code "50202300" which DigiTax v2 rejects).
+ */
+export const DEFAULT_KRA_ITEM_CLASS_CODE = '5059690800';
+export const LEGACY_INVALID_KRA_ITEM_CLASS_CODES = new Set(['50202300']);
+
+export interface KraItemClassOption {
+  code: string;
+  label: string;
+}
+
+export const KRA_ITEM_CLASS_CODE_OPTIONS: readonly KraItemClassOption[] = [
+  { code: '5059690800', label: 'General Retail / Finished Goods (Default)' },
+  { code: '9901000000', label: 'Goods (KRA General)' },
+  { code: '9902000000', label: 'Services (KRA General)' },
+  { code: '9901100000', label: 'Exempt Goods' },
+  { code: '9901200000', label: 'Zero-Rated Goods' },
+  { code: '9902200000', label: 'Zero-Rated Services' },
+  { code: '5000000000', label: 'Food, Beverage & Tobacco' },
+  { code: '5310000000', label: 'Clothing & Apparel' },
+  { code: '8116000000', label: 'IT & Software Services' },
+] as const;
+
+export function normalizeKraItemClassCode(code?: string | null): string {
+  return String(code ?? '').trim().replace(/\s+/g, '');
+}
+
+export function isValidKraItemClassCode(code?: string | null): boolean {
+  const cleaned = normalizeKraItemClassCode(code);
+  if (!cleaned || LEGACY_INVALID_KRA_ITEM_CLASS_CODES.has(cleaned)) return false;
+  return /^\d{8,10}$/.test(cleaned);
+}
+
+/**
+ * Resolves the effective KRA/DigiTax item_class_code with safe precedence:
+ * 1. Explicit product itemClassCode (ignoring blank or legacy "50202300")
+ * 2. Matching tax/category rule itemClassCode
+ * 3. DEFAULT_KRA_ITEM_CLASS_CODE ("5059690800")
+ */
+export function resolveEffectiveKraItemClassCode(params: {
+  productItemClassCode?: string | null;
+  ruleItemClassCode?: string | null;
+}): string {
+  const prodCode = normalizeKraItemClassCode(params.productItemClassCode);
+  if (isValidKraItemClassCode(prodCode)) return prodCode;
+  const ruleCode = normalizeKraItemClassCode(params.ruleItemClassCode);
+  if (isValidKraItemClassCode(ruleCode)) return ruleCode;
+  return DEFAULT_KRA_ITEM_CLASS_CODE;
+}
+
 export interface DigitaxSaleItemPayload {
   id: string;
   sku?: string;

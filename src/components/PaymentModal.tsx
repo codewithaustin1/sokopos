@@ -27,6 +27,7 @@ import {
   Radio,
 } from 'lucide-react';
 import { safeConfetti } from '../utils/confetti';
+import { formatTaxBreakdownLabel } from '../utils/taxResolver';
 import { AnimatePresence, useReducedMotion } from 'framer-motion';
 import QRCode from 'qrcode';
 import {
@@ -3407,8 +3408,9 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
                           <span className="text-slate-600 flex items-center gap-1 min-w-0">
                             <span className="font-mono font-semibold text-slate-700">{tb.code}</span>
                             <span aria-hidden="true">·</span>
-                            <span className="truncate max-w-[130px]">{tb.name}</span>
-                            <span className="text-slate-400 tabular-nums">({tb.ratePercent}%)</span>
+                            <span className="truncate max-w-[165px]">
+                              {formatTaxBreakdownLabel(tb.name, tb.ratePercent)}
+                            </span>
                           </span>
                           <span className="font-mono tabular-nums text-slate-700 font-semibold shrink-0">
                             {currentLocation.currency} {tb.taxAmount.toFixed(2)}

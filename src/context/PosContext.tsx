@@ -7310,6 +7310,39 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
           });
         })
         .catch(() => {});
+    } else if (
+      isOnline &&
+      !isDemoBusinessId(oldProduct.businessId || activeBusinessId) &&
+      auth.currentUser &&
+      updated.digitaxItemId &&
+      updates.stockByLocation &&
+      currentBusiness?.taxSettings?.autoTransmitEtims !== false
+    ) {
+      const targetBizId = oldProduct.businessId || activeBusinessId;
+      const prevQty = Number(oldProduct.stockByLocation?.[currentLocation.id] ?? 0);
+      const nextQty = Number(updated.stockByLocation?.[currentLocation.id] ?? prevQty);
+      const delta = roundCurrency2(nextQty - prevQty);
+      if (Math.abs(delta) > 0.0001) {
+        const env =
+          currentLocation?.digitaxOverrideEnabled && currentLocation?.digitaxEnvironment
+            ? currentLocation.digitaxEnvironment
+            : currentBusiness?.taxSettings?.digitaxEnvironment || 'sandbox';
+        void digitaxService
+          .adjustItemStock(
+            {
+              item_id: updated.digitaxItemId,
+              quantity: Math.abs(delta),
+              action: delta > 0 ? 'ADD' : 'DEDUCT',
+              movement_type: delta > 0 ? '06' : '16',
+            },
+            {
+              businessId: targetBizId,
+              locationId: currentLocation.id,
+              environment: env,
+            }
+          )
+          .catch(() => {});
+      }
     }
 
     if (isSuperAdmin) {
@@ -7907,6 +7940,37 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       payload: updatedStockProd,
       label: `Stock adjust ${target.name}`,
     });
+
+    const delta = roundCurrency2(Math.max(0, newStock) - oldStock);
+    if (
+      Math.abs(delta) > 0.0001 &&
+      isOnline &&
+      !isDemoBusinessId(target.businessId || activeBusinessId) &&
+      auth.currentUser &&
+      target.digitaxItemId &&
+      currentBusiness?.taxSettings?.autoTransmitEtims !== false
+    ) {
+      const targetLoc = locations.find((l) => l.id === locationId);
+      const env =
+        targetLoc?.digitaxOverrideEnabled && targetLoc?.digitaxEnvironment
+          ? targetLoc.digitaxEnvironment
+          : currentBusiness?.taxSettings?.digitaxEnvironment || 'sandbox';
+      void digitaxService
+        .adjustItemStock(
+          {
+            item_id: target.digitaxItemId,
+            quantity: Math.abs(delta),
+            action: delta > 0 ? 'ADD' : 'DEDUCT',
+            movement_type: delta > 0 ? '06' : '16',
+          },
+          {
+            businessId: target.businessId || activeBusinessId,
+            locationId,
+            environment: env,
+          }
+        )
+        .catch(() => {});
+    }
 
     if (isSuperAdmin) {
       logSuperAdminAction(
@@ -10671,6 +10735,40 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         const prodMap = new Map(apiRes.updatedProducts.map((p) => [p.id, p]));
         setAllProducts((prev) => prev.map((p) => prodMap.get(p.id) || p));
       }
+      if (
+        isOnline &&
+        !isDemoBusinessId(activeBusinessId) &&
+        auth.currentUser &&
+        currentBusiness?.taxSettings?.autoTransmitEtims !== false
+      ) {
+        const env =
+          targetLoc?.digitaxOverrideEnabled && targetLoc?.digitaxEnvironment
+            ? targetLoc.digitaxEnvironment
+            : currentBusiness?.taxSettings?.digitaxEnvironment || 'sandbox';
+        for (const line of apiRes.grn.items || []) {
+          const recvQty = Number(line.receivedQty || 0);
+          if (recvQty <= 0) continue;
+          const syncedProd =
+            apiRes.updatedProducts?.find((p) => p.id === line.productId) ||
+            allProducts.find((p) => p.id === line.productId);
+          if (!syncedProd?.digitaxItemId) continue;
+          void digitaxService
+            .adjustItemStock(
+              {
+                item_id: syncedProd.digitaxItemId,
+                quantity: recvQty,
+                action: 'ADD',
+                movement_type: '02',
+              },
+              {
+                businessId: activeBusinessId,
+                locationId: targetLocId,
+                environment: env,
+              }
+            )
+            .catch(() => {});
+        }
+      }
       if (apiRes.updatedSupplier) {
         const updSup = apiRes.updatedSupplier;
         setAllSuppliers((prev) => prev.map((s) => (s.id === updSup.id ? updSup : s)));
@@ -11069,6 +11167,42 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       if (apiRes.updatedProducts && apiRes.updatedProducts.length > 0) {
         const prodMap = new Map(apiRes.updatedProducts.map((p) => [p.id, p]));
         setAllProducts((prev) => prev.map((p) => prodMap.get(p.id) || p));
+      }
+      if (
+        params.action === 'approve' &&
+        isOnline &&
+        !isDemoBusinessId(activeBusinessId) &&
+        auth.currentUser &&
+        currentBusiness?.taxSettings?.autoTransmitEtims !== false
+      ) {
+        const targetLoc = locations.find((l) => l.id === target.locationId);
+        const env =
+          targetLoc?.digitaxOverrideEnabled && targetLoc?.digitaxEnvironment
+            ? targetLoc.digitaxEnvironment
+            : currentBusiness?.taxSettings?.digitaxEnvironment || 'sandbox';
+        for (const line of apiRes.updatedAudit.items || []) {
+          const varianceQty = roundCurrency2(Number(line.varianceQty || 0));
+          if (Math.abs(varianceQty) <= 0.0001) continue;
+          const syncedProd =
+            apiRes.updatedProducts?.find((p) => p.id === line.productId) ||
+            allProducts.find((p) => p.id === line.productId);
+          if (!syncedProd?.digitaxItemId) continue;
+          void digitaxService
+            .adjustItemStock(
+              {
+                item_id: syncedProd.digitaxItemId,
+                quantity: Math.abs(varianceQty),
+                action: varianceQty > 0 ? 'ADD' : 'DEDUCT',
+                movement_type: varianceQty > 0 ? '06' : '16',
+              },
+              {
+                businessId: activeBusinessId,
+                locationId: target.locationId,
+                environment: env,
+              }
+            )
+            .catch(() => {});
+        }
       }
       setAllStocktakeAudits((prev) =>
         prev.map((a) => (a.id === apiRes.updatedAudit!.id ? apiRes.updatedAudit! : a))
@@ -11757,12 +11891,33 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
             buyerPin: options.buyerPin || latestTx.etimsData?.customerTin,
           });
 
-          const saleResp = await digitaxService.createSale(payload, {
-            environment: env,
-            expectedTaxPin: configuredTaxPin,
-            businessId: latestTx.businessId,
-            locationId: latestTx.locationId,
-          });
+          let saleResp;
+          try {
+            saleResp = await digitaxService.createSale(payload, {
+              environment: env,
+              expectedTaxPin: configuredTaxPin,
+              businessId: latestTx.businessId,
+              locationId: latestTx.locationId,
+            });
+          } catch (saleErr: any) {
+            const errMsg = String(saleErr?.message || '');
+            if (!/not enough stock/i.test(errMsg)) throw saleErr;
+            const adjustedCount = await digitaxService.reconcileProductsStockForSale({
+              saleItems: payload.items.map((it) => ({ id: it.id, quantity: it.quantity })),
+              productsCatalog: allProductsRef.current,
+              resolvedItemIdsByProductId,
+              locationId: latestTx.locationId,
+              businessId: latestTx.businessId,
+              environment: env,
+            });
+            if (adjustedCount === 0) throw saleErr;
+            saleResp = await digitaxService.createSale(payload, {
+              environment: env,
+              expectedTaxPin: configuredTaxPin,
+              businessId: latestTx.businessId,
+              locationId: latestTx.locationId,
+            });
+          }
 
           finalSale = saleResp?.id
             ? await digitaxService.pollSaleCompletion(saleResp.id, 6, 1200, digitaxScope)

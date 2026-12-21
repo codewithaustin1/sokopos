@@ -723,8 +723,7 @@ export const TenantDigitaxCredentialsPanel: React.FC<TenantDigitaxCredentialsPan
 
               {serverData?.globalFallback && (
                 <div className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
-                  Fallback Keys: Sandbox {serverData.globalFallback.sandbox ? 'Ready' : 'Unset'} · Live{' '}
-                  {serverData.globalFallback.production ? 'Ready' : 'Unset'}
+                  Sandbox Fallback: {serverData.globalFallback.sandbox ? 'Ready' : 'Unset'} · Live: Tenant Key Required
                 </div>
               )}
             </div>

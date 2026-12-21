@@ -182,6 +182,7 @@ export interface TaxRule {
   targetLocationId?: string; // e.g. "loc-cbd", "loc-westlands"
   isDefault?: boolean;
   isActive: boolean;
+  itemClassCode?: string; // Optional KRA/DigiTax UNSPSC item_class_code default for matching items
   description?: string;
 }
 

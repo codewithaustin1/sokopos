@@ -22,6 +22,7 @@ import {
   buildDigitaxSalePayload,
   DigitaxCreditNotePayload,
   DigitaxSalePayload,
+  resolveEffectiveKraItemClassCode,
   resolveKraTaxTypeCode,
   roundCurrency2,
 } from '../utils/etimsFiscalMapper';
@@ -164,7 +165,26 @@ export interface CreateDigitaxItemParams {
   quantity_unit_code?: string;
   default_unit_price: number;
   is_stock_item?: boolean;
+  stock_quantity?: number;
   sku?: string;
+}
+
+export type DigitaxStockAction = 'ADD' | 'DEDUCT';
+export type DigitaxStockMovementType =
+  | '01' | '02' | '03' | '04' | '05' | '06'
+  | '11' | '12' | '13' | '14' | '15' | '16';
+
+export interface AdjustDigitaxStockParams {
+  item_id: string;
+  quantity: number;
+  action: DigitaxStockAction;
+  movement_type?: DigitaxStockMovementType;
+}
+
+export interface AdjustDigitaxStockResponse {
+  id: string;
+  item_code?: string;
+  stock_quantity?: number;
 }
 
 export interface DigitaxSaleResponse {
@@ -452,16 +472,25 @@ class DigitaxService {
     scopeOrEnv?: 'sandbox' | 'production' | DigitaxRequestScope
   ): Promise<DigitaxItem> {
     const scope = normalizeScopeArg(scopeOrEnv);
+    const isStockItem = params.is_stock_item ?? true;
+    const rawStockQty = params.stock_quantity;
+    const safeStockQty =
+      isStockItem && rawStockQty !== undefined && Number.isFinite(Number(rawStockQty))
+        ? Math.max(0, roundCurrency2(Number(rawStockQty)))
+        : undefined;
     const payload: CreateDigitaxItemParams = {
       item_name: params.item_name.trim().slice(0, 180),
-      item_class_code: params.item_class_code || '50202300',
+      item_class_code: resolveEffectiveKraItemClassCode({
+        productItemClassCode: params.item_class_code,
+      }),
       item_type_code: params.item_type_code || '2',
       tax_type_code: params.tax_type_code,
       origin_nation_code: params.origin_nation_code || 'KE',
       package_unit_code: params.package_unit_code || 'CT',
       quantity_unit_code: params.quantity_unit_code || 'U',
       default_unit_price: roundCurrency2(Math.max(0, params.default_unit_price)),
-      is_stock_item: params.is_stock_item ?? true,
+      is_stock_item: isStockItem,
+      ...(safeStockQty !== undefined ? { stock_quantity: safeStockQty } : {}),
       sku: params.sku,
     };
 
@@ -481,6 +510,96 @@ class DigitaxService {
       );
     }
     return created;
+  }
+
+  /**
+   * Adjust an existing Digitax eTIMS item's stock level via PUT /ke/v2/stock/adjust
+   */
+  async adjustItemStock(
+    params: AdjustDigitaxStockParams,
+    scopeOrEnv?: 'sandbox' | 'production' | DigitaxRequestScope
+  ): Promise<AdjustDigitaxStockResponse> {
+    const scope = normalizeScopeArg(scopeOrEnv);
+    const defaultMove: DigitaxStockMovementType = params.action === 'DEDUCT' ? '16' : '06';
+    const qty = roundCurrency2(Math.max(0, Number(params.quantity || 0)));
+    if (!params.item_id || qty <= 0) {
+      throw new DigitaxApiError('Valid item_id and positive quantity are required.', 422, 'FISCAL_VALIDATION_FAILED');
+    }
+    return this.requestJson<AdjustDigitaxStockResponse>(
+      '/api/digitax/stock/adjust',
+      {
+        method: 'PUT',
+        body: JSON.stringify({
+          item_id: params.item_id,
+          quantity: qty,
+          action: params.action,
+          movement_type: params.movement_type || defaultMove,
+        }),
+      },
+      { ...scope, includeJson: true }
+    );
+  }
+
+  /**
+   * Reconcile DigiTax stock quantities against SokoPoS branch stock (+ pending sale qty)
+   * when a sale fails with "not enough stock for item".
+   */
+  async reconcileProductsStockForSale(params: {
+    saleItems: Array<{ id: string; quantity: number }>;
+    productsCatalog: Product[];
+    resolvedItemIdsByProductId: Record<string, string>;
+    locationId: string;
+    businessId?: string;
+    environment?: 'sandbox' | 'production';
+  }): Promise<number> {
+    const scope: DigitaxRequestScope = {
+      businessId: params.businessId,
+      locationId: params.locationId,
+      environment: params.environment,
+    };
+    const remoteItems = await this.getItems(scope);
+    const remoteById = new Map(remoteItems.map((ri) => [String(ri.id), ri]));
+
+    const qtyByDigitaxId = new Map<string, number>();
+    for (const line of params.saleItems) {
+      qtyByDigitaxId.set(
+        line.id,
+        (qtyByDigitaxId.get(line.id) || 0) + Math.max(0, Number(line.quantity) || 0)
+      );
+    }
+
+    let adjustedCount = 0;
+    for (const [digitaxItemId, requiredQty] of qtyByDigitaxId.entries()) {
+      const remoteItem = remoteById.get(digitaxItemId);
+      if (!remoteItem || remoteItem.is_stock_item === false) continue;
+
+      const currentRemoteStock = Math.max(0, Number(remoteItem.stock_quantity || 0));
+      const matchingProd = params.productsCatalog.find(
+        (p) =>
+          String(params.resolvedItemIdsByProductId[p.id] || p.digitaxItemId || '') ===
+          digitaxItemId
+      );
+      const sokoBranchStock = Math.max(
+        0,
+        Number(matchingProd?.stockByLocation?.[params.locationId] ?? 0)
+      );
+      // Include requiredQty because SokoPoS already deducted the sold units locally
+      const targetStock = Math.max(requiredQty, sokoBranchStock + requiredQty);
+      const shortfall = roundCurrency2(targetStock - currentRemoteStock);
+      if (shortfall > 0) {
+        await this.adjustItemStock(
+          {
+            item_id: digitaxItemId,
+            quantity: shortfall,
+            action: 'ADD',
+            movement_type: '06',
+          },
+          scope
+        );
+        adjustedCount += 1;
+      }
+    }
+    return adjustedCount;
   }
 
   /**
@@ -542,6 +661,7 @@ class DigitaxService {
       itemClassCode?: string;
       packageUnitCode?: string;
       quantityUnitCode?: string;
+      stockQuantity: number;
     }> = [];
 
     for (const item of params.items) {
@@ -597,9 +717,13 @@ class DigitaxService {
         sku: prod?.sku || item.sku,
         unitPrice: prod?.sellingPrice ?? item.unitPrice,
         taxTypeCode,
-        itemClassCode: prod?.itemClassCode,
+        itemClassCode: resolveEffectiveKraItemClassCode({
+          productItemClassCode: prod?.itemClassCode,
+          ruleItemClassCode: resolvedTax.itemClassCode,
+        }),
         packageUnitCode: prod?.packageUnitCode,
         quantityUnitCode: prod?.quantityUnitCode,
+        stockQuantity: Math.max(0, Number(prod?.stockByLocation?.[params.locationId] ?? 0)),
       });
     }
 
@@ -650,6 +774,7 @@ class DigitaxService {
           quantity_unit_code: entry.quantityUnitCode,
           default_unit_price: entry.unitPrice,
           is_stock_item: true,
+          stock_quantity: entry.stockQuantity,
           sku: entry.sku,
         },
         scope

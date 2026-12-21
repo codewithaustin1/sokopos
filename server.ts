@@ -155,8 +155,13 @@ import {
 import {
   buildDigitaxCreditNotePayload,
   buildDigitaxSalePayload,
+  DEFAULT_KRA_ITEM_CLASS_CODE,
   deriveKraCreditNoteReasonCode,
   formatTraderInvoiceNumber,
+  isValidKraItemClassCode,
+  LEGACY_INVALID_KRA_ITEM_CLASS_CODES,
+  normalizeKraItemClassCode,
+  resolveEffectiveKraItemClassCode,
   resolveKraTaxTypeCode,
   roundCurrency2,
   VALID_KRA_TAX_CODES,
@@ -7176,9 +7181,21 @@ Extract:
   function resolveGlobalDigitaxKeyForEnv(env: 'sandbox' | 'production'): string | null {
     const key =
       env === 'production'
-        ? (process.env.DIGITAX_PRODUCTION_API_KEY || process.env.DIGITAX_API_KEY || '').trim()
-        : (process.env.DIGITAX_SANDBOX_API_KEY || process.env.DIGITAX_API_KEY || '').trim();
+        ? (process.env.DIGITAX_PRODUCTION_API_KEY || '').trim()
+        : (process.env.DIGITAX_SANDBOX_API_KEY || '').trim();
     return key || null;
+  }
+
+  function resolveGlobalFallbackKeyForEnv(env: 'sandbox' | 'production'): string | null {
+    // Production tenants must always use their own saved live DigiTax API key.
+    if (env === 'production') return null;
+    return resolveGlobalDigitaxKeyForEnv('sandbox');
+  }
+
+  function formatMissingDigitaxKeyError(env: 'sandbox' | 'production'): string {
+    return env === 'production'
+      ? 'No live DigiTax API key is configured for this tenant or branch. Save a live key in Store Settings before using production eTIMS.'
+      : 'No DigiTax sandbox API key is configured for this tenant or DIGITAX_SANDBOX_API_KEY server fallback.';
   }
 
   function extractDigitaxScopeFromRequest(req: express.Request): {
@@ -7309,8 +7326,8 @@ Extract:
       }
     }
 
-    // 3. Global platform server env fallback
-    const fallbackKey = resolveGlobalDigitaxKeyForEnv(environment);
+    // 3. Sandbox-only global platform server env fallback (never allowed in production)
+    const fallbackKey = resolveGlobalFallbackKeyForEnv(environment);
     if (fallbackKey) {
       return {
         apiKey: fallbackKey,
@@ -7362,6 +7379,86 @@ Extract:
     }
   }
 
+  async function assertProductionEtimsReady(params: {
+    environment: 'sandbox' | 'production';
+    apiKey: string | null;
+    credentialSource: 'branch_override' | 'tenant_default' | 'global_fallback' | 'unconfigured';
+    tenantTaxPin: string;
+  }): Promise<{
+    ok: boolean;
+    normalizedTaxPin?: string;
+    verifiedRemotePin?: string;
+    httpStatus?: number;
+    code?: string;
+    error?: string;
+  }> {
+    const { environment, apiKey, credentialSource, tenantTaxPin } = params;
+    if (environment !== 'production') {
+      return { ok: true };
+    }
+
+    const hasTenantLiveKey =
+      Boolean(apiKey) &&
+      (credentialSource === 'branch_override' || credentialSource === 'tenant_default');
+    if (!hasTenantLiveKey || !apiKey) {
+      return {
+        ok: false,
+        httpStatus: 503,
+        code: 'DIGITAX_NOT_CONFIGURED',
+        error: formatMissingDigitaxKeyError('production'),
+      };
+    }
+
+    const cleanedPin = String(tenantTaxPin || '').trim().toUpperCase();
+    if (!cleanedPin) {
+      return {
+        ok: false,
+        httpStatus: 422,
+        code: 'TENANT_TAX_PIN_REQUIRED',
+        error: 'A valid merchant KRA PIN is required for production eTIMS requests.',
+      };
+    }
+
+    const tenantPinCheck = validateKraPinStrict(cleanedPin, {
+      required: true,
+      allowPlaceholderInSandbox: false,
+    });
+    if (!tenantPinCheck.isValid || !tenantPinCheck.normalized) {
+      return {
+        ok: false,
+        httpStatus: 422,
+        code: 'INVALID_TENANT_TAX_PIN',
+        error: tenantPinCheck.reason || 'Invalid or placeholder merchant KRA PIN in production.',
+      };
+    }
+
+    const remotePin = await resolveVerifiedDigitaxTaxPin(apiKey);
+    if (!remotePin) {
+      return {
+        ok: false,
+        httpStatus: 503,
+        code: 'DIGITAX_PIN_VERIFICATION_UNAVAILABLE',
+        error:
+          'Unable to verify the merchant KRA PIN against DigiTax right now. Request paused for compliance—please retry once DigiTax is reachable.',
+      };
+    }
+
+    if (remotePin !== tenantPinCheck.normalized) {
+      return {
+        ok: false,
+        httpStatus: 422,
+        code: 'TAX_PIN_MISMATCH',
+        error: `Tenant KRA PIN (${tenantPinCheck.normalized}) does not match active Digitax CU Tax PIN (${remotePin}).`,
+      };
+    }
+
+    return {
+      ok: true,
+      normalizedTaxPin: tenantPinCheck.normalized,
+      verifiedRemotePin: remotePin,
+    };
+  }
+
   function sanitizeCredentialSummary(params: {
     cred: StoredTenantDigitaxCredential | null;
     scope: 'business' | 'branch';
@@ -7384,7 +7481,7 @@ Extract:
 
     const hasOwnKey = Boolean(cred?.hasApiKey && cred?.encryptedApiKey);
     const hasDefaultKey = Boolean(defaultCred?.hasApiKey && defaultCred?.encryptedApiKey && defaultCred.environment === effectiveEnv);
-    const hasGlobalFallback = Boolean(resolveGlobalDigitaxKeyForEnv(effectiveEnv));
+    const hasGlobalFallback = Boolean(resolveGlobalFallbackKeyForEnv(effectiveEnv));
 
     const effectiveSource: 'branch_override' | 'tenant_default' | 'global_fallback' | 'unconfigured' =
       scope === 'branch' && hasOwnKey
@@ -7490,8 +7587,8 @@ Extract:
         success: true,
         businessId,
         globalFallback: {
-          sandbox: Boolean(resolveGlobalDigitaxKeyForEnv('sandbox')),
-          production: Boolean(resolveGlobalDigitaxKeyForEnv('production')),
+          sandbox: Boolean(resolveGlobalFallbackKeyForEnv('sandbox')),
+          production: false,
         },
         defaultCredential: sanitizeCredentialSummary({
           cred: defaultCred,
@@ -7679,7 +7776,7 @@ Extract:
 
       // Mirror safe, non-secret status metadata onto business or location record
       if (scope === 'business' && bizDoc) {
-        const hasFallback = Boolean(resolveGlobalDigitaxKeyForEnv(environment));
+        const hasFallback = Boolean(resolveGlobalFallbackKeyForEnv(environment));
         const mode: 'tenant_key' | 'platform_fallback' | 'unconfigured' = hasApiKey
           ? 'tenant_key'
           : hasFallback
@@ -7748,7 +7845,7 @@ Extract:
           verification = {
             checked: true,
             connected: false,
-            error: `No DigiTax ${environment} API key configured for this store or global fallback.`,
+            error: formatMissingDigitaxKeyError(environment),
           };
         } else {
           try {
@@ -7854,7 +7951,7 @@ Extract:
           code: 'DIGITAX_NOT_CONFIGURED',
           environment: effectiveEnv,
           credentialSource: 'unconfigured',
-          error: `No DigiTax ${effectiveEnv} API key is saved for this tenant or platform fallback.`,
+          error: formatMissingDigitaxKeyError(effectiveEnv),
         });
       }
 
@@ -7926,7 +8023,7 @@ Extract:
 
       if (!resolved.apiKey) {
         return res.status(503).json({
-          error: `No DigiTax ${resolved.environment} API key is configured for this tenant or server fallback.`,
+          error: formatMissingDigitaxKeyError(resolved.environment),
           code: 'DIGITAX_NOT_CONFIGURED',
           environment: resolved.environment,
           credentialSource: resolved.credentialSource,
@@ -8032,7 +8129,10 @@ Extract:
           environment,
           credentialSource: resolved.credentialSource,
           normalizedPin: pinCheck.normalized,
-          message: 'Format verified. Configure DigiTax API key to cross-check live Control Unit PIN.',
+          message:
+            environment === 'production'
+              ? 'Format verified. Save this store’s live DigiTax API key to cross-check the Control Unit PIN.'
+              : 'Format verified. Configure DigiTax sandbox API key to cross-check Control Unit PIN.',
         });
       }
 
@@ -8100,17 +8200,48 @@ Extract:
         }
       }
 
+      const bizDocForPin =
+        businessId && businessId !== 'biz-demo'
+          ? await getFirestoreDoc('businesses', businessId, caller.bearerToken).catch(() => null)
+          : null;
+
       const resolved = await resolveTenantDigitaxCredentials({
         businessId,
         locationId,
         requestedEnv,
+        bizDoc: bizDocForPin,
         preferredBearerToken: caller.bearerToken,
       });
       if (!resolved.apiKey) {
         return res.status(503).json({
-          error: `No DigiTax ${resolved.environment} API key is configured for this tenant or server fallback.`,
+          error: formatMissingDigitaxKeyError(resolved.environment),
           code: 'DIGITAX_NOT_CONFIGURED',
           environment: resolved.environment,
+          credentialSource: resolved.credentialSource,
+        });
+      }
+
+      const tenantTaxPin = String(
+        resolved.kraPin ||
+          bizDocForPin?.taxSettings?.taxNumber ||
+          bizDocForPin?.taxNumber ||
+          req.headers['x-tenant-tax-pin'] ||
+          ''
+      )
+        .trim()
+        .toUpperCase();
+      const prodGuard = await assertProductionEtimsReady({
+        environment: resolved.environment,
+        apiKey: resolved.apiKey,
+        credentialSource: resolved.credentialSource,
+        tenantTaxPin,
+      });
+      if (!prodGuard.ok) {
+        return res.status(prodGuard.httpStatus).json({
+          error: prodGuard.error,
+          code: prodGuard.code,
+          environment: resolved.environment,
+          credentialSource: resolved.credentialSource,
         });
       }
 
@@ -8141,17 +8272,48 @@ Extract:
         }
       }
 
+      const bizDocForPin =
+        businessId && businessId !== 'biz-demo'
+          ? await getFirestoreDoc('businesses', businessId, caller.bearerToken).catch(() => null)
+          : null;
+
       const resolved = await resolveTenantDigitaxCredentials({
         businessId,
         locationId,
         requestedEnv,
+        bizDoc: bizDocForPin,
         preferredBearerToken: caller.bearerToken,
       });
       if (!resolved.apiKey) {
         return res.status(503).json({
-          error: `No DigiTax ${resolved.environment} API key is configured for this tenant or server fallback.`,
+          error: formatMissingDigitaxKeyError(resolved.environment),
           code: 'DIGITAX_NOT_CONFIGURED',
           environment: resolved.environment,
+          credentialSource: resolved.credentialSource,
+        });
+      }
+
+      const tenantTaxPin = String(
+        resolved.kraPin ||
+          bizDocForPin?.taxSettings?.taxNumber ||
+          bizDocForPin?.taxNumber ||
+          req.headers['x-tenant-tax-pin'] ||
+          ''
+      )
+        .trim()
+        .toUpperCase();
+      const prodGuard = await assertProductionEtimsReady({
+        environment: resolved.environment,
+        apiKey: resolved.apiKey,
+        credentialSource: resolved.credentialSource,
+        tenantTaxPin,
+      });
+      if (!prodGuard.ok) {
+        return res.status(prodGuard.httpStatus).json({
+          error: prodGuard.error,
+          code: prodGuard.code,
+          environment: resolved.environment,
+          credentialSource: resolved.credentialSource,
         });
       }
 
@@ -8179,9 +8341,37 @@ Extract:
         });
       }
 
-      const cleanPayload = {
+      const rawItemClassCode = normalizeKraItemClassCode(body.item_class_code);
+      if (
+        rawItemClassCode &&
+        !LEGACY_INVALID_KRA_ITEM_CLASS_CODES.has(rawItemClassCode) &&
+        !isValidKraItemClassCode(rawItemClassCode)
+      ) {
+        return res.status(422).json({
+          error:
+            'item_class_code must be a valid 8 to 10 digit KRA/DigiTax UNSPSC classification code (e.g. 5059690800).',
+          code: 'FISCAL_VALIDATION_FAILED',
+        });
+      }
+      const effectiveItemClassCode = resolveEffectiveKraItemClassCode({
+        productItemClassCode: rawItemClassCode,
+      });
+
+      const isStockItem = body.is_stock_item !== false;
+      const rawStockQty = body.stock_quantity;
+      const hasStockQty =
+        rawStockQty !== undefined && rawStockQty !== null && String(rawStockQty).trim() !== '';
+      const parsedStockQty = hasStockQty ? Number(rawStockQty) : 0;
+      if (hasStockQty && (!Number.isFinite(parsedStockQty) || parsedStockQty < 0)) {
+        return res.status(422).json({
+          error: 'stock_quantity must be a non-negative number.',
+          code: 'FISCAL_VALIDATION_FAILED',
+        });
+      }
+
+      const cleanPayload: Record<string, any> = {
         item_name: itemName,
-        item_class_code: String(body.item_class_code || '50202300'),
+        item_class_code: effectiveItemClassCode,
         item_type_code: ['1', '2', '3'].includes(String(body.item_type_code))
           ? String(body.item_type_code)
           : '2',
@@ -8190,7 +8380,10 @@ Extract:
         package_unit_code: String(body.package_unit_code || 'CT').slice(0, 8),
         quantity_unit_code: String(body.quantity_unit_code || 'U').slice(0, 8),
         default_unit_price: Math.round((defaultUnitPrice + Number.EPSILON) * 100) / 100,
-        is_stock_item: body.is_stock_item !== false,
+        is_stock_item: isStockItem,
+        ...(isStockItem && hasStockQty
+          ? { stock_quantity: Math.round((parsedStockQty + Number.EPSILON) * 100) / 100 }
+          : {}),
       };
 
       const response = await fetch(`${DIGITAX_BASE_URL}/items`, {
@@ -8206,6 +8399,123 @@ Extract:
     } catch (err: any) {
       console.error('Error registering Digitax item:', redactPiiInText(String(err?.message || err)));
       return res.status(500).json({ error: redactPiiInText(err.message || 'Digitax item registration failed') });
+    }
+  });
+
+  app.put('/api/digitax/stock/adjust', async (req, res) => {
+    try {
+      const caller = await requireVerifiedCaller(req, res);
+      if (!caller) return;
+
+      const { businessId, locationId, requestedEnv } = extractDigitaxScopeFromRequest(req);
+      if (businessId && businessId !== 'biz-demo') {
+        const access = await verifyTenantCallerAccess(caller, businessId, false);
+        if (!access.allowed && access.reason !== 'store_not_synced') {
+          return res.status(403).json({ error: 'Tenant access denied.', code: 'TENANT_ACCESS_DENIED' });
+        }
+      }
+
+      const bizDocForPin =
+        businessId && businessId !== 'biz-demo'
+          ? await getFirestoreDoc('businesses', businessId, caller.bearerToken).catch(() => null)
+          : null;
+
+      const resolved = await resolveTenantDigitaxCredentials({
+        businessId,
+        locationId,
+        requestedEnv,
+        bizDoc: bizDocForPin,
+        preferredBearerToken: caller.bearerToken,
+      });
+      if (!resolved.apiKey) {
+        return res.status(503).json({
+          error: formatMissingDigitaxKeyError(resolved.environment),
+          code: 'DIGITAX_NOT_CONFIGURED',
+          environment: resolved.environment,
+          credentialSource: resolved.credentialSource,
+        });
+      }
+
+      const tenantTaxPin = String(
+        resolved.kraPin ||
+          bizDocForPin?.taxSettings?.taxNumber ||
+          bizDocForPin?.taxNumber ||
+          req.headers['x-tenant-tax-pin'] ||
+          ''
+      )
+        .trim()
+        .toUpperCase();
+      const prodGuard = await assertProductionEtimsReady({
+        environment: resolved.environment,
+        apiKey: resolved.apiKey,
+        credentialSource: resolved.credentialSource,
+        tenantTaxPin,
+      });
+      if (!prodGuard.ok) {
+        return res.status(prodGuard.httpStatus).json({
+          error: prodGuard.error,
+          code: prodGuard.code,
+          environment: resolved.environment,
+          credentialSource: resolved.credentialSource,
+        });
+      }
+
+      const body = req.body || {};
+      const itemId = String(body.item_id || '').trim();
+      const quantity = Number(body.quantity);
+      const action = String(body.action || '').trim().toUpperCase();
+      const allowedAddMoves = new Set(['01', '02', '03', '04', '05', '06']);
+      const allowedDeductMoves = new Set(['11', '12', '13', '14', '15', '16']);
+      const defaultMove = action === 'DEDUCT' ? '16' : '06';
+      const movementType = String(body.movement_type || defaultMove).trim();
+
+      if (!/^[a-zA-Z0-9_-]{1,128}$/.test(itemId)) {
+        return res.status(422).json({
+          error: 'Valid DigiTax item_id is required.',
+          code: 'FISCAL_VALIDATION_FAILED',
+        });
+      }
+      if (!Number.isFinite(quantity) || quantity <= 0) {
+        return res.status(422).json({
+          error: 'Stock adjustment quantity must be greater than zero.',
+          code: 'FISCAL_VALIDATION_FAILED',
+        });
+      }
+      if (action !== 'ADD' && action !== 'DEDUCT') {
+        return res.status(422).json({
+          error: 'Stock adjustment action must be ADD or DEDUCT.',
+          code: 'FISCAL_VALIDATION_FAILED',
+        });
+      }
+      const isValidMove =
+        action === 'ADD' ? allowedAddMoves.has(movementType) : allowedDeductMoves.has(movementType);
+      if (!isValidMove) {
+        return res.status(422).json({
+          error: `Invalid movement_type (${movementType}) for action ${action}.`,
+          code: 'FISCAL_VALIDATION_FAILED',
+        });
+      }
+
+      const cleanPayload = {
+        item_id: itemId,
+        quantity: Math.round((quantity + Number.EPSILON) * 100) / 100,
+        action,
+        movement_type: movementType,
+      };
+
+      const response = await fetch(`${DIGITAX_BASE_URL}/stock/adjust`, {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Api-Key': resolved.apiKey,
+        },
+        body: JSON.stringify(cleanPayload),
+      });
+      const data = await response.json().catch(() => ({}));
+      return res.status(response.status).json(data);
+    } catch (err: any) {
+      console.error('Error adjusting Digitax stock:', redactPiiInText(String(err?.message || err)));
+      return res.status(500).json({ error: redactPiiInText(err.message || 'Digitax stock adjustment failed') });
     }
   });
 
@@ -8230,7 +8540,7 @@ Extract:
       });
       if (!resolved.apiKey) {
         return res.status(503).json({
-          error: `No DigiTax ${resolved.environment} API key is configured for this tenant or server fallback.`,
+          error: formatMissingDigitaxKeyError(resolved.environment),
           code: 'DIGITAX_NOT_CONFIGURED',
           environment: resolved.environment,
         });
@@ -8279,7 +8589,7 @@ Extract:
       const { apiKey, environment } = resolved;
       if (!apiKey) {
         return res.status(503).json({
-          error: `No DigiTax ${environment} API key is configured for this tenant or server fallback.`,
+          error: formatMissingDigitaxKeyError(environment),
           code: 'DIGITAX_NOT_CONFIGURED',
           environment,
           credentialSource: resolved.credentialSource,
@@ -8305,24 +8615,19 @@ Extract:
       )
         .trim()
         .toUpperCase();
-      if (environment === 'production' && tenantTaxPin) {
-        const tenantPinCheck = validateKraPinStrict(tenantTaxPin, {
-          required: false,
-          allowPlaceholderInSandbox: false,
+      const prodGuard = await assertProductionEtimsReady({
+        environment,
+        apiKey,
+        credentialSource: resolved.credentialSource,
+        tenantTaxPin,
+      });
+      if (!prodGuard.ok) {
+        return res.status(prodGuard.httpStatus).json({
+          error: prodGuard.error,
+          code: prodGuard.code,
+          environment,
+          credentialSource: resolved.credentialSource,
         });
-        if (!tenantPinCheck.isValid) {
-          return res.status(422).json({
-            error: tenantPinCheck.reason || 'Invalid or placeholder merchant KRA PIN in production.',
-            code: 'INVALID_TENANT_TAX_PIN',
-          });
-        }
-        const remotePin = await resolveVerifiedDigitaxTaxPin(apiKey);
-        if (remotePin && remotePin !== tenantPinCheck.normalized) {
-          return res.status(422).json({
-            error: `Tenant KRA PIN (${tenantPinCheck.normalized}) does not match active Digitax CU Tax PIN (${remotePin}).`,
-            code: 'TAX_PIN_MISMATCH',
-          });
-        }
       }
 
       const cleanSalePayload = {
@@ -8387,7 +8692,7 @@ Extract:
       });
       if (!resolved.apiKey) {
         return res.status(503).json({
-          error: `No DigiTax ${resolved.environment} API key is configured for this tenant or server fallback.`,
+          error: formatMissingDigitaxKeyError(resolved.environment),
           code: 'DIGITAX_NOT_CONFIGURED',
           environment: resolved.environment,
         });
@@ -8436,7 +8741,7 @@ Extract:
       const { apiKey, environment } = resolved;
       if (!apiKey) {
         return res.status(503).json({
-          error: `No DigiTax ${environment} API key is configured for this tenant or server fallback.`,
+          error: formatMissingDigitaxKeyError(environment),
           code: 'DIGITAX_NOT_CONFIGURED',
           environment,
           credentialSource: resolved.credentialSource,
@@ -8461,24 +8766,19 @@ Extract:
       )
         .trim()
         .toUpperCase();
-      if (environment === 'production' && tenantTaxPin) {
-        const tenantPinCheck = validateKraPinStrict(tenantTaxPin, {
-          required: false,
-          allowPlaceholderInSandbox: false,
+      const prodGuard = await assertProductionEtimsReady({
+        environment,
+        apiKey,
+        credentialSource: resolved.credentialSource,
+        tenantTaxPin,
+      });
+      if (!prodGuard.ok) {
+        return res.status(prodGuard.httpStatus).json({
+          error: prodGuard.error,
+          code: prodGuard.code,
+          environment,
+          credentialSource: resolved.credentialSource,
         });
-        if (!tenantPinCheck.isValid) {
-          return res.status(422).json({
-            error: tenantPinCheck.reason || 'Invalid or placeholder merchant KRA PIN in production.',
-            code: 'INVALID_TENANT_TAX_PIN',
-          });
-        }
-        const remotePin = await resolveVerifiedDigitaxTaxPin(apiKey);
-        if (remotePin && remotePin !== tenantPinCheck.normalized) {
-          return res.status(422).json({
-            error: `Tenant KRA PIN (${tenantPinCheck.normalized}) does not match active Digitax CU Tax PIN (${remotePin}).`,
-            code: 'TAX_PIN_MISMATCH',
-          });
-        }
       }
 
       const cleanCreditPayload = {
@@ -8546,7 +8846,7 @@ Extract:
       });
       if (!resolved.apiKey) {
         return res.status(503).json({
-          error: `No DigiTax ${resolved.environment} API key is configured for this tenant or server fallback.`,
+          error: formatMissingDigitaxKeyError(resolved.environment),
           code: 'DIGITAX_NOT_CONFIGURED',
           environment: resolved.environment,
         });
@@ -8633,7 +8933,7 @@ Extract:
     | 'COMPLETED';
 
   function resolveDigitaxKeyForEnvironment(env: 'sandbox' | 'production'): string | null {
-    return resolveGlobalDigitaxKeyForEnv(env);
+    return resolveGlobalFallbackKeyForEnv(env);
   }
 
   function classifyEtimsErrorCategory(params: {
@@ -8745,7 +9045,7 @@ Extract:
         maskedApiKey: bizCred.maskedApiKey,
       };
     }
-    const globalKey = resolveGlobalDigitaxKeyForEnv(environment);
+    const globalKey = resolveGlobalFallbackKeyForEnv(environment);
     if (globalKey) {
       return {
         environment,
@@ -9152,7 +9452,10 @@ Extract:
           sku: String(prod?.sku || line?.sku || ''),
           unitPrice: Number(prod?.sellingPrice ?? line?.unitPrice ?? 0),
           taxTypeCode,
-          itemClassCode: prod?.itemClassCode,
+          itemClassCode: resolveEffectiveKraItemClassCode({
+            productItemClassCode: prod?.itemClassCode,
+            ruleItemClassCode: resolvedTax.itemClassCode,
+          }),
           packageUnitCode: prod?.packageUnitCode,
           quantityUnitCode: prod?.quantityUnitCode,
         });
@@ -9191,9 +9494,18 @@ Extract:
 
       let chosenItem = remoteMatch;
       if (!chosenItem?.id) {
+        const rawBranchStock =
+          entry.prodDoc?.stockByLocation && params.locationId
+            ? Number(entry.prodDoc.stockByLocation[params.locationId] ?? 0)
+            : 0;
+        const safeBranchStock = Number.isFinite(rawBranchStock)
+          ? Math.max(0, Math.round((rawBranchStock + Number.EPSILON) * 100) / 100)
+          : 0;
         const createBody = {
           item_name: entry.name.trim().slice(0, 180),
-          item_class_code: String(entry.itemClassCode || '50202300'),
+          item_class_code: resolveEffectiveKraItemClassCode({
+            productItemClassCode: entry.itemClassCode,
+          }),
           item_type_code: '2',
           tax_type_code: entry.taxTypeCode,
           origin_nation_code: 'KE',
@@ -9201,6 +9513,7 @@ Extract:
           quantity_unit_code: String(entry.quantityUnitCode || 'U').slice(0, 8),
           default_unit_price: roundCurrency2(Math.max(0, entry.unitPrice)),
           is_stock_item: true,
+          stock_quantity: safeBranchStock,
         };
         const regResp = await fetch(`${DIGITAX_BASE_URL}/items`, {
           method: 'POST',
@@ -9232,7 +9545,10 @@ Extract:
             digitaxItemId: String(chosenItem.id),
             etimsItemCode: chosenItem.etims_item_code || entry.prodDoc.etimsItemCode || '',
             taxTypeCode: entry.taxTypeCode,
-            itemClassCode: chosenItem.item_class_code || entry.itemClassCode || '50202300',
+            itemClassCode:
+              chosenItem.item_class_code ||
+              resolveEffectiveKraItemClassCode({ productItemClassCode: entry.itemClassCode }) ||
+              DEFAULT_KRA_ITEM_CLASS_CODE,
             packageUnitCode: chosenItem.package_unit_code || entry.packageUnitCode || 'CT',
             quantityUnitCode: chosenItem.quantity_unit_code || entry.quantityUnitCode || 'U',
             digitaxSyncedAt: new Date().toISOString(),
@@ -9447,81 +9763,93 @@ Extract:
     });
     const env = resolvedCreds.environment;
     const apiKey = resolvedCreds.apiKey;
+    const attemptIso = new Date().toISOString();
+    const configuredTaxPin = String(resolvedCreds.kraPin || '')
+      .trim()
+      .toUpperCase();
+
     if (!apiKey) {
       return {
         ok: false,
         httpStatus: 503,
         code: 'DIGITAX_NOT_CONFIGURED',
-        error: `No DigiTax ${env} API key configured for tenant "${biz?.name || tx.businessId}" or platform fallback.`,
+        error:
+          env === 'production'
+            ? `No live DigiTax API key configured for tenant "${biz?.name || tx.businessId}". Save a live key in Store Settings before retrying.`
+            : formatMissingDigitaxKeyError('sandbox'),
       };
     }
 
-    const configuredTaxPin = String(resolvedCreds.kraPin || '')
-      .trim()
-      .toUpperCase();
-    const attemptIso = new Date().toISOString();
+    const prodGuard = await assertProductionEtimsReady({
+      environment: env,
+      apiKey,
+      credentialSource: resolvedCreds.credentialSource,
+      tenantTaxPin: configuredTaxPin,
+    });
+    if (!prodGuard.ok) {
+      if (refundId) {
+        const refunds = Array.isArray(tx.refunds) ? [...tx.refunds] : [];
+        const rIdx = refunds.findIndex((r: any) => String(r?.id) === refundId);
+        if (rIdx !== -1) {
+          const refund = refunds[rIdx];
+          const beforeValue = refund.etimsCreditNote ? { ...refund.etimsCreditNote } : null;
+          const afterValue = {
+            ...(refund.etimsCreditNote || {}),
+            status: 'FAILED' as const,
+            attemptCount: Number(refund.etimsCreditNote?.attemptCount || 0) + 1,
+            lastAttemptAt: attemptIso,
+            lastError: prodGuard.error,
+          };
+          refunds[rIdx] = { ...refund, etimsCreditNote: afterValue };
+          await patchFirestoreDoc('transactions', String(tx.id), { refunds }, ['refunds'], bearerToken);
+          return {
+            ok: false,
+            httpStatus: prodGuard.httpStatus,
+            code: prodGuard.code,
+            error: prodGuard.error,
+            beforeValue,
+            afterValue,
+          };
+        }
+      } else {
+        const beforeValue = tx.etimsData ? { ...tx.etimsData } : null;
+        const afterValue = {
+          ...(tx.etimsData || {}),
+          taxPin: configuredTaxPin || undefined,
+          status: 'FAILED' as const,
+          attemptCount: Number(tx.etimsData?.attemptCount || 0) + 1,
+          lastAttemptAt: attemptIso,
+          lastError: prodGuard.error,
+          isPartnerVerified: false,
+        };
+        await patchFirestoreDoc(
+          'transactions',
+          String(tx.id),
+          { etimsData: afterValue },
+          ['etimsData'],
+          bearerToken
+        );
+        return {
+          ok: false,
+          httpStatus: prodGuard.httpStatus,
+          code: prodGuard.code,
+          error: prodGuard.error,
+          beforeValue,
+          afterValue,
+        };
+      }
+      return {
+        ok: false,
+        httpStatus: prodGuard.httpStatus,
+        code: prodGuard.code,
+        error: prodGuard.error,
+      };
+    }
 
     const tenantPinCheck = validateKraPinStrict(configuredTaxPin, {
       required: false,
       allowPlaceholderInSandbox: env === 'sandbox',
     });
-    if (env === 'production' && configuredTaxPin && tenantPinCheck.isValid) {
-      const remotePin = await resolveVerifiedDigitaxTaxPin(apiKey);
-      if (remotePin && remotePin !== tenantPinCheck.normalized) {
-        const errMsg = `Tenant KRA PIN (${configuredTaxPin}) does not match active Digitax CU Tax PIN (${remotePin}).`;
-        if (refundId) {
-          const refunds = Array.isArray(tx.refunds) ? [...tx.refunds] : [];
-          const rIdx = refunds.findIndex((r: any) => String(r?.id) === refundId);
-          if (rIdx !== -1) {
-            const refund = refunds[rIdx];
-            const beforeValue = refund.etimsCreditNote ? { ...refund.etimsCreditNote } : null;
-            const afterValue = {
-              ...(refund.etimsCreditNote || {}),
-              status: 'FAILED' as const,
-              attemptCount: Number(refund.etimsCreditNote?.attemptCount || 0) + 1,
-              lastAttemptAt: attemptIso,
-              lastError: errMsg,
-            };
-            refunds[rIdx] = { ...refund, etimsCreditNote: afterValue };
-            await patchFirestoreDoc('transactions', String(tx.id), { refunds }, ['refunds'], bearerToken);
-            return {
-              ok: false,
-              httpStatus: 422,
-              code: 'TAX_PIN_MISMATCH',
-              error: errMsg,
-              beforeValue,
-              afterValue,
-            };
-          }
-        } else {
-          const beforeValue = tx.etimsData ? { ...tx.etimsData } : null;
-          const afterValue = {
-            ...(tx.etimsData || {}),
-            taxPin: configuredTaxPin,
-            status: 'FAILED' as const,
-            attemptCount: Number(tx.etimsData?.attemptCount || 0) + 1,
-            lastAttemptAt: attemptIso,
-            lastError: errMsg,
-            isPartnerVerified: false,
-          };
-          await patchFirestoreDoc(
-            'transactions',
-            String(tx.id),
-            { etimsData: afterValue },
-            ['etimsData'],
-            bearerToken
-          );
-          return {
-            ok: false,
-            httpStatus: 422,
-            code: 'TAX_PIN_MISMATCH',
-            error: errMsg,
-            beforeValue,
-            afterValue,
-          };
-        }
-      }
-    }
 
     // ---------- CREDIT NOTE RETRY ----------
     if (refundId) {
@@ -9807,31 +10135,90 @@ Extract:
         throw new Error(validation.errors.join('; '));
       }
 
-      const saleResp = await fetch(`${DIGITAX_BASE_URL}/sales`, {
+      const saleRequestBody = JSON.stringify({
+        sale_date: payload.sale_date,
+        trader_invoice_number: payload.trader_invoice_number,
+        payment_type_code: payload.payment_type_code || '01',
+        invoice_status_code: payload.invoice_status_code || '02',
+        customer_pin: payload.customer_pin || payload.customer_tin || undefined,
+        customer_name: payload.customer_name || undefined,
+        items: payload.items.map((it) => ({
+          id: it.id,
+          quantity: Number(it.quantity),
+          unit_price: Number(it.unit_price),
+          total_amount: Number(it.total_amount),
+          tax_type_code: it.tax_type_code,
+          taxable_amount: it.taxable_amount,
+          tax_amount: it.tax_amount,
+          discount_rate: Number(it.discount_rate ?? 0),
+          discount_amount: Number(it.discount_amount ?? 0),
+        })),
+      });
+
+      let saleResp = await fetch(`${DIGITAX_BASE_URL}/sales`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'X-Api-Key': apiKey },
-        body: JSON.stringify({
-          sale_date: payload.sale_date,
-          trader_invoice_number: payload.trader_invoice_number,
-          payment_type_code: payload.payment_type_code || '01',
-          invoice_status_code: payload.invoice_status_code || '02',
-          customer_pin: payload.customer_pin || payload.customer_tin || undefined,
-          customer_name: payload.customer_name || undefined,
-          items: payload.items.map((it) => ({
-            id: it.id,
-            quantity: Number(it.quantity),
-            unit_price: Number(it.unit_price),
-            total_amount: Number(it.total_amount),
-            tax_type_code: it.tax_type_code,
-            taxable_amount: it.taxable_amount,
-            tax_amount: it.tax_amount,
-            discount_rate: Number(it.discount_rate ?? 0),
-            discount_amount: Number(it.discount_amount ?? 0),
-          })),
-        }),
+        body: saleRequestBody,
       });
 
       let finalSale: any = await saleResp.json().catch(() => ({}));
+      const saleErrText = String(
+        finalSale?.error ||
+          finalSale?.message ||
+          (Array.isArray(finalSale?.errors) ? finalSale.errors.join('; ') : '')
+      );
+      if (!saleResp.ok && /not enough stock/i.test(saleErrText)) {
+        // Reconcile DigiTax stock levels against SokoPoS branch stock (+ pending sale qty) once
+        const itemsResp = await fetch(`${DIGITAX_BASE_URL}/items`, {
+          headers: { 'Content-Type': 'application/json', 'X-Api-Key': apiKey },
+        }).catch(() => null);
+        if (itemsResp?.ok) {
+          const itemsJson: any = await itemsResp.json().catch(() => ({}));
+          const remoteList: any[] = Array.isArray(itemsJson) ? itemsJson : itemsJson?.data || [];
+          const remoteById = new Map(remoteList.map((ri) => [String(ri?.id), ri]));
+          const qtyByDigitaxId = new Map<string, number>();
+          for (const it of payload.items) {
+            qtyByDigitaxId.set(it.id, (qtyByDigitaxId.get(it.id) || 0) + Math.max(0, Number(it.quantity) || 0));
+          }
+          let adjustedAny = false;
+          for (const [digitaxItemId, requiredQty] of qtyByDigitaxId.entries()) {
+            const remoteItem = remoteById.get(digitaxItemId);
+            if (!remoteItem || remoteItem.is_stock_item === false) continue;
+            const currentRemoteStock = Math.max(0, Number(remoteItem.stock_quantity || 0));
+            const matchingProd = catalogProducts.find(
+              (p: any) => String(resolvedItemIdsByProductId[String(p?.id)] || p?.digitaxItemId || '') === digitaxItemId
+            );
+            const sokoBranchStock = Math.max(
+              0,
+              Number(matchingProd?.stockByLocation?.[String(tx.locationId || '')] ?? 0)
+            );
+            const targetStock = Math.max(requiredQty, sokoBranchStock + requiredQty);
+            const shortfall = Math.round((targetStock - currentRemoteStock + Number.EPSILON) * 100) / 100;
+            if (shortfall > 0) {
+              const adjResp = await fetch(`${DIGITAX_BASE_URL}/stock/adjust`, {
+                method: 'PUT',
+                headers: { 'Content-Type': 'application/json', 'X-Api-Key': apiKey },
+                body: JSON.stringify({
+                  item_id: digitaxItemId,
+                  quantity: shortfall,
+                  action: 'ADD',
+                  movement_type: '06',
+                }),
+              }).catch(() => null);
+              if (adjResp?.ok) adjustedAny = true;
+            }
+          }
+          if (adjustedAny) {
+            saleResp = await fetch(`${DIGITAX_BASE_URL}/sales`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json', 'X-Api-Key': apiKey },
+              body: saleRequestBody,
+            });
+            finalSale = await saleResp.json().catch(() => ({}));
+          }
+        }
+      }
+
       if (!saleResp.ok) {
         throw new Error(
           finalSale?.error ||

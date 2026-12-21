@@ -18,6 +18,13 @@ import {
 import { usePos } from '../context/PosContext';
 import { TaxRule, BusinessTaxSettings, TaxScope } from '../types';
 import { DEFAULT_TAX_SETTINGS, DEFAULT_TAX_RULES, resolveDynamicTaxRate } from '../utils/taxResolver';
+import {
+  DEFAULT_KRA_ITEM_CLASS_CODE,
+  isValidKraItemClassCode,
+  KRA_ITEM_CLASS_CODE_OPTIONS,
+  LEGACY_INVALID_KRA_ITEM_CLASS_CODES,
+  normalizeKraItemClassCode,
+} from '../utils/etimsFiscalMapper';
 import { safeExternalHttpUrl } from '../utils/urlSafety';
 import {
   digitaxService,
@@ -72,6 +79,7 @@ export const TaxManagementPanel: React.FC = () => {
   const [ruleScope, setRuleScope] = useState<TaxScope>('category');
   const [ruleTargetCategory, setRuleTargetCategory] = useState(categories[0] || 'Flour & Grains');
   const [ruleTargetLocationId, setRuleTargetLocationId] = useState(locations[0]?.id || '');
+  const [ruleItemClassCode, setRuleItemClassCode] = useState('');
   const [ruleDescription, setRuleDescription] = useState('');
   const [ruleIsActive, setRuleIsActive] = useState(true);
 
@@ -328,6 +336,7 @@ export const TaxManagementPanel: React.FC = () => {
     setRuleScope('category');
     setRuleTargetCategory(categories.find((c) => c !== 'All') || 'Flour & Grains');
     setRuleTargetLocationId(locations[0]?.id || '');
+    setRuleItemClassCode('');
     setRuleDescription('');
     setRuleIsActive(true);
     setIsEditingRule(true);
@@ -342,6 +351,12 @@ export const TaxManagementPanel: React.FC = () => {
     setRuleScope(rule.scope);
     setRuleTargetCategory(rule.targetCategory || categories[0] || 'Flour & Grains');
     setRuleTargetLocationId(rule.targetLocationId || locations[0]?.id || '');
+    setRuleItemClassCode(
+      rule.itemClassCode &&
+        !LEGACY_INVALID_KRA_ITEM_CLASS_CODES.has(normalizeKraItemClassCode(rule.itemClassCode))
+        ? normalizeKraItemClassCode(rule.itemClassCode)
+        : ''
+    );
     setRuleDescription(rule.description || '');
     setRuleIsActive(rule.isActive);
     setIsEditingRule(true);
@@ -351,6 +366,15 @@ export const TaxManagementPanel: React.FC = () => {
     e.preventDefault();
     if (!ruleName.trim()) {
       showToast('Rule name is required', 'error');
+      return;
+    }
+
+    const cleanedItemClassCode = normalizeKraItemClassCode(ruleItemClassCode);
+    if (cleanedItemClassCode && !isValidKraItemClassCode(cleanedItemClassCode)) {
+      showToast(
+        `Item Class Code must be an 8 to 10 digit KRA/DigiTax code (e.g. ${DEFAULT_KRA_ITEM_CLASS_CODE}).`,
+        'error'
+      );
       return;
     }
 
@@ -365,6 +389,7 @@ export const TaxManagementPanel: React.FC = () => {
       targetLocationId: ruleScope === 'region' ? ruleTargetLocationId : undefined,
       isDefault: ruleToEdit ? ruleToEdit.isDefault : false,
       isActive: ruleIsActive,
+      itemClassCode: cleanedItemClassCode || undefined,
       description: ruleDescription.trim(),
     };
 
@@ -1247,6 +1272,11 @@ export const TaxManagementPanel: React.FC = () => {
                           {rule.description}
                         </div>
                       )}
+                      {rule.itemClassCode && (
+                        <div className="text-[10px] font-mono tabular-nums text-slate-400 dark:text-slate-500 mt-0.5">
+                          eTIMS Class: {rule.itemClassCode}
+                        </div>
+                      )}
                     </td>
 
                     <td className="py-2.5 px-3 text-slate-600 dark:text-slate-300">
@@ -1569,6 +1599,57 @@ export const TaxManagementPanel: React.FC = () => {
                   </select>
                 </div>
               )}
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">
+                    eTIMS Item Class Preset
+                  </label>
+                  <select
+                    value={
+                      KRA_ITEM_CLASS_CODE_OPTIONS.some((o) => o.code === ruleItemClassCode)
+                        ? ruleItemClassCode
+                        : ruleItemClassCode
+                        ? 'CUSTOM'
+                        : ''
+                    }
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      if (val === 'CUSTOM') return;
+                      setRuleItemClassCode(val);
+                    }}
+                    className="w-full bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg px-3 py-2 text-xs text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-500 cursor-pointer"
+                  >
+                    <option value="">Default ({DEFAULT_KRA_ITEM_CLASS_CODE})</option>
+                    {KRA_ITEM_CLASS_CODE_OPTIONS.map((opt) => (
+                      <option key={opt.code} value={opt.code}>
+                        {opt.code} · {opt.label}
+                      </option>
+                    ))}
+                    {ruleItemClassCode &&
+                      !KRA_ITEM_CLASS_CODE_OPTIONS.some((o) => o.code === ruleItemClassCode) && (
+                        <option value="CUSTOM">Custom ({ruleItemClassCode})</option>
+                      )}
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">
+                    Item Class Code (Optional)
+                  </label>
+                  <input
+                    type="text"
+                    inputMode="numeric"
+                    maxLength={10}
+                    value={ruleItemClassCode}
+                    onChange={(e) =>
+                      setRuleItemClassCode(e.target.value.replace(/[^\d]/g, '').slice(0, 10))
+                    }
+                    placeholder={`e.g. ${DEFAULT_KRA_ITEM_CLASS_CODE}`}
+                    className="w-full bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg px-3 py-2 text-xs font-mono tabular-nums font-semibold text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-500"
+                  />
+                </div>
+              </div>
 
               <div>
                 <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">Legal / Fiscal Description</label>

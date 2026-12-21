@@ -14,7 +14,6 @@ const DIGITAX_BASE_URL = 'https://api.digitax.tech/ke/v2';
 export interface WorkerEnv {
   ASSETS?: { fetch: (request: Request) => Promise<Response> };
   ALLOWED_ORIGINS?: string;
-  DIGITAX_API_KEY?: string;
   DIGITAX_SANDBOX_API_KEY?: string;
   DIGITAX_PRODUCTION_API_KEY?: string;
   FIREBASE_WEB_API_KEY?: string;
@@ -264,13 +263,23 @@ export async function handleApiRequest(request: Request, env: WorkerEnv = {}): P
 
     const reqEnvHeader = String(request.headers.get('X-Digitax-Env') || '').trim().toLowerCase();
     const isProdEnv = reqEnvHeader === 'production' || reqEnvHeader === 'live';
-    const rawEnvKey = isProdEnv
-      ? (env.DIGITAX_PRODUCTION_API_KEY || env.DIGITAX_API_KEY || '')
-      : (env.DIGITAX_SANDBOX_API_KEY || env.DIGITAX_API_KEY || '');
+    if (isProdEnv) {
+      return jsonResponse(
+        {
+          error:
+            'Production eTIMS requires the full server backend with a saved per-tenant live DigiTax API key.',
+          code: 'DIGITAX_NOT_CONFIGURED',
+        },
+        503,
+        request,
+        env
+      );
+    }
+    const rawEnvKey = env.DIGITAX_SANDBOX_API_KEY || '';
     const envKey = typeof rawEnvKey === 'string' ? rawEnvKey.trim() : '';
     if (!envKey) {
       return jsonResponse(
-        { error: 'DIGITAX_API_KEY is not configured on the server.', code: 'DIGITAX_NOT_CONFIGURED' },
+        { error: 'DIGITAX_SANDBOX_API_KEY is not configured on the server.', code: 'DIGITAX_NOT_CONFIGURED' },
         503,
         request,
         env

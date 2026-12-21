@@ -14,7 +14,14 @@ import {
   RotateCcw,
 } from 'lucide-react';
 import { KraTaxTypeCode, Product } from '../types';
-import { getExpectedTaxRateForCode } from '../utils/etimsFiscalMapper';
+import {
+  DEFAULT_KRA_ITEM_CLASS_CODE,
+  getExpectedTaxRateForCode,
+  isValidKraItemClassCode,
+  KRA_ITEM_CLASS_CODE_OPTIONS,
+  LEGACY_INVALID_KRA_ITEM_CLASS_CODES,
+  normalizeKraItemClassCode,
+} from '../utils/etimsFiscalMapper';
 import { usePos } from '../context/PosContext';
 import { PackageScannerModal } from './PackageScannerModal';
 import { ParsedProductPackage } from '../types/aiVision';
@@ -80,6 +87,7 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
   const [sellingPrice, setSellingPrice] = useState('130');
   const [unit, setUnit] = useState('packet');
   const [taxTypeCode, setTaxTypeCode] = useState<'AUTO' | KraTaxTypeCode>('AUTO');
+  const [itemClassCode, setItemClassCode] = useState('');
   const [packageUnitCode, setPackageUnitCode] = useState('CT');
   const [quantityUnitCode, setQuantityUnitCode] = useState('U');
   const [reorderPoint, setReorderPoint] = useState('15');
@@ -187,6 +195,14 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
       setSellingPrice(productToEdit.sellingPrice.toString());
       setUnit(productToEdit.unit);
       setTaxTypeCode(productToEdit.taxTypeCode || 'AUTO');
+      setItemClassCode(
+        productToEdit.itemClassCode &&
+          !LEGACY_INVALID_KRA_ITEM_CLASS_CODES.has(
+            normalizeKraItemClassCode(productToEdit.itemClassCode)
+          )
+          ? normalizeKraItemClassCode(productToEdit.itemClassCode)
+          : ''
+      );
       setPackageUnitCode(productToEdit.packageUnitCode || 'CT');
       setQuantityUnitCode(productToEdit.quantityUnitCode || 'U');
       setReorderPoint(productToEdit.reorderPoint.toString());
@@ -207,6 +223,14 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
       setSellingPrice(String(initialDraftProduct.sellingPrice ?? 150));
       setUnit(initialDraftProduct.unit || 'packet');
       setTaxTypeCode(initialDraftProduct.taxTypeCode || 'AUTO');
+      setItemClassCode(
+        initialDraftProduct.itemClassCode &&
+          !LEGACY_INVALID_KRA_ITEM_CLASS_CODES.has(
+            normalizeKraItemClassCode(initialDraftProduct.itemClassCode)
+          )
+          ? normalizeKraItemClassCode(initialDraftProduct.itemClassCode)
+          : ''
+      );
       setPackageUnitCode(initialDraftProduct.packageUnitCode || 'CT');
       setQuantityUnitCode(initialDraftProduct.quantityUnitCode || 'U');
       setReorderPoint(String(initialDraftProduct.reorderPoint ?? 15));
@@ -230,6 +254,7 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
       setSellingPrice('150');
       setUnit('packet');
       setTaxTypeCode('AUTO');
+      setItemClassCode('');
       setPackageUnitCode('CT');
       setQuantityUnitCode('U');
       setReorderPoint('20');
@@ -475,6 +500,15 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
       }
     }
 
+    const cleanedItemClassCode = normalizeKraItemClassCode(itemClassCode);
+    if (cleanedItemClassCode && !isValidKraItemClassCode(cleanedItemClassCode)) {
+      showToast(
+        `Item Class Code must be an 8 to 10 digit KRA/DigiTax code (e.g. ${DEFAULT_KRA_ITEM_CLASS_CODE}).`,
+        'error'
+      );
+      return;
+    }
+
     if (productToEdit) {
       updateProduct(productToEdit.id, {
         name,
@@ -486,6 +520,7 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
         unit,
         ...(explicitRate !== undefined ? { taxRate: explicitRate } : {}),
         taxTypeCode: resolvedExplicitCode,
+        itemClassCode: cleanedItemClassCode || '',
         packageUnitCode: packageUnitCode || 'CT',
         quantityUnitCode: quantityUnitCode || 'U',
         reorderPoint: reorder,
@@ -507,6 +542,7 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
         unit,
         taxRate: explicitRate !== undefined ? explicitRate : 0.16,
         taxTypeCode: resolvedExplicitCode,
+        itemClassCode: cleanedItemClassCode || undefined,
         packageUnitCode: packageUnitCode || 'CT',
         quantityUnitCode: quantityUnitCode || 'U',
         reorderPoint: reorder,
@@ -954,6 +990,58 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
                 </select>
               </div>
             </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-1">
+              <div>
+                <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                  Item Class Preset (KRA eTIMS)
+                </label>
+                <select
+                  value={
+                    KRA_ITEM_CLASS_CODE_OPTIONS.some((o) => o.code === itemClassCode)
+                      ? itemClassCode
+                      : itemClassCode
+                      ? 'CUSTOM'
+                      : ''
+                  }
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    if (val === 'CUSTOM') return;
+                    setItemClassCode(val);
+                  }}
+                  className="w-full bg-white border border-slate-300 rounded-lg px-2.5 py-1.5 text-xs font-semibold text-slate-800"
+                >
+                  <option value="">Auto (Category Rule / {DEFAULT_KRA_ITEM_CLASS_CODE})</option>
+                  {KRA_ITEM_CLASS_CODE_OPTIONS.map((opt) => (
+                    <option key={opt.code} value={opt.code}>
+                      {opt.code} · {opt.label}
+                    </option>
+                  ))}
+                  {itemClassCode &&
+                    !KRA_ITEM_CLASS_CODE_OPTIONS.some((o) => o.code === itemClassCode) && (
+                      <option value="CUSTOM">Custom ({itemClassCode})</option>
+                    )}
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                  Item Class Code (item_class_code)
+                </label>
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  maxLength={10}
+                  value={itemClassCode}
+                  onChange={(e) => setItemClassCode(e.target.value.replace(/[^\d]/g, '').slice(0, 10))}
+                  placeholder={`Default: ${DEFAULT_KRA_ITEM_CLASS_CODE}`}
+                  className="w-full bg-white border border-slate-300 rounded-lg px-2.5 py-1.5 text-xs font-mono font-semibold text-slate-800 placeholder:text-slate-400"
+                />
+              </div>
+            </div>
+            <p className="text-[10px] text-slate-500">
+              Leave blank to inherit the matching category tax rule or default 10-digit DigiTax code ({DEFAULT_KRA_ITEM_CLASS_CODE}).
+            </p>
           </div>
 
           {/* Pricing & Margins */}

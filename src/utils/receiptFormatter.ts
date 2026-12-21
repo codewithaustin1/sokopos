@@ -1,6 +1,7 @@
 import { Transaction, Location } from '../types';
 import { isTransactionEtimsVerified, isCreditNoteEtimsVerified } from './etimsDisplay';
 import { maskPhoneNumber, maskKraPin } from './privacyAndKraSecurity';
+import { formatTaxBreakdownLabel } from './taxResolver';
 
 export function formatTransactionReceiptText(
   transaction: Transaction,
@@ -102,7 +103,7 @@ export function formatTransactionReceiptText(
   lines.push(`${taxTitle} (${taxMode}): ${currency} ${transaction.taxAmount.toFixed(2)}`);
   if (transaction.taxBreakdown && transaction.taxBreakdown.length > 0) {
     transaction.taxBreakdown.forEach((tb) => {
-      lines.push(` - [${tb.code}] ${tb.name} (${tb.ratePercent}%): ${currency} ${tb.taxAmount.toFixed(2)}`);
+      lines.push(` - [${tb.code}] ${formatTaxBreakdownLabel(tb.name, tb.ratePercent)}: ${currency} ${tb.taxAmount.toFixed(2)}`);
     });
   }
 

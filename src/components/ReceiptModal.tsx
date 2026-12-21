@@ -20,6 +20,7 @@ import { isDemoBusinessId } from '../lib/firestoreService';
 import { getItemDiscountedUnitPrice, formatDiscountBadge } from '../utils/discountUtils';
 import { ReceiptShareModal } from './ReceiptShareModal';
 import { generateReceiptPdf } from '../utils/receiptPdfGenerator';
+import { formatTaxBreakdownLabel } from '../utils/taxResolver';
 import { bluetoothPrinterService } from '../services/bluetoothPrinterService';
 import { safeExternalHttpUrl } from '../utils/urlSafety';
 import {
@@ -752,7 +753,7 @@ export const ReceiptModal: React.FC = () => {
                 {displayReceipt.taxBreakdown.map((tb) => (
                   <div key={`${tb.code}-${tb.rate}`} className="flex justify-between text-[10px] text-slate-600">
                     <span>
-                      <strong className="font-mono text-slate-800">[{tb.code}]</strong> {tb.name} ({tb.ratePercent}%):
+                      <strong className="font-mono text-slate-800">[{tb.code}]</strong> {formatTaxBreakdownLabel(tb.name, tb.ratePercent)}:
                     </span>
                     <span className="font-mono">
                       {currentLocation.currency} {tb.taxAmount.toFixed(2)}
