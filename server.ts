@@ -8,6 +8,15 @@ import rateLimit from 'express-rate-limit';
 import multer from 'multer';
 import { GoogleGenAI, Type } from '@google/genai';
 import {
+  generateAuthenticationOptions,
+  generateRegistrationOptions,
+  verifyAuthenticationResponse,
+  verifyRegistrationResponse,
+  type AuthenticationResponseJSON,
+  type AuthenticatorTransport,
+  type RegistrationResponseJSON,
+} from '@simplewebauthn/server';
+import {
   buildBiArchiveObjectKey,
   buildSalesBackupIndexKey,
   buildSalesBackupObjectKey,
@@ -1510,6 +1519,137 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
       };
     } catch (err: any) {
       console.error('mintFirebaseCustomTokenForEmail error:', err);
+      return {
+        ok: false,
+        code: 'CUSTOM_TOKEN_MINT_ERROR',
+        error: err?.message || 'Unexpected error issuing Firebase session token.',
+      };
+    }
+  }
+
+  async function mintFirebaseCustomTokenForPasskey(params: {
+    uid: string;
+    email: string;
+  }): Promise<MintCustomTokenResult> {
+    const cleanUid = String(params.uid || '').trim();
+    const cleanEmail = String(params.email || '').trim().toLowerCase();
+    if (!cleanUid || !cleanEmail) {
+      return {
+        ok: false,
+        code: 'INVALID_ACCOUNT',
+        error: 'Passkey account record is incomplete.',
+      };
+    }
+
+    const sa = parseServiceAccountConfig();
+    if (!sa) {
+      return {
+        ok: false,
+        code: 'CUSTOM_TOKEN_UNAVAILABLE',
+        error:
+          'Passkey sign-in requires FIREBASE_SERVICE_ACCOUNT_JSON on the server. Please sign in with Email & Password or Google for now.',
+      };
+    }
+
+    if (sa.projectId && sa.projectId !== firebaseProjectId) {
+      return {
+        ok: false,
+        code: 'PROJECT_MISMATCH',
+        error: `Service account project (${sa.projectId}) does not match active Firebase project (${firebaseProjectId}).`,
+      };
+    }
+
+    const adminToken = await getIdentityToolkitAccessToken();
+    if (!adminToken) {
+      return {
+        ok: false,
+        code: 'IDENTITY_TOOLKIT_AUTH_FAILED',
+        error:
+          'Could not obtain an Identity Toolkit admin access token from FIREBASE_SERVICE_ACCOUNT_JSON.',
+      };
+    }
+
+    const projectBase = `https://identitytoolkit.googleapis.com/v1/projects/${encodeURIComponent(firebaseProjectId)}`;
+    try {
+      const lookupResp = await fetch(`${projectBase}/accounts:lookup`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${adminToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ localId: [cleanUid] }),
+      });
+
+      if (!lookupResp.ok) {
+        const errBody = await lookupResp.text().catch(() => '');
+        console.warn(
+          `Identity Toolkit passkey accounts:lookup failed (${lookupResp.status}):`,
+          formatCloudErrorSummary(errBody)
+        );
+        return {
+          ok: false,
+          code: 'IDENTITY_LOOKUP_FAILED',
+          error: 'Could not verify your account record in Firebase Authentication.',
+        };
+      }
+
+      const lookupData: any = await lookupResp.json().catch(() => ({}));
+      const existingUser = Array.isArray(lookupData?.users) ? lookupData.users[0] : null;
+      if (!existingUser || String(existingUser.localId || '') !== cleanUid) {
+        return {
+          ok: false,
+          code: 'ACCOUNT_NOT_FOUND',
+          error: 'The account linked to this passkey no longer exists.',
+        };
+      }
+      if (existingUser.disabled) {
+        return {
+          ok: false,
+          code: 'ACCOUNT_DISABLED',
+          error: 'This account has been disabled.',
+        };
+      }
+
+      const verifiedEmail = String(existingUser.email || cleanEmail).trim().toLowerCase();
+      if (verifiedEmail !== cleanEmail) {
+        return {
+          ok: false,
+          code: 'ACCOUNT_MISMATCH',
+          error: 'This passkey no longer matches the account email. Please sign in with your password and re-add it.',
+        };
+      }
+
+      const nowSec = Math.floor(Date.now() / 1000);
+      const header = base64UrlEncode(JSON.stringify({ alg: 'RS256', typ: 'JWT' }));
+      const payload = base64UrlEncode(
+        JSON.stringify({
+          iss: sa.clientEmail,
+          sub: sa.clientEmail,
+          aud: 'https://identitytoolkit.googleapis.com/google.identity.identitytoolkit.v1.IdentityToolkit',
+          iat: nowSec,
+          exp: nowSec + 3600,
+          uid: cleanUid,
+          claims: {
+            email: verifiedEmail,
+            email_verified: true,
+            auth_method: 'webauthn_passkey',
+          },
+        })
+      );
+      const signingInput = `${header}.${payload}`;
+      const signer = crypto.createSign('RSA-SHA256');
+      signer.update(signingInput);
+      signer.end();
+      const signature = base64UrlEncode(signer.sign(sa.privateKey));
+
+      return {
+        ok: true,
+        customToken: `${signingInput}.${signature}`,
+        uid: cleanUid,
+        email: verifiedEmail,
+      };
+    } catch (err: any) {
+      console.error('mintFirebaseCustomTokenForPasskey error:', err);
       return {
         ok: false,
         code: 'CUSTOM_TOKEN_MINT_ERROR',
@@ -6408,6 +6548,952 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
         success: false,
         code: 'OTP_VERIFY_ERROR',
         error: err?.message || 'Verification failed.',
+      });
+    }
+  });
+
+  // =========================================================================
+  // WebAuthn Biometric Passkey Authentication (Encrypted Server-Side Vault)
+  // =========================================================================
+  const WEBAUTHN_RP_NAME = 'SokoPoS';
+  const WEBAUTHN_CHALLENGE_TTL_MS = 5 * 60 * 1000;
+  const MAX_PASSKEYS_PER_USER = 10;
+  const VALID_WEBAUTHN_CRED_ID_RE = /^[A-Za-z0-9_-]{16,1024}$/;
+  const ALLOWED_WEBAUTHN_TRANSPORTS = new Set<AuthenticatorTransport>([
+    'ble',
+    'hybrid',
+    'internal',
+    'nfc',
+    'usb',
+  ]);
+
+  interface StoredWebAuthnChallenge {
+    id: string;
+    challenge: string;
+    type: 'registration' | 'authentication';
+    uid?: string;
+    email?: string;
+    rpId: string;
+    expectedOrigin: string;
+    expiresAt: number;
+    createdAt: number;
+    consumed?: boolean;
+  }
+
+  interface StoredWebAuthnCredential {
+    credentialId: string;
+    uid: string;
+    email: string;
+    publicKey: string; // base64url encoded COSE public key
+    counter: number;
+    transports?: AuthenticatorTransport[];
+    deviceType: 'singleDevice' | 'multiDevice';
+    backedUp: boolean;
+    label: string;
+    rpId: string;
+    createdAt: string;
+    lastUsedAt?: string;
+  }
+
+  interface WebAuthnCredentialSummary {
+    credentialId: string;
+    label: string;
+    deviceType: 'singleDevice' | 'multiDevice';
+    backedUp: boolean;
+    transports?: AuthenticatorTransport[];
+    rpId: string;
+    createdAt: string;
+    lastUsedAt?: string;
+  }
+
+  // In-memory cache & fallback maps (used when R2 is unconfigured or temporarily unreachable)
+  const ephemeralWebAuthnChallenges = new Map<string, StoredWebAuthnChallenge>();
+  const ephemeralWebAuthnCreds = new Map<string, StoredWebAuthnCredential>();
+  const ephemeralWebAuthnUserIndex = new Map<string, WebAuthnCredentialSummary[]>();
+  const ephemeralWebAuthnEmailIndex = new Map<string, string>();
+
+  function sanitizePasskeyLabel(raw: unknown): string {
+    const cleaned = String(raw ?? '')
+      .replace(/[\x00-\x1f\x7f]/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 64);
+    return cleaned || 'Device Passkey';
+  }
+
+  function sanitizeWebAuthnTransports(raw: unknown): AuthenticatorTransport[] | undefined {
+    if (!Array.isArray(raw)) return undefined;
+    const valid = raw
+      .map((t) => String(t || '').trim())
+      .filter((t): t is AuthenticatorTransport =>
+        ALLOWED_WEBAUTHN_TRANSPORTS.has(t as AuthenticatorTransport)
+      );
+    return valid.length > 0 ? Array.from(new Set(valid)) : undefined;
+  }
+
+  function isLocalhostHost(host: string): boolean {
+    const lower = host.toLowerCase();
+    return (
+      lower.startsWith('localhost') ||
+      lower.startsWith('127.0.0.1') ||
+      lower.startsWith('[::1]')
+    );
+  }
+
+  function normalizeOriginCandidate(raw: string | undefined): string {
+    const cleaned = String(raw || '').trim().replace(/\/+$/, '');
+    if (!cleaned || cleaned === 'MY_APP_URL') return '';
+    const withScheme = /^https?:\/\//i.test(cleaned) ? cleaned : `https://${cleaned}`;
+    try {
+      const parsed = new URL(withScheme);
+      if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return '';
+      if (parsed.protocol === 'http:' && !isLocalhostHost(parsed.host)) return '';
+      return parsed.origin;
+    } catch {
+      return '';
+    }
+  }
+
+  function resolveWebAuthnRpAndOrigin(req: express.Request): {
+    ok: boolean;
+    rpId?: string;
+    expectedOrigin?: string;
+    error?: string;
+  } {
+    const trustedOrigins = new Set<string>();
+
+    const envCandidates = [
+      process.env.APP_URL,
+      process.env.RAILWAY_STATIC_URL,
+      process.env.RAILWAY_PUBLIC_DOMAIN,
+    ];
+    for (const candidate of envCandidates) {
+      const normalized = normalizeOriginCandidate(candidate);
+      if (normalized) trustedOrigins.add(normalized);
+    }
+
+    const forwardedHost = String(req.headers['x-forwarded-host'] || '')
+      .split(',')[0]
+      .trim();
+    const hostHeader = String(req.get('host') || '').trim();
+    const effectiveHost = forwardedHost || hostHeader;
+    if (effectiveHost) {
+      if (isLocalhostHost(effectiveHost)) {
+        trustedOrigins.add(`http://${effectiveHost}`);
+        trustedOrigins.add(`https://${effectiveHost}`);
+      } else {
+        const normalizedHostOrigin = normalizeOriginCandidate(`https://${effectiveHost}`);
+        if (normalizedHostOrigin) trustedOrigins.add(normalizedHostOrigin);
+      }
+    }
+
+    if (hostHeader && hostHeader !== effectiveHost) {
+      if (isLocalhostHost(hostHeader)) {
+        trustedOrigins.add(`http://${hostHeader}`);
+        trustedOrigins.add(`https://${hostHeader}`);
+      } else {
+        const normalizedHostOrigin = normalizeOriginCandidate(`https://${hostHeader}`);
+        if (normalizedHostOrigin) trustedOrigins.add(normalizedHostOrigin);
+      }
+    }
+
+    if (trustedOrigins.size === 0) {
+      return {
+        ok: false,
+        error: 'Server origin is not configured for passkey verification.',
+      };
+    }
+
+    const originHeader = String(req.headers.origin || '').trim().replace(/\/+$/, '');
+    let chosenOrigin = '';
+    if (originHeader) {
+      const normalizedReqOrigin = normalizeOriginCandidate(originHeader);
+      if (!normalizedReqOrigin || !trustedOrigins.has(normalizedReqOrigin)) {
+        return {
+          ok: false,
+          error: 'Passkey request came from an untrusted origin.',
+        };
+      }
+      chosenOrigin = normalizedReqOrigin;
+    } else {
+      chosenOrigin =
+        normalizeOriginCandidate(process.env.APP_URL) ||
+        Array.from(trustedOrigins)[0];
+    }
+
+    try {
+      const rpId = new URL(chosenOrigin).hostname.toLowerCase();
+      if (!rpId) {
+        return { ok: false, error: 'Could not determine passkey relying party ID.' };
+      }
+      return { ok: true, rpId, expectedOrigin: chosenOrigin };
+    } catch {
+      return { ok: false, error: 'Could not parse passkey origin.' };
+    }
+  }
+
+  function buildR2WebAuthnKey(bucketFolder: string, identifier: string, rawSecret: string): string {
+    const id = crypto
+      .createHmac('sha256', deriveOtpDomainKey(rawSecret, `webauthn-${bucketFolder}`))
+      .update(identifier)
+      .digest('hex')
+      .slice(0, 48);
+    return `platform/auth/webauthn/${bucketFolder}/${id}.json`;
+  }
+
+  async function saveWebAuthnChallenge(rec: StoredWebAuthnChallenge): Promise<void> {
+    ephemeralWebAuthnChallenges.set(rec.id, rec);
+    if (!getR2ConfigStatus().configured) return;
+    try {
+      const secret = await getEmailOtpHmacKey();
+      await putJsonToR2({
+        objectKey: buildR2WebAuthnKey('challenges', rec.id, secret),
+        data: encryptAuthEnvelope({ ...rec, consumed: false }, secret),
+        cacheControl: 'private, no-store, max-age=0',
+      }).catch(() => {});
+    } catch {
+      // keep in-memory fallback copy
+    }
+  }
+
+  async function loadWebAuthnChallenge(challengeId: string): Promise<{
+    record?: StoredWebAuthnChallenge;
+    etag?: string;
+    useCloud: boolean;
+  }> {
+    const now = Date.now();
+    if (getR2ConfigStatus().configured) {
+      try {
+        const secret = await getEmailOtpHmacKey();
+        const objectKey = buildR2WebAuthnKey('challenges', challengeId, secret);
+        const meta = await getJsonFromR2WithMeta<EncryptedAuthEnvelope>(objectKey);
+        if (!meta) {
+          ephemeralWebAuthnChallenges.delete(challengeId);
+          return { useCloud: true };
+        }
+        const decoded = decryptAuthEnvelope<StoredWebAuthnChallenge>(meta.data, secret);
+        if (decoded && !decoded.consumed && typeof decoded.expiresAt === 'number' && decoded.expiresAt > now) {
+          ephemeralWebAuthnChallenges.set(challengeId, decoded);
+          return { record: decoded, etag: meta.etag, useCloud: true };
+        }
+        ephemeralWebAuthnChallenges.delete(challengeId);
+        return { etag: meta.etag, useCloud: true };
+      } catch (err: any) {
+        console.warn('R2 WebAuthn challenge read fallback to memory:', err?.message || err);
+      }
+    }
+
+    const local = ephemeralWebAuthnChallenges.get(challengeId);
+    if (local && !local.consumed && local.expiresAt > now) {
+      return { record: local, useCloud: false };
+    }
+    ephemeralWebAuthnChallenges.delete(challengeId);
+    return { useCloud: false };
+  }
+
+  async function consumeWebAuthnChallengeAtomically(
+    challengeId: string,
+    rec: StoredWebAuthnChallenge,
+    etag?: string
+  ): Promise<boolean> {
+    const existedInMemory = ephemeralWebAuthnChallenges.delete(challengeId);
+    if (!getR2ConfigStatus().configured) {
+      return existedInMemory;
+    }
+    try {
+      const secret = await getEmailOtpHmacKey();
+      const objectKey = buildR2WebAuthnKey('challenges', challengeId, secret);
+      if (!etag) {
+        await deleteJsonFromR2(objectKey).catch(() => {});
+        return existedInMemory;
+      }
+      const res = await putJsonToR2Conditional({
+        objectKey,
+        data: encryptAuthEnvelope({ ...rec, expiresAt: 0, consumed: true }, secret),
+        ifMatch: etag,
+        cacheControl: 'private, no-store, max-age=0',
+      });
+      await deleteJsonFromR2(objectKey).catch(() => {});
+      if (res.conflict) return false;
+      return res.ok;
+    } catch {
+      return existedInMemory;
+    }
+  }
+
+  async function deleteWebAuthnChallenge(challengeId: string): Promise<void> {
+    ephemeralWebAuthnChallenges.delete(challengeId);
+    if (!getR2ConfigStatus().configured) return;
+    try {
+      const secret = await getEmailOtpHmacKey();
+      await deleteJsonFromR2(buildR2WebAuthnKey('challenges', challengeId, secret)).catch(() => {});
+    } catch {
+      // ignore cleanup failures
+    }
+  }
+
+  function toCredentialSummary(cred: StoredWebAuthnCredential): WebAuthnCredentialSummary {
+    return {
+      credentialId: cred.credentialId,
+      label: cred.label,
+      deviceType: cred.deviceType,
+      backedUp: Boolean(cred.backedUp),
+      ...(cred.transports ? { transports: cred.transports } : {}),
+      rpId: cred.rpId,
+      createdAt: cred.createdAt,
+      ...(cred.lastUsedAt ? { lastUsedAt: cred.lastUsedAt } : {}),
+    };
+  }
+
+  async function loadWebAuthnCredential(credentialId: string): Promise<StoredWebAuthnCredential | null> {
+    if (!VALID_WEBAUTHN_CRED_ID_RE.test(credentialId)) return null;
+    if (getR2ConfigStatus().configured) {
+      try {
+        const secret = await getEmailOtpHmacKey();
+        const raw = await getJsonFromR2<EncryptedAuthEnvelope>(
+          buildR2WebAuthnKey('credentials', credentialId, secret)
+        );
+        if (!raw) {
+          ephemeralWebAuthnCreds.delete(credentialId);
+          return null;
+        }
+        const decoded = decryptAuthEnvelope<StoredWebAuthnCredential>(raw, secret);
+        if (decoded && decoded.credentialId === credentialId && decoded.uid && decoded.publicKey) {
+          ephemeralWebAuthnCreds.set(credentialId, decoded);
+          return decoded;
+        }
+        return null;
+      } catch (err: any) {
+        console.warn('R2 WebAuthn credential read fallback to memory:', err?.message || err);
+      }
+    }
+    return ephemeralWebAuthnCreds.get(credentialId) || null;
+  }
+
+  async function saveWebAuthnCredential(cred: StoredWebAuthnCredential): Promise<void> {
+    ephemeralWebAuthnCreds.set(cred.credentialId, cred);
+    if (!getR2ConfigStatus().configured) return;
+    try {
+      const secret = await getEmailOtpHmacKey();
+      await putJsonToR2({
+        objectKey: buildR2WebAuthnKey('credentials', cred.credentialId, secret),
+        data: encryptAuthEnvelope(cred, secret),
+        cacheControl: 'private, no-store, max-age=0',
+      }).catch(() => {});
+    } catch {
+      // keep in-memory fallback copy
+    }
+  }
+
+  async function deleteWebAuthnCredentialRecord(credentialId: string): Promise<void> {
+    ephemeralWebAuthnCreds.delete(credentialId);
+    if (!getR2ConfigStatus().configured) return;
+    try {
+      const secret = await getEmailOtpHmacKey();
+      await deleteJsonFromR2(buildR2WebAuthnKey('credentials', credentialId, secret)).catch(() => {});
+    } catch {
+      // ignore cleanup failures
+    }
+  }
+
+  async function loadWebAuthnUserIndex(uid: string): Promise<WebAuthnCredentialSummary[]> {
+    if (getR2ConfigStatus().configured) {
+      try {
+        const secret = await getEmailOtpHmacKey();
+        const raw = await getJsonFromR2<EncryptedAuthEnvelope>(
+          buildR2WebAuthnKey('user-index', uid, secret)
+        );
+        if (!raw) {
+          ephemeralWebAuthnUserIndex.delete(uid);
+          return [];
+        }
+        const decoded = decryptAuthEnvelope<{ items?: WebAuthnCredentialSummary[] }>(raw, secret);
+        const items = Array.isArray(decoded?.items) ? decoded.items : [];
+        ephemeralWebAuthnUserIndex.set(uid, items);
+        return items;
+      } catch (err: any) {
+        console.warn('R2 WebAuthn user-index read fallback to memory:', err?.message || err);
+      }
+    }
+    return ephemeralWebAuthnUserIndex.get(uid) || [];
+  }
+
+  async function saveWebAuthnUserIndex(uid: string, items: WebAuthnCredentialSummary[]): Promise<void> {
+    ephemeralWebAuthnUserIndex.set(uid, items);
+    if (!getR2ConfigStatus().configured) return;
+    try {
+      const secret = await getEmailOtpHmacKey();
+      const objectKey = buildR2WebAuthnKey('user-index', uid, secret);
+      if (items.length === 0) {
+        await deleteJsonFromR2(objectKey).catch(() => {});
+        return;
+      }
+      await putJsonToR2({
+        objectKey,
+        data: encryptAuthEnvelope({ items }, secret),
+        cacheControl: 'private, no-store, max-age=0',
+      }).catch(() => {});
+    } catch {
+      // keep in-memory fallback copy
+    }
+  }
+
+  async function loadWebAuthnEmailUid(cleanEmail: string): Promise<string | null> {
+    if (getR2ConfigStatus().configured) {
+      try {
+        const secret = await getEmailOtpHmacKey();
+        const raw = await getJsonFromR2<EncryptedAuthEnvelope>(
+          buildR2WebAuthnKey('email-index', cleanEmail, secret)
+        );
+        if (!raw) {
+          ephemeralWebAuthnEmailIndex.delete(cleanEmail);
+          return null;
+        }
+        const decoded = decryptAuthEnvelope<{ uid?: string }>(raw, secret);
+        const uid = decoded?.uid ? String(decoded.uid) : null;
+        if (uid) ephemeralWebAuthnEmailIndex.set(cleanEmail, uid);
+        return uid;
+      } catch {
+        // fall through to memory
+      }
+    }
+    return ephemeralWebAuthnEmailIndex.get(cleanEmail) || null;
+  }
+
+  async function saveWebAuthnEmailUid(cleanEmail: string, uid: string | null): Promise<void> {
+    if (!uid) {
+      ephemeralWebAuthnEmailIndex.delete(cleanEmail);
+    } else {
+      ephemeralWebAuthnEmailIndex.set(cleanEmail, uid);
+    }
+    if (!getR2ConfigStatus().configured) return;
+    try {
+      const secret = await getEmailOtpHmacKey();
+      const objectKey = buildR2WebAuthnKey('email-index', cleanEmail, secret);
+      if (!uid) {
+        await deleteJsonFromR2(objectKey).catch(() => {});
+        return;
+      }
+      await putJsonToR2({
+        objectKey,
+        data: encryptAuthEnvelope({ uid }, secret),
+        cacheControl: 'private, no-store, max-age=0',
+      }).catch(() => {});
+    } catch {
+      // keep in-memory fallback copy
+    }
+  }
+
+  const webauthnOptionsLimiter = rateLimit({
+    windowMs: 15 * 60 * 1000,
+    max: 40,
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: {
+      success: false,
+      code: 'RATE_LIMITED',
+      error: 'Too many passkey requests. Please wait a few minutes and try again.',
+    },
+    statusCode: 429,
+  });
+
+  const webauthnVerifyLimiter = rateLimit({
+    windowMs: 15 * 60 * 1000,
+    max: 25,
+    standardHeaders: true,
+    legacyHeaders: false,
+    skipSuccessfulRequests: true,
+    message: {
+      success: false,
+      code: 'RATE_LIMITED',
+      error: 'Too many failed passkey verification attempts. Please wait a few minutes and try again.',
+    },
+    statusCode: 429,
+  });
+
+  app.get('/api/auth/webauthn/capabilities', (_req, res) => {
+    return res.json({
+      supported: true,
+      customTokenConfigured: hasServiceAccountCredentials(),
+      rpName: WEBAUTHN_RP_NAME,
+    });
+  });
+
+  app.get('/api/auth/webauthn/credentials', webauthnOptionsLimiter, async (req, res) => {
+    try {
+      const caller = await requireVerifiedCaller(req, res);
+      if (!caller) return;
+
+      const items = await loadWebAuthnUserIndex(caller.uid);
+      return res.json({
+        success: true,
+        credentials: items,
+        customTokenConfigured: hasServiceAccountCredentials(),
+      });
+    } catch (err: any) {
+      console.error('Error in GET /api/auth/webauthn/credentials:', err);
+      return res.status(500).json({
+        success: false,
+        error: 'Could not load your registered passkeys.',
+      });
+    }
+  });
+
+  app.delete('/api/auth/webauthn/credentials/:credentialId', webauthnOptionsLimiter, async (req, res) => {
+    try {
+      const caller = await requireVerifiedCaller(req, res);
+      if (!caller) return;
+
+      const credentialId = String(req.params.credentialId || '').trim();
+      if (!VALID_WEBAUTHN_CRED_ID_RE.test(credentialId)) {
+        return res.status(400).json({
+          success: false,
+          code: 'INVALID_CREDENTIAL_ID',
+          error: 'Invalid passkey identifier.',
+        });
+      }
+
+      const existing = await loadWebAuthnCredential(credentialId);
+      if (!existing) {
+        return res.status(404).json({
+          success: false,
+          code: 'CREDENTIAL_NOT_FOUND',
+          error: 'Passkey not found.',
+        });
+      }
+
+      if (existing.uid !== caller.uid) {
+        return res.status(403).json({
+          success: false,
+          code: 'FORBIDDEN',
+          error: 'You can only remove passkeys linked to your own account.',
+        });
+      }
+
+      await deleteWebAuthnCredentialRecord(credentialId);
+      const currentItems = await loadWebAuthnUserIndex(caller.uid);
+      const nextItems = currentItems.filter((item) => item.credentialId !== credentialId);
+      await saveWebAuthnUserIndex(caller.uid, nextItems);
+      if (nextItems.length === 0) {
+        await saveWebAuthnEmailUid(caller.email, null);
+      }
+
+      return res.json({
+        success: true,
+        credentials: nextItems,
+      });
+    } catch (err: any) {
+      console.error('Error in DELETE /api/auth/webauthn/credentials:', err);
+      return res.status(500).json({
+        success: false,
+        error: 'Could not remove passkey.',
+      });
+    }
+  });
+
+  app.post('/api/auth/webauthn/register/options', webauthnOptionsLimiter, async (req, res) => {
+    try {
+      const caller = await requireVerifiedCaller(req, res);
+      if (!caller) return;
+
+      const rpCheck = resolveWebAuthnRpAndOrigin(req);
+      if (!rpCheck.ok || !rpCheck.rpId || !rpCheck.expectedOrigin) {
+        return res.status(403).json({
+          success: false,
+          code: 'UNTRUSTED_ORIGIN',
+          error: rpCheck.error || 'Untrusted passkey origin.',
+        });
+      }
+
+      const existing = await loadWebAuthnUserIndex(caller.uid);
+      if (existing.length >= MAX_PASSKEYS_PER_USER) {
+        return res.status(400).json({
+          success: false,
+          code: 'PASSKEY_LIMIT_REACHED',
+          error: `You can register up to ${MAX_PASSKEYS_PER_USER} passkeys. Remove an unused device first.`,
+        });
+      }
+
+      const userIdBytes = new Uint8Array(Buffer.from(caller.uid, 'utf8'));
+      const options = await generateRegistrationOptions({
+        rpName: WEBAUTHN_RP_NAME,
+        rpID: rpCheck.rpId,
+        userID: userIdBytes,
+        userName: caller.email,
+        userDisplayName: caller.email.split('@')[0] || 'SokoPoS User',
+        attestationType: 'none',
+        timeout: 60_000,
+        excludeCredentials: existing.map((item) => ({
+          id: item.credentialId,
+          ...(item.transports ? { transports: item.transports } : {}),
+        })),
+        authenticatorSelection: {
+          authenticatorAttachment: 'platform',
+          residentKey: 'required',
+          userVerification: 'required',
+        },
+      });
+
+      const challengeId = crypto.randomBytes(24).toString('base64url');
+      await saveWebAuthnChallenge({
+        id: challengeId,
+        challenge: options.challenge,
+        type: 'registration',
+        uid: caller.uid,
+        email: caller.email,
+        rpId: rpCheck.rpId,
+        expectedOrigin: rpCheck.expectedOrigin,
+        createdAt: Date.now(),
+        expiresAt: Date.now() + WEBAUTHN_CHALLENGE_TTL_MS,
+      });
+
+      return res.json({
+        success: true,
+        challengeId,
+        options,
+      });
+    } catch (err: any) {
+      console.error('Error in /api/auth/webauthn/register/options:', err);
+      return res.status(500).json({
+        success: false,
+        error: 'Could not start passkey registration.',
+      });
+    }
+  });
+
+  app.post('/api/auth/webauthn/register/verify', webauthnVerifyLimiter, async (req, res) => {
+    try {
+      const caller = await requireVerifiedCaller(req, res);
+      if (!caller) return;
+
+      const { challengeId, response, label } = req.body || {};
+      const cleanChallengeId = String(challengeId || '').trim();
+      if (!cleanChallengeId || !response || typeof response !== 'object') {
+        return res.status(400).json({
+          success: false,
+          code: 'INVALID_REQUEST',
+          error: 'Missing passkey registration response.',
+        });
+      }
+
+      const rpCheck = resolveWebAuthnRpAndOrigin(req);
+      if (!rpCheck.ok || !rpCheck.rpId || !rpCheck.expectedOrigin) {
+        return res.status(403).json({
+          success: false,
+          code: 'UNTRUSTED_ORIGIN',
+          error: rpCheck.error || 'Untrusted passkey origin.',
+        });
+      }
+
+      const { record: ch, etag } = await loadWebAuthnChallenge(cleanChallengeId);
+      if (!ch || ch.type !== 'registration' || Date.now() > ch.expiresAt) {
+        if (ch) await deleteWebAuthnChallenge(cleanChallengeId);
+        return res.status(400).json({
+          success: false,
+          code: 'CHALLENGE_EXPIRED',
+          error: 'Passkey setup expired. Please try again.',
+        });
+      }
+
+      if (ch.uid !== caller.uid || ch.rpId !== rpCheck.rpId || ch.expectedOrigin !== rpCheck.expectedOrigin) {
+        await deleteWebAuthnChallenge(cleanChallengeId);
+        return res.status(403).json({
+          success: false,
+          code: 'CHALLENGE_MISMATCH',
+          error: 'Passkey verification context did not match your session.',
+        });
+      }
+
+      // Single-use challenge: atomically consume before accepting the registration
+      const consumed = await consumeWebAuthnChallengeAtomically(cleanChallengeId, ch, etag);
+      if (!consumed) {
+        return res.status(400).json({
+          success: false,
+          code: 'CHALLENGE_USED',
+          error: 'This passkey setup request was already used. Please try again.',
+        });
+      }
+
+      const verification = await verifyRegistrationResponse({
+        response: response as RegistrationResponseJSON,
+        expectedChallenge: ch.challenge,
+        expectedOrigin: ch.expectedOrigin,
+        expectedRPID: ch.rpId,
+        requireUserPresence: true,
+        requireUserVerification: true,
+      });
+
+      if (!verification.verified || !verification.registrationInfo) {
+        return res.status(400).json({
+          success: false,
+          code: 'REGISTRATION_FAILED',
+          error: 'Could not verify the passkey from your device.',
+        });
+      }
+
+      const { credential, credentialDeviceType, credentialBackedUp } = verification.registrationInfo;
+      const credentialId = String(credential.id || '').trim();
+      if (!VALID_WEBAUTHN_CRED_ID_RE.test(credentialId)) {
+        return res.status(400).json({
+          success: false,
+          code: 'INVALID_CREDENTIAL_ID',
+          error: 'Device returned an invalid passkey identifier.',
+        });
+      }
+
+      const existingCred = await loadWebAuthnCredential(credentialId);
+      if (existingCred && existingCred.uid !== caller.uid) {
+        return res.status(409).json({
+          success: false,
+          code: 'CREDENTIAL_CONFLICT',
+          error: 'This passkey is already linked to another account.',
+        });
+      }
+
+      const record: StoredWebAuthnCredential = {
+        credentialId,
+        uid: caller.uid,
+        email: caller.email,
+        publicKey: Buffer.from(credential.publicKey).toString('base64url'),
+        counter: Number(credential.counter || 0),
+        transports: sanitizeWebAuthnTransports(credential.transports),
+        deviceType: credentialDeviceType === 'multiDevice' ? 'multiDevice' : 'singleDevice',
+        backedUp: Boolean(credentialBackedUp),
+        label: sanitizePasskeyLabel(label),
+        rpId: ch.rpId,
+        createdAt: new Date().toISOString(),
+      };
+
+      await saveWebAuthnCredential(record);
+      const currentItems = await loadWebAuthnUserIndex(caller.uid);
+      const nextItems = [
+        toCredentialSummary(record),
+        ...currentItems.filter((item) => item.credentialId !== credentialId),
+      ].slice(0, MAX_PASSKEYS_PER_USER);
+      await saveWebAuthnUserIndex(caller.uid, nextItems);
+      await saveWebAuthnEmailUid(caller.email, caller.uid);
+
+      return res.json({
+        success: true,
+        verified: true,
+        credential: toCredentialSummary(record),
+        credentials: nextItems,
+      });
+    } catch (err: any) {
+      console.error('Error in /api/auth/webauthn/register/verify:', err);
+      return res.status(400).json({
+        success: false,
+        code: 'REGISTRATION_VERIFY_ERROR',
+        error: err?.message || 'Could not verify your passkey.',
+      });
+    }
+  });
+
+  app.post('/api/auth/webauthn/login/options', webauthnOptionsLimiter, async (req, res) => {
+    try {
+      const rpCheck = resolveWebAuthnRpAndOrigin(req);
+      if (!rpCheck.ok || !rpCheck.rpId || !rpCheck.expectedOrigin) {
+        return res.status(403).json({
+          success: false,
+          code: 'UNTRUSTED_ORIGIN',
+          error: rpCheck.error || 'Untrusted passkey origin.',
+        });
+      }
+
+      const options = await generateAuthenticationOptions({
+        rpID: rpCheck.rpId,
+        timeout: 60_000,
+        userVerification: 'required',
+      });
+
+      const challengeId = crypto.randomBytes(24).toString('base64url');
+      await saveWebAuthnChallenge({
+        id: challengeId,
+        challenge: options.challenge,
+        type: 'authentication',
+        rpId: rpCheck.rpId,
+        expectedOrigin: rpCheck.expectedOrigin,
+        createdAt: Date.now(),
+        expiresAt: Date.now() + WEBAUTHN_CHALLENGE_TTL_MS,
+      });
+
+      return res.json({
+        success: true,
+        challengeId,
+        options,
+      });
+    } catch (err: any) {
+      console.error('Error in /api/auth/webauthn/login/options:', err);
+      return res.status(500).json({
+        success: false,
+        error: 'Could not start passkey sign-in.',
+      });
+    }
+  });
+
+  app.post('/api/auth/webauthn/login/verify', webauthnVerifyLimiter, async (req, res) => {
+    try {
+      const { challengeId, response } = req.body || {};
+      const cleanChallengeId = String(challengeId || '').trim();
+      if (!cleanChallengeId || !response || typeof response !== 'object') {
+        return res.status(400).json({
+          success: false,
+          code: 'INVALID_REQUEST',
+          error: 'Missing passkey sign-in response.',
+        });
+      }
+
+      const rpCheck = resolveWebAuthnRpAndOrigin(req);
+      if (!rpCheck.ok || !rpCheck.rpId || !rpCheck.expectedOrigin) {
+        return res.status(403).json({
+          success: false,
+          code: 'UNTRUSTED_ORIGIN',
+          error: rpCheck.error || 'Untrusted passkey origin.',
+        });
+      }
+
+      const { record: ch, etag } = await loadWebAuthnChallenge(cleanChallengeId);
+      if (!ch || ch.type !== 'authentication' || Date.now() > ch.expiresAt) {
+        if (ch) await deleteWebAuthnChallenge(cleanChallengeId);
+        return res.status(400).json({
+          success: false,
+          code: 'CHALLENGE_EXPIRED',
+          error: 'Passkey sign-in expired. Please try again.',
+        });
+      }
+
+      if (ch.rpId !== rpCheck.rpId || ch.expectedOrigin !== rpCheck.expectedOrigin) {
+        await deleteWebAuthnChallenge(cleanChallengeId);
+        return res.status(403).json({
+          success: false,
+          code: 'CHALLENGE_MISMATCH',
+          error: 'Passkey sign-in origin did not match.',
+        });
+      }
+
+      const consumed = await consumeWebAuthnChallengeAtomically(cleanChallengeId, ch, etag);
+      if (!consumed) {
+        return res.status(400).json({
+          success: false,
+          code: 'CHALLENGE_USED',
+          error: 'This passkey sign-in request was already used. Please try again.',
+        });
+      }
+
+      const authResponse = response as AuthenticationResponseJSON;
+      const credentialId = String(authResponse.id || '').trim();
+      if (!VALID_WEBAUTHN_CRED_ID_RE.test(credentialId)) {
+        return res.status(401).json({
+          success: false,
+          code: 'PASSKEY_NOT_FOUND',
+          error: 'No matching passkey was found for this app. Sign in with email or Google first to add one.',
+        });
+      }
+
+      const stored = await loadWebAuthnCredential(credentialId);
+      if (!stored || stored.rpId !== ch.rpId) {
+        return res.status(401).json({
+          success: false,
+          code: 'PASSKEY_NOT_FOUND',
+          error: 'No matching passkey was found for this app. Sign in with email or Google first to add one.',
+        });
+      }
+
+      if (ch.uid && stored.uid !== ch.uid) {
+        return res.status(401).json({
+          success: false,
+          code: 'PASSKEY_ACCOUNT_MISMATCH',
+          error: 'That passkey does not belong to the email entered.',
+        });
+      }
+
+      const verification = await verifyAuthenticationResponse({
+        response: authResponse,
+        expectedChallenge: ch.challenge,
+        expectedOrigin: ch.expectedOrigin,
+        expectedRPID: ch.rpId,
+        requireUserVerification: true,
+        credential: {
+          id: stored.credentialId,
+          publicKey: new Uint8Array(Buffer.from(stored.publicKey, 'base64url')),
+          counter: stored.counter,
+          transports: stored.transports,
+        },
+      });
+
+      if (!verification.verified || !verification.authenticationInfo?.userVerified) {
+        return res.status(401).json({
+          success: false,
+          code: 'PASSKEY_VERIFY_FAILED',
+          error: 'Passkey biometric verification failed. Please try again.',
+        });
+      }
+
+      const prevCounter = Number(stored.counter || 0);
+      const newCounter = Number(verification.authenticationInfo.newCounter || 0);
+      // Synced passkeys legitimately keep counter at 0; enforce monotonic increment when active
+      if ((prevCounter > 0 || newCounter > 0) && newCounter <= prevCounter) {
+        console.warn('WebAuthn counter replay/clone anomaly rejected for credential:', stored.credentialId.slice(0, 12));
+        return res.status(403).json({
+          success: false,
+          code: 'COUNTER_REPLAY_DETECTED',
+          error: 'Security check failed for this passkey. Please sign in with email or Google and re-add this device.',
+        });
+      }
+
+      const nowIso = new Date().toISOString();
+      const updatedCred: StoredWebAuthnCredential = {
+        ...stored,
+        counter: newCounter,
+        backedUp: Boolean(verification.authenticationInfo.credentialBackedUp),
+        deviceType:
+          verification.authenticationInfo.credentialDeviceType === 'multiDevice'
+            ? 'multiDevice'
+            : 'singleDevice',
+        lastUsedAt: nowIso,
+      };
+      await saveWebAuthnCredential(updatedCred);
+
+      const userItems = await loadWebAuthnUserIndex(stored.uid);
+      const updatedItems = userItems.map((item) =>
+        item.credentialId === stored.credentialId
+          ? {
+              ...item,
+              backedUp: updatedCred.backedUp,
+              deviceType: updatedCred.deviceType,
+              lastUsedAt: nowIso,
+            }
+          : item
+      );
+      await saveWebAuthnUserIndex(stored.uid, updatedItems);
+
+      const minted = await mintFirebaseCustomTokenForPasskey({
+        uid: stored.uid,
+        email: stored.email,
+      });
+      if (!minted.ok || !minted.customToken) {
+        return res.status(minted.code === 'CUSTOM_TOKEN_UNAVAILABLE' ? 503 : 401).json({
+          success: false,
+          code: minted.code || 'CUSTOM_TOKEN_UNAVAILABLE',
+          error:
+            minted.error ||
+            'Could not complete passkey sign-in right now. Please use Email & Password or Google.',
+        });
+      }
+
+      return res.json({
+        success: true,
+        verified: true,
+        customToken: minted.customToken,
+        uid: minted.uid,
+        email: minted.email,
+      });
+    } catch (err: any) {
+      console.error('Error in /api/auth/webauthn/login/verify:', err);
+      return res.status(401).json({
+        success: false,
+        code: 'PASSKEY_VERIFY_ERROR',
+        error: 'Could not verify your passkey. Please try again or use another sign-in option.',
       });
     }
   });

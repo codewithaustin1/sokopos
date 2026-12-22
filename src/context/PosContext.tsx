@@ -319,6 +319,8 @@ import {
 import {
   hydrateTerminalDatabase,
   syncNormalizedStoreRecords,
+  getPersistedShiftsForBusiness,
+  syncShiftsForBusiness,
   saveCollectionRecords,
   saveLargeKvAsset,
   clearAllLargeBrandingKv,
@@ -1510,6 +1512,8 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
 
   // Guard prevents default INITIAL_* state from overwriting IndexedDB before boot hydration completes
   const isIdbHydratedRef = useRef<boolean>(false);
+  // Tracks which business tenant's shift records have been hydrated into memory before allowing shift writes
+  const hydratedShiftsBizIdRef = useRef<string | null>(null);
   const authTransitionEpochRef = useRef<number>(0);
   const isTearingDownSessionRef = useRef<boolean>(false);
   const activeManualLoginRef = useRef<boolean>(false);
@@ -9120,11 +9124,55 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
   const [allShifts, setAllShifts] = useState<ShiftSession[]>(INITIAL_SHIFTS);
 
   useEffect(() => {
-    if (!isIdbHydratedRef.current) return;
-    syncNormalizedStoreRecords('shifts', allShifts).catch((err) =>
-      console.warn('IndexedDB shifts persist notice:', err)
-    );
-  }, [allShifts]);
+    if (!isIdbHydratedRef.current || !currentUser || !activeBusinessId || isDemoBusinessId(activeBusinessId)) {
+      return;
+    }
+    if (hydratedShiftsBizIdRef.current !== activeBusinessId) {
+      return;
+    }
+    syncShiftsForBusiness(
+      activeBusinessId,
+      allShifts.filter((s) => s.businessId === activeBusinessId)
+    ).catch((err) => console.warn('IndexedDB shifts persist notice:', err));
+  }, [allShifts, activeBusinessId, currentUser]);
+
+  // Restore persisted shifts whenever an authenticated tenant session becomes active
+  useEffect(() => {
+    if (!hasAuthenticatedUser || !activeBusinessId || isDemoBusinessId(activeBusinessId)) {
+      return;
+    }
+    if (hydratedShiftsBizIdRef.current === activeBusinessId) {
+      return;
+    }
+    let cancelled = false;
+    getPersistedShiftsForBusiness<ShiftSession>(activeBusinessId)
+      .then((saved) => {
+        if (cancelled) return;
+        if (saved.length > 0) {
+          setAllShifts((prev) => {
+            const existingOther = prev.filter((s) => s.businessId !== activeBusinessId);
+            const currentBizMap = new Map<string, ShiftSession>();
+            saved.forEach((s) => currentBizMap.set(s.id, s));
+            prev
+              .filter((s) => s.businessId === activeBusinessId)
+              .forEach((s) => {
+                if (!currentBizMap.has(s.id)) currentBizMap.set(s.id, s);
+              });
+            return [...Array.from(currentBizMap.values()), ...existingOther];
+          });
+        }
+        hydratedShiftsBizIdRef.current = activeBusinessId;
+      })
+      .catch((err) => {
+        console.warn('IndexedDB shifts hydrate notice:', err);
+        if (!cancelled) {
+          hydratedShiftsBizIdRef.current = activeBusinessId;
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [hasAuthenticatedUser, activeBusinessId]);
 
   // Scoped strictly to current business tenant
   const shiftHistory = useMemo(() => {
@@ -14506,6 +14554,13 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       const targetBizId = updatedShift.businessId || activeBusinessId;
       if (!targetBizId || isDemoBusinessId(targetBizId)) return;
 
+      // Commit shift snapshot (including opening float, cash drops, expenses, and interrupted/closed status)
+      // directly to IndexedDB before session teardown clears React state.
+      await syncShiftsForBusiness(
+        targetBizId,
+        updatedShiftsSnapshot.filter((s) => s.businessId === targetBizId)
+      ).catch((err) => console.warn('Shift pre-teardown persist notice:', err));
+
       const opfsPromise = createOpfsBinarySnapshot({
         businessId: targetBizId,
         businessName: currentBusiness?.name || targetBizId,
@@ -14897,7 +14952,12 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         if (hydrated.customers && hydrated.customers.length > 0) setAllCustomers(hydrated.customers);
         if (hydrated.suppliers && hydrated.suppliers.length > 0) setAllSuppliers(hydrated.suppliers);
         if (hydrated.transactions && hydrated.transactions.length > 0) setAllTransactions(hydrated.transactions);
-        if (hydrated.shifts && hydrated.shifts.length > 0) setAllShifts(hydrated.shifts);
+        if (hydrated.shifts && hydrated.shifts.length > 0) {
+          setAllShifts(hydrated.shifts);
+        }
+        if (activeBusinessId && !isDemoBusinessId(activeBusinessId)) {
+          hydratedShiftsBizIdRef.current = activeBusinessId;
+        }
         if (hydrated.syncLogs && hydrated.syncLogs.length > 0) setAllSyncLogs(hydrated.syncLogs);
         if (hydrated.salesBackups) setStoreSalesBackups(hydrated.salesBackups);
         if (hydrated.superAdminAuditLogs && hydrated.superAdminAuditLogs.length > 0) {
@@ -17083,6 +17143,15 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
           isSuperAdminEmail,
         });
 
+        if (!isDemoBusinessId(targetBizId)) {
+          const persistedShifts = await getPersistedShiftsForBusiness<ShiftSession>(targetBizId).catch(() => []);
+          if (persistedShifts.length > 0) {
+            setAllShifts(persistedShifts);
+          }
+          hydratedShiftsBizIdRef.current = targetBizId;
+        } else {
+          hydratedShiftsBizIdRef.current = null;
+        }
         isIdbHydratedRef.current = true;
         setIsForeignOutboxDismissed(false);
         setFirebaseUser(firebaseUser);
@@ -17416,6 +17485,15 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
           isSuperAdminEmail,
         });
 
+        if (!isDemoBusinessId(targetBizId)) {
+          const persistedShifts = await getPersistedShiftsForBusiness<ShiftSession>(targetBizId).catch(() => []);
+          if (persistedShifts.length > 0) {
+            setAllShifts(persistedShifts);
+          }
+          hydratedShiftsBizIdRef.current = targetBizId;
+        } else {
+          hydratedShiftsBizIdRef.current = null;
+        }
         isIdbHydratedRef.current = true;
         setIsForeignOutboxDismissed(false);
         setFirebaseUser(firebaseUser);
@@ -17672,6 +17750,15 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
           isSuperAdminEmail,
         });
 
+        if (!isDemoBusinessId(targetBizId)) {
+          const persistedShifts = await getPersistedShiftsForBusiness<ShiftSession>(targetBizId).catch(() => []);
+          if (persistedShifts.length > 0) {
+            setAllShifts(persistedShifts);
+          }
+          hydratedShiftsBizIdRef.current = targetBizId;
+        } else {
+          hydratedShiftsBizIdRef.current = null;
+        }
         isIdbHydratedRef.current = true;
         setIsForeignOutboxDismissed(false);
         setFirebaseUser(firebaseUser);
@@ -18462,7 +18549,13 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
                 resolvedMatchedUser = scopedStaff.find((u) => u.id === matchedUser.id) || matchedUser;
                 setAllSystemUsers(scopedStaff.some((u) => u.id === matchedUser.id) ? scopedStaff : [resolvedMatchedUser]);
               }
-              setAllShifts(preResetShifts.filter((s) => s.businessId === targetBizId));
+              const persistedStaffShifts = await getPersistedShiftsForBusiness<ShiftSession>(targetBizId).catch(() => []);
+              const mergedStaffShifts =
+                persistedStaffShifts.length > 0
+                  ? persistedStaffShifts
+                  : preResetShifts.filter((s) => s.businessId === targetBizId);
+              setAllShifts(mergedStaffShifts);
+              hydratedShiftsBizIdRef.current = targetBizId;
             }
 
             const targetBizLocations = (isDemoSessionActive ? INITIAL_LOCATIONS : hydratedLocations).filter(
@@ -20774,6 +20867,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       isTearingDownSessionRef.current = true;
       setIsAuthTransitioning(true);
       isIdbHydratedRef.current = false;
+      hydratedShiftsBizIdRef.current = null;
 
       try {
         // 1. Synchronously unsubscribe all active Firestore snapshot listeners BEFORE revoking Firebase credentials

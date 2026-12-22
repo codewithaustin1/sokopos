@@ -154,8 +154,25 @@ export const ShiftInitializationCard: React.FC<ShiftInitializationCardProps> = (
                   </span>
                 </div>
                 <p className="text-[10px] text-amber-800 dark:text-amber-200 mt-1 leading-relaxed">
-                  Operator: <strong>{interruptedSession.cashierName}</strong> • Opening Float: <strong>{currency} {interruptedSession.openingFloat.toLocaleString()}</strong>.
-                  This shift was interrupted following an unexpected reload or restart. All recorded transactions and attribution are preserved.
+                  Operator: <strong>{interruptedSession.cashierName}</strong> • Opening Float: <strong>{currency} {interruptedSession.openingFloat.toLocaleString()}</strong>
+                  {interruptedSession.cashDrops?.length > 0 && (
+                    <>
+                      {' '}• Cash Drops: <strong>{interruptedSession.cashDrops.length}</strong> ({currency}{' '}
+                      {interruptedSession.cashDrops.reduce((sum, d) => sum + d.amount, 0).toLocaleString()})
+                    </>
+                  )}
+                  {interruptedSession.expenses?.length > 0 && (
+                    <>
+                      {' '}• Expenses: <strong>{interruptedSession.expenses.length}</strong> ({currency}{' '}
+                      {interruptedSession.expenses.reduce((sum, ex) => sum + ex.amount, 0).toLocaleString()})
+                    </>
+                  )}
+                  .{' '}
+                  {interruptedSession.interruptionReason === 'timeout'
+                    ? 'This shift was interrupted after 15 minutes of inactivity. All opening float details, cash drops, expenses, sales, and attribution are preserved.'
+                    : interruptedSession.interruptionReason === 'admin_action'
+                    ? 'This shift was interrupted by an administrator sign-out. All opening float details, cash drops, expenses, sales, and attribution are preserved.'
+                    : 'This shift was interrupted following an unexpected reload or restart. All recorded transactions and attribution are preserved.'}
                 </p>
               </div>
             </div>

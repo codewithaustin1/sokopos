@@ -58,6 +58,7 @@ import { ResetStoreModal } from './ResetStoreModal';
 import { TaxManagementPanel } from './TaxManagementPanel';
 import { LoyaltySettingsPanel } from './LoyaltySettingsPanel';
 import { MerchantDarajaSettingsPanel } from './common/MerchantDarajaSettingsPanel';
+import { PasskeyManagerPanel } from './common/PasskeyManagerPanel';
 import { ManualMpesaSettingsPanel } from './common/ManualMpesaSettingsPanel';
 import { BillingHistoryPanel } from './BillingHistoryPanel';
 import { SettingsSectionHeader } from './common/SettingsSectionHeader';
@@ -2246,6 +2247,11 @@ export const BusinessProfileSettingsModal: React.FC<BusinessProfileSettingsViewP
                   </div>
                 </div>
               </div>
+
+              {/* Biometric Passkeys (WebAuthn) */}
+              {currentUser?.authProvider !== 'credentials' && (
+                <PasskeyManagerPanel isDemoMode={isDemoSession} />
+              )}
 
               {/* Security Diagnostics & Policies */}
               <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 p-6 space-y-3">

@@ -7,6 +7,7 @@ import { DEFAULT_AVATAR_COLOR, normalizeAvatarColorClass, sanitizeDisplayName } 
 import { deleteR2Object } from '../../lib/r2StorageService';
 import { auth } from '../../lib/firebase';
 import { isSuperAdminEmail } from '../../data/initialData';
+import { PasskeyManagerPanel } from '../common/PasskeyManagerPanel';
 
 interface EditProfileModalProps {
   isOpen: boolean;
@@ -288,6 +289,12 @@ export const EditProfileModal: React.FC<EditProfileModalProps> = ({ isOpen, onCl
             </button>
           </div>
         </form>
+
+        {!isDemoSession && currentUser.authProvider !== 'credentials' && (
+          <div className="mt-4 pt-4 border-t border-slate-100 dark:border-slate-800">
+            <PasskeyManagerPanel compact isDemoMode={isDemoSession} />
+          </div>
+        )}
       </div>
     </ModalOverlay>
   );

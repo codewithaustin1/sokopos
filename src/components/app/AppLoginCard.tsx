@@ -11,6 +11,7 @@ import {
   Loader2,
   WifiOff,
   RefreshCw,
+  Fingerprint,
 } from 'lucide-react';
 import { usePos } from '../../context/PosContext';
 import {
@@ -18,6 +19,10 @@ import {
   requestLoginOtp,
   verifyLoginOtp,
 } from '../../lib/affiliateService';
+import {
+  isPasskeySupported,
+  signInWithPasskey,
+} from '../../lib/webauthnService';
 
 interface AppLoginCardProps {
   onLoginSuccess?: () => void;
@@ -30,6 +35,7 @@ const EASE_OUT_EXPO: [number, number, number, number] = [0.16, 1, 0.3, 1];
 export const AppLoginCard: React.FC<AppLoginCardProps> = ({ onLoginSuccess }) => {
   const {
     loginWithFirebaseEmailPassword,
+    loginWithFirebaseEmailOtp,
     loginWithFirebaseGoogle,
     sendPasswordResetEmailAction,
     pendingVerificationEmail,
@@ -40,6 +46,7 @@ export const AppLoginCard: React.FC<AppLoginCardProps> = ({ onLoginSuccess }) =>
   } = usePos();
 
   const prefersReducedMotion = useReducedMotion();
+  const [passkeySupported] = useState<boolean>(() => isPasskeySupported());
 
   const [mode, setMode] = useState<CardViewMode>('signin');
   const [email, setEmail] = useState('');
@@ -48,6 +55,7 @@ export const AppLoginCard: React.FC<AppLoginCardProps> = ({ onLoginSuccess }) =>
 
   const [isSubmittingEmail, setIsSubmittingEmail] = useState(false);
   const [isSubmittingGoogle, setIsSubmittingGoogle] = useState(false);
+  const [isSubmittingPasskey, setIsSubmittingPasskey] = useState(false);
   const [isSendingReset, setIsSendingReset] = useState(false);
   const [isCheckingVerify, setIsCheckingVerify] = useState(false);
   const [isResendingVerify, setIsResendingVerify] = useState(false);
@@ -90,6 +98,7 @@ export const AppLoginCard: React.FC<AppLoginCardProps> = ({ onLoginSuccess }) =>
   const isBusy =
     isSubmittingEmail ||
     isSubmittingGoogle ||
+    isSubmittingPasskey ||
     isSendingReset ||
     isVerifyingOtp ||
     isResendingOtp;
@@ -322,6 +331,46 @@ export const AppLoginCard: React.FC<AppLoginCardProps> = ({ onLoginSuccess }) =>
       soundFx?.playError?.();
     } finally {
       setIsSubmittingGoogle(false);
+    }
+  };
+
+  const handlePasskeySignIn = async () => {
+    if (isBusy) return;
+    clearFeedback();
+
+    if (!isOnline) {
+      setErrorMsg('You appear to be offline. Reconnect to sign in with your passkey.');
+      return;
+    }
+
+    setIsSubmittingPasskey(true);
+    try {
+      const cleanEmail = email.trim();
+      const emailHint = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail) ? cleanEmail : undefined;
+      const res = await signInWithPasskey(emailHint);
+      if (!res.success || !res.customToken) {
+        setErrorMsg(
+          res.error ||
+            'No matching passkey was found. Sign in with email or Google first to add one.'
+        );
+        soundFx?.playError?.();
+        return;
+      }
+
+      const sessionRes = await loginWithFirebaseEmailOtp(res.customToken);
+      if (sessionRes.success) {
+        setPassword('');
+        soundFx?.playSuccess?.();
+        onLoginSuccess?.();
+      } else {
+        setErrorMsg(sessionRes.error || 'Could not complete passkey sign-in. Please try again.');
+        soundFx?.playError?.();
+      }
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'Passkey sign-in failed. Please try again.');
+      soundFx?.playError?.();
+    } finally {
+      setIsSubmittingPasskey(false);
     }
   };
 
@@ -791,6 +840,24 @@ export const AppLoginCard: React.FC<AppLoginCardProps> = ({ onLoginSuccess }) =>
                   )}
                   <span>{isSubmittingGoogle ? 'Connecting...' : 'Continue with Google'}</span>
                 </button>
+
+                {/* Biometric Passkey Sign-In */}
+                {passkeySupported && (
+                  <button
+                    type="button"
+                    id="app-passkey-signin-btn"
+                    onClick={handlePasskeySignIn}
+                    disabled={isBusy || !isOnline}
+                    className="w-full h-11 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 active:bg-slate-100 disabled:opacity-60 disabled:cursor-not-allowed text-slate-800 text-sm font-semibold transition flex items-center justify-center gap-2.5 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#132c54]/40 focus-visible:ring-offset-2"
+                  >
+                    {isSubmittingPasskey ? (
+                      <Loader2 className="w-4 h-4 animate-spin text-[#132c54]" />
+                    ) : (
+                      <Fingerprint className="w-4 h-4 shrink-0 text-[#132c54]" />
+                    )}
+                    <span>{isSubmittingPasskey ? 'Verifying Passkey...' : 'Sign in with Passkey'}</span>
+                  </button>
+                )}
               </motion.div>
             )}
           </AnimatePresence>

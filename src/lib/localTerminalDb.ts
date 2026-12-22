@@ -216,6 +216,62 @@ export async function syncNormalizedStoreRecords<T extends { id: string }>(
 }
 
 /**
+ * Reads persisted shift sessions for a single business tenant from IndexedDB.
+ */
+export async function getPersistedShiftsForBusiness<T extends { id: string; businessId?: string }>(
+  businessId: string
+): Promise<T[]> {
+  if (!businessId || businessId === 'biz-demo') return [];
+  if (!isIndexedDbAvailable()) {
+    const existing = (memoryFallbackStore.get('norm:shifts') as T[]) || [];
+    return existing.filter((s) => s && s.businessId === businessId);
+  }
+  const db = await openTerminalDb();
+  const tx = db.transaction('shifts', 'readonly');
+  const allRows = (await reqToPromise(tx.objectStore('shifts').getAll())) as T[];
+  return allRows.filter((s) => s && s.businessId === businessId);
+}
+
+/**
+ * Synchronizes shift sessions strictly for a single business tenant without overwriting
+ * or deleting persisted shifts belonging to other tenants on the same terminal.
+ */
+export async function syncShiftsForBusiness<T extends { id: string; businessId?: string }>(
+  businessId: string,
+  records: T[]
+): Promise<void> {
+  if (!businessId || businessId === 'biz-demo') return;
+  const scopedRecords = records.filter((item) => item && item.id && item.businessId === businessId);
+
+  if (!isIndexedDbAvailable()) {
+    const existing = (memoryFallbackStore.get('norm:shifts') as T[]) || [];
+    const otherTenants = existing.filter((s) => s && s.businessId !== businessId);
+    memoryFallbackStore.set('norm:shifts', [...scopedRecords, ...otherTenants]);
+    return;
+  }
+
+  const db = await openTerminalDb();
+  const tx = db.transaction('shifts', 'readwrite');
+  const store = tx.objectStore('shifts');
+
+  const existingRows = (await reqToPromise(store.getAll())) as T[];
+  const nextIds = new Set<string>();
+
+  for (const item of scopedRecords) {
+    nextIds.add(item.id);
+    store.put(item);
+  }
+
+  for (const existing of existingRows) {
+    if (existing && existing.id && existing.businessId === businessId && !nextIds.has(existing.id)) {
+      store.delete(existing.id);
+    }
+  }
+
+  await txDonePromise(tx);
+}
+
+/**
  * Persists a structured array store (`businesses`, `pricing_tiers`, `bi_rollups`, etc.) in `collections`.
  */
 export async function saveCollectionRecords<T>(
@@ -315,12 +371,14 @@ const TENANT_COLLECTION_KEYS: CollectionStoreKey[] = [
 ];
 
 /**
- * Clears all cached tenant operational entities, tenant collections, and delta sync cursors
- * on logout or account switch while preserving `sync_outbox` (business-scoped) and branding/pricing.
+ * Clears cached tenant operational entities, tenant collections, and delta sync cursors
+ * on logout or account switch while preserving business-scoped `sync_outbox`, `shifts`
+ * (so interrupted shifts survive inactivity logouts), and branding/pricing.
  */
 export async function clearTenantTerminalCacheKeepOutbox(): Promise<void> {
   if (!isIndexedDbAvailable()) {
     for (const storeName of NORMALIZED_STORES) {
+      if (storeName === 'shifts') continue;
       memoryFallbackStore.delete(`norm:${storeName}`);
     }
     for (const colKey of TENANT_COLLECTION_KEYS) {
@@ -342,10 +400,11 @@ export async function clearTenantTerminalCacheKeepOutbox(): Promise<void> {
   }
 
   const db = await openTerminalDb();
-  const storesToAccess = [...NORMALIZED_STORES, 'collections', 'terminal_meta'];
+  const storesToClear = NORMALIZED_STORES.filter((s) => s !== 'shifts');
+  const storesToAccess = [...storesToClear, 'collections', 'terminal_meta'];
   const tx = db.transaction(storesToAccess, 'readwrite');
 
-  for (const storeName of NORMALIZED_STORES) {
+  for (const storeName of storesToClear) {
     tx.objectStore(storeName).clear();
   }
 
