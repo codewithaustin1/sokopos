@@ -1,4 +1,4 @@
-import React, { useEffect, useRef } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { AnimatePresence, motion } from 'framer-motion';
 import { SPRING_ENTER_TRANSITION, QUICK_EXIT_TRANSITION } from './MotionPrimitives';
@@ -23,9 +23,12 @@ import {
   Monitor,
   Gift,
   Lock,
+  Download,
 } from 'lucide-react';
 import { usePos } from '../../context/PosContext';
 import { scrollToTop } from '../../utils/scrollUtils';
+import { usePWAInstall } from '../../hooks/usePWAInstall';
+import { BrowserInstallGuideModal, IOSInstallGuideModal } from '../PWAInstallButton';
 
 export interface MobileSlideDrawerProps {
   isOpen: boolean;
@@ -78,6 +81,9 @@ export const MobileSlideDrawer: React.FC<MobileSlideDrawerProps> = ({
   const isDemoSession = posContext?.isDemoSession ?? false;
   const entitlements = posContext?.entitlements;
   const isCurrentlyPricing = currentPage === 'pricing' || Boolean(posContext?.isPricingPageOpen);
+  const { isInstallable, isInstalled, isIOS, browserHint, install } = usePWAInstall();
+  const [showIOSGuide, setShowIOSGuide] = useState(false);
+  const [showBrowserGuide, setShowBrowserGuide] = useState(false);
 
   // Manage accessibility, focus trap, escape key, and body scroll locking
   useEffect(() => {
@@ -234,6 +240,20 @@ export const MobileSlideDrawer: React.FC<MobileSlideDrawerProps> = ({
     });
   };
 
+  const handleGetAppClick = () => {
+    handleItemClick(() => {
+      if (isInstallable) {
+        void install();
+        return;
+      }
+      if (isIOS) {
+        setShowIOSGuide(true);
+        return;
+      }
+      setShowBrowserGuide(true);
+    });
+  };
+
   // Determine if we should show the operational POS tabs (authenticated user or onNavigateTab provided)
   const isPosOperational = Boolean(isLoggedIn && onNavigateTab);
 
@@ -242,7 +262,8 @@ export const MobileSlideDrawer: React.FC<MobileSlideDrawerProps> = ({
   }
 
   return createPortal(
-    <AnimatePresence>
+    <>
+      <AnimatePresence>
       {isOpen && (
         <>
           {/* Semi-Transparent Frosted Backdrop */}
@@ -459,7 +480,28 @@ export const MobileSlideDrawer: React.FC<MobileSlideDrawerProps> = ({
                 <Gift className="w-5 h-5 text-emerald-600 group-hover:text-emerald-700 transition-colors shrink-0" />
                 <span className="truncate flex-1">Partners</span>
               </button>
+
+              {!isInstalled && (
+                <button
+                  type="button"
+                  onClick={handleGetAppClick}
+                  className="drawer-item flex items-center gap-3 px-3.5 py-3 min-h-[44px] rounded-xl text-[#090d16] font-bold hover:bg-blue-50 hover:text-[#0067b8] transition-colors cursor-pointer group text-sm w-full text-left"
+                >
+                  <Download className="w-5 h-5 text-[#0067b8] transition-colors shrink-0" />
+                  <span className="truncate flex-1">Get the App</span>
+                </button>
+              )}
             </>
+          )}
+          {isPosOperational && !isInstalled && (
+            <button
+              type="button"
+              onClick={handleGetAppClick}
+              className="drawer-item flex items-center gap-3 px-3.5 py-3 min-h-[44px] rounded-xl text-slate-700 font-medium hover:bg-blue-50 hover:text-[#0067b8] transition-all cursor-pointer group text-sm w-full text-left"
+            >
+              <Download className="w-5 h-5 text-[#0067b8] transition-colors shrink-0" />
+              <span className="truncate flex-1">Get the App</span>
+            </button>
           )}
         </nav>
 
@@ -490,7 +532,14 @@ export const MobileSlideDrawer: React.FC<MobileSlideDrawerProps> = ({
       </motion.aside>
         </>
       )}
-    </AnimatePresence>,
+      </AnimatePresence>
+      <IOSInstallGuideModal isOpen={showIOSGuide} onClose={() => setShowIOSGuide(false)} />
+      <BrowserInstallGuideModal
+        isOpen={showBrowserGuide}
+        onClose={() => setShowBrowserGuide(false)}
+        browserHint={browserHint}
+      />
+    </>,
     document.body
   );
 };

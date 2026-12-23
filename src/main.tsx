@@ -5,6 +5,9 @@ import App from './App.tsx';
 import { ErrorBoundary } from './components/ErrorBoundary.tsx';
 import './index.css';
 import { registerSW } from 'virtual:pwa-register';
+import { initPWAInstallStore } from './hooks/usePWAInstall';
+
+initPWAInstallStore();
 
 declare global {
   interface Window {
