@@ -165,6 +165,7 @@ const DeviceShowcasePreview: React.FC = () => (
 export const AppDownloadStrip: React.FC = () => {
   const { isInstallable, isInstalled, isIOS, install } = usePWAInstall();
   const [showIOSGuide, setShowIOSGuide] = useState(false);
+  const [showBrowserGuide, setShowBrowserGuide] = useState(false);
   const [showFaqModal, setShowFaqModal] = useState(false);
   const [isChecklistOpen, setIsChecklistOpen] = useState(false);
   const [showQrPanel, setShowQrPanel] = useState(false);
@@ -175,6 +176,16 @@ export const AppDownloadStrip: React.FC = () => {
   const installUrl = useMemo(() => {
     if (typeof window === 'undefined') return 'https://sokopos.app';
     return window.location.origin;
+  }, []);
+
+  const browserHint = useMemo(() => {
+    if (typeof navigator === 'undefined') return 'desktop';
+    const ua = navigator.userAgent.toLowerCase();
+    if (ua.includes('edg/')) return 'edge';
+    if (ua.includes('firefox/')) return 'firefox';
+    if (ua.includes('chrome/') || ua.includes('crios/')) return 'chrome';
+    if (ua.includes('safari/')) return 'safari';
+    return 'desktop';
   }, []);
 
   const handleOpenRequirements = () => {
@@ -219,26 +230,18 @@ export const AppDownloadStrip: React.FC = () => {
       setShowIOSGuide(true);
       return;
     }
-    await handleCopyInstallLink();
+    setShowBrowserGuide(true);
   };
 
-  const primaryLabel = isInstalled || justInstalled
-    ? 'Installed on This Device'
-    : isInstallable
-    ? 'Download Now'
-    : isIOS
-    ? 'Install on iPhone / iPad'
-    : linkCopied
-    ? 'Install Link Copied'
-    : 'Copy Install Link';
+  const primaryLabel = isInstalled || justInstalled ? 'Installed on This Device' : 'Download Now';
 
   const compatibilityNote = isInstalled || justInstalled
     ? 'You are already running SokoPoS as an installed app on this device.'
     : isInstallable
-    ? 'Ready for instant one-click install on this browser with automatic offline updates.'
+    ? 'Works on Chrome, Edge, Android, Windows, and Mac with automatic offline updates.'
     : isIOS
     ? 'On iPhone and iPad, install directly through Safari using Share → Add to Home Screen.'
-    : 'Note: One-click install requires Chrome or Edge on desktop, or Safari on iPhone and iPad.';
+    : 'Works on Android, Windows, Mac, iPhone, and iPad via Chrome, Edge, or Safari.';
 
   return (
     <section
@@ -294,16 +297,8 @@ export const AppDownloadStrip: React.FC = () => {
               </h3>
 
               <p className="mt-4 text-[15px] text-slate-700 leading-relaxed max-w-[60ch]">
-                This is the best option for installing SokoPoS on the device you are currently using.{' '}
-                {isInstallable
-                  ? 'Click '
-                  : isIOS
-                  ? 'Tap '
-                  : 'Use '}
-                <strong className="font-semibold text-slate-900">
-                  {isInstallable ? 'Download Now' : isIOS ? 'Install on iPhone / iPad' : 'Copy Install Link'}
-                </strong>{' '}
-                to get started.
+                This is the best option for installing SokoPoS on the device you are currently using. Click{' '}
+                <strong className="font-semibold text-slate-900">Download Now</strong> to get started.
               </p>
 
               <p className="mt-3 text-[14px] text-slate-600 leading-relaxed max-w-[60ch]">
@@ -362,14 +357,10 @@ export const AppDownloadStrip: React.FC = () => {
                 >
                   {isInstalled || justInstalled ? (
                     <CheckCircle2 className="w-4 h-4 shrink-0" />
-                  ) : isInstallable ? (
-                    <Download className="w-4 h-4 shrink-0" />
                   ) : isIOS ? (
                     <Smartphone className="w-4 h-4 shrink-0" />
-                  ) : linkCopied ? (
-                    <Check className="w-4 h-4 shrink-0" />
                   ) : (
-                    <Copy className="w-4 h-4 shrink-0" />
+                    <Download className="w-4 h-4 shrink-0" />
                   )}
                   <span>{primaryLabel}</span>
                 </button>
@@ -430,6 +421,107 @@ export const AppDownloadStrip: React.FC = () => {
 
       {/* Shared iOS Safari Add-to-Home-Screen Guide Modal */}
       <IOSInstallGuideModal isOpen={showIOSGuide} onClose={() => setShowIOSGuide(false)} />
+
+      {/* Browser Quick-Install Guide Modal (Fallback when native prompt is unavailable) */}
+      <ModalOverlay isOpen={showBrowserGuide} onBackdropClick={() => setShowBrowserGuide(false)}>
+        <div className="w-full max-w-sm rounded-2xl bg-white p-5 shadow-2xl border border-slate-200 text-left">
+          <div className="flex items-start justify-between gap-3 pb-3 border-b border-slate-100">
+            <div>
+              <h3 className="text-base font-bold text-slate-900 leading-tight">Install SokoPoS App</h3>
+              <p className="text-xs text-slate-500 mt-0.5">
+                Quick 2-step install for offline counter use
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowBrowserGuide(false)}
+              aria-label="Close quick install guide"
+              className="p-1 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100 transition cursor-pointer"
+            >
+              <X className="w-5 h-5" />
+            </button>
+          </div>
+
+          <div className="mt-4 space-y-3 text-xs sm:text-sm text-slate-700 leading-relaxed">
+            {browserHint === 'firefox' ? (
+              <>
+                <div className="flex items-start gap-2.5">
+                  <span className="w-5 h-5 rounded-full bg-blue-100 text-[#0067b8] font-bold text-xs flex items-center justify-center shrink-0 mt-0.5">
+                    1
+                  </span>
+                  <span>
+                    Firefox on desktop does not support one-click app installs. Open this page in <strong>Google Chrome</strong> or <strong>Microsoft Edge</strong>.
+                  </span>
+                </div>
+                <div className="flex items-start gap-2.5">
+                  <span className="w-5 h-5 rounded-full bg-blue-100 text-[#0067b8] font-bold text-xs flex items-center justify-center shrink-0 mt-0.5">
+                    2
+                  </span>
+                  <span>
+                    Click the <strong>Install</strong> icon on the right side of the address bar to add SokoPoS to your desktop or taskbar.
+                  </span>
+                </div>
+              </>
+            ) : browserHint === 'safari' ? (
+              <>
+                <div className="flex items-start gap-2.5">
+                  <span className="w-5 h-5 rounded-full bg-blue-100 text-[#0067b8] font-bold text-xs flex items-center justify-center shrink-0 mt-0.5">
+                    1
+                  </span>
+                  <span>
+                    In Safari&apos;s top menu bar, click <strong>File</strong> (or the <strong>Share</strong> icon).
+                  </span>
+                </div>
+                <div className="flex items-start gap-2.5">
+                  <span className="w-5 h-5 rounded-full bg-blue-100 text-[#0067b8] font-bold text-xs flex items-center justify-center shrink-0 mt-0.5">
+                    2
+                  </span>
+                  <span>
+                    Select <strong>Add to Dock</strong> (Mac) or <strong>Add to Home Screen</strong> (iPhone / iPad) to launch SokoPoS like a native app.
+                  </span>
+                </div>
+              </>
+            ) : (
+              <>
+                <div className="flex items-start gap-2.5">
+                  <span className="w-5 h-5 rounded-full bg-blue-100 text-[#0067b8] font-bold text-xs flex items-center justify-center shrink-0 mt-0.5">
+                    1
+                  </span>
+                  <span>
+                    Open your browser menu (<strong>⋮</strong> or <strong>⋯</strong>) or look for the <strong>Install</strong> icon on the right side of the address bar.
+                  </span>
+                </div>
+                <div className="flex items-start gap-2.5">
+                  <span className="w-5 h-5 rounded-full bg-blue-100 text-[#0067b8] font-bold text-xs flex items-center justify-center shrink-0 mt-0.5">
+                    2
+                  </span>
+                  <span>
+                    Choose <strong>Install SokoPoS</strong> or <strong>Add to Home Screen</strong> to save it for instant offline access.
+                  </span>
+                </div>
+              </>
+            )}
+          </div>
+
+          <div className="mt-5 pt-3.5 border-t border-slate-100 flex items-center justify-between gap-3">
+            <button
+              type="button"
+              onClick={handleCopyInstallLink}
+              className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#0067b8] hover:underline cursor-pointer whitespace-nowrap"
+            >
+              {linkCopied ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+              <span>{linkCopied ? 'Link copied' : 'Copy link'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowBrowserGuide(false)}
+              className="px-4 py-2 rounded-[4px] bg-[#0067b8] hover:bg-[#005a9e] text-white text-xs font-semibold transition cursor-pointer whitespace-nowrap"
+            >
+              Got it
+            </button>
+          </div>
+        </div>
+      </ModalOverlay>
 
       {/* Install FAQ Modal */}
       <ModalOverlay isOpen={showFaqModal} onBackdropClick={() => setShowFaqModal(false)}>
