@@ -6641,11 +6641,14 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
     'usb',
   ]);
 
+  type WebAuthnAttachment = 'platform' | 'cross-platform';
+
   interface StoredWebAuthnChallenge {
     id: string;
     challenge: string;
     type: 'registration' | 'authentication';
     purpose?: 'login' | 'owner_pin_reset';
+    attachment?: WebAuthnAttachment;
     uid?: string;
     email?: string;
     rpId: string;
@@ -6662,6 +6665,7 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
     publicKey: string; // base64url encoded COSE public key
     counter: number;
     transports?: AuthenticatorTransport[];
+    attachment?: WebAuthnAttachment;
     deviceType: 'singleDevice' | 'multiDevice';
     backedUp: boolean;
     label: string;
@@ -6675,6 +6679,7 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
     label: string;
     deviceType: 'singleDevice' | 'multiDevice';
     backedUp: boolean;
+    attachment?: WebAuthnAttachment;
     transports?: AuthenticatorTransport[];
     rpId: string;
     createdAt: string;
@@ -6687,13 +6692,27 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
   const ephemeralWebAuthnUserIndex = new Map<string, WebAuthnCredentialSummary[]>();
   const ephemeralWebAuthnEmailIndex = new Map<string, string>();
 
-  function sanitizePasskeyLabel(raw: unknown): string {
+  function inferWebAuthnAttachment(
+    explicit: unknown,
+    transports?: AuthenticatorTransport[]
+  ): WebAuthnAttachment {
+    if (explicit === 'cross-platform') return 'cross-platform';
+    if (explicit === 'platform') return 'platform';
+    if (Array.isArray(transports) && transports.length > 0) {
+      const hasRoaming = transports.some((t) => t === 'usb' || t === 'nfc' || t === 'ble');
+      const hasInternal = transports.includes('internal');
+      if (hasRoaming && !hasInternal) return 'cross-platform';
+    }
+    return 'platform';
+  }
+
+  function sanitizePasskeyLabel(raw: unknown, attachment?: WebAuthnAttachment): string {
     const cleaned = String(raw ?? '')
       .replace(/[\x00-\x1f\x7f]/g, ' ')
       .replace(/\s+/g, ' ')
       .trim()
       .slice(0, 64);
-    return cleaned || 'Device Passkey';
+    return cleaned || (attachment === 'cross-platform' ? 'Security Key' : 'Device Passkey');
   }
 
   function sanitizeWebAuthnTransports(raw: unknown): AuthenticatorTransport[] | undefined {
@@ -6908,11 +6927,13 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
   }
 
   function toCredentialSummary(cred: StoredWebAuthnCredential): WebAuthnCredentialSummary {
+    const attachment = inferWebAuthnAttachment(cred.attachment, cred.transports);
     return {
       credentialId: cred.credentialId,
       label: cred.label,
       deviceType: cred.deviceType,
       backedUp: Boolean(cred.backedUp),
+      attachment,
       ...(cred.transports ? { transports: cred.transports } : {}),
       rpId: cred.rpId,
       createdAt: cred.createdAt,
@@ -7189,6 +7210,21 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
         });
       }
 
+      const requestedAttachmentRaw = req.body?.attachment;
+      if (
+        requestedAttachmentRaw !== undefined &&
+        requestedAttachmentRaw !== 'platform' &&
+        requestedAttachmentRaw !== 'cross-platform'
+      ) {
+        return res.status(400).json({
+          success: false,
+          code: 'INVALID_ATTACHMENT',
+          error: 'Choose either This Device or Security Key.',
+        });
+      }
+      const requestedAttachment: WebAuthnAttachment =
+        requestedAttachmentRaw === 'cross-platform' ? 'cross-platform' : 'platform';
+
       const userIdBytes = new Uint8Array(Buffer.from(caller.uid, 'utf8'));
       const options = await generateRegistrationOptions({
         rpName: WEBAUTHN_RP_NAME,
@@ -7203,7 +7239,7 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
           ...(item.transports ? { transports: item.transports } : {}),
         })),
         authenticatorSelection: {
-          authenticatorAttachment: 'platform',
+          authenticatorAttachment: requestedAttachment,
           residentKey: 'required',
           userVerification: 'required',
         },
@@ -7214,6 +7250,7 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
         id: challengeId,
         challenge: options.challenge,
         type: 'registration',
+        attachment: requestedAttachment,
         uid: caller.uid,
         email: caller.email,
         rpId: rpCheck.rpId,
@@ -7325,16 +7362,23 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
         });
       }
 
+      const regTransports = sanitizeWebAuthnTransports(credential.transports);
+      const regAttachment = inferWebAuthnAttachment(
+        (response as RegistrationResponseJSON).authenticatorAttachment ?? ch.attachment,
+        regTransports
+      );
+
       const record: StoredWebAuthnCredential = {
         credentialId,
         uid: caller.uid,
         email: caller.email,
         publicKey: Buffer.from(credential.publicKey).toString('base64url'),
         counter: Number(credential.counter || 0),
-        transports: sanitizeWebAuthnTransports(credential.transports),
+        transports: regTransports,
+        attachment: regAttachment,
         deviceType: credentialDeviceType === 'multiDevice' ? 'multiDevice' : 'singleDevice',
         backedUp: Boolean(credentialBackedUp),
-        label: sanitizePasskeyLabel(label),
+        label: sanitizePasskeyLabel(label, regAttachment),
         rpId: ch.rpId,
         createdAt: new Date().toISOString(),
       };

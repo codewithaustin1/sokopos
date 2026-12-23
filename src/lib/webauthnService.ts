@@ -7,11 +7,14 @@ import {
 import { auth } from './firebase';
 import { resolveApiUrl } from './apiConfig';
 
+export type WebAuthnAttachment = 'platform' | 'cross-platform';
+
 export interface PasskeySummary {
   credentialId: string;
   label: string;
   deviceType: 'singleDevice' | 'multiDevice';
   backedUp: boolean;
+  attachment?: WebAuthnAttachment;
   transports?: string[];
   rpId: string;
   createdAt: string;
@@ -55,29 +58,66 @@ export function suggestDevicePasskeyLabel(): string {
   return 'This Device';
 }
 
-function formatWebAuthnClientError(err: unknown, flow: 'login' | 'register'): string {
+export function suggestSecurityKeyLabel(): string {
+  return 'USB / NFC Security Key';
+}
+
+export function inferPasskeyAttachment(item: PasskeySummary): WebAuthnAttachment {
+  if (item.attachment === 'cross-platform') return 'cross-platform';
+  if (item.attachment === 'platform') return 'platform';
+  const transports = Array.isArray(item.transports) ? item.transports : [];
+  const hasRoaming = transports.some((t) => t === 'usb' || t === 'nfc' || t === 'ble');
+  const hasInternal = transports.includes('internal');
+  if (hasRoaming && !hasInternal) return 'cross-platform';
+  return 'platform';
+}
+
+export function formatPasskeyTransportHint(item: PasskeySummary): string {
+  const transports = Array.isArray(item.transports) ? item.transports : [];
+  const labels: string[] = [];
+  if (transports.includes('usb')) labels.push('USB');
+  if (transports.includes('nfc')) labels.push('NFC');
+  if (transports.includes('ble')) labels.push('Bluetooth');
+  return labels.join(' / ');
+}
+
+function formatWebAuthnClientError(
+  err: unknown,
+  flow: 'login' | 'register',
+  attachment: WebAuthnAttachment = 'platform'
+): string {
   const e = err as { name?: string; message?: string; code?: string };
   const name = String(e?.name || '');
   const msg = String(e?.message || '').toLowerCase();
+  const isKey = attachment === 'cross-platform';
 
   if (name === 'NotAllowedError' || msg.includes('timed out') || msg.includes('not allowed')) {
-    return flow === 'login'
-      ? 'Biometric sign-in was cancelled or no passkey is saved for SokoPoS on this device yet.'
-      : 'Passkey setup was cancelled or timed out. Tap Add Passkey to try again.';
+    if (flow === 'login') {
+      return 'Biometric sign-in was cancelled or no passkey is saved for SokoPoS on this device yet.';
+    }
+    return isKey
+      ? 'Security key setup was cancelled or timed out. Plug in or tap your FIDO2 key, ensure a PIN or fingerprint is set on it, and try again.'
+      : 'Passkey setup was cancelled or timed out. Tap Save Passkey to try again.';
   }
   if (name === 'AbortError') {
     return flow === 'login'
       ? 'Passkey sign-in was cancelled.'
+      : isKey
+      ? 'Security key setup was cancelled.'
       : 'Passkey setup was cancelled.';
   }
   if (name === 'InvalidStateError') {
-    return 'A passkey for this account is already saved on this device.';
+    return isKey
+      ? 'This security key is already registered for your account.'
+      : 'A passkey for this account is already saved on this device.';
   }
   if (name === 'SecurityError' || msg.includes('permissions policy') || msg.includes('iframe')) {
     return 'Passkeys cannot run inside an embedded frame. Open SokoPoS directly in the installed app or its own browser tab.';
   }
-  if (name === 'NotSupportedError') {
-    return 'This device or browser does not support biometric passkeys.';
+  if (name === 'NotSupportedError' || name === 'ConstraintError') {
+    return isKey
+      ? 'This security key may not support modern discoverable passkeys with PIN/fingerprint verification. Use a FIDO2 key such as YubiKey Bio.'
+      : 'This device or browser does not support biometric passkeys.';
   }
   if (msg.includes('failed to fetch') || msg.includes('networkerror')) {
     return 'You appear to be offline. Reconnect and try again.';
@@ -155,7 +195,10 @@ export async function listUserPasskeys(): Promise<{
   }
 }
 
-export async function registerDevicePasskey(label?: string): Promise<{
+export async function registerDevicePasskey(
+  label?: string,
+  attachment: WebAuthnAttachment = 'platform'
+): Promise<{
   success: boolean;
   credential?: PasskeySummary;
   credentials?: PasskeySummary[];
@@ -164,7 +207,7 @@ export async function registerDevicePasskey(label?: string): Promise<{
   if (!isPasskeySupported()) {
     return {
       success: false,
-      error: 'This device or browser does not support biometric passkeys.',
+      error: 'This device or browser does not support passkeys or security keys.',
     };
   }
 
@@ -178,7 +221,7 @@ export async function registerDevicePasskey(label?: string): Promise<{
       method: 'POST',
       headers,
       credentials: 'include',
-      body: JSON.stringify({}),
+      body: JSON.stringify({ attachment }),
     });
     const optData = await optResp.json().catch(() => ({}));
     if (!optResp.ok || !optData?.success || !optData?.options || !optData?.challengeId) {
@@ -190,6 +233,7 @@ export async function registerDevicePasskey(label?: string): Promise<{
 
     const attestation = await startRegistration({ optionsJSON: optData.options });
 
+    const defaultLabel = attachment === 'cross-platform' ? suggestSecurityKeyLabel() : suggestDevicePasskeyLabel();
     const verifyResp = await fetch(resolveApiUrl('/api/auth/webauthn/register/verify'), {
       method: 'POST',
       headers,
@@ -197,7 +241,7 @@ export async function registerDevicePasskey(label?: string): Promise<{
       body: JSON.stringify({
         challengeId: optData.challengeId,
         response: attestation,
-        label: (label || suggestDevicePasskeyLabel()).trim(),
+        label: (label || defaultLabel).trim(),
       }),
     });
     const verifyData = await verifyResp.json().catch(() => ({}));
@@ -216,7 +260,7 @@ export async function registerDevicePasskey(label?: string): Promise<{
   } catch (err: unknown) {
     return {
       success: false,
-      error: formatWebAuthnClientError(err, 'register'),
+      error: formatWebAuthnClientError(err, 'register', attachment),
     };
   }
 }
