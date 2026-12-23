@@ -14,38 +14,108 @@ import {
 
 const PWD_OTP_SESSION_PREFIX = 'sokopos_pwd_otp_verified:';
 
-function markPasswordOtpSessionVerified(email: string): void {
+interface PasswordOtpSessionRecord {
+  verified: true;
+  uid?: string;
+  authTime?: string;
+  verifiedAt: number;
+}
+
+function normalizeAuthTimeKey(authTime?: string | number | null): string {
+  if (authTime === undefined || authTime === null || authTime === '') return '';
+  if (typeof authTime === 'number' && Number.isFinite(authTime)) {
+    return String(authTime > 1e12 ? Math.floor(authTime / 1000) : Math.floor(authTime));
+  }
+  const str = String(authTime).trim();
+  if (!str) return '';
+  const parsed = Date.parse(str);
+  if (Number.isFinite(parsed)) {
+    return String(Math.floor(parsed / 1000));
+  }
+  return str;
+}
+
+function markPasswordOtpSessionVerified(
+  email: string,
+  session?: { uid?: string; authTime?: string | number | null }
+): void {
   try {
-    if (typeof window !== 'undefined' && email) {
-      sessionStorage.setItem(`${PWD_OTP_SESSION_PREFIX}${email.trim().toLowerCase()}`, 'true');
+    if (typeof window === 'undefined' || !email) return;
+    const key = `${PWD_OTP_SESSION_PREFIX}${email.trim().toLowerCase()}`;
+    const record: PasswordOtpSessionRecord = {
+      verified: true,
+      uid: session?.uid ? String(session.uid) : undefined,
+      authTime: normalizeAuthTimeKey(session?.authTime) || undefined,
+      verifiedAt: Date.now(),
+    };
+    localStorage.setItem(key, JSON.stringify(record));
+    // Remove legacy sessionStorage entry so authTime-bound localStorage is authoritative
+    try {
+      sessionStorage.removeItem(key);
+    } catch {
+      // ignore storage errors
     }
   } catch {
     // ignore storage errors
   }
 }
 
-function hasPasswordOtpSessionVerified(email: string): boolean {
+function hasPasswordOtpSessionVerified(
+  email: string,
+  session?: { uid?: string; authTime?: string | number | null }
+): boolean {
   try {
-    if (typeof window !== 'undefined' && email) {
-      return sessionStorage.getItem(`${PWD_OTP_SESSION_PREFIX}${email.trim().toLowerCase()}`) === 'true';
+    if (typeof window === 'undefined' || !email) return false;
+    const key = `${PWD_OTP_SESSION_PREFIX}${email.trim().toLowerCase()}`;
+    const raw = localStorage.getItem(key);
+    if (raw) {
+      if (raw === 'true') {
+        return true;
+      }
+      const parsed = JSON.parse(raw) as Partial<PasswordOtpSessionRecord> | null;
+      if (!parsed || parsed.verified !== true) return false;
+      if (session?.uid && parsed.uid && session.uid !== parsed.uid) {
+        return false;
+      }
+      const incomingAuthTime = normalizeAuthTimeKey(session?.authTime);
+      const storedAuthTime = normalizeAuthTimeKey(parsed.authTime);
+      if (storedAuthTime && incomingAuthTime && storedAuthTime !== incomingAuthTime) {
+        return false;
+      }
+      return true;
     }
+    // Backward-compatibility check for mid-session tabs created before localStorage persistence
+    return sessionStorage.getItem(key) === 'true';
   } catch {
     // ignore storage errors
   }
   return false;
 }
 
-function clearAllPasswordOtpSessionMarkers(): void {
+function clearAllPasswordOtpSessionMarkers(preserveEmail?: string): void {
   try {
     if (typeof window === 'undefined') return;
-    const keysToRemove: string[] = [];
-    for (let i = 0; i < sessionStorage.length; i++) {
-      const k = sessionStorage.key(i);
-      if (k && k.startsWith(PWD_OTP_SESSION_PREFIX)) {
-        keysToRemove.push(k);
+    const preserveKey = preserveEmail
+      ? `${PWD_OTP_SESSION_PREFIX}${preserveEmail.trim().toLowerCase()}`
+      : null;
+
+    const lsKeysToRemove: string[] = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (k && k.startsWith(PWD_OTP_SESSION_PREFIX) && k !== preserveKey) {
+        lsKeysToRemove.push(k);
       }
     }
-    keysToRemove.forEach((k) => sessionStorage.removeItem(k));
+    lsKeysToRemove.forEach((k) => localStorage.removeItem(k));
+
+    const ssKeysToRemove: string[] = [];
+    for (let i = 0; i < sessionStorage.length; i++) {
+      const k = sessionStorage.key(i);
+      if (k && k.startsWith(PWD_OTP_SESSION_PREFIX) && k !== preserveKey) {
+        ssKeysToRemove.push(k);
+      }
+    }
+    ssKeysToRemove.forEach((k) => sessionStorage.removeItem(k));
   } catch {
     // ignore storage errors
   }
@@ -1572,6 +1642,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       signOutFirebase?: boolean;
       markLoggedOut?: boolean;
       preservePendingCheckout?: boolean;
+      preserveOtpSessionForEmail?: string;
     }) => Promise<void>
   >(async () => {});
   const checkoutBridgeRef = useRef<CheckoutBridgeHandle | null>(null);
@@ -2252,7 +2323,10 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         if (
           isOnlineRef.current &&
           signInProvider === 'password' &&
-          !hasPasswordOtpSessionVerified(normalizedEmail)
+          !hasPasswordOtpSessionVerified(normalizedEmail, {
+            uid: fbUser.uid,
+            authTime: tokenResult?.authTime,
+          })
         ) {
           const otpCaps = await fetchEmailOtpCapabilities().catch(() => null);
           if (authTransitionEpochRef.current !== eventEpoch || isTearingDownSessionRef.current || activeManualLoginRef.current) {
@@ -2260,7 +2334,9 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
           }
           if (otpCaps?.mandatoryEmailPasswordOtp) {
             await firebaseSignOut(auth).catch(() => {});
+            clearAllPasswordOtpSessionMarkers();
             localStorage.setItem(STORAGE_KEYS.IS_LOGGED_OUT, 'true');
+            setPendingVerificationEmail(null);
             setFirebaseUser(null);
             setFirebaseEmailVerifiedState(false);
             setCurrentUser(null);
@@ -17586,6 +17662,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         return { success: false, error: 'Password must be at least 6 characters long.' };
       }
 
+      let otpGrantVerified = false;
       if (!isSignUpMode && isOnlineRef.current) {
         const otpCaps = await fetchEmailOtpCapabilities().catch(() => null);
         if (otpCaps?.mandatoryEmailPasswordOtp) {
@@ -17611,7 +17688,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
                 'Your 6-digit verification session expired. Please request a fresh code.',
             };
           }
-          markPasswordOtpSessionVerified(email);
+          otpGrantVerified = true;
         }
       }
 
@@ -17658,16 +17735,25 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
           return { success: false, error: 'Authentication was superseded by a newer login request.' };
         }
 
+        const preTokenResult = await firebaseUser.getIdTokenResult().catch(() => null);
+        const normalizedEmail = firebaseUser.email.toLowerCase().trim();
+
         // Now clear stale tenant/staff state without signing out the newly verified Firebase user
         await resetClientSessionStateRef.current({
           signOutFirebase: false,
           markLoggedOut: false,
           preservePendingCheckout: !hadPriorUser,
+          preserveOtpSessionForEmail: otpGrantVerified ? normalizedEmail : undefined,
         });
+        if (otpGrantVerified) {
+          markPasswordOtpSessionVerified(normalizedEmail, {
+            uid: firebaseUser.uid,
+            authTime: preTokenResult?.authTime,
+          });
+        }
         localStorage.removeItem(STORAGE_KEYS.IS_LOGGED_OUT);
         const loginEpoch = authTransitionEpochRef.current;
 
-        const normalizedEmail = firebaseUser.email.toLowerCase().trim();
         const isSuperAdminEmail = normalizedEmail === SUPER_ADMIN_EMAIL.toLowerCase();
 
         // Enforce Email Verification Gate for Email/Password accounts (including super-admin unless canonical UID)
@@ -17723,6 +17809,12 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
           } catch {
             // Retain cached token on transient stall
           }
+        }
+        if (otpGrantVerified && tokenResult?.authTime) {
+          markPasswordOtpSessionVerified(normalizedEmail, {
+            uid: firebaseUser.uid,
+            authTime: tokenResult.authTime,
+          });
         }
 
         const { winner: matchedBiz, isExistingAccount } = await prioritizeAccountAndPurgeConflicts(
@@ -18220,7 +18312,10 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       setFirebaseEmailVerifiedState(true);
 
       const normalizedEmail = refreshedUser.email!.toLowerCase().trim();
-      markPasswordOtpSessionVerified(normalizedEmail);
+      markPasswordOtpSessionVerified(normalizedEmail, {
+        uid: refreshedUser.uid,
+        authTime: tokenResult?.authTime,
+      });
       const isSuperAdminEmail = normalizedEmail === SUPER_ADMIN_EMAIL.toLowerCase();
       const pendingStoreName = sessionStorage.getItem('sokopos_pending_store_name') || undefined;
       if (pendingStoreName) {
@@ -21203,6 +21298,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       signOutFirebase?: boolean;
       markLoggedOut?: boolean;
       preservePendingCheckout?: boolean;
+      preserveOtpSessionForEmail?: string;
     }) => {
       authTransitionEpochRef.current += 1;
       isTearingDownSessionRef.current = true;
@@ -21223,7 +21319,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
 
         // 2. Clear auth identity, staff token, and pagination/search caches prior to Firebase sign-out
         clearStaffTerminalToken();
-        clearAllPasswordOtpSessionMarkers();
+        clearAllPasswordOtpSessionMarkers(options?.preserveOtpSessionForEmail);
         setFirebaseUser(null);
         setFirebaseEmailVerifiedState(false);
         setPendingVerificationEmail(null);

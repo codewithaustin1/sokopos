@@ -302,6 +302,7 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
   const [pendingOtpPurpose, setPendingOtpPurpose] = useState<EmailOtpPurpose>('passwordless_login');
   const [pendingOtpFlow, setPendingOtpFlow] = useState<'owner' | 'partner'>('owner');
   const [pendingOtpChallengeToken, setPendingOtpChallengeToken] = useState<string | null>(null);
+  const [pendingOtpGrantToken, setPendingOtpGrantToken] = useState<string | null>(null);
   const [pendingOtpPassword, setPendingOtpPassword] = useState<string>('');
   const [loginOtpCode, setLoginOtpCode] = useState<string>('');
   const [isVerifyingLoginOtp, setIsVerifyingLoginOtp] = useState<boolean>(false);
@@ -416,23 +417,40 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
     setIsVerifyingLoginOtp(true);
     setLoginOtpError(null);
     try {
-      const res = await verifyLoginOtp(
-        pendingOtpEmail,
-        cleanOtp,
-        pendingOtpPurpose,
-        pendingOtpChallengeToken || undefined
-      );
-      if (!res.success) {
-        if (typeof res.remainingAttempts === 'number') {
-          setOtpRemainingAttempts(res.remainingAttempts);
+      let activeGrantToken = pendingOtpPurpose === 'email_password_2fa' ? pendingOtpGrantToken : null;
+      let verifiedResCustomToken: string | undefined;
+
+      if (!activeGrantToken) {
+        const res = await verifyLoginOtp(
+          pendingOtpEmail,
+          cleanOtp,
+          pendingOtpPurpose,
+          pendingOtpChallengeToken || undefined
+        );
+        if (!res.success) {
+          if (typeof res.remainingAttempts === 'number') {
+            setOtpRemainingAttempts(res.remainingAttempts);
+          }
+          setLoginOtpError(res.error || 'Incorrect 6-digit verification code. Please try again.');
+          soundFx.playError();
+          return;
         }
-        setLoginOtpError(res.error || 'Incorrect 6-digit verification code. Please try again.');
-        soundFx.playError();
-        return;
+        if (pendingOtpPurpose === 'email_password_2fa') {
+          if (!res.verified || !res.otpGrantToken || !pendingOtpPassword) {
+            setLoginOtpError('Your verification session expired. Please go back and re-enter your password.');
+            soundFx.playError();
+            return;
+          }
+          activeGrantToken = res.otpGrantToken;
+          setPendingOtpGrantToken(activeGrantToken);
+        } else {
+          verifiedResCustomToken = res.customToken;
+        }
       }
 
       if (pendingOtpPurpose === 'email_password_2fa') {
-        if (!res.verified || !res.otpGrantToken || !pendingOtpPassword) {
+        if (!activeGrantToken || !pendingOtpPassword) {
+          setPendingOtpGrantToken(null);
           setLoginOtpError('Your verification session expired. Please go back and re-enter your password.');
           soundFx.playError();
           return;
@@ -444,11 +462,12 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
           pendingOtpPassword,
           false,
           undefined,
-          res.otpGrantToken
+          activeGrantToken
         );
         if (sessionRes.success) {
           setPendingOtpEmail(null);
           setPendingOtpChallengeToken(null);
+          setPendingOtpGrantToken(null);
           setPendingOtpPassword('');
           setPendingOtpPurpose('passwordless_login');
           setPendingOtpFlow('owner');
@@ -464,6 +483,7 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
         } else if (sessionRes.requiresVerification) {
           setPendingOtpEmail(null);
           setPendingOtpChallengeToken(null);
+          setPendingOtpGrantToken(null);
           setPendingOtpPassword('');
           setVerificationContext(flowTarget);
           setVerificationError(null);
@@ -471,22 +491,44 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
             `Your email address has not been verified yet. Please check ${sessionRes.email || verifiedEmail} and verify to continue.`
           );
         } else {
-          setLoginOtpError(sessionRes.error || 'Could not complete sign-in. Please try again.');
+          const errText = sessionRes.error || 'Could not complete sign-in. Please try again.';
+          const lowerErr = errText.toLowerCase();
+          const isGrantOrCredentialFailure =
+            lowerErr.includes('expired') ||
+            lowerErr.includes('grant') ||
+            lowerErr.includes('incorrect password') ||
+            lowerErr.includes('invalid') ||
+            lowerErr.includes('no user account') ||
+            lowerErr.includes('superseded');
+          if (isGrantOrCredentialFailure) {
+            setPendingOtpEmail(null);
+            setPendingOtpChallengeToken(null);
+            setPendingOtpGrantToken(null);
+            setPendingOtpPassword('');
+            setLoginOtpCode('');
+            if (flowTarget === 'partner') {
+              setPartnerAuthError(errText);
+            } else {
+              setEmailAuthError(errText);
+            }
+          }
+          setLoginOtpError(errText);
           soundFx.playError();
         }
         return;
       }
 
-      if (!res.customToken) {
+      if (!verifiedResCustomToken) {
         setLoginOtpError('Your code checked out, but we could not finish opening your shop. Please request a fresh code.');
         soundFx.playError();
         return;
       }
 
-      const sessionRes = await loginWithFirebaseEmailOtp(res.customToken);
+      const sessionRes = await loginWithFirebaseEmailOtp(verifiedResCustomToken);
       if (sessionRes.success) {
         setPendingOtpEmail(null);
         setPendingOtpChallengeToken(null);
+        setPendingOtpGrantToken(null);
         setPendingOtpPassword('');
         setLoginOtpCode('');
         setLoginOtpError(null);
@@ -516,6 +558,7 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
         pendingOtpChallengeToken || undefined
       );
       if (res.success) {
+        setPendingOtpGrantToken(null);
         setLoginOtpCode('');
         setOtpRemainingAttempts(null);
         setOtpResendCooldownSec(res.resendCooldownSeconds || 60);
@@ -972,6 +1015,7 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
     setPendingOtpPurpose('passwordless_login');
     setPendingOtpFlow('owner');
     setPendingOtpChallengeToken(null);
+    setPendingOtpGrantToken(null);
     setPendingOtpPassword('');
     setLoginOtpCode('');
     setLoginOtpError(null);
@@ -992,6 +1036,7 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
     setPendingOtpPurpose('passwordless_login');
     setPendingOtpFlow('owner');
     setPendingOtpChallengeToken(null);
+    setPendingOtpGrantToken(null);
     setPendingOtpPassword('');
     setLoginOtpCode('');
     setLoginOtpError(null);
@@ -1368,6 +1413,7 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
         setPendingOtpFlow('owner');
         setPendingOtpEmail(targetEmail);
         setPendingOtpChallengeToken(initRes.challengeToken || null);
+        setPendingOtpGrantToken(null);
         setPendingOtpPassword(password);
         setLoginOtpCode('');
         setLoginOtpError(null);
@@ -1574,6 +1620,7 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
           setPendingOtpFlow('partner');
           setPendingOtpEmail(targetEmail);
           setPendingOtpChallengeToken(initRes.challengeToken || null);
+          setPendingOtpGrantToken(null);
           setPendingOtpPassword(password);
           setLoginOtpCode('');
           setLoginOtpError(null);
@@ -3157,6 +3204,7 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
                       onClick={() => {
                         setPendingOtpEmail(null);
                         setPendingOtpChallengeToken(null);
+                        setPendingOtpGrantToken(null);
                         setPendingOtpPassword('');
                         setPendingOtpPurpose('passwordless_login');
                         setPendingOtpFlow('owner');

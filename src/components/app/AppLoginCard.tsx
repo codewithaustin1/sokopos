@@ -63,6 +63,7 @@ export const AppLoginCard: React.FC<AppLoginCardProps> = ({ onLoginSuccess }) =>
   // 6-digit email OTP state (kept strictly in memory)
   const [otpEmail, setOtpEmail] = useState('');
   const [otpChallengeToken, setOtpChallengeToken] = useState<string | null>(null);
+  const [otpGrantToken, setOtpGrantToken] = useState<string | null>(null);
   const [otpPassword, setOtpPassword] = useState('');
   const [otpCode, setOtpCode] = useState('');
   const [otpRemainingAttempts, setOtpRemainingAttempts] = useState<number | null>(null);
@@ -112,6 +113,7 @@ export const AppLoginCard: React.FC<AppLoginCardProps> = ({ onLoginSuccess }) =>
   const clearOtpState = () => {
     setOtpEmail('');
     setOtpChallengeToken(null);
+    setOtpGrantToken(null);
     setOtpPassword('');
     setOtpCode('');
     setOtpRemainingAttempts(null);
@@ -165,6 +167,7 @@ export const AppLoginCard: React.FC<AppLoginCardProps> = ({ onLoginSuccess }) =>
         const targetEmail = initRes.email || cleanEmail.toLowerCase();
         setOtpEmail(targetEmail);
         setOtpChallengeToken(initRes.challengeToken || null);
+        setOtpGrantToken(null);
         setOtpPassword(cleanPassword);
         setOtpCode('');
         setOtpRemainingAttempts(null);
@@ -220,25 +223,30 @@ export const AppLoginCard: React.FC<AppLoginCardProps> = ({ onLoginSuccess }) =>
 
     setIsVerifyingOtp(true);
     try {
-      const verifyRes = await verifyLoginOtp(
-        otpEmail,
-        cleanOtp,
-        'email_password_2fa',
-        otpChallengeToken || undefined
-      );
-      if (!verifyRes.success) {
-        if (typeof verifyRes.remainingAttempts === 'number') {
-          setOtpRemainingAttempts(verifyRes.remainingAttempts);
+      let activeGrantToken = otpGrantToken;
+      if (!activeGrantToken) {
+        const verifyRes = await verifyLoginOtp(
+          otpEmail,
+          cleanOtp,
+          'email_password_2fa',
+          otpChallengeToken || undefined
+        );
+        if (!verifyRes.success) {
+          if (typeof verifyRes.remainingAttempts === 'number') {
+            setOtpRemainingAttempts(verifyRes.remainingAttempts);
+          }
+          setErrorMsg(verifyRes.error || 'Incorrect 6-digit verification code. Please try again.');
+          soundFx?.playError?.();
+          return;
         }
-        setErrorMsg(verifyRes.error || 'Incorrect 6-digit verification code. Please try again.');
-        soundFx?.playError?.();
-        return;
-      }
 
-      if (!verifyRes.verified || !verifyRes.otpGrantToken) {
-        setErrorMsg('Your verification session expired. Please go back and re-enter your password.');
-        soundFx?.playError?.();
-        return;
+        if (!verifyRes.verified || !verifyRes.otpGrantToken) {
+          setErrorMsg('Your verification session expired. Please go back and re-enter your password.');
+          soundFx?.playError?.();
+          return;
+        }
+        activeGrantToken = verifyRes.otpGrantToken;
+        setOtpGrantToken(activeGrantToken);
       }
 
       const sessionRes = await loginWithFirebaseEmailPassword(
@@ -246,7 +254,7 @@ export const AppLoginCard: React.FC<AppLoginCardProps> = ({ onLoginSuccess }) =>
         otpPassword,
         false,
         undefined,
-        verifyRes.otpGrantToken
+        activeGrantToken
       );
       if (sessionRes.success) {
         clearOtpState();
@@ -260,7 +268,20 @@ export const AppLoginCard: React.FC<AppLoginCardProps> = ({ onLoginSuccess }) =>
           `Your email address has not been verified yet. Check ${verifyTarget} and click the verification link.`
         );
       } else {
-        setErrorMsg(sessionRes.error || 'Could not complete sign-in. Please try again.');
+        const errText = sessionRes.error || 'Could not complete sign-in. Please try again.';
+        const lowerErr = errText.toLowerCase();
+        const isGrantOrCredentialFailure =
+          lowerErr.includes('expired') ||
+          lowerErr.includes('grant') ||
+          lowerErr.includes('incorrect password') ||
+          lowerErr.includes('invalid') ||
+          lowerErr.includes('no user account') ||
+          lowerErr.includes('superseded');
+        if (isGrantOrCredentialFailure) {
+          clearOtpState();
+          setMode('signin');
+        }
+        setErrorMsg(errText);
         soundFx?.playError?.();
       }
     } catch (err: any) {
@@ -287,6 +308,7 @@ export const AppLoginCard: React.FC<AppLoginCardProps> = ({ onLoginSuccess }) =>
         otpChallengeToken || undefined
       );
       if (res.success) {
+        setOtpGrantToken(null);
         setOtpCode('');
         setOtpRemainingAttempts(null);
         setOtpResendCooldown(res.resendCooldownSeconds || 60);
