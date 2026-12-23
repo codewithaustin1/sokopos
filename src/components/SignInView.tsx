@@ -35,6 +35,7 @@ import { AppLogo } from './common/AppLogo';
 import { InfiniteMovingCards } from './common/InfiniteMovingCards';
 import { AppFooter } from './common/AppFooter';
 import { InteractiveGradientMesh } from './common/InteractiveGradientMesh';
+import { AppDownloadStrip } from './landing/AppDownloadStrip';
 import { scrollToTop } from '../utils/scrollUtils';
 import {
   getLegalTabFromPath,
@@ -2706,6 +2707,9 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
             </div>
           </div>
         </section>
+
+        {/* APP DOWNLOAD STRIP (Above Our Partners) */}
+        <AppDownloadStrip />
 
         {/* OUR PARTNERS INFINITE MOVING CARDS */}
         <section className="py-12 bg-slate-50/70 dark:bg-slate-900/50 border-y border-slate-200/80 dark:border-slate-800 overflow-hidden" id="partners">
