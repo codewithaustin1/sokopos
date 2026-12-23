@@ -1,6 +1,7 @@
 import {
   collection,
   doc,
+  getDoc,
   getDocs,
   limit,
   onSnapshot,
@@ -22,6 +23,35 @@ import {
 const SHIFTS_COLLECTION = 'shifts';
 const MAX_SYNCED_SHIFTS = 50;
 const MAX_SHIFT_LIST_ENTRIES = 200;
+
+export type SaveShiftOutcome = {
+  synced: boolean;
+  remoteShift?: ShiftSession;
+  reason: 'ok' | 'already_closed' | 'skipped' | 'permission_denied' | 'quota' | 'error';
+};
+
+const shiftWriteChains = new Map<string, Promise<unknown>>();
+
+function serializeShiftWrite<T>(shiftId: string, fn: () => Promise<T>): Promise<T> {
+  const previous = shiftWriteChains.get(shiftId) || Promise.resolve();
+  const next = previous.catch(() => undefined).then(fn);
+  shiftWriteChains.set(shiftId, next);
+  return next.finally(() => {
+    if (shiftWriteChains.get(shiftId) === next) {
+      shiftWriteChains.delete(shiftId);
+    }
+  });
+}
+
+function isPlainRecord(val: unknown): val is Record<string, unknown> {
+  return Boolean(val) && typeof val === 'object' && !Array.isArray(val);
+}
+
+function isPermissionDeniedError(error: unknown): boolean {
+  const code = String((error as { code?: unknown } | null)?.code || '').toLowerCase();
+  const message = String((error as { message?: unknown } | null)?.message || error || '').toLowerCase();
+  return code === 'permission-denied' || message.includes('missing or insufficient permissions');
+}
 
 function isDemoTenant(businessId?: string | null): boolean {
   if (!businessId) return true;
@@ -124,13 +154,13 @@ function clampSigned(n: unknown, maxAbs: number): number {
 function prepareShiftForFirestore(shift: ShiftSession): Record<string, any> {
   const nowIso = new Date().toISOString();
   const payload: Record<string, any> = {
-    id: String(shift.id).slice(0, 128),
-    shiftNumber: String(shift.shiftNumber || shift.id).slice(0, 64),
-    businessId: String(shift.businessId).slice(0, 128),
-    locationId: String(shift.locationId || 'loc-main').slice(0, 128),
+    id: String(shift.id).trim().slice(0, 128),
+    shiftNumber: String(shift.shiftNumber || shift.id).trim().slice(0, 64) || String(shift.id).slice(0, 64),
+    businessId: String(shift.businessId).trim().slice(0, 128),
+    locationId: String(shift.locationId || 'loc-main').trim().slice(0, 128) || 'loc-main',
     locationName: String(shift.locationName || 'Main Branch').slice(0, 160),
     terminalName: String(shift.terminalName || 'Terminal #01').slice(0, 160),
-    cashierId: String(shift.cashierId || 'unknown').slice(0, 128),
+    cashierId: String(shift.cashierId || 'unknown').trim().slice(0, 128) || 'unknown',
     cashierName: String(shift.cashierName || 'Cashier').slice(0, 160),
     openedAt: String(shift.openedAt || nowIso).slice(0, 64),
     openingFloat: clampNonNegative(shift.openingFloat, 100000000),
@@ -139,10 +169,10 @@ function prepareShiftForFirestore(shift: ShiftSession): Record<string, any> {
         ? shift.status
         : 'open',
     cashDrops: Array.isArray(shift.cashDrops)
-      ? shift.cashDrops.slice(0, MAX_SHIFT_LIST_ENTRIES)
+      ? shift.cashDrops.filter((item) => isPlainRecord(item)).slice(0, MAX_SHIFT_LIST_ENTRIES)
       : [],
     expenses: Array.isArray(shift.expenses)
-      ? shift.expenses.slice(0, MAX_SHIFT_LIST_ENTRIES)
+      ? shift.expenses.filter((item) => isPlainRecord(item)).slice(0, MAX_SHIFT_LIST_ENTRIES)
       : [],
     cashSales: clampNonNegative(shift.cashSales, 1000000000),
     cashRefunds: clampNonNegative(shift.cashRefunds, 1000000000),
@@ -156,7 +186,7 @@ function prepareShiftForFirestore(shift: ShiftSession): Record<string, any> {
     updatedAt: String(shift.updatedAt || nowIso).slice(0, 64),
   };
 
-  if (shift.openingFloatDenominations && typeof shift.openingFloatDenominations === 'object') {
+  if (isPlainRecord(shift.openingFloatDenominations)) {
     payload.openingFloatDenominations = shift.openingFloatDenominations;
   }
   if (shift.openingNotes !== undefined) {
@@ -190,7 +220,7 @@ function prepareShiftForFirestore(shift: ShiftSession): Record<string, any> {
   if (shift.closingCountedCash !== undefined) {
     payload.closingCountedCash = clampNonNegative(shift.closingCountedCash, 1000000000);
   }
-  if (shift.closingDenominations && typeof shift.closingDenominations === 'object') {
+  if (isPlainRecord(shift.closingDenominations)) {
     payload.closingDenominations = shift.closingDenominations;
   }
   if (shift.expectedCash !== undefined) {
@@ -212,25 +242,85 @@ function prepareShiftForFirestore(shift: ShiftSession): Record<string, any> {
   return sanitizeForFirestore(payload);
 }
 
-export async function saveShiftToFirestore(shift: ShiftSession): Promise<boolean> {
-  if (!shift?.id || isDemoTenant(shift.businessId)) return false;
-  if (!auth.currentUser) return false;
-  if (typeof navigator !== 'undefined' && !navigator.onLine) return false;
-  if (isFirestoreQuotaCooldownActive()) return false;
+export async function saveShiftToFirestoreDetailed(shift: ShiftSession): Promise<SaveShiftOutcome> {
+  if (!shift?.id || isDemoTenant(shift.businessId)) {
+    return { synced: false, reason: 'skipped' };
+  }
+  if (!auth.currentUser) {
+    return { synced: false, reason: 'skipped' };
+  }
+  if (typeof navigator !== 'undefined' && !navigator.onLine) {
+    return { synced: false, reason: 'skipped' };
+  }
+  if (isFirestoreQuotaCooldownActive()) {
+    return { synced: false, reason: 'quota' };
+  }
 
   const path = `${SHIFTS_COLLECTION}/${shift.id}`;
-  try {
+  return serializeShiftWrite(shift.id, async () => {
+    const ref = doc(db, SHIFTS_COLLECTION, shift.id);
     const payload = prepareShiftForFirestore(shift);
-    await setDoc(doc(db, SHIFTS_COLLECTION, shift.id), payload);
-    return true;
-  } catch (error) {
-    if (isFirestoreQuotaError(error)) {
-      markFirestoreQuotaExceeded();
-      return false;
+
+    try {
+      await setDoc(ref, payload);
+      return { synced: true, reason: 'ok' };
+    } catch (error) {
+      if (isFirestoreQuotaError(error)) {
+        markFirestoreQuotaExceeded();
+        return { synced: false, reason: 'quota' };
+      }
+
+      if (isPermissionDeniedError(error)) {
+        // Reconcile against authoritative remote doc: closed shifts are immutable
+        // financial records, and local drift on openedAt must preserve the server value.
+        try {
+          const remoteSnap = await getDoc(ref);
+          if (remoteSnap.exists()) {
+            const remoteData = {
+              ...(remoteSnap.data() as ShiftSession),
+              id: remoteSnap.id,
+              isPendingCloudSync: false,
+            };
+
+            if (remoteData.businessId === shift.businessId) {
+              if (remoteData.status === 'closed') {
+                return { synced: true, remoteShift: remoteData, reason: 'already_closed' };
+              }
+              if (remoteData.openedAt && remoteData.openedAt !== payload.openedAt) {
+                const retryPayload = { ...payload, openedAt: remoteData.openedAt };
+                await setDoc(ref, retryPayload);
+                return {
+                  synced: true,
+                  remoteShift: {
+                    ...shift,
+                    openedAt: remoteData.openedAt,
+                    isPendingCloudSync: false,
+                  },
+                  reason: 'ok',
+                };
+              }
+            }
+          }
+        } catch (reconcileError) {
+          if (isFirestoreQuotaError(reconcileError)) {
+            markFirestoreQuotaExceeded();
+            return { synced: false, reason: 'quota' };
+          }
+        }
+
+        logFirestoreErrorInfo(error, OperationType.WRITE, path);
+        return { synced: false, reason: 'permission_denied' };
+      }
+
+      logFirestoreErrorInfo(error, OperationType.WRITE, path);
+      return { synced: false, reason: 'error' };
     }
-    logFirestoreErrorInfo(error, OperationType.WRITE, path);
-    return false;
-  }
+  });
+}
+
+export async function saveShiftToFirestore(shift: ShiftSession): Promise<boolean> {
+  const result = await saveShiftToFirestoreDetailed(shift);
+  return result.synced;
 }
 
 export async function fetchShiftsFromFirestore(businessId: string): Promise<ShiftSession[]> {

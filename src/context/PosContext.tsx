@@ -341,6 +341,7 @@ import {
 import {
   mergeShiftLists,
   saveShiftToFirestore,
+  saveShiftToFirestoreDetailed,
   subscribeToTenantShifts,
 } from '../lib/shiftSyncService';
 import {
@@ -9301,18 +9302,34 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
   }, [hasAuthenticatedUser, activeBusinessId]);
 
   const flushingShiftIdsRef = useRef<Set<string>>(new Set());
+  const failedShiftSyncKeysRef = useRef<Map<string, string>>(new Map());
+  const [remoteShiftsReadyBizId, setRemoteShiftsReadyBizId] = useState<string | null>(null);
 
   const pushShiftToCloud = useCallback((shift: ShiftSession) => {
     if (!shift?.id || !shift.businessId || isDemoBusinessId(shift.businessId)) return;
-    void saveShiftToFirestore(shift).then((synced) => {
-      if (!synced || !shift.isPendingCloudSync) return;
-      setAllShifts((prev) =>
-        prev.map((s) =>
-          s.id === shift.id && s.updatedAt === shift.updatedAt && s.isPendingCloudSync
-            ? { ...s, isPendingCloudSync: false }
-            : s
-        )
-      );
+    const versionKey = String(shift.updatedAt || '');
+    failedShiftSyncKeysRef.current.delete(shift.id);
+    void saveShiftToFirestoreDetailed(shift).then((result) => {
+      if (result.remoteShift) {
+        setAllShifts((prev) =>
+          prev.map((s) => (s.id === shift.id ? result.remoteShift! : s))
+        );
+        return;
+      }
+      if (result.synced) {
+        if (!shift.isPendingCloudSync) return;
+        setAllShifts((prev) =>
+          prev.map((s) =>
+            s.id === shift.id && s.updatedAt === shift.updatedAt && s.isPendingCloudSync
+              ? { ...s, isPendingCloudSync: false }
+              : s
+          )
+        );
+        return;
+      }
+      if (result.reason === 'permission_denied') {
+        failedShiftSyncKeysRef.current.set(shift.id, versionKey);
+      }
     });
   }, []);
 
@@ -9325,8 +9342,12 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       isDemoBusinessId(activeBusinessId) ||
       !isOnline
     ) {
+      setRemoteShiftsReadyBizId(null);
       return;
     }
+
+    setRemoteShiftsReadyBizId(null);
+    failedShiftSyncKeysRef.current.clear();
 
     const unsubscribe = subscribeToTenantShifts(activeBusinessId, (remoteShifts) => {
       setAllShifts((prev) => {
@@ -9335,6 +9356,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         const merged = mergeShiftLists(localBiz, remoteShifts);
         return [...merged, ...otherBiz];
       });
+      setRemoteShiftsReadyBizId(activeBusinessId);
     });
 
     return () => {
@@ -9350,24 +9372,35 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       !activeBusinessId ||
       isDemoBusinessId(activeBusinessId) ||
       !isOnline ||
-      hydratedShiftsBizIdRef.current !== activeBusinessId
+      hydratedShiftsBizIdRef.current !== activeBusinessId ||
+      remoteShiftsReadyBizId !== activeBusinessId
     ) {
       return;
     }
 
-    const pending = allShifts.filter(
-      (s) =>
-        s.businessId === activeBusinessId &&
-        s.isPendingCloudSync &&
-        !flushingShiftIdsRef.current.has(s.id)
-    );
+    const pending = allShifts.filter((s) => {
+      if (s.businessId !== activeBusinessId || !s.isPendingCloudSync) return false;
+      if (flushingShiftIdsRef.current.has(s.id)) return false;
+      const failedVersion = failedShiftSyncKeysRef.current.get(s.id);
+      if (failedVersion !== undefined && failedVersion === String(s.updatedAt || '')) {
+        return false;
+      }
+      return true;
+    });
     if (pending.length === 0) return;
 
     pending.forEach((shift) => {
+      const versionKey = String(shift.updatedAt || '');
       flushingShiftIdsRef.current.add(shift.id);
-      void saveShiftToFirestore(shift)
-        .then((synced) => {
-          if (synced) {
+      void saveShiftToFirestoreDetailed(shift)
+        .then((result) => {
+          if (result.remoteShift) {
+            failedShiftSyncKeysRef.current.delete(shift.id);
+            setAllShifts((prev) =>
+              prev.map((s) => (s.id === shift.id ? result.remoteShift! : s))
+            );
+          } else if (result.synced) {
+            failedShiftSyncKeysRef.current.delete(shift.id);
             setAllShifts((prev) =>
               prev.map((s) =>
                 s.id === shift.id && s.updatedAt === shift.updatedAt
@@ -9375,13 +9408,15 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
                   : s
               )
             );
+          } else if (result.reason === 'permission_denied') {
+            failedShiftSyncKeysRef.current.set(shift.id, versionKey);
           }
         })
         .finally(() => {
           flushingShiftIdsRef.current.delete(shift.id);
         });
     });
-  }, [hasAuthenticatedUser, firebaseUser, activeBusinessId, isOnline, allShifts]);
+  }, [hasAuthenticatedUser, firebaseUser, activeBusinessId, isOnline, allShifts, remoteShiftsReadyBizId]);
 
   const syncPendingShiftsNow = useCallback(async (): Promise<number> => {
     if (!hasAuthenticatedUser || !firebaseUser || !activeBusinessId || isDemoBusinessId(activeBusinessId) || !isOnline) {
@@ -9394,23 +9429,33 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
 
     let syncedCount = 0;
     const syncedMap = new Map<string, string | undefined>();
+    const remoteOverrides = new Map<string, ShiftSession>();
     await Promise.all(
       pending.map(async (shift) => {
-        const ok = await saveShiftToFirestore(shift);
-        if (ok) {
+        failedShiftSyncKeysRef.current.delete(shift.id);
+        const result = await saveShiftToFirestoreDetailed(shift);
+        if (result.remoteShift) {
+          syncedCount += 1;
+          remoteOverrides.set(shift.id, result.remoteShift);
+        } else if (result.synced) {
           syncedCount += 1;
           syncedMap.set(shift.id, shift.updatedAt);
+        } else if (result.reason === 'permission_denied') {
+          failedShiftSyncKeysRef.current.set(shift.id, String(shift.updatedAt || ''));
         }
       })
     );
 
-    if (syncedMap.size > 0) {
+    if (syncedMap.size > 0 || remoteOverrides.size > 0) {
       setAllShifts((prev) =>
-        prev.map((s) =>
-          syncedMap.has(s.id) && s.updatedAt === syncedMap.get(s.id)
-            ? { ...s, isPendingCloudSync: false }
-            : s
-        )
+        prev.map((s) => {
+          const override = remoteOverrides.get(s.id);
+          if (override) return override;
+          if (syncedMap.has(s.id) && s.updatedAt === syncedMap.get(s.id)) {
+            return { ...s, isPendingCloudSync: false };
+          }
+          return s;
+        })
       );
     }
     return syncedCount;
