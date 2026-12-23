@@ -1,29 +1,39 @@
 import React, { useState, useEffect } from 'react';
-import { Shield, Loader2, LogOut } from 'lucide-react';
+import { Shield, Loader2, LogOut, KeyRound } from 'lucide-react';
 import { usePos } from '../context/PosContext';
 import { AppLogo } from './common/AppLogo';
 import { UserAvatar } from './common/UserAvatar';
 import { ModalOverlay } from './common/MotionPrimitives';
+import { OwnerPinModal } from './settings/OwnerPinModal';
 
 export const PinLockModal: React.FC = () => {
   const {
     isPinLocked,
+    pinLockReason,
+    setIsPinLocked,
     currentCashier,
+    currentUser,
     verifyPin,
     currentLocation,
     forceLogoutSession,
     logout,
     isAuthTransitioning,
     isDarkMode,
+    isOwnerPinEligible,
+    hasOwnerPin,
+    ownerPinHasPasskey,
+    markOwnerPinConfigured,
+    showToast,
   } = usePos();
 
   const [pinInput, setPinInput] = useState('');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [isVerifying, setIsVerifying] = useState(false);
+  const [isResetModalOpen, setIsResetModalOpen] = useState(false);
 
   // Listen for physical keyboard / numpad input when locked
   useEffect(() => {
-    if (!isPinLocked) return;
+    if (!isPinLocked || isResetModalOpen) return;
 
     const handleKeyDown = (e: KeyboardEvent) => {
       // Don't intercept if an explicit form input element is active
@@ -52,7 +62,7 @@ export const PinLockModal: React.FC = () => {
 
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [isPinLocked, isVerifying, pinInput]);
+  }, [isPinLocked, isResetModalOpen, isVerifying, pinInput]);
 
   const performVerification = async (pin: string) => {
     if (isVerifying || isAuthTransitioning) return;
@@ -99,13 +109,14 @@ export const PinLockModal: React.FC = () => {
   };
 
   return (
-    <ModalOverlay
-      isOpen={isPinLocked}
-      id="pin-lock-screen"
-      containerClassName="fixed inset-0 z-50 overflow-y-auto p-3 sm:p-4 md:p-6 flex justify-center items-center"
-      backdropClassName="bg-slate-900/75 dark:bg-slate-950/85 soko-frosted-backdrop"
-      panelClassName="relative z-10 w-full max-w-md my-auto"
-    >
+    <>
+      <ModalOverlay
+        isOpen={isPinLocked}
+        id="pin-lock-screen"
+        containerClassName="fixed inset-0 z-50 overflow-y-auto p-3 sm:p-4 md:p-6 flex justify-center items-center"
+        backdropClassName="bg-slate-900/75 dark:bg-slate-950/85 soko-frosted-backdrop"
+        panelClassName="relative z-10 w-full max-w-md my-auto"
+      >
       <div className="bg-slate-50 dark:bg-slate-950 w-full max-w-md rounded-2xl shadow-2xl border border-slate-200 dark:border-slate-800 p-5 sm:p-7 flex flex-col max-h-[92vh] overflow-y-auto modal-scrollbar overscroll-contain">
         {/* Top Branding */}
         <div className="flex justify-between items-center mb-4 sm:mb-6 shrink-0">
@@ -140,10 +151,16 @@ export const PinLockModal: React.FC = () => {
           <div className="w-full border-y border-slate-200 dark:border-slate-800 py-2.5 mb-2.5 text-center">
             <div className="flex items-center justify-center gap-1.5 text-xs font-bold text-slate-700 dark:text-slate-200">
               <Shield className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400 shrink-0" />
-              <span>Till locked for this shift</span>
+              <span>
+                {pinLockReason === 'inactivity'
+                  ? 'Locked after 15 min idle'
+                  : 'Till locked for this shift'}
+              </span>
             </div>
             <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 leading-snug">
-              Enter your 4-digit PIN to resume selling so every sale stays under your name.
+              {pinLockReason === 'inactivity'
+                ? 'Your active shift, cart, and cash entries are safe. Enter your 4-digit PIN to resume.'
+                : 'Enter your 4-digit PIN to resume selling so every sale stays under your name.'}
             </p>
           </div>
 
@@ -206,6 +223,24 @@ export const PinLockModal: React.FC = () => {
             </button>
           </div>
 
+          {/* Forgot PIN Recovery for Store Owners & Super Admins */}
+          {isOwnerPinEligible && (
+            <button
+              type="button"
+              id="btn-pin-lock-forgot"
+              disabled={isAuthTransitioning}
+              onClick={() => {
+                setErrorMsg(null);
+                setPinInput('');
+                setIsResetModalOpen(true);
+              }}
+              className="mt-3 min-h-[40px] text-xs font-semibold text-blue-600 dark:text-blue-400 hover:underline disabled:opacity-50 inline-flex items-center gap-1.5 cursor-pointer px-3 py-1.5 rounded-lg"
+            >
+              <KeyRound className="w-3.5 h-3.5 shrink-0" />
+              <span>{hasOwnerPin === false ? 'Set up your personal PIN' : 'Forgot PIN?'}</span>
+            </button>
+          )}
+
           {/* Switch Account Action */}
           <button
             type="button"
@@ -218,7 +253,7 @@ export const PinLockModal: React.FC = () => {
                 logout();
               }
             }}
-            className="mt-3 sm:mt-4 min-h-[40px] text-xs font-semibold text-slate-500 dark:text-slate-400 hover:text-red-600 dark:hover:text-red-400 disabled:opacity-50 disabled:cursor-not-allowed transition flex items-center gap-1.5 cursor-pointer py-2 px-3 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap"
+            className="mt-1 sm:mt-2 min-h-[40px] text-xs font-semibold text-slate-500 dark:text-slate-400 hover:text-red-600 dark:hover:text-red-400 disabled:opacity-50 disabled:cursor-not-allowed transition flex items-center gap-1.5 cursor-pointer py-2 px-3 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap"
           >
             <LogOut className="w-3.5 h-3.5 shrink-0" />
             <span>
@@ -236,5 +271,26 @@ export const PinLockModal: React.FC = () => {
         </div>
       </div>
     </ModalOverlay>
+
+    {isOwnerPinEligible && (
+      <OwnerPinModal
+        isOpen={isResetModalOpen}
+        mode={hasOwnerPin === false ? 'setup' : 'reset'}
+        businessId={currentCashier.businessId}
+        userEmail={currentUser?.email}
+        roleLabel={currentUser?.role === 'super_admin' ? 'Super Admin' : 'Store Owner'}
+        hasPasskeyHint={ownerPinHasPasskey}
+        onClose={() => setIsResetModalOpen(false)}
+        onSuccess={({ updatedAt, emailWarning }) => {
+          markOwnerPinConfigured(updatedAt);
+          setIsPinLocked(false);
+          showToast(
+            emailWarning || 'Personal PIN updated — till unlocked.',
+            emailWarning ? 'warning' : 'success'
+          );
+        }}
+      />
+    )}
+    </>
   );
 };

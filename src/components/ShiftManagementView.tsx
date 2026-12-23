@@ -22,12 +22,21 @@ import {
   Send,
   Loader2,
   Download,
+  ShieldCheck,
 } from 'lucide-react';
 import { usePos } from '../context/PosContext';
 import { ShiftSession, ExpenseCategory } from '../types';
 import { ShiftReconciliationSlipModal } from './ShiftReconciliationSlipModal';
 import { ShiftInitializationCard } from './shift/ShiftInitializationCard';
+import { ShiftStatusBanner } from './shift/ShiftStatusBanner';
 import { ShiftSummarySettingsModal } from './shifts/ShiftSummarySettingsModal';
+import {
+  DEFAULT_VARIANCE_APPROVAL_LIMIT,
+  computeShiftCashSummary,
+  getVarianceApprovalLimit,
+  requiresManagerVarianceApproval,
+  setVarianceApprovalLimit,
+} from '../utils/shiftCashControl';
 import {
   buildDailyEodSnapshot,
   buildShiftSummarySnapshotFromShift,
@@ -97,6 +106,7 @@ export const ShiftManagementView: React.FC = () => {
     shiftSummaryDispatches,
     refreshRetailOpsData,
     sendShiftSummaryEmail,
+    verifyManagerOverridePin,
     can,
     isSuperAdmin,
     t,
@@ -136,6 +146,29 @@ export const ShiftManagementView: React.FC = () => {
   const [handoverCashierId, setHandoverCashierId] = useState<string>('');
   const [closeDenoms, setCloseDenoms] = useState<Record<string, number>>({});
   const [isCloseDenomActive, setIsCloseDenomActive] = useState<boolean>(true);
+  const [closeManagerPin, setCloseManagerPin] = useState<string>('');
+  const [closeManagerPinError, setCloseManagerPinError] = useState<string | null>(null);
+  const [isVerifyingClosePin, setIsVerifyingClosePin] = useState<boolean>(false);
+
+  // Branch-local Manager Variance Approval Limit (default KES 500)
+  const [varianceApprovalLimit, setVarianceApprovalLimitState] = useState<number>(() =>
+    getVarianceApprovalLimit(currentLocation.id)
+  );
+  const [isEditingVarianceLimit, setIsEditingVarianceLimit] = useState<boolean>(false);
+  const [varianceLimitDraft, setVarianceLimitDraft] = useState<string>('');
+
+  useEffect(() => {
+    setVarianceApprovalLimitState(getVarianceApprovalLimit(currentLocation.id));
+  }, [currentLocation.id]);
+
+  const handleSaveVarianceLimit = () => {
+    const parsed = parseFloat(varianceLimitDraft);
+    const nextVal = Number.isNaN(parsed) || parsed < 0 ? DEFAULT_VARIANCE_APPROVAL_LIMIT : Math.round(parsed);
+    setVarianceApprovalLimitState(nextVal);
+    setVarianceApprovalLimit(currentLocation.id, nextVal);
+    setIsEditingVarianceLimit(false);
+    showToast(`Manager PIN limit set to ${currency} ${nextVal.toLocaleString()} variance`, 'success');
+  };
 
   // Branch-local Safe Drop Threshold Nudge (no schema change)
   const thresholdStorageKey = `sokopos_safe_drop_threshold_${currentLocation.id}`;
@@ -200,106 +233,12 @@ export const ShiftManagementView: React.FC = () => {
   const [isSendingDailyEod, setIsSendingDailyEod] = useState<boolean>(false);
   const [sendingShiftId, setSendingShiftId] = useState<string | null>(null);
 
-  // Calculate live statistics for active shift
+  // Calculate live statistics for active (or interrupted) shift using shared formula
+  const closingTargetShift = activeShift || interruptedSession;
   const liveStats = useMemo(() => {
-    if (!activeShift) return null;
-
-    const sOpenMs = new Date(activeShift.openedAt).getTime();
-    const shiftTxs = transactions.filter((t) => {
-      // Tenant match guardrail
-      if (t.businessId && t.businessId !== activeShift.businessId) return false;
-      // Location match guardrail (if both specified)
-      if (t.locationId && activeShift.locationId && t.locationId !== activeShift.locationId) return false;
-
-      // Strict Edge Case 2: Session isolation - transactions with shiftId MUST match this shift
-      if (t.shiftId) {
-        return t.shiftId === activeShift.id;
-      }
-
-      // Active session window: include unassigned counter transactions on or after shift open
-      const tTime = new Date(t.timestamp).getTime();
-      return !isNaN(tTime) && tTime >= sOpenMs - 2000;
-    });
-
-    let cashSales = 0;
-    let cashRefunds = 0;
-    let mpesaSales = 0;
-    let cardSales = 0;
-
-    // 1. Inflows: Counter sales tendered during this active shift window
-    shiftTxs.forEach((t) => {
-      if (t.paymentMethod === 'cash') {
-        cashSales += t.total;
-      } else if (t.paymentMethod === 'split') {
-        if (t.paymentDetails?.splitBreakdown && t.paymentDetails.splitBreakdown.length > 0) {
-          t.paymentDetails.splitBreakdown.forEach((entry) => {
-            if (entry.method === 'cash') cashSales += entry.amount;
-            else if (entry.method === 'mpesa') mpesaSales += entry.amount;
-            else if (entry.method === 'card') cardSales += entry.amount;
-          });
-        } else {
-          const cashPortion = t.paymentDetails?.cashTendered || 0;
-          cashSales += cashPortion;
-          const nonCashPortion = Math.max(0, t.total - cashPortion);
-          mpesaSales += nonCashPortion;
-        }
-      } else if (t.paymentMethod === 'mpesa') {
-        mpesaSales += t.total;
-      } else if (t.paymentMethod === 'card') {
-        cardSales += t.total;
-      }
-    });
-
-    // 2. Outflows: Cash refunds tendered during this shift (strictly partitioned by shiftId or session window)
-    transactions.forEach((t) => {
-      if (t.locationId !== activeShift.locationId) return;
-      if (t.refunds && t.refunds.length > 0) {
-        t.refunds.forEach((r) => {
-          if (r.shiftId) {
-            if (r.shiftId !== activeShift.id) return;
-          } else {
-            const rTime = new Date(r.timestamp).getTime();
-            if (isNaN(rTime) || rTime < sOpenMs) return;
-          }
-
-          const isCashRefund =
-            r.refundMethod === 'cash' ||
-            (r.refundMethod === 'original' && t.paymentMethod === 'cash');
-          if (isCashRefund) {
-            cashRefunds += r.totalRefund;
-          }
-        });
-      }
-    });
-
-    const totalDrops = Number(
-      activeShift.cashDrops.reduce((acc, d) => acc + d.amount, 0).toFixed(2)
-    );
-    const totalExpenses = Number(
-      activeShift.expenses.reduce((acc, e) => acc + e.amount, 0).toFixed(2)
-    );
-    cashSales = Number(cashSales.toFixed(2));
-    cashRefunds = Number(cashRefunds.toFixed(2));
-
-    // Strictly Enforced Formula:
-    // Theoretical Expected Cash = Opening Float + Cash Sales - Cash Refunds - Cash Drops - Petty Cash Expenses
-    const expectedCash = Number(
-      (activeShift.openingFloat + cashSales - cashRefunds - totalDrops - totalExpenses).toFixed(2)
-    );
-
-    return {
-      cashSales,
-      cashRefunds,
-      mpesaSales,
-      cardSales,
-      totalSales: cashSales + mpesaSales + cardSales,
-      transactionCount: shiftTxs.length,
-      totalDrops,
-      totalExpenses,
-      expectedCash,
-      shiftTxs,
-    };
-  }, [activeShift, transactions]);
+    if (!closingTargetShift) return null;
+    return computeShiftCashSummary(closingTargetShift, transactions);
+  }, [closingTargetShift, transactions]);
 
   // Denomination calculators
   const calculateDenomTotal = (denoms: Record<string, number>) => {
@@ -376,17 +315,20 @@ export const ShiftManagementView: React.FC = () => {
 
   // Open Close Shift Modal
   const handleStartCloseShift = () => {
-    if (!liveStats) return;
+    if (!liveStats || !closingTargetShift) return;
     setCountedCashInput('');
-    setNextShiftFloatInput(activeShift ? String(activeShift.openingFloat) : '0');
+    setNextShiftFloatInput(String(closingTargetShift.openingFloat));
     setCloseDenoms({});
     setClosingNotes('');
+    setCloseManagerPin('');
+    setCloseManagerPinError(null);
     setIsCloseModalOpen(true);
   };
 
-  // Submit Shift Close
-  const handleConfirmCloseShift = (e: React.FormEvent) => {
+  // Submit Shift Close (with Manager PIN enforcement when |variance| > branch limit)
+  const handleConfirmCloseShift = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isVerifyingClosePin) return;
     const counted = parseFloat(countedCashInput);
     if (isNaN(counted) || counted < 0) {
       showToast('Please enter the physical cash count in drawer.', 'error');
@@ -400,6 +342,33 @@ export const ShiftManagementView: React.FC = () => {
       return;
     }
 
+    let approvalTag = '';
+    if (requiresManagerVarianceApproval(variance, varianceApprovalLimit)) {
+      if (!closeManagerPin.trim()) {
+        setCloseManagerPinError(
+          `Manager PIN required for variances above ${currency} ${varianceApprovalLimit.toLocaleString()}.`
+        );
+        return;
+      }
+      setIsVerifyingClosePin(true);
+      setCloseManagerPinError(null);
+      try {
+        const res = await verifyManagerOverridePin(closeManagerPin.trim());
+        if (!res.success) {
+          setCloseManagerPinError(res.error || 'Invalid manager PIN. Please try again.');
+          setIsVerifyingClosePin(false);
+          return;
+        }
+        approvalTag = ` [Variance approved by ${res.managerName || 'Manager'}${res.managerRole ? ` (${res.managerRole.replace('_', ' ')})` : ''}]`;
+      } catch (err: any) {
+        setCloseManagerPinError(err?.message || 'Could not verify manager PIN.');
+        setIsVerifyingClosePin(false);
+        return;
+      } finally {
+        setIsVerifyingClosePin(false);
+      }
+    }
+
     const parsedNextFloat = parseFloat(nextShiftFloatInput);
     const hasFloatSplit =
       nextShiftFloatInput.trim() !== '' && !Number.isNaN(parsedNextFloat) && parsedNextFloat >= 0;
@@ -408,17 +377,19 @@ export const ShiftManagementView: React.FC = () => {
     const splitSummary = hasFloatSplit
       ? `Safe deposit: ${currency} ${depositToSafe.toFixed(2)} · Next float kept: ${currency} ${keptFloat.toFixed(2)}`
       : '';
-    const finalNote = [rawNote, splitSummary].filter(Boolean).join(' | ');
+    const finalNote = [rawNote, splitSummary].filter(Boolean).join(' | ') + approvalTag;
 
     try {
       const closed = closeShift({
         closingCountedCash: counted,
-        notes: finalNote || undefined,
+        notes: finalNote.trim() || undefined,
         denominations: Object.keys(closeDenoms).length > 0 ? closeDenoms : undefined,
         handoverToCashierId: handoverCashierId || undefined,
       });
 
       setIsCloseModalOpen(false);
+      setCloseManagerPin('');
+      setCloseManagerPinError(null);
       // Immediately open the Z-Reconciliation Slip
       setSelectedSlipShift(closed);
       setIsMidShiftAuditSlip(false);
@@ -792,6 +763,7 @@ export const ShiftManagementView: React.FC = () => {
 
       {/* Main Content Area */}
       <div className="flex-1 p-4 sm:p-6 max-w-7xl w-full mx-auto space-y-6">
+        <ShiftStatusBanner onViewHistory={() => setActiveTab('history')} />
         {activeTab === 'current' ? (
           <>
             {/* Interrupted Session Banner (Edge Case 4) */}
@@ -1100,6 +1072,58 @@ export const ShiftManagementView: React.FC = () => {
                             ? `Drop alert: ${currency} ${safeDropThreshold.toLocaleString()}`
                             : 'Drop alert: Off'}
                         </button>
+                      )}
+                      {canManageSummarySettings && (
+                        <>
+                          <span aria-hidden="true" className="text-slate-300">·</span>
+                          {isEditingVarianceLimit ? (
+                            <div className="inline-flex items-center gap-1.5">
+                              <label htmlFor="variance-limit-input" className="text-[11px] text-slate-600">
+                                PIN limit ({currency}):
+                              </label>
+                              <input
+                                id="variance-limit-input"
+                                type="number"
+                                min="0"
+                                step="100"
+                                value={varianceLimitDraft}
+                                onChange={(e) => setVarianceLimitDraft(e.target.value)}
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Enter') handleSaveVarianceLimit();
+                                  if (e.key === 'Escape') setIsEditingVarianceLimit(false);
+                                }}
+                                className="w-20 px-2 py-0.5 rounded-md border border-blue-500 bg-white text-xs font-mono text-slate-900 focus:outline-hidden"
+                                autoFocus
+                              />
+                              <button
+                                type="button"
+                                onClick={handleSaveVarianceLimit}
+                                className="px-2 py-0.5 rounded-md bg-slate-900 text-white text-[11px] font-semibold cursor-pointer"
+                              >
+                                Save
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setIsEditingVarianceLimit(false)}
+                                className="px-1.5 py-0.5 text-[11px] text-slate-500 hover:text-slate-800 cursor-pointer"
+                              >
+                                Cancel
+                              </button>
+                            </div>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setVarianceLimitDraft(String(varianceApprovalLimit));
+                                setIsEditingVarianceLimit(true);
+                              }}
+                              className="text-[11px] font-medium text-slate-500 hover:text-slate-900 hover:underline cursor-pointer tabular-nums"
+                              title="Cash variance threshold requiring a manager PIN to close shift"
+                            >
+                              {`Variance PIN: ${currency} ${varianceApprovalLimit.toLocaleString()}`}
+                            </button>
+                          )}
+                        </>
                       )}
                     </div>
                   </div>
@@ -2077,7 +2101,7 @@ export const ShiftManagementView: React.FC = () => {
               </button>
             </div>
 
-            <form onSubmit={handleConfirmCloseShift} className="p-6 space-y-5 max-h-[80vh] overflow-y-auto">
+            <form onSubmit={(e) => void handleConfirmCloseShift(e)} className="p-6 space-y-5 max-h-[80vh] overflow-y-auto">
               {/* Expected vs Actual Live Breakdown */}
               <div className="bg-slate-50 p-4 rounded-2xl border border-slate-200 text-xs space-y-2">
                 <div className="flex items-center justify-between pb-1.5 mb-1 border-b border-slate-200 text-[10px] text-slate-500 font-semibold uppercase tracking-wider">
@@ -2086,7 +2110,7 @@ export const ShiftManagementView: React.FC = () => {
                 </div>
                 <div className="flex justify-between text-slate-700">
                   <span className="font-medium">Opening Float:</span>
-                  <span className="font-bold">{currency} {activeShift?.openingFloat.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</span>
+                  <span className="font-bold">{currency} {closingTargetShift?.openingFloat.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</span>
                 </div>
                 <div className="flex justify-between text-emerald-700 font-medium">
                   <span>(+) Counter Sales Tendered (Cash):</span>
@@ -2371,6 +2395,42 @@ export const ShiftManagementView: React.FC = () => {
                 </select>
               </div>
 
+              {/* Manager PIN Approval when variance exceeds branch limit */}
+              {countedCashInput !== '' &&
+                !Number.isNaN(parseFloat(countedCashInput)) &&
+                requiresManagerVarianceApproval(
+                  parseFloat(countedCashInput) - liveStats.expectedCash,
+                  varianceApprovalLimit
+                ) && (
+                  <div className="bg-rose-50 border border-rose-200 rounded-2xl p-4 space-y-2">
+                    <div className="flex items-center gap-2 text-xs font-bold text-rose-900">
+                      <ShieldCheck className="w-4 h-4 text-rose-600 shrink-0" />
+                      <span>
+                        Manager PIN Required (variance exceeds {currency} {varianceApprovalLimit.toLocaleString()})
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-rose-700">
+                      A manager, supervisor, or owner must authorize this cash variance before the shift can close.
+                    </p>
+                    <input
+                      id="close-shift-manager-pin-input"
+                      type="password"
+                      inputMode="numeric"
+                      maxLength={8}
+                      value={closeManagerPin}
+                      onChange={(e) => {
+                        setCloseManagerPin(e.target.value);
+                        setCloseManagerPinError(null);
+                      }}
+                      placeholder="Enter manager / owner PIN"
+                      className="w-full px-3.5 py-2.5 bg-white border border-rose-300 rounded-xl text-xs font-mono text-slate-900 placeholder:font-sans placeholder:text-slate-400 focus:outline-hidden focus:border-rose-600"
+                    />
+                    {closeManagerPinError && (
+                      <p className="text-[11px] text-rose-700 font-semibold">{closeManagerPinError}</p>
+                    )}
+                  </div>
+                )}
+
               {/* Modal Buttons */}
               <div className="pt-2 flex items-center justify-end gap-3">
                 <button
@@ -2382,9 +2442,10 @@ export const ShiftManagementView: React.FC = () => {
                 </button>
                 <button
                   type="submit"
-                  className="px-6 py-2.5 rounded-xl text-xs font-black text-white bg-slate-900 hover:bg-black transition cursor-pointer shadow-md"
+                  disabled={isVerifyingClosePin}
+                  className="px-6 py-2.5 rounded-xl text-xs font-black text-white bg-slate-900 hover:bg-black disabled:opacity-60 transition cursor-pointer shadow-md"
                 >
-                  Finalize & Close Shift
+                  {isVerifyingClosePin ? 'Verifying PIN...' : 'Finalize & Close Shift'}
                 </button>
               </div>
             </form>

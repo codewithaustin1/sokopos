@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Loader2, UserCog, X, AlertCircle } from 'lucide-react';
+import { Loader2, UserCog, X, AlertCircle, KeyRound } from 'lucide-react';
 import { usePos } from '../../context/PosContext';
 import { ModalOverlay } from '../common/MotionPrimitives';
 import { AvatarPersonalizationPicker } from '../common/AvatarPersonalizationPicker';
@@ -8,6 +8,7 @@ import { deleteR2Object } from '../../lib/r2StorageService';
 import { auth } from '../../lib/firebase';
 import { isSuperAdminEmail } from '../../data/initialData';
 import { PasskeyManagerPanel } from '../common/PasskeyManagerPanel';
+import { OwnerPinModal } from './OwnerPinModal';
 
 interface EditProfileModalProps {
   isOpen: boolean;
@@ -23,6 +24,12 @@ export const EditProfileModal: React.FC<EditProfileModalProps> = ({ isOpen, onCl
     isDemoSession,
     isSuperAdmin,
     updateOwnProfile,
+    isOwnerPinEligible,
+    hasOwnerPin,
+    ownerPinUpdatedAt,
+    ownerPinHasPasskey,
+    markOwnerPinConfigured,
+    showToast,
   } = usePos();
 
   // Resolve matching Cashier record if one exists for this user
@@ -84,6 +91,7 @@ export const EditProfileModal: React.FC<EditProfileModalProps> = ({ isOpen, onCl
   const [isUploadingPhoto, setIsUploadingPhoto] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [isOwnerPinModalOpen, setIsOwnerPinModalOpen] = useState(false);
 
   const initialKeyRef = useRef(currentCustomKey);
   const didSaveRef = useRef(false);
@@ -184,12 +192,13 @@ export const EditProfileModal: React.FC<EditProfileModalProps> = ({ isOpen, onCl
     : currentUser.email;
 
   return (
-    <ModalOverlay
-      isOpen={isOpen}
-      id="edit-profile-modal-backdrop"
-      ariaLabelledBy="edit-profile-modal-title"
-      onBackdropClick={handleDismiss}
-    >
+    <>
+      <ModalOverlay
+        isOpen={isOpen}
+        id="edit-profile-modal-backdrop"
+        ariaLabelledBy="edit-profile-modal-title"
+        onBackdropClick={handleDismiss}
+      >
       <div className="bg-white dark:bg-slate-900 w-full max-w-md rounded-2xl border border-slate-200 dark:border-slate-800 shadow-xl p-5 sm:p-6 my-auto">
         <div className="flex items-start justify-between gap-3 pb-4 border-b border-slate-100 dark:border-slate-800">
           <div className="flex items-center gap-2.5 min-w-0">
@@ -290,12 +299,65 @@ export const EditProfileModal: React.FC<EditProfileModalProps> = ({ isOpen, onCl
           </div>
         </form>
 
+        {isOwnerPinEligible && (
+          <div className="mt-4 pt-4 border-t border-slate-100 dark:border-slate-800">
+            <div className="flex items-center justify-between gap-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/50 p-3">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <div className="w-8 h-8 rounded-lg bg-[#132c54] text-white flex items-center justify-center shrink-0">
+                  <KeyRound className="w-4 h-4" />
+                </div>
+                <div className="min-w-0">
+                  <div className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                    Personal Register PIN
+                  </div>
+                  <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                    {hasOwnerPin
+                      ? ownerPinUpdatedAt
+                        ? `Configured · Updated ${new Date(ownerPinUpdatedAt).toLocaleDateString()}`
+                        : 'Configured'
+                      : 'Not set yet — create your private 4-digit PIN'}
+                  </div>
+                </div>
+              </div>
+              <button
+                type="button"
+                id="btn-manage-owner-pin"
+                onClick={() => setIsOwnerPinModalOpen(true)}
+                className="min-h-[38px] px-3 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-xs font-semibold text-slate-800 dark:text-slate-100 shrink-0 cursor-pointer transition"
+              >
+                {hasOwnerPin ? 'Reset PIN' : 'Set PIN'}
+              </button>
+            </div>
+          </div>
+        )}
+
         {!isDemoSession && currentUser.authProvider !== 'credentials' && (
           <div className="mt-4 pt-4 border-t border-slate-100 dark:border-slate-800">
             <PasskeyManagerPanel compact isDemoMode={isDemoSession} />
           </div>
         )}
+
       </div>
     </ModalOverlay>
+
+    {isOwnerPinEligible && (
+      <OwnerPinModal
+        isOpen={isOwnerPinModalOpen}
+        mode={hasOwnerPin ? 'reset' : 'setup'}
+        businessId={targetBizId || undefined}
+        userEmail={currentUser.email}
+        roleLabel={currentUser.role === 'super_admin' ? 'Super Admin' : 'Store Owner'}
+        hasPasskeyHint={ownerPinHasPasskey}
+        onClose={() => setIsOwnerPinModalOpen(false)}
+        onSuccess={({ updatedAt, emailWarning }) => {
+          markOwnerPinConfigured(updatedAt);
+          showToast(
+            emailWarning || (hasOwnerPin ? 'Personal PIN reset successfully.' : 'Personal PIN saved.'),
+            emailWarning ? 'warning' : 'success'
+          );
+        }}
+      />
+    )}
+    </>
   );
 };

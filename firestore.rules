@@ -2201,6 +2201,95 @@ service cloud.firestore {
       allow update, delete: if isSuperAdmin() && isValidId(dispatchId);
     }
 
+    // Shift Sessions Collection (Live, interrupted & closed POS register shifts synced across devices)
+    function isValidShiftSession(data, shiftId) {
+      return data.keys().hasAll([
+               'id', 'shiftNumber', 'businessId', 'locationId', 'locationName',
+               'terminalName', 'cashierId', 'cashierName', 'openedAt',
+               'openingFloat', 'status', 'cashDrops', 'expenses', 'cashSales',
+               'cashRefunds', 'mpesaSales', 'cardSales', 'totalSales',
+               'transactionCount', 'updatedAt'
+             ]) &&
+             data.keys().hasOnly([
+               'id', 'shiftNumber', 'businessId', 'locationId', 'locationName',
+               'terminalName', 'cashierId', 'cashierName', 'openedAt',
+               'openingFloat', 'openingFloatDenominations', 'openingNotes',
+               'status', 'interruptedAt', 'interruptionReason',
+               'interruptedByAdminEmail', 'interruptionNote', 'closedAt',
+               'closedByCashierId', 'closedByCashierName', 'closingCountedCash',
+               'closingDenominations', 'expectedCash', 'cashVariance',
+               'closingNotes', 'handoverToCashierId', 'handoverToCashierName',
+               'cashDrops', 'expenses', 'cashSales', 'cashRefunds',
+               'mpesaSales', 'cardSales', 'totalSales', 'transactionCount',
+               'updatedAt'
+             ]) &&
+             isValidId(data.id) &&
+             data.id == shiftId &&
+             isValidId(data.businessId) &&
+             isValidId(data.locationId) &&
+             data.shiftNumber is string && data.shiftNumber.size() > 0 && data.shiftNumber.size() <= 64 &&
+             data.locationName is string && data.locationName.size() <= 160 &&
+             data.terminalName is string && data.terminalName.size() <= 160 &&
+             data.cashierId is string && data.cashierId.size() > 0 && data.cashierId.size() <= 128 &&
+             data.cashierName is string && data.cashierName.size() <= 160 &&
+             data.openedAt is string && data.openedAt.size() <= 64 &&
+             data.updatedAt is string && data.updatedAt.size() <= 64 &&
+             data.openingFloat is number && data.openingFloat >= 0 && data.openingFloat <= 100000000 &&
+             (!('openingFloatDenominations' in data) || data.openingFloatDenominations == null || data.openingFloatDenominations is map) &&
+             (!('openingNotes' in data) || data.openingNotes == null || (data.openingNotes is string && data.openingNotes.size() <= 500)) &&
+             data.status in ['open', 'interrupted', 'closed'] &&
+             (!('interruptedAt' in data) || data.interruptedAt == null || (data.interruptedAt is string && data.interruptedAt.size() <= 64)) &&
+             (!('interruptionReason' in data) || data.interruptionReason == null || data.interruptionReason in ['timeout', 'admin_action', 'system_restart']) &&
+             (!('interruptedByAdminEmail' in data) || data.interruptedByAdminEmail == null || (data.interruptedByAdminEmail is string && data.interruptedByAdminEmail.size() <= 160)) &&
+             (!('interruptionNote' in data) || data.interruptionNote == null || (data.interruptionNote is string && data.interruptionNote.size() <= 1000)) &&
+             (!('closedAt' in data) || data.closedAt == null || (data.closedAt is string && data.closedAt.size() <= 64)) &&
+             (!('closedByCashierId' in data) || data.closedByCashierId == null || (data.closedByCashierId is string && data.closedByCashierId.size() <= 128)) &&
+             (!('closedByCashierName' in data) || data.closedByCashierName == null || (data.closedByCashierName is string && data.closedByCashierName.size() <= 160)) &&
+             (!('closingCountedCash' in data) || data.closingCountedCash == null || (data.closingCountedCash is number && data.closingCountedCash >= 0 && data.closingCountedCash <= 1000000000)) &&
+             (!('closingDenominations' in data) || data.closingDenominations == null || data.closingDenominations is map) &&
+             (!('expectedCash' in data) || data.expectedCash == null || (data.expectedCash is number && data.expectedCash >= -1000000000 && data.expectedCash <= 1000000000)) &&
+             (!('cashVariance' in data) || data.cashVariance == null || (data.cashVariance is number && data.cashVariance >= -1000000000 && data.cashVariance <= 1000000000)) &&
+             (!('closingNotes' in data) || data.closingNotes == null || (data.closingNotes is string && data.closingNotes.size() <= 1000)) &&
+             (!('handoverToCashierId' in data) || data.handoverToCashierId == null || (data.handoverToCashierId is string && data.handoverToCashierId.size() <= 128)) &&
+             (!('handoverToCashierName' in data) || data.handoverToCashierName == null || (data.handoverToCashierName is string && data.handoverToCashierName.size() <= 160)) &&
+             data.cashDrops is list && data.cashDrops.size() <= 200 &&
+             data.expenses is list && data.expenses.size() <= 200 &&
+             data.cashSales is number && data.cashSales >= 0 && data.cashSales <= 1000000000 &&
+             data.cashRefunds is number && data.cashRefunds >= 0 && data.cashRefunds <= 1000000000 &&
+             data.mpesaSales is number && data.mpesaSales >= 0 && data.mpesaSales <= 1000000000 &&
+             data.cardSales is number && data.cardSales >= 0 && data.cardSales <= 1000000000 &&
+             data.totalSales is number && data.totalSales >= 0 && data.totalSales <= 1000000000 &&
+             data.transactionCount is number && data.transactionCount >= 0 && data.transactionCount <= 1000000;
+    }
+
+    match /shifts/{shiftId} {
+      allow get: if isSignedIn() && isValidId(shiftId) && (
+        isSuperAdmin() ||
+        (resource != null && resource.data.businessId is string && hasTenantAccess(resource.data.businessId))
+      );
+      allow list: if hasTenantListAccess(resource.data.businessId);
+      allow create: if isValidId(shiftId) &&
+        isValidShiftSession(request.resource.data, shiftId) && (
+          isSuperAdmin() ||
+          (request.resource.data.businessId != 'biz-demo' && hasTenantAccess(request.resource.data.businessId))
+        );
+      allow update: if isValidId(shiftId) &&
+        isValidShiftSession(request.resource.data, shiftId) &&
+        resource != null &&
+        request.resource.data.businessId == resource.data.businessId &&
+        request.resource.data.id == resource.data.id &&
+        request.resource.data.openedAt == resource.data.openedAt && (
+          isSuperAdmin() ||
+          (
+            resource.data.businessId is string &&
+            resource.data.businessId != 'biz-demo' &&
+            resource.data.status != 'closed' &&
+            hasTenantAccess(resource.data.businessId)
+          )
+        );
+      allow delete: if isEmailVerified() && isValidId(shiftId) && isSuperAdmin();
+    }
+
     // -------------------------------------------------------------------------
     // Server-Only Multi-Container Coordination, Secrets & Payment Vault Collections
     // -------------------------------------------------------------------------
@@ -2237,6 +2326,18 @@ service cloud.firestore {
     }
 
     match /tenant_intasend_configs/{docId} {
+      allow read, write: if false;
+    }
+
+    match /owner_pin_credentials/{docId} {
+      allow read, write: if false;
+    }
+
+    match /pin_reset_grants/{docId} {
+      allow read, write: if false;
+    }
+
+    match /owner_pin_audit_logs/{docId} {
       allow read, write: if false;
     }
   }

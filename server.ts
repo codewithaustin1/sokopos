@@ -2694,7 +2694,41 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
         });
 
         if (managerId) {
-          const target = candidates.find((c) => c.cashierId === managerId);
+          const cleanManagerId = String(managerId).trim();
+          const isExplicitOwnerTarget =
+            cleanManagerId.startsWith('user-owner-') ||
+            cleanManagerId === 'owner' ||
+            cleanManagerId.startsWith('super-admin-');
+          if (isExplicitOwnerTarget) {
+            if (cleanManagerId.startsWith('super-admin-') && firebaseCaller) {
+              const isSuperAdminCaller =
+                firebaseCaller.uid === SUPER_ADMIN_UID ||
+                (firebaseCaller.email === SUPER_ADMIN_EMAIL && firebaseCaller.emailVerified);
+              if (isSuperAdminCaller) {
+                const saPin = await loadOwnerPinCredential(firebaseCaller.uid);
+                if (saPin && (await bcrypt.compare(String(pin), saPin.hash).catch(() => false))) {
+                  return res.json({
+                    valid: true,
+                    managerId: `super-admin-${saPin.uid}`,
+                    managerName: saPin.displayName || 'Platform Support',
+                    managerRole: 'super_admin',
+                  });
+                }
+              }
+            }
+            const ownerPin = await loadOwnerPinForBusiness(requestedBizId, bearerToken);
+            if (ownerPin && (await bcrypt.compare(String(pin), ownerPin.hash).catch(() => false))) {
+              return res.json({
+                valid: true,
+                managerId: `user-owner-${requestedBizId}`,
+                managerName: ownerPin.displayName || 'Business Owner',
+                managerRole: 'business_owner',
+              });
+            }
+            return res.status(401).json({ valid: false, error: 'Invalid PIN entered for manager override.' });
+          }
+
+          const target = candidates.find((c) => c.cashierId === cleanManagerId);
           if (!target) {
             return res.status(404).json({ valid: false, error: 'Designated manager was not found.' });
           }
@@ -2710,7 +2744,7 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
           });
         }
 
-        // Direct match against any eligible manager in this business tenant
+        // Direct match against any eligible manager/supervisor in this business tenant
         for (const mgr of candidates) {
           const isMatch = await bcrypt.compare(String(pin), mgr.hash).catch(() => false);
           if (isMatch) {
@@ -2719,6 +2753,34 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
               managerId: mgr.cashierId,
               managerName: mgr.name,
               managerRole: mgr.role,
+            });
+          }
+        }
+
+        // Check store owner's personal PIN (for both owner and cashier sessions within this tenant)
+        const ownerPin = await loadOwnerPinForBusiness(requestedBizId, bearerToken);
+        if (ownerPin && (await bcrypt.compare(String(pin), ownerPin.hash).catch(() => false))) {
+          return res.json({
+            valid: true,
+            managerId: `user-owner-${requestedBizId}`,
+            managerName: ownerPin.displayName || 'Business Owner',
+            managerRole: 'business_owner',
+          });
+        }
+
+        // Check verified Super Admin's personal PIN when operating from a Super Admin session
+        if (
+          firebaseCaller &&
+          (firebaseCaller.uid === SUPER_ADMIN_UID ||
+            (firebaseCaller.email === SUPER_ADMIN_EMAIL && firebaseCaller.emailVerified))
+        ) {
+          const saPin = await loadOwnerPinCredential(firebaseCaller.uid);
+          if (saPin && (await bcrypt.compare(String(pin), saPin.hash).catch(() => false))) {
+            return res.json({
+              valid: true,
+              managerId: `super-admin-${saPin.uid}`,
+              managerName: saPin.displayName || 'Platform Support',
+              managerRole: 'super_admin',
             });
           }
         }
@@ -5116,7 +5178,8 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
     | 'passwordless_login'
     | 'step_up_2fa'
     | 'password_reset'
-    | 'email_password_2fa';
+    | 'email_password_2fa'
+    | 'owner_pin_reset';
 
   interface StoredEmailOtpChallenge {
     email: string;
@@ -5845,23 +5908,32 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
 
     const fromEmail = (process.env.RESEND_FROM_EMAIL || '').trim() || 'SokoPoS <onboarding@resend.dev>';
     const isPasswordReset = params.purpose === 'password_reset';
+    const isOwnerPinReset = params.purpose === 'owner_pin_reset';
     const isPassword2fa = params.purpose === 'email_password_2fa' || params.purpose === 'step_up_2fa';
-    const subject = isPasswordReset
+    const subject = isOwnerPinReset
+      ? `SokoPoS PIN reset code: ${params.otp}`
+      : isPasswordReset
       ? `Reset your SokoPoS password — Code: ${params.otp}`
       : isPassword2fa
       ? `SokoPoS sign-in security code: ${params.otp}`
       : `Your SokoPoS sign-in code: ${params.otp}`;
-    const headingText = isPasswordReset
+    const headingText = isOwnerPinReset
+      ? 'Reset Your Personal Register PIN'
+      : isPasswordReset
       ? 'Reset Your SokoPoS Password'
       : isPassword2fa
       ? 'Confirm Your SokoPoS Sign-In'
       : 'SokoPoS Verification Code';
-    const leadCopy = isPasswordReset
+    const leadCopy = isOwnerPinReset
+      ? 'Use the 6-digit verification code below to confirm your identity and set a new personal 4-digit register PIN for your SokoPoS account. This code expires in <strong>10 minutes</strong>.'
+      : isPasswordReset
       ? 'Use the 6-digit verification code below to confirm your identity and set a new password for your SokoPoS account. This code expires in <strong>10 minutes</strong>.'
       : isPassword2fa
       ? 'Your password was verified. Enter the 6-digit verification code below to finish signing in to your SokoPoS account. This code expires in <strong>10 minutes</strong>.'
       : 'Use the 6-digit verification code below to sign in to your SokoPoS account. This code expires in <strong>10 minutes</strong>.';
-    const footerCopy = isPasswordReset
+    const footerCopy = isOwnerPinReset
+      ? 'If you did not request a PIN reset, ignore this email—your existing personal PIN stays unchanged.'
+      : isPasswordReset
       ? 'If you did not request a password reset, you can safely ignore this email—your existing password will remain unchanged.'
       : 'If you did not attempt to sign in, change your password immediately and never share this code with anyone.';
     const htmlBody = `
@@ -5878,7 +5950,9 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
           </p>
         </div>
       `;
-    const textBody = isPasswordReset
+    const textBody = isOwnerPinReset
+      ? `Your SokoPoS personal PIN reset code is ${params.otp}. It expires in 10 minutes. If you did not request a PIN reset, ignore this email.`
+      : isPasswordReset
       ? `Your SokoPoS password reset code is ${params.otp}. It expires in 10 minutes. If you did not request a password reset, ignore this email.`
       : `Your SokoPoS sign-in verification code is ${params.otp}. It expires in 10 minutes. If you did not attempt to sign in, change your password immediately.`;
 
@@ -6571,6 +6645,7 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
     id: string;
     challenge: string;
     type: 'registration' | 'authentication';
+    purpose?: 'login' | 'owner_pin_reset';
     uid?: string;
     email?: string;
     rpId: string;
@@ -7353,7 +7428,7 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
       }
 
       const { record: ch, etag } = await loadWebAuthnChallenge(cleanChallengeId);
-      if (!ch || ch.type !== 'authentication' || Date.now() > ch.expiresAt) {
+      if (!ch || ch.type !== 'authentication' || ch.purpose === 'owner_pin_reset' || Date.now() > ch.expiresAt) {
         if (ch) await deleteWebAuthnChallenge(cleanChallengeId);
         return res.status(400).json({
           success: false,
@@ -7494,6 +7569,1049 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
         success: false,
         code: 'PASSKEY_VERIFY_ERROR',
         error: 'Could not verify your passkey. Please try again or use another sign-in option.',
+      });
+    }
+  });
+
+  // ---------------------------------------------------------------------------
+  // Self-Service Owner & Super Admin Personal 4-Digit PIN Setup & Reset
+  // ---------------------------------------------------------------------------
+  type OwnerPinRole = 'business_owner' | 'super_admin';
+  type OwnerPinResetMethod = 'initial_setup' | 'email_otp' | 'passkey';
+
+  interface StoredOwnerPinCredential {
+    uid: string;
+    email: string;
+    role: OwnerPinRole;
+    businessId?: string;
+    displayName?: string;
+    hash: string;
+    createdAt: string;
+    updatedAt: string;
+    resetMethod: OwnerPinResetMethod;
+  }
+
+  interface StoredPinResetGrant {
+    id: string;
+    uid: string;
+    email: string;
+    method: 'email_otp' | 'passkey';
+    createdAt: number;
+    expiresAt: number;
+    consumed: boolean;
+  }
+
+  interface OwnerPinAuditEntry {
+    id: string;
+    uid: string;
+    email: string;
+    role: OwnerPinRole;
+    businessId?: string;
+    action: 'initial_setup' | 'reset';
+    method: OwnerPinResetMethod;
+    emailSent: boolean;
+    ipHash: string;
+    createdAt: string;
+  }
+
+  const PIN_RESET_GRANT_TTL_MS = 5 * 60 * 1000; // 5 minutes
+  const ephemeralOwnerPins = new Map<string, StoredOwnerPinCredential>();
+  const ephemeralOwnerPinByBiz = new Map<string, string>();
+  const ephemeralPinResetGrants = new Map<string, StoredPinResetGrant>();
+
+  const TRIVIAL_PIN_SEQUENCES = new Set([
+    '0123', '1234', '2345', '3456', '4567', '5678', '6789',
+    '9876', '8765', '7654', '6543', '5432', '4321', '3210',
+  ]);
+
+  function validateNewOwnerPin(rawPin: unknown): { ok: boolean; pin?: string; error?: string } {
+    const pin = typeof rawPin === 'string' ? rawPin.trim() : '';
+    if (!/^\d{4}$/.test(pin)) {
+      return { ok: false, error: 'PIN must be exactly 4 digits.' };
+    }
+    if (/^(\d)\1{3}$/.test(pin)) {
+      return { ok: false, error: 'Choose a stronger PIN — repeated digits like 0000 or 1111 are not allowed.' };
+    }
+    if (TRIVIAL_PIN_SEQUENCES.has(pin)) {
+      return { ok: false, error: 'Choose a stronger PIN — simple sequences like 1234 or 4321 are not allowed.' };
+    }
+    return { ok: true, pin };
+  }
+
+  function buildR2OwnerPinKey(folder: 'creds' | 'by-biz' | 'grants' | 'audit', id: string, rawSecret: string): string {
+    const digest = crypto
+      .createHmac('sha256', rawSecret)
+      .update(`owner_pin::${folder}::${id}`)
+      .digest('hex');
+    return `platform/auth/owner-pin/${folder}/${digest}.json`;
+  }
+
+  async function loadOwnerPinCredential(uid: string): Promise<StoredOwnerPinCredential | null> {
+    const cleanUid = String(uid || '').trim();
+    if (!cleanUid) return null;
+
+    if (getR2ConfigStatus().configured) {
+      try {
+        const secret = await getEmailOtpHmacKey();
+        const raw = await getJsonFromR2<EncryptedAuthEnvelope>(buildR2OwnerPinKey('creds', cleanUid, secret));
+        if (raw) {
+          const decoded = decryptAuthEnvelope<StoredOwnerPinCredential>(raw, secret);
+          if (decoded && decoded.uid === cleanUid && decoded.hash) {
+            ephemeralOwnerPins.set(cleanUid, decoded);
+            if (decoded.businessId && decoded.role === 'business_owner') {
+              ephemeralOwnerPinByBiz.set(decoded.businessId, cleanUid);
+            }
+            return decoded;
+          }
+        }
+      } catch (err: any) {
+        console.warn('R2 owner PIN read fallback:', err?.message || err);
+      }
+    }
+
+    const cached = ephemeralOwnerPins.get(cleanUid);
+    if (cached) return cached;
+
+    if (!getServerFirestoreQuotaStatus().active) {
+      const cloudDoc = await getCloudDoc('owner_pin_credentials', cleanUid).catch(() => null);
+      if (cloudDoc?.uid && cloudDoc?.hash) {
+        const normalized: StoredOwnerPinCredential = {
+          uid: String(cloudDoc.uid),
+          email: String(cloudDoc.email || ''),
+          role: cloudDoc.role === 'super_admin' ? 'super_admin' : 'business_owner',
+          ...(cloudDoc.businessId ? { businessId: String(cloudDoc.businessId) } : {}),
+          ...(cloudDoc.displayName ? { displayName: String(cloudDoc.displayName) } : {}),
+          hash: String(cloudDoc.hash),
+          createdAt: String(cloudDoc.createdAt || new Date().toISOString()),
+          updatedAt: String(cloudDoc.updatedAt || new Date().toISOString()),
+          resetMethod:
+            cloudDoc.resetMethod === 'email_otp' || cloudDoc.resetMethod === 'passkey'
+              ? cloudDoc.resetMethod
+              : 'initial_setup',
+        };
+        ephemeralOwnerPins.set(cleanUid, normalized);
+        return normalized;
+      }
+    }
+
+    return null;
+  }
+
+  async function saveOwnerPinCredential(record: StoredOwnerPinCredential): Promise<void> {
+    ephemeralOwnerPins.set(record.uid, record);
+    if (record.businessId && record.businessId !== 'biz-demo' && record.role === 'business_owner') {
+      ephemeralOwnerPinByBiz.set(record.businessId, record.uid);
+    }
+
+    if (getR2ConfigStatus().configured) {
+      try {
+        const secret = await getEmailOtpHmacKey();
+        await putJsonToR2({
+          objectKey: buildR2OwnerPinKey('creds', record.uid, secret),
+          data: encryptAuthEnvelope(record, secret),
+          cacheControl: 'private, no-store, max-age=0',
+        }).catch(() => {});
+        if (record.businessId && record.businessId !== 'biz-demo' && record.role === 'business_owner') {
+          await putJsonToR2({
+            objectKey: buildR2OwnerPinKey('by-biz', record.businessId, secret),
+            data: encryptAuthEnvelope({ uid: record.uid, email: record.email, updatedAt: record.updatedAt }, secret),
+            cacheControl: 'private, no-store, max-age=0',
+          }).catch(() => {});
+        }
+      } catch {
+        // retain in-memory copy
+      }
+    }
+
+    if (!getServerFirestoreQuotaStatus().active) {
+      await commitCloudWrite({
+        collection: 'owner_pin_credentials',
+        docId: record.uid,
+        data: record,
+      }).catch(() => {});
+    }
+  }
+
+  async function loadOwnerPinForBusiness(
+    businessId: string,
+    preferredBearerToken?: string
+  ): Promise<StoredOwnerPinCredential | null> {
+    const cleanBizId = String(businessId || '').trim();
+    if (!cleanBizId || cleanBizId === 'biz-demo') return null;
+
+    let ownerUid = ephemeralOwnerPinByBiz.get(cleanBizId) || '';
+    if (!ownerUid && getR2ConfigStatus().configured) {
+      try {
+        const secret = await getEmailOtpHmacKey();
+        const raw = await getJsonFromR2<EncryptedAuthEnvelope>(buildR2OwnerPinKey('by-biz', cleanBizId, secret));
+        if (raw) {
+          const decoded = decryptAuthEnvelope<{ uid?: string }>(raw, secret);
+          if (decoded?.uid) {
+            ownerUid = String(decoded.uid);
+            ephemeralOwnerPinByBiz.set(cleanBizId, ownerUid);
+          }
+        }
+      } catch {
+        // continue
+      }
+    }
+
+    if (!ownerUid && preferredBearerToken) {
+      const bizDoc = await getFirestoreDoc('businesses', cleanBizId, preferredBearerToken).catch(() => null);
+      if (bizDoc?.ownerUid && typeof bizDoc.ownerUid === 'string') {
+        ownerUid = bizDoc.ownerUid.trim();
+      }
+    }
+
+    if (!ownerUid) return null;
+    const cred = await loadOwnerPinCredential(ownerUid);
+    if (!cred || cred.role !== 'business_owner') return null;
+    if (cred.businessId && cred.businessId !== cleanBizId) return null;
+    return cred;
+  }
+
+  async function savePinResetGrant(grant: StoredPinResetGrant): Promise<void> {
+    ephemeralPinResetGrants.set(grant.id, grant);
+    if (getR2ConfigStatus().configured) {
+      try {
+        const secret = await getEmailOtpHmacKey();
+        await putJsonToR2({
+          objectKey: buildR2OwnerPinKey('grants', grant.id, secret),
+          data: encryptAuthEnvelope(grant, secret),
+          cacheControl: 'private, no-store, max-age=0',
+        }).catch(() => {});
+      } catch {
+        // keep memory fallback
+      }
+    }
+    if (!getServerFirestoreQuotaStatus().active) {
+      await commitCloudWrite({
+        collection: 'pin_reset_grants',
+        docId: grant.id,
+        data: grant,
+      }).catch(() => {});
+    }
+  }
+
+  async function loadPinResetGrant(grantId: string): Promise<{ record?: StoredPinResetGrant; etag?: string }> {
+    const cleanId = String(grantId || '').trim();
+    if (!cleanId) return {};
+    const now = Date.now();
+
+    if (getR2ConfigStatus().configured) {
+      try {
+        const secret = await getEmailOtpHmacKey();
+        const objectKey = buildR2OwnerPinKey('grants', cleanId, secret);
+        const meta = await getJsonFromR2WithMeta<EncryptedAuthEnvelope>(objectKey);
+        if (!meta) {
+          ephemeralPinResetGrants.delete(cleanId);
+          return {};
+        }
+        const decoded = decryptAuthEnvelope<StoredPinResetGrant>(meta.data, secret);
+        if (decoded && !decoded.consumed && decoded.expiresAt > now) {
+          ephemeralPinResetGrants.set(cleanId, decoded);
+          return { record: decoded, etag: meta.etag };
+        }
+        ephemeralPinResetGrants.delete(cleanId);
+        return { etag: meta.etag };
+      } catch {
+        // fall through
+      }
+    }
+
+    const local = ephemeralPinResetGrants.get(cleanId);
+    if (local && !local.consumed && local.expiresAt > now) {
+      return { record: local };
+    }
+    ephemeralPinResetGrants.delete(cleanId);
+    return {};
+  }
+
+  async function consumePinResetGrantAtomically(
+    grantId: string,
+    grant: StoredPinResetGrant,
+    etag?: string
+  ): Promise<boolean> {
+    const existedInMemory = ephemeralPinResetGrants.delete(grantId);
+    if (!getR2ConfigStatus().configured) {
+      return existedInMemory;
+    }
+    try {
+      const secret = await getEmailOtpHmacKey();
+      const objectKey = buildR2OwnerPinKey('grants', grantId, secret);
+      if (!etag) {
+        await deleteJsonFromR2(objectKey).catch(() => {});
+        return existedInMemory;
+      }
+      const res = await putJsonToR2Conditional({
+        objectKey,
+        data: encryptAuthEnvelope({ ...grant, consumed: true, expiresAt: 0 }, secret),
+        ifMatch: etag,
+        cacheControl: 'private, no-store, max-age=0',
+      });
+      await deleteJsonFromR2(objectKey).catch(() => {});
+      if (res.conflict) return false;
+      if (res.ok && !getServerFirestoreQuotaStatus().active) {
+        await commitCloudWrite({
+          collection: 'pin_reset_grants',
+          docId: grantId,
+          data: { ...grant, consumed: true, expiresAt: 0 },
+        }).catch(() => {});
+      }
+      return res.ok;
+    } catch {
+      return existedInMemory;
+    }
+  }
+
+  async function mintPinResetGrant(params: {
+    uid: string;
+    email: string;
+    method: 'email_otp' | 'passkey';
+  }): Promise<string> {
+    const grantId = crypto.randomBytes(24).toString('base64url');
+    const now = Date.now();
+    await savePinResetGrant({
+      id: grantId,
+      uid: params.uid,
+      email: params.email,
+      method: params.method,
+      createdAt: now,
+      expiresAt: now + PIN_RESET_GRANT_TTL_MS,
+      consumed: false,
+    });
+    return grantId;
+  }
+
+  async function writeOwnerPinAuditLog(entry: OwnerPinAuditEntry): Promise<void> {
+    if (getR2ConfigStatus().configured) {
+      try {
+        const secret = await getEmailOtpHmacKey();
+        await putJsonToR2({
+          objectKey: buildR2OwnerPinKey('audit', entry.id, secret),
+          data: encryptAuthEnvelope(entry, secret),
+          cacheControl: 'private, no-store, max-age=0',
+        }).catch(() => {});
+      } catch {
+        // non-blocking
+      }
+    }
+    if (!getServerFirestoreQuotaStatus().active) {
+      await commitCloudWrite({
+        collection: 'owner_pin_audit_logs',
+        docId: entry.id,
+        data: entry,
+      }).catch(() => {});
+    }
+    console.info(
+      `[owner-pin-audit] action=${entry.action} method=${entry.method} role=${entry.role} uid=${entry.uid.slice(0, 8)}… emailSent=${entry.emailSent} at=${entry.createdAt}`
+    );
+  }
+
+  async function dispatchOwnerPinChangedEmail(params: {
+    email: string;
+    role: OwnerPinRole;
+    action: 'initial_setup' | 'reset';
+    method: OwnerPinResetMethod;
+    updatedAt: string;
+  }): Promise<{ sent: boolean; warning?: string }> {
+    const resendApiKey = (process.env.RESEND_API_KEY || '').trim();
+    if (!resendApiKey || resendApiKey === 'MY_RESEND_API_KEY') {
+      return {
+        sent: false,
+        warning: 'PIN saved, though confirmation email is not configured on this server.',
+      };
+    }
+
+    const fromEmail = (process.env.RESEND_FROM_EMAIL || '').trim() || 'SokoPoS <onboarding@resend.dev>';
+    const isInitial = params.action === 'initial_setup';
+    const methodLabel =
+      params.method === 'passkey'
+        ? 'biometric passkey verification'
+        : params.method === 'email_otp'
+        ? '6-digit email verification code'
+        : 'verified sign-in';
+    const roleLabel = params.role === 'super_admin' ? 'Super Admin' : 'Store Owner';
+    const timestampLabel = new Date(params.updatedAt).toUTCString();
+    const subject = isInitial
+      ? 'Your SokoPoS personal register PIN was created'
+      : 'Your SokoPoS personal register PIN was reset';
+
+    const safeEmailHtml = params.email
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+    const html = `
+      <div style="font-family:Inter,system-ui,-apple-system,sans-serif;max-width:480px;margin:0 auto;padding:24px;background:#ffffff;border:1px solid #e2e8f0;border-radius:12px;color:#0f172a;">
+        <h2 style="margin:0 0 8px;font-size:20px;font-weight:800;color:#090d16;">Personal Register PIN ${isInitial ? 'Set' : 'Reset'}</h2>
+        <p style="margin:0 0 16px;font-size:14px;line-height:1.5;color:#475569;">
+          Your personal 4-digit ${roleLabel} PIN for <strong>${safeEmailHtml}</strong> on SokoPoS was ${isInitial ? 'created' : 'reset'} via <strong>${methodLabel}</strong> on ${timestampLabel}.
+        </p>
+        <p style="margin:0;font-size:12px;line-height:1.5;color:#64748b;">
+          If you did not make this change, sign in immediately, reset your password and PIN, and contact SokoPoS support.
+        </p>
+      </div>
+    `;
+    const text = `Your personal 4-digit ${roleLabel} PIN for ${params.email} on SokoPoS was ${isInitial ? 'created' : 'reset'} via ${methodLabel} on ${timestampLabel}. If you did not make this change, reset your password and PIN immediately.`;
+
+    try {
+      const resp = await fetch('https://api.resend.com/emails', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${resendApiKey}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          from: fromEmail,
+          to: [params.email],
+          subject,
+          html,
+          text,
+          headers: { 'X-Entity-Ref-ID': crypto.randomUUID() },
+        }),
+      });
+      if (!resp.ok) {
+        return {
+          sent: false,
+          warning: 'PIN saved, though the confirmation email could not be delivered right now.',
+        };
+      }
+      return { sent: true };
+    } catch {
+      return {
+        sent: false,
+        warning: 'PIN saved, though the confirmation email could not be delivered right now.',
+      };
+    }
+  }
+
+  async function resolveEligibleOwnerPinCaller(
+    req: express.Request,
+    res: express.Response,
+    businessIdHint?: string
+  ): Promise<{
+    caller: AuthenticatedCaller;
+    role: OwnerPinRole;
+    businessId?: string;
+    displayName?: string;
+  } | null> {
+    const caller = await requireVerifiedCaller(req, res);
+    if (!caller) return null;
+
+    if (caller.isSuperAdmin) {
+      const userDoc = await getFirestoreDoc('users', caller.uid, caller.bearerToken).catch(() => null);
+      return {
+        caller,
+        role: 'super_admin',
+        displayName: typeof userDoc?.name === 'string' && userDoc.name.trim() ? userDoc.name.trim() : 'Platform Support',
+      };
+    }
+
+    const userDoc = await getFirestoreDoc('users', caller.uid, caller.bearerToken).catch(() => null);
+    const userRole = String(userDoc?.role || '').trim();
+    const userBizId = typeof userDoc?.businessId === 'string' ? userDoc.businessId.trim() : '';
+
+    if (userRole === 'business_owner') {
+      const resolvedBizId =
+        (businessIdHint && businessIdHint !== 'biz-demo' ? businessIdHint : '') ||
+        (userBizId && userBizId !== 'biz-demo' ? userBizId : '');
+      return {
+        caller,
+        role: 'business_owner',
+        ...(resolvedBizId ? { businessId: resolvedBizId } : {}),
+        displayName: typeof userDoc?.name === 'string' && userDoc.name.trim() ? userDoc.name.trim() : 'Business Owner',
+      };
+    }
+
+    // Fallback check when owner's business doc matches caller email
+    const cleanHint = String(businessIdHint || userBizId || '').trim();
+    if (cleanHint && cleanHint !== 'biz-demo') {
+      const bizDoc = await getFirestoreDoc('businesses', cleanHint, caller.bearerToken).catch(() => null);
+      if (bizDoc?.ownerEmail && String(bizDoc.ownerEmail).trim().toLowerCase() === caller.email) {
+        return {
+          caller,
+          role: 'business_owner',
+          businessId: cleanHint,
+          displayName:
+            typeof bizDoc?.ownerName === 'string' && bizDoc.ownerName.trim()
+              ? bizDoc.ownerName.trim()
+              : typeof userDoc?.name === 'string' && userDoc.name.trim()
+              ? userDoc.name.trim()
+              : 'Business Owner',
+        };
+      }
+    }
+
+    res.status(403).json({
+      success: false,
+      code: 'OWNER_OR_ADMIN_ONLY',
+      error: 'Personal PIN management is available only to Store Owners and Super Admin accounts.',
+    });
+    return null;
+  }
+
+  function hashClientIpForAudit(req: express.Request): string {
+    const rawIp = String(req.headers['x-forwarded-for'] || req.ip || 'unknown').split(',')[0].trim();
+    return crypto.createHash('sha256').update(rawIp).digest('hex').slice(0, 16);
+  }
+
+  app.get('/api/auth/owner-pin/status', async (req, res) => {
+    try {
+      const bizHint = typeof req.query.businessId === 'string' ? req.query.businessId.trim() : undefined;
+      const resolved = await resolveEligibleOwnerPinCaller(req, res, bizHint);
+      if (!resolved) return;
+
+      const [cred, passkeys] = await Promise.all([
+        loadOwnerPinCredential(resolved.caller.uid),
+        loadWebAuthnUserIndex(resolved.caller.uid),
+      ]);
+
+      return res.json({
+        success: true,
+        configured: Boolean(cred?.hash),
+        ...(cred?.updatedAt ? { updatedAt: cred.updatedAt } : {}),
+        ...(cred?.resetMethod ? { resetMethod: cred.resetMethod } : {}),
+        hasPasskey: passkeys.length > 0,
+        role: resolved.role,
+        emailProviderConfigured: isResendConfiguredServer(),
+      });
+    } catch (err: any) {
+      console.error('Error in /api/auth/owner-pin/status:', err);
+      return res.status(500).json({
+        success: false,
+        error: 'Could not load personal PIN status.',
+      });
+    }
+  });
+
+  app.post('/api/auth/owner-pin/reset/otp/send', otpSendLimiter, async (req, res) => {
+    try {
+      const bizHint = typeof req.body?.businessId === 'string' ? req.body.businessId.trim() : undefined;
+      const resolved = await resolveEligibleOwnerPinCaller(req, res, bizHint);
+      if (!resolved) return;
+
+      if (!isResendConfiguredServer()) {
+        return res.status(503).json({
+          success: false,
+          code: 'EMAIL_PROVIDER_UNCONFIGURED',
+          error:
+            'Email delivery is not configured on this server yet. Use your biometric passkey or ask your platform admin to configure email delivery.',
+        });
+      }
+
+      const cleanEmail = resolved.caller.email;
+      const purpose: ServerEmailOtpPurpose = 'owner_pin_reset';
+      const key = `${cleanEmail}::${purpose}`;
+      const { record: existing } = await loadOtpChallengeFromCloud(key);
+      const now = Date.now();
+      if (existing && now < existing.resendAfter) {
+        const retryAfterSeconds = Math.max(1, Math.ceil((existing.resendAfter - now) / 1000));
+        return res.status(429).json({
+          success: false,
+          code: 'RESEND_COOLDOWN',
+          retryAfterSeconds,
+          error: `Please wait ${retryAfterSeconds}s before requesting a new verification code.`,
+        });
+      }
+
+      const otp = crypto.randomInt(100000, 1000000).toString();
+      const salt = crypto.randomBytes(16).toString('hex');
+      const otpHmac = await computeEmailOtpHmac(cleanEmail, purpose, salt, otp);
+
+      await saveOtpChallengeToCloud(key, {
+        email: cleanEmail,
+        purpose,
+        salt,
+        otpHmac,
+        expiresAt: now + EMAIL_OTP_TTL_MS,
+        resendAfter: now + EMAIL_OTP_RESEND_COOLDOWN_MS,
+        attempts: 0,
+        maxAttempts: EMAIL_OTP_MAX_ATTEMPTS,
+        createdAt: now,
+        uid: resolved.caller.uid,
+      });
+
+      const emailResult = await dispatchEmailOtpViaResend({ cleanEmail, otp, purpose });
+      if (!emailResult.ok) {
+        await saveOtpChallengeToCloud(key, null);
+        return res.status(emailResult.status || 502).json({
+          success: false,
+          code: emailResult.code || 'EMAIL_DELIVERY_FAILED',
+          error: emailResult.error || 'Could not send verification email right now.',
+        });
+      }
+
+      return res.json({
+        success: true,
+        email: cleanEmail,
+        message: `6-digit code sent to ${cleanEmail}.`,
+        expiresInSeconds: Math.floor(EMAIL_OTP_TTL_MS / 1000),
+        resendCooldownSeconds: Math.floor(EMAIL_OTP_RESEND_COOLDOWN_MS / 1000),
+      });
+    } catch (err: any) {
+      console.error('Error in /api/auth/owner-pin/reset/otp/send:', err);
+      return res.status(500).json({
+        success: false,
+        error: 'Could not send verification code.',
+      });
+    }
+  });
+
+  app.post('/api/auth/owner-pin/reset/otp/verify', otpVerifyLimiter, async (req, res) => {
+    try {
+      const bizHint = typeof req.body?.businessId === 'string' ? req.body.businessId.trim() : undefined;
+      const resolved = await resolveEligibleOwnerPinCaller(req, res, bizHint);
+      if (!resolved) return;
+
+      const cleanOtp = String(req.body?.otp || '').trim();
+      if (!/^\d{6}$/.test(cleanOtp)) {
+        return res.status(400).json({
+          success: false,
+          code: 'INVALID_OTP_FORMAT',
+          error: 'Please enter the full 6-digit verification code.',
+        });
+      }
+
+      const cleanEmail = resolved.caller.email;
+      const purpose: ServerEmailOtpPurpose = 'owner_pin_reset';
+      const key = `${cleanEmail}::${purpose}`;
+      const { record, etag } = await loadOtpChallengeFromCloud(key);
+      const now = Date.now();
+
+      if (!record || now > record.expiresAt || (record.uid && record.uid !== resolved.caller.uid)) {
+        if (record) await saveOtpChallengeToCloud(key, null);
+        return res.status(400).json({
+          success: false,
+          code: 'OTP_EXPIRED',
+          error: 'This verification code has expired or was not requested. Request a new code.',
+        });
+      }
+
+      if (record.attempts >= record.maxAttempts) {
+        await saveOtpChallengeToCloud(key, null);
+        return res.status(429).json({
+          success: false,
+          code: 'OTP_LOCKED',
+          error: 'Too many incorrect attempts. Please request a new 6-digit code.',
+        });
+      }
+
+      const expectedHex = record.otpHmac;
+      const providedHex = await computeEmailOtpHmac(cleanEmail, purpose, record.salt, cleanOtp);
+      const a = Buffer.from(expectedHex, 'hex');
+      const b = Buffer.from(providedHex, 'hex');
+      const isMatch = a.length === b.length && crypto.timingSafeEqual(a, b);
+
+      if (!isMatch) {
+        record.attempts += 1;
+        const remainingAttempts = Math.max(0, record.maxAttempts - record.attempts);
+        if (remainingAttempts === 0) {
+          await saveOtpChallengeToCloud(key, null);
+          return res.status(429).json({
+            success: false,
+            code: 'OTP_LOCKED',
+            error: 'Too many incorrect codes. Please request a new 6-digit code.',
+          });
+        }
+        await saveOtpChallengeToCloud(key, record);
+        return res.status(401).json({
+          success: false,
+          code: 'OTP_INVALID',
+          remainingAttempts,
+          error: `Incorrect code. ${remainingAttempts} attempt${remainingAttempts === 1 ? '' : 's'} remaining.`,
+        });
+      }
+
+      const consumed = await consumeOtpChallengeAtomically(key, record, etag);
+      if (!consumed) {
+        return res.status(400).json({
+          success: false,
+          code: 'OTP_USED',
+          error: 'This code was already used. Please request a new code.',
+        });
+      }
+
+      const resetGrantId = await mintPinResetGrant({
+        uid: resolved.caller.uid,
+        email: cleanEmail,
+        method: 'email_otp',
+      });
+
+      return res.json({
+        success: true,
+        resetGrantId,
+        method: 'email_otp',
+        expiresInSeconds: Math.floor(PIN_RESET_GRANT_TTL_MS / 1000),
+      });
+    } catch (err: any) {
+      console.error('Error in /api/auth/owner-pin/reset/otp/verify:', err);
+      return res.status(500).json({
+        success: false,
+        error: 'Could not verify code.',
+      });
+    }
+  });
+
+  app.post('/api/auth/owner-pin/reset/passkey/options', webauthnOptionsLimiter, async (req, res) => {
+    try {
+      const bizHint = typeof req.body?.businessId === 'string' ? req.body.businessId.trim() : undefined;
+      const resolved = await resolveEligibleOwnerPinCaller(req, res, bizHint);
+      if (!resolved) return;
+
+      const rpCheck = resolveWebAuthnRpAndOrigin(req);
+      if (!rpCheck.ok || !rpCheck.rpId || !rpCheck.expectedOrigin) {
+        return res.status(403).json({
+          success: false,
+          code: 'UNTRUSTED_ORIGIN',
+          error: rpCheck.error || 'Untrusted passkey origin.',
+        });
+      }
+
+      const userPasskeys = await loadWebAuthnUserIndex(resolved.caller.uid);
+      const matchingPasskeys = userPasskeys.filter((p) => p.rpId === rpCheck.rpId);
+      if (matchingPasskeys.length === 0) {
+        return res.status(404).json({
+          success: false,
+          code: 'NO_PASSKEY',
+          error: 'No passkey is registered for this device yet. Use Email OTP instead.',
+        });
+      }
+
+      const options = await generateAuthenticationOptions({
+        rpID: rpCheck.rpId,
+        timeout: 60_000,
+        userVerification: 'required',
+        allowCredentials: matchingPasskeys.map((p) => ({
+          id: p.credentialId,
+          ...(p.transports ? { transports: p.transports } : {}),
+        })),
+      });
+
+      const challengeId = crypto.randomBytes(24).toString('base64url');
+      await saveWebAuthnChallenge({
+        id: challengeId,
+        challenge: options.challenge,
+        type: 'authentication',
+        purpose: 'owner_pin_reset',
+        uid: resolved.caller.uid,
+        email: resolved.caller.email,
+        rpId: rpCheck.rpId,
+        expectedOrigin: rpCheck.expectedOrigin,
+        createdAt: Date.now(),
+        expiresAt: Date.now() + WEBAUTHN_CHALLENGE_TTL_MS,
+      });
+
+      return res.json({
+        success: true,
+        challengeId,
+        options,
+      });
+    } catch (err: any) {
+      console.error('Error in /api/auth/owner-pin/reset/passkey/options:', err);
+      return res.status(500).json({
+        success: false,
+        error: 'Could not start passkey verification.',
+      });
+    }
+  });
+
+  app.post('/api/auth/owner-pin/reset/passkey/verify', webauthnVerifyLimiter, async (req, res) => {
+    try {
+      const bizHint = typeof req.body?.businessId === 'string' ? req.body.businessId.trim() : undefined;
+      const resolved = await resolveEligibleOwnerPinCaller(req, res, bizHint);
+      if (!resolved) return;
+
+      const { challengeId, response } = req.body || {};
+      const cleanChallengeId = String(challengeId || '').trim();
+      if (!cleanChallengeId || !response || typeof response !== 'object') {
+        return res.status(400).json({
+          success: false,
+          code: 'INVALID_REQUEST',
+          error: 'Missing passkey verification response.',
+        });
+      }
+
+      const rpCheck = resolveWebAuthnRpAndOrigin(req);
+      if (!rpCheck.ok || !rpCheck.rpId || !rpCheck.expectedOrigin) {
+        return res.status(403).json({
+          success: false,
+          code: 'UNTRUSTED_ORIGIN',
+          error: rpCheck.error || 'Untrusted passkey origin.',
+        });
+      }
+
+      const { record: ch, etag } = await loadWebAuthnChallenge(cleanChallengeId);
+      if (
+        !ch ||
+        ch.type !== 'authentication' ||
+        ch.purpose !== 'owner_pin_reset' ||
+        ch.uid !== resolved.caller.uid ||
+        Date.now() > ch.expiresAt
+      ) {
+        if (ch) await deleteWebAuthnChallenge(cleanChallengeId);
+        return res.status(400).json({
+          success: false,
+          code: 'CHALLENGE_EXPIRED',
+          error: 'Passkey verification expired. Please try again.',
+        });
+      }
+
+      if (ch.rpId !== rpCheck.rpId || ch.expectedOrigin !== rpCheck.expectedOrigin) {
+        await deleteWebAuthnChallenge(cleanChallengeId);
+        return res.status(403).json({
+          success: false,
+          code: 'CHALLENGE_MISMATCH',
+          error: 'Passkey verification origin did not match.',
+        });
+      }
+
+      const consumed = await consumeWebAuthnChallengeAtomically(cleanChallengeId, ch, etag);
+      if (!consumed) {
+        return res.status(400).json({
+          success: false,
+          code: 'CHALLENGE_USED',
+          error: 'This passkey request was already used. Please try again.',
+        });
+      }
+
+      const authResponse = response as AuthenticationResponseJSON;
+      const credentialId = String(authResponse.id || '').trim();
+      if (!VALID_WEBAUTHN_CRED_ID_RE.test(credentialId)) {
+        return res.status(401).json({
+          success: false,
+          code: 'PASSKEY_NOT_FOUND',
+          error: 'No matching passkey was found for your account.',
+        });
+      }
+
+      const stored = await loadWebAuthnCredential(credentialId);
+      if (!stored || stored.uid !== resolved.caller.uid || stored.rpId !== ch.rpId) {
+        return res.status(401).json({
+          success: false,
+          code: 'PASSKEY_ACCOUNT_MISMATCH',
+          error: 'That passkey does not belong to your account.',
+        });
+      }
+
+      const verification = await verifyAuthenticationResponse({
+        response: authResponse,
+        expectedChallenge: ch.challenge,
+        expectedOrigin: ch.expectedOrigin,
+        expectedRPID: ch.rpId,
+        requireUserVerification: true,
+        credential: {
+          id: stored.credentialId,
+          publicKey: new Uint8Array(Buffer.from(stored.publicKey, 'base64url')),
+          counter: stored.counter,
+          transports: stored.transports,
+        },
+      });
+
+      if (!verification.verified || !verification.authenticationInfo?.userVerified) {
+        return res.status(401).json({
+          success: false,
+          code: 'PASSKEY_VERIFY_FAILED',
+          error: 'Biometric verification failed. Please try again or use Email OTP.',
+        });
+      }
+
+      const prevCounter = Number(stored.counter || 0);
+      const newCounter = Number(verification.authenticationInfo.newCounter || 0);
+      if ((prevCounter > 0 || newCounter > 0) && newCounter <= prevCounter) {
+        return res.status(403).json({
+          success: false,
+          code: 'COUNTER_REPLAY_DETECTED',
+          error: 'Security check failed for this passkey. Use Email OTP instead.',
+        });
+      }
+
+      const nowIso = new Date().toISOString();
+      await saveWebAuthnCredential({
+        ...stored,
+        counter: newCounter,
+        backedUp: Boolean(verification.authenticationInfo.credentialBackedUp),
+        deviceType:
+          verification.authenticationInfo.credentialDeviceType === 'multiDevice'
+            ? 'multiDevice'
+            : 'singleDevice',
+        lastUsedAt: nowIso,
+      });
+
+      const userItems = await loadWebAuthnUserIndex(stored.uid);
+      await saveWebAuthnUserIndex(
+        stored.uid,
+        userItems.map((item) =>
+          item.credentialId === stored.credentialId ? { ...item, lastUsedAt: nowIso } : item
+        )
+      );
+
+      const resetGrantId = await mintPinResetGrant({
+        uid: resolved.caller.uid,
+        email: resolved.caller.email,
+        method: 'passkey',
+      });
+
+      return res.json({
+        success: true,
+        resetGrantId,
+        method: 'passkey',
+        expiresInSeconds: Math.floor(PIN_RESET_GRANT_TTL_MS / 1000),
+      });
+    } catch (err: any) {
+      console.error('Error in /api/auth/owner-pin/reset/passkey/verify:', err);
+      return res.status(401).json({
+        success: false,
+        error: 'Could not verify your passkey. Please try again or use Email OTP.',
+      });
+    }
+  });
+
+  app.post('/api/auth/owner-pin/set', pinVerifyLimiter, async (req, res) => {
+    try {
+      const bizHint = typeof req.body?.businessId === 'string' ? req.body.businessId.trim() : undefined;
+      const resolved = await resolveEligibleOwnerPinCaller(req, res, bizHint);
+      if (!resolved) return;
+
+      const pinCheck = validateNewOwnerPin(req.body?.pin);
+      if (!pinCheck.ok || !pinCheck.pin) {
+        return res.status(400).json({
+          success: false,
+          code: 'WEAK_OR_INVALID_PIN',
+          error: pinCheck.error || 'PIN must be exactly 4 digits.',
+        });
+      }
+
+      const existing = await loadOwnerPinCredential(resolved.caller.uid);
+      let action: 'initial_setup' | 'reset' = 'initial_setup';
+      let resetMethod: OwnerPinResetMethod = 'initial_setup';
+
+      if (existing) {
+        action = 'reset';
+        const resetGrantId = typeof req.body?.resetGrantId === 'string' ? req.body.resetGrantId.trim() : '';
+        if (!resetGrantId) {
+          return res.status(403).json({
+            success: false,
+            code: 'VERIFICATION_REQUIRED',
+            error: 'Please verify your identity with Email OTP or your biometric passkey before resetting your PIN.',
+          });
+        }
+        const { record: grant, etag } = await loadPinResetGrant(resetGrantId);
+        if (!grant || grant.uid !== resolved.caller.uid || grant.consumed || Date.now() > grant.expiresAt) {
+          return res.status(403).json({
+            success: false,
+            code: 'GRANT_INVALID_OR_EXPIRED',
+            error: 'Your verification session expired. Please verify again with Email OTP or your passkey.',
+          });
+        }
+        const consumed = await consumePinResetGrantAtomically(resetGrantId, grant, etag);
+        if (!consumed) {
+          return res.status(403).json({
+            success: false,
+            code: 'GRANT_ALREADY_USED',
+            error: 'This verification session was already used. Please verify again.',
+          });
+        }
+        resetMethod = grant.method;
+      }
+
+      const nowIso = new Date().toISOString();
+      const hash = await bcrypt.hash(pinCheck.pin, 10);
+      const nextRecord: StoredOwnerPinCredential = {
+        uid: resolved.caller.uid,
+        email: resolved.caller.email,
+        role: resolved.role,
+        ...(resolved.businessId ? { businessId: resolved.businessId } : {}),
+        ...(resolved.displayName ? { displayName: resolved.displayName } : {}),
+        hash,
+        createdAt: existing?.createdAt || nowIso,
+        updatedAt: nowIso,
+        resetMethod,
+      };
+
+      await saveOwnerPinCredential(nextRecord);
+
+      const emailNotice = await dispatchOwnerPinChangedEmail({
+        email: resolved.caller.email,
+        role: resolved.role,
+        action,
+        method: resetMethod,
+        updatedAt: nowIso,
+      });
+
+      await writeOwnerPinAuditLog({
+        id: `opinaudit-${Date.now()}-${crypto.randomBytes(6).toString('hex')}`,
+        uid: resolved.caller.uid,
+        email: resolved.caller.email,
+        role: resolved.role,
+        ...(resolved.businessId ? { businessId: resolved.businessId } : {}),
+        action,
+        method: resetMethod,
+        emailSent: emailNotice.sent,
+        ipHash: hashClientIpForAudit(req),
+        createdAt: nowIso,
+      });
+
+      return res.json({
+        success: true,
+        configured: true,
+        action,
+        resetMethod,
+        updatedAt: nowIso,
+        emailSent: emailNotice.sent,
+        ...(emailNotice.warning ? { emailWarning: emailNotice.warning } : {}),
+      });
+    } catch (err: any) {
+      console.error('Error in /api/auth/owner-pin/set:', err);
+      return res.status(500).json({
+        success: false,
+        error: 'Could not save your personal PIN. Please try again.',
+      });
+    }
+  });
+
+  app.post('/api/auth/owner-pin/verify', pinVerifyLimiter, async (req, res) => {
+    try {
+      const bizHint = typeof req.body?.businessId === 'string' ? req.body.businessId.trim() : undefined;
+      const resolved = await resolveEligibleOwnerPinCaller(req, res, bizHint);
+      if (!resolved) return;
+
+      const pin = typeof req.body?.pin === 'string' ? req.body.pin.trim() : '';
+      if (!/^\d{4}$/.test(pin)) {
+        return res.status(400).json({
+          valid: false,
+          error: 'Enter your 4-digit PIN.',
+        });
+      }
+
+      const cred = await loadOwnerPinCredential(resolved.caller.uid);
+      if (!cred?.hash) {
+        return res.status(409).json({
+          valid: false,
+          code: 'PIN_NOT_CONFIGURED',
+          error: 'Please set up your personal 4-digit PIN first.',
+        });
+      }
+
+      const isMatch = await bcrypt.compare(pin, cred.hash).catch(() => false);
+      if (!isMatch) {
+        return res.status(401).json({
+          valid: false,
+          error: 'Incorrect PIN entered.',
+        });
+      }
+
+      return res.json({
+        valid: true,
+        role: cred.role,
+        updatedAt: cred.updatedAt,
+      });
+    } catch (err: any) {
+      console.error('Error in /api/auth/owner-pin/verify:', err);
+      return res.status(500).json({
+        valid: false,
+        error: 'Could not verify your PIN right now.',
       });
     }
   });

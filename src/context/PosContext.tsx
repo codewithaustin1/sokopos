@@ -339,6 +339,11 @@ import {
   setTerminalMeta,
 } from '../lib/localTerminalDb';
 import {
+  mergeShiftLists,
+  saveShiftToFirestore,
+  subscribeToTenantShifts,
+} from '../lib/shiftSyncService';
+import {
   flushSyncOutbox,
   resetOutboxEntriesForImmediateRetry,
   isEtimsOutboxCollection,
@@ -387,6 +392,10 @@ import {
   isProtectedPin,
   isBcryptHash,
 } from '../lib/pinSecurityService';
+import {
+  fetchOwnerPinStatus,
+  verifyOwnerPinViaServer,
+} from '../lib/ownerPinService';
 import {
   DEFAULT_AVATAR_COLOR,
   deriveInitials,
@@ -772,9 +781,17 @@ interface PosContextType {
   currentCashier: Cashier;
   setCurrentCashier: (cashier: Cashier) => void;
   isPinLocked: boolean;
-  setIsPinLocked: (locked: boolean) => void;
+  pinLockReason: 'manual' | 'inactivity';
+  setIsPinLocked: (locked: boolean, reason?: 'manual' | 'inactivity') => void;
   verifyPin: (pin: string) => Promise<boolean>;
   verifyOperatorPin: (pin: string) => Promise<{ success: boolean; error?: string }>;
+  isOwnerPinEligible: boolean;
+  hasOwnerPin: boolean | null;
+  ownerPinUpdatedAt: string | null;
+  ownerPinHasPasskey: boolean;
+  isOwnerPinLoading: boolean;
+  refreshOwnerPinStatus: () => Promise<void>;
+  markOwnerPinConfigured: (updatedAt?: string) => void;
 
   // Focused Selling Mode (Hides all tabs across all roles; PIN required to exit)
   isSellingMode: boolean;
@@ -1142,6 +1159,7 @@ interface PosContextType {
   }) => ShiftSession;
   forceLogoutSession: (reason: 'timeout' | 'admin_action' | 'system_restart', adminEmail?: string, note?: string) => void;
   resumeInterruptedShift: (shiftId: string) => boolean;
+  syncPendingShiftsNow: () => Promise<number>;
   isShiftModalOpen: boolean;
   setIsShiftModalOpen: (open: boolean) => void;
   openShiftManagement: () => void;
@@ -4811,7 +4829,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     );
   }, [allSystemUsers]);
 
-  const DEFAULT_OWNER_PIN_HASH = '$2b$10$g925CNtpaFfvsV/TNlwblucRcqdLXBHj5NsDDYiXvKkgByQUBVoGq';
+  const DEFAULT_DEMO_OWNER_PIN_HASH = '$2b$10$g925CNtpaFfvsV/TNlwblucRcqdLXBHj5NsDDYiXvKkgByQUBVoGq';
 
   const sortTenantCashiersOwnerFirst = useCallback((users: Cashier[]): Cashier[] => {
     if (users.length <= 1) return users;
@@ -4849,7 +4867,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         initials: derivedInitials || authUser?.initials || 'BO',
         code: '#1001',
         username: resolvedEmail.split('@')[0].toLowerCase().replace(/[^a-z0-9]/g, '.') || 'owner',
-        pin: DEFAULT_OWNER_PIN_HASH, // Bcrypt of '1234'
+        pin: biz.id === 'biz-demo' ? DEFAULT_DEMO_OWNER_PIN_HASH : PROTECTED_PIN_MASK,
         role: 'business_owner',
         avatarColor: normalizeAvatarColorClass(authUser?.avatarColor, 'bg-indigo-600'),
         ...(authUser?.avatarUrl && isCdnHttpsUrl(authUser.avatarUrl) && authUser.avatarR2Key
@@ -4880,7 +4898,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         initials: authUser.initials || derivedInitials || 'PS',
         code: '#0001',
         username: (authUser.email || 'platform.support').split('@')[0].toLowerCase(),
-        pin: DEFAULT_OWNER_PIN_HASH,
+        pin: businessId === 'biz-demo' ? DEFAULT_DEMO_OWNER_PIN_HASH : PROTECTED_PIN_MASK,
         role: 'super_admin',
         avatarColor: normalizeAvatarColorClass(authUser.avatarColor, 'bg-purple-600'),
         ...(authUser.avatarUrl ? { avatarUrl: authUser.avatarUrl } : {}),
@@ -5951,17 +5969,101 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     }
   }, [currentUser, systemUsers, activeBusinessId]);
 
-  const [isPinLocked, setIsPinLocked] = useState<boolean>(false);
+  const [isPinLocked, setIsPinLockedState] = useState<boolean>(false);
+  const [pinLockReason, setPinLockReason] = useState<'manual' | 'inactivity'>('manual');
+  const [hasOwnerPin, setHasOwnerPin] = useState<boolean | null>(null);
+  const [ownerPinUpdatedAt, setOwnerPinUpdatedAt] = useState<string | null>(null);
+  const [ownerPinHasPasskey, setOwnerPinHasPasskey] = useState<boolean>(false);
+  const [isOwnerPinLoading, setIsOwnerPinLoading] = useState<boolean>(false);
+
+  const isOwnerPinEligible = Boolean(
+    !isDemoSession &&
+      firebaseUser &&
+      currentUser &&
+      currentUser.authProvider !== 'credentials' &&
+      (currentUser.role === 'business_owner' || currentUser.role === 'super_admin')
+  );
+
+  const refreshOwnerPinStatus = useCallback(async () => {
+    if (!isOwnerPinEligible) {
+      setHasOwnerPin(null);
+      setOwnerPinUpdatedAt(null);
+      setOwnerPinHasPasskey(false);
+      setIsOwnerPinLoading(false);
+      return;
+    }
+    setIsOwnerPinLoading(true);
+    try {
+      const status = await fetchOwnerPinStatus(activeBusinessId);
+      if (status) {
+        setHasOwnerPin(status.configured);
+        setOwnerPinUpdatedAt(status.updatedAt || null);
+        setOwnerPinHasPasskey(status.hasPasskey);
+      }
+    } finally {
+      setIsOwnerPinLoading(false);
+    }
+  }, [isOwnerPinEligible, activeBusinessId]);
+
+  const markOwnerPinConfigured = useCallback((updatedAt?: string) => {
+    setHasOwnerPin(true);
+    setOwnerPinUpdatedAt(updatedAt || new Date().toISOString());
+    setIsOwnerPinLoading(false);
+  }, []);
+
+  useEffect(() => {
+    if (!isOwnerPinEligible) {
+      setHasOwnerPin(null);
+      setOwnerPinUpdatedAt(null);
+      setOwnerPinHasPasskey(false);
+      setIsOwnerPinLoading(false);
+      return;
+    }
+    void refreshOwnerPinStatus();
+  }, [isOwnerPinEligible, firebaseUser?.uid, currentUser?.role, refreshOwnerPinStatus]);
+
+  const setIsPinLocked = useCallback((locked: boolean, reason: 'manual' | 'inactivity' = 'manual') => {
+    setIsPinLockedState(locked);
+    setPinLockReason(locked ? reason : 'manual');
+  }, []);
+
+  const isCurrentCashierOwnerOrAdminAccount =
+    !isDemoSession &&
+    Boolean(firebaseUser) &&
+    currentUser?.authProvider !== 'credentials' &&
+    (currentCashier.id.startsWith('user-owner-') ||
+      currentCashier.id.startsWith('super-admin-') ||
+      currentCashier.role === 'business_owner' ||
+      currentCashier.role === 'super_admin');
 
   const verifyPin = async (pin: string): Promise<boolean> => {
     try {
+      if (isCurrentCashierOwnerOrAdminAccount) {
+        const ownerRes = await verifyOwnerPinViaServer(pin, currentCashier.businessId);
+        if (ownerRes.valid) {
+          setIsPinLocked(false);
+          soundFx.playSuccess();
+          showToast(`Welcome, ${currentCashier.name}`, 'success');
+          return true;
+        }
+        soundFx.playError();
+        if (ownerRes.code === 'PIN_NOT_CONFIGURED') {
+          setHasOwnerPin(false);
+          showToast('Set your personal 4-digit PIN using "Forgot PIN?" below.', 'error');
+        } else if (ownerRes.error) {
+          showToast(ownerRes.error, 'error');
+        }
+        return false;
+      }
+
       const effectiveFallbackHash =
         currentCashier.pin && !isProtectedPin(currentCashier.pin)
           ? currentCashier.pin
-          : currentCashier.id.startsWith('user-owner-') ||
-              currentCashier.id.startsWith('super-admin-') ||
-              currentCashier.role === 'super_admin'
-            ? DEFAULT_OWNER_PIN_HASH
+          : currentCashier.businessId === 'biz-demo' &&
+              (currentCashier.id.startsWith('user-owner-') ||
+                currentCashier.id.startsWith('super-admin-') ||
+                currentCashier.role === 'super_admin')
+            ? DEFAULT_DEMO_OWNER_PIN_HASH
             : currentCashier.pin;
 
       const result = await verifyStaffPinViaServer({
@@ -6002,13 +6104,37 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       return { success: true };
     }
 
+    if (isCurrentCashierOwnerOrAdminAccount) {
+      try {
+        const ownerRes = await verifyOwnerPinViaServer(trimmed, currentCashier.businessId);
+        if (ownerRes.valid) {
+          return { success: true };
+        }
+        if (ownerRes.code === 'PIN_NOT_CONFIGURED') {
+          setHasOwnerPin(false);
+        }
+        soundFx.playError();
+        return {
+          success: false,
+          error: ownerRes.error || 'Incorrect personal PIN. Please try again.',
+        };
+      } catch (err: any) {
+        soundFx.playError();
+        return {
+          success: false,
+          error: err?.message || 'Verification error. Please retry.',
+        };
+      }
+    }
+
     const effectiveFallbackHash =
       currentCashier.pin && !isProtectedPin(currentCashier.pin)
         ? currentCashier.pin
-        : currentCashier.id.startsWith('user-owner-') ||
-            currentCashier.id.startsWith('super-admin-') ||
-            currentCashier.role === 'super_admin'
-          ? DEFAULT_OWNER_PIN_HASH
+        : currentCashier.businessId === 'biz-demo' &&
+            (currentCashier.id.startsWith('user-owner-') ||
+              currentCashier.id.startsWith('super-admin-') ||
+              currentCashier.role === 'super_admin')
+          ? DEFAULT_DEMO_OWNER_PIN_HASH
           : undefined;
 
     try {
@@ -9174,6 +9300,122 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     };
   }, [hasAuthenticatedUser, activeBusinessId]);
 
+  const flushingShiftIdsRef = useRef<Set<string>>(new Set());
+
+  const pushShiftToCloud = useCallback((shift: ShiftSession) => {
+    if (!shift?.id || !shift.businessId || isDemoBusinessId(shift.businessId)) return;
+    void saveShiftToFirestore(shift).then((synced) => {
+      if (!synced || !shift.isPendingCloudSync) return;
+      setAllShifts((prev) =>
+        prev.map((s) =>
+          s.id === shift.id && s.updatedAt === shift.updatedAt && s.isPendingCloudSync
+            ? { ...s, isPendingCloudSync: false }
+            : s
+        )
+      );
+    });
+  }, []);
+
+  // Real-time Firestore subscription to sync live, interrupted, and closed shifts across devices
+  useEffect(() => {
+    if (
+      !hasAuthenticatedUser ||
+      !firebaseUser ||
+      !activeBusinessId ||
+      isDemoBusinessId(activeBusinessId) ||
+      !isOnline
+    ) {
+      return;
+    }
+
+    const unsubscribe = subscribeToTenantShifts(activeBusinessId, (remoteShifts) => {
+      setAllShifts((prev) => {
+        const otherBiz = prev.filter((s) => s.businessId !== activeBusinessId);
+        const localBiz = prev.filter((s) => s.businessId === activeBusinessId);
+        const merged = mergeShiftLists(localBiz, remoteShifts);
+        return [...merged, ...otherBiz];
+      });
+    });
+
+    return () => {
+      unsubscribe();
+    };
+  }, [hasAuthenticatedUser, firebaseUser, activeBusinessId, isOnline]);
+
+  // Flush locally pending shifts (opened, dropped, expensed, interrupted, or closed offline) once online
+  useEffect(() => {
+    if (
+      !hasAuthenticatedUser ||
+      !firebaseUser ||
+      !activeBusinessId ||
+      isDemoBusinessId(activeBusinessId) ||
+      !isOnline ||
+      hydratedShiftsBizIdRef.current !== activeBusinessId
+    ) {
+      return;
+    }
+
+    const pending = allShifts.filter(
+      (s) =>
+        s.businessId === activeBusinessId &&
+        s.isPendingCloudSync &&
+        !flushingShiftIdsRef.current.has(s.id)
+    );
+    if (pending.length === 0) return;
+
+    pending.forEach((shift) => {
+      flushingShiftIdsRef.current.add(shift.id);
+      void saveShiftToFirestore(shift)
+        .then((synced) => {
+          if (synced) {
+            setAllShifts((prev) =>
+              prev.map((s) =>
+                s.id === shift.id && s.updatedAt === shift.updatedAt
+                  ? { ...s, isPendingCloudSync: false }
+                  : s
+              )
+            );
+          }
+        })
+        .finally(() => {
+          flushingShiftIdsRef.current.delete(shift.id);
+        });
+    });
+  }, [hasAuthenticatedUser, firebaseUser, activeBusinessId, isOnline, allShifts]);
+
+  const syncPendingShiftsNow = useCallback(async (): Promise<number> => {
+    if (!hasAuthenticatedUser || !firebaseUser || !activeBusinessId || isDemoBusinessId(activeBusinessId) || !isOnline) {
+      return 0;
+    }
+    const pending = allShifts.filter(
+      (s) => s.businessId === activeBusinessId && Boolean(s.isPendingCloudSync)
+    );
+    if (pending.length === 0) return 0;
+
+    let syncedCount = 0;
+    const syncedMap = new Map<string, string | undefined>();
+    await Promise.all(
+      pending.map(async (shift) => {
+        const ok = await saveShiftToFirestore(shift);
+        if (ok) {
+          syncedCount += 1;
+          syncedMap.set(shift.id, shift.updatedAt);
+        }
+      })
+    );
+
+    if (syncedMap.size > 0) {
+      setAllShifts((prev) =>
+        prev.map((s) =>
+          syncedMap.has(s.id) && s.updatedAt === syncedMap.get(s.id)
+            ? { ...s, isPendingCloudSync: false }
+            : s
+        )
+      );
+    }
+    return syncedCount;
+  }, [hasAuthenticatedUser, firebaseUser, activeBusinessId, isOnline, allShifts]);
+
   // Scoped strictly to current business tenant
   const shiftHistory = useMemo(() => {
     return allShifts.filter((s) => s.businessId === activeBusinessId);
@@ -11540,12 +11782,12 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       }
     }
 
-    // Master administrator PIN fallback
-    if (trimmed === '1234') {
+    // Demo sandbox PIN fallback only (real tenants must verify against server bcrypt hashes)
+    if (activeBusinessId === 'biz-demo' && trimmed === '1234') {
       return {
         success: true,
-        managerName: 'Administrator',
-        managerId: 'admin-master',
+        managerName: 'Demo Manager',
+        managerId: 'admin-demo',
         managerRole: 'business_owner',
       };
     }
@@ -11562,32 +11804,46 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     }
 
     try {
-      const effectiveFallbackHash =
-        currentCashier.pin && !isProtectedPin(currentCashier.pin)
-          ? currentCashier.pin
-          : currentCashier.id.startsWith('user-owner-') ||
-              currentCashier.id.startsWith('super-admin-') ||
-              currentCashier.role === 'super_admin'
-            ? DEFAULT_OWNER_PIN_HASH
-            : currentCashier.pin;
+      if (isCurrentCashierOwnerOrAdminAccount) {
+        const ownerRes = await verifyOwnerPinViaServer(trimmed, currentCashier.businessId);
+        if (ownerRes.valid) {
+          setIsSellingMode(false);
+          soundFx.playSuccess();
+          showToast('Selling Mode exited — all tabs restored.', 'success');
+          return { success: true, verifiedBy: currentCashier.name };
+        }
+        if (ownerRes.code === 'PIN_NOT_CONFIGURED') {
+          setHasOwnerPin(false);
+        }
+      } else {
+        const effectiveFallbackHash =
+          currentCashier.pin && !isProtectedPin(currentCashier.pin)
+            ? currentCashier.pin
+            : currentCashier.businessId === 'biz-demo' &&
+                (currentCashier.id.startsWith('user-owner-') ||
+                  currentCashier.id.startsWith('super-admin-') ||
+                  currentCashier.role === 'super_admin')
+              ? DEFAULT_DEMO_OWNER_PIN_HASH
+              : currentCashier.pin;
 
-      const staffRes = await verifyStaffPinViaServer({
-        pin: trimmed,
-        cashierId: currentCashier.id,
-        businessId: currentCashier.businessId,
-        fallbackHash: effectiveFallbackHash,
-      });
+        const staffRes = await verifyStaffPinViaServer({
+          pin: trimmed,
+          cashierId: currentCashier.id,
+          businessId: currentCashier.businessId,
+          fallbackHash: effectiveFallbackHash,
+        });
 
-      if (staffRes.isValid) {
-        setIsSellingMode(false);
-        soundFx.playSuccess();
-        showToast('Selling Mode exited — all tabs restored.', 'success');
-        return { success: true, verifiedBy: currentCashier.name };
-      }
+        if (staffRes.isValid) {
+          setIsSellingMode(false);
+          soundFx.playSuccess();
+          showToast('Selling Mode exited — all tabs restored.', 'success');
+          return { success: true, verifiedBy: currentCashier.name };
+        }
 
-      if (staffRes.error && (staffRes.error.includes('locked') || staffRes.error.includes('Too many'))) {
-        soundFx.playError();
-        return { success: false, error: staffRes.error };
+        if (staffRes.error && (staffRes.error.includes('locked') || staffRes.error.includes('Too many'))) {
+          soundFx.playError();
+          return { success: false, error: staffRes.error };
+        }
       }
     } catch (err: any) {
       if (err?.message?.includes('locked') || err?.message?.includes('Too many')) {
@@ -14171,7 +14427,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
 
   // 12.5 Shift Management Operations
   const openShift = useCallback(
-    (openingFloat: number, notes?: string, denominations?: Record<string, number>, resolveInterrupted = true): ShiftSession => {
+    (openingFloat: number, notes?: string, denominations?: Record<string, number>, resolveInterrupted = false): ShiftSession => {
       // Edge Case 2: Shift handovers must require the outgoing session to be closed and attributed before the incoming session opens, with no cross-session activity sharing
       if (activeShift && activeShift.status === 'open') {
         soundFx.playError();
@@ -14189,21 +14445,24 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
           // Cleanly auto-close and reconcile the interrupted session so opening the new session proceeds smoothly
           const closedAt = new Date().toISOString();
           const interruptedIds = new Set(interruptedSessions.map((s) => s.id));
+          const autoClosedShifts: ShiftSession[] = interruptedSessions.map((s) => ({
+            ...s,
+            status: 'closed',
+            closedAt,
+            updatedAt: closedAt,
+            closingCountedCash: s.openingFloat,
+            expectedCash: s.openingFloat,
+            cashVariance: 0,
+            closingNotes:
+              (s.interruptionNote ? s.interruptionNote + ' | ' : '') +
+              `Auto-reconciled & closed upon initializing new shift by ${currentCashier.name}`,
+            isPendingCloudSync: !isOnline,
+          }));
+          const autoClosedMap = new Map(autoClosedShifts.map((s) => [s.id, s]));
           setAllShifts((prev) =>
-            prev.map((s) =>
-              interruptedIds.has(s.id)
-                ? {
-                    ...s,
-                    status: 'closed',
-                    closedAt,
-                    closingCountedCash: s.openingFloat,
-                    expectedCash: s.openingFloat,
-                    cashVariance: 0,
-                    closingNotes: (s.interruptionNote ? s.interruptionNote + ' | ' : '') + `Auto-reconciled & closed upon initializing new shift by ${currentCashier.name}`,
-                  }
-                : s
-            )
+            prev.map((s) => (interruptedIds.has(s.id) ? autoClosedMap.get(s.id) || s : s))
           );
+          autoClosedShifts.forEach((s) => pushShiftToCloud(s));
         } else {
           const first = interruptedSessions[0];
           soundFx.playError();
@@ -14214,7 +14473,8 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       }
 
       const now = new Date();
-      const dateStr = now.toISOString().slice(0, 10).replace(/-/g, '');
+      const nowIso = now.toISOString();
+      const dateStr = nowIso.slice(0, 10).replace(/-/g, '');
       const tenantShifts = allShifts.filter((s) => s.businessId === activeBusinessId);
       const shiftNumber = `SH-${dateStr}-${String(tenantShifts.length + 1).padStart(3, '0')}`;
       const newShift: ShiftSession = {
@@ -14226,7 +14486,8 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         terminalName: currentLocation.terminalName || 'Terminal #01',
         cashierId: currentCashier.id,
         cashierName: currentCashier.name,
-        openedAt: now.toISOString(),
+        openedAt: nowIso,
+        updatedAt: nowIso,
         openingFloat: Number(openingFloat) || 0,
         openingFloatDenominations: denominations,
         openingNotes: notes || '',
@@ -14243,6 +14504,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       };
 
       setAllShifts((prev) => [newShift, ...prev]);
+      pushShiftToCloud(newShift);
       soundFx.playChime();
       showToast(
         `Shift #${shiftNumber} opened with ${currentLocation.currency} ${Number(openingFloat).toLocaleString()} float`,
@@ -14250,7 +14512,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       );
       return newShift;
     },
-    [allShifts, activeShift, shiftHistory, activeBusinessId, currentLocation, currentCashier, isOnline, showToast]
+    [allShifts, activeShift, shiftHistory, activeBusinessId, currentLocation, currentCashier, isOnline, showToast, pushShiftToCloud]
   );
 
   const recordCashDrop = useCallback(
@@ -14273,16 +14535,24 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         envelopeNumber: envelopeNumber?.trim() || undefined,
       };
 
+      const updatedAt = new Date().toISOString();
+      const updatedShift: ShiftSession = {
+        ...activeShift,
+        cashDrops: [drop, ...activeShift.cashDrops],
+        updatedAt,
+        isPendingCloudSync: !isOnline,
+      };
       setAllShifts((prev) =>
-        prev.map((s) => (s.id === activeShift.id ? { ...s, cashDrops: [drop, ...s.cashDrops] } : s))
+        prev.map((s) => (s.id === activeShift.id ? updatedShift : s))
       );
+      pushShiftToCloud(updatedShift);
       soundFx.playBarcodeBeep();
       showToast(
         `Safe drop of ${currentLocation.currency} ${drop.amount.toLocaleString()} recorded`,
         'success'
       );
     },
-    [activeShift, activeBusinessId, currentLocation, currentCashier, showToast]
+    [activeShift, activeBusinessId, currentLocation, currentCashier, isOnline, showToast, pushShiftToCloud]
   );
 
   const recordShiftExpense = useCallback(
@@ -14314,12 +14584,20 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         receiptRef: params.receiptRef?.trim() || undefined,
       };
 
+      const updatedAt = new Date().toISOString();
+      const updatedShiftWithExpense: ShiftSession = {
+        ...activeShift,
+        expenses: [expense, ...activeShift.expenses],
+        updatedAt,
+        isPendingCloudSync: !isOnline,
+      };
       const nextShiftsWithExpense = allShifts.map((s) =>
-        s.id === activeShift.id ? { ...s, expenses: [expense, ...s.expenses] } : s
+        s.id === activeShift.id ? updatedShiftWithExpense : s
       );
       setAllShifts((prev) =>
-        prev.map((s) => (s.id === activeShift.id ? { ...s, expenses: [expense, ...s.expenses] } : s))
+        prev.map((s) => (s.id === activeShift.id ? updatedShiftWithExpense : s))
       );
+      pushShiftToCloud(updatedShiftWithExpense);
       syncRollupForTransactions(allTransactions, nextShiftsWithExpense, [
         expense.timestamp.slice(0, 10),
       ]);
@@ -14329,7 +14607,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         'success'
       );
     },
-    [activeShift, activeBusinessId, currentLocation, currentCashier, showToast, allShifts, allTransactions, syncRollupForTransactions]
+    [activeShift, activeBusinessId, currentLocation, currentCashier, isOnline, showToast, allShifts, allTransactions, syncRollupForTransactions, pushShiftToCloud]
   );
 
   const closeShift = useCallback(
@@ -14437,10 +14715,12 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         ? systemUsers.find((u) => u.id === params.handoverToCashierId)
         : undefined;
 
+      const closedAtIso = new Date().toISOString();
       const closedShift: ShiftSession = {
         ...targetShift,
         status: 'closed',
-        closedAt: new Date().toISOString(),
+        closedAt: closedAtIso,
+        updatedAt: closedAtIso,
         closedByCashierId: currentCashier.id,
         closedByCashierName: currentCashier.name,
         closingCountedCash: counted,
@@ -14463,6 +14743,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         s.id === targetShift.id ? closedShift : s
       );
       setAllShifts(updatedShiftsSnapshot);
+      pushShiftToCloud(closedShift);
 
       // Clear any pending register cart items and receipts on shift close
       checkoutBridgeRef.current?.resetCartWith([]);
@@ -14541,6 +14822,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       refreshStorageQuotaTelemetry,
       currentBusiness?.shiftSummarySettings?.autoEmailOnShiftClose,
       sendShiftSummaryEmail,
+      pushShiftToCloud,
     ]
   );
 
@@ -14555,11 +14837,14 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       if (!targetBizId || isDemoBusinessId(targetBizId)) return;
 
       // Commit shift snapshot (including opening float, cash drops, expenses, and interrupted/closed status)
-      // directly to IndexedDB before session teardown clears React state.
+      // directly to IndexedDB and Firestore before session teardown clears React state.
       await syncShiftsForBusiness(
         targetBizId,
         updatedShiftsSnapshot.filter((s) => s.businessId === targetBizId)
       ).catch((err) => console.warn('Shift pre-teardown persist notice:', err));
+
+      // Attempt bounded Firestore write before auth teardown signs the user out
+      await withTimeout(saveShiftToFirestore(updatedShift), 1800, false).catch(() => false);
 
       const opfsPromise = createOpfsBinarySnapshot({
         businessId: targetBizId,
@@ -14649,10 +14934,12 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
           .filter((t) => t.status === 'completed' && t.paymentMethod === 'card')
           .reduce((s, t) => s + t.total, 0);
 
+        const interruptedAtIso = new Date().toISOString();
         interruptedShift = {
           ...activeShift,
           status: 'interrupted',
-          interruptedAt: new Date().toISOString(),
+          interruptedAt: interruptedAtIso,
+          updatedAt: interruptedAtIso,
           interruptionReason: reason,
           interruptedByAdminEmail: adminEmail,
           interruptionNote: note || `Session interrupted due to ${reason}`,
@@ -14662,6 +14949,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
           cardSales,
           totalSales: cashSales + mpesaSales + cardSales,
           transactionCount: shiftTxs.length,
+          isPendingCloudSync: !isOnlineRef.current,
         };
 
         updatedShiftsSnapshot = allShifts.map((s) =>
@@ -14744,26 +15032,30 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         return false;
       }
 
+      const nowIso = new Date().toISOString();
       const resumedShift: ShiftSession = {
         ...target,
         status: 'open',
-        interruptionNote: (target.interruptionNote ? target.interruptionNote + ' | ' : '') + `Resumed on ${new Date().toISOString()} by ${currentCashier.name}`,
+        updatedAt: nowIso,
+        interruptionNote: (target.interruptionNote ? target.interruptionNote + ' | ' : '') + `Resumed on ${nowIso} by ${currentCashier.name}`,
+        isPendingCloudSync: !isOnline,
       };
 
       setAllShifts((prev) =>
         prev.map((s) => (s.id === shiftId ? resumedShift : s))
       );
+      pushShiftToCloud(resumedShift);
 
       soundFx.playChime();
       showToast(`Shift #${target.shiftNumber} resumed. Operator attribution restored for ${target.cashierName}.`, 'success');
       return true;
     },
-    [allShifts, currentCashier.name, showToast]
+    [allShifts, currentCashier.name, isOnline, showToast, pushShiftToCloud]
   );
 
-  // Inactivity timeout handler (15 minutes) - Edge Case 4
+  // Inactivity handler (15 minutes): lock terminal with PIN while preserving session, cart, and live shift
   useEffect(() => {
-    if (!hasAuthenticatedUser) return;
+    if (!hasAuthenticatedUser || isPinLocked) return;
 
     let timeoutId: NodeJS.Timeout;
     const INACTIVITY_LIMIT_MS = 15 * 60 * 1000; // 15 minutes
@@ -14776,7 +15068,11 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       lastReset = now;
       clearTimeout(timeoutId);
       timeoutId = setTimeout(() => {
-        forceLogoutSession('timeout', undefined, 'Inactivity timeout after 15 minutes of idle terminal');
+        setIsPinLocked(true, 'inactivity');
+        showToast(
+          'Terminal locked after 15 minutes of inactivity. Enter your PIN to resume.',
+          'info'
+        );
       }, INACTIVITY_LIMIT_MS);
     };
 
@@ -14788,7 +15084,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       clearTimeout(timeoutId);
       events.forEach((evt) => window.removeEventListener(evt, throttledResetTimer));
     };
-  }, [hasAuthenticatedUser, forceLogoutSession]);
+  }, [hasAuthenticatedUser, isPinLocked, setIsPinLocked, showToast]);
 
   // Keep open shifts active seamlessly across browser refreshes and StrictMode re-mounts.
   // Shifts are only marked 'interrupted' on explicit forceLogoutSession() actions.
@@ -18680,10 +18976,11 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     isTearingDownSessionRef.current = true;
     setIsAuthTransitioning(true);
 
-    let closedShift: ShiftSession | null = null;
+    let interruptedShift: ShiftSession | null = null;
     let updatedShiftsSnapshot: ShiftSession[] = allShifts;
 
-    // 1. If an active shift session is open, safely close & compute totals before state reset
+    // 1. If an active shift session is still open during a direct logout(), preserve it as interrupted
+    // (never silently auto-close with zero variance without a physical cash count).
     if (activeShift && activeShift.status === 'open') {
       const shiftTxs = transactions.filter(
         (t) =>
@@ -18702,28 +18999,27 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       const cardSales = shiftTxs
         .filter((t) => t.status === 'completed' && t.paymentMethod === 'card')
         .reduce((s, t) => s + t.total, 0);
-      const expectedCash = activeShift.openingFloat + cashSales - cashRefunds;
+      const nowIso = new Date().toISOString();
 
-      closedShift = {
+      interruptedShift = {
         ...activeShift,
-        status: 'closed',
-        closedAt: new Date().toISOString(),
-        closedByCashierId: currentCashier?.id || activeShift.cashierId,
-        closedByCashierName: currentCashier?.name || activeShift.cashierName,
-        closingCountedCash: expectedCash,
-        expectedCash,
-        cashVariance: 0,
+        status: 'interrupted',
+        interruptedAt: nowIso,
+        updatedAt: nowIso,
+        interruptionReason: 'admin_action',
+        interruptedByAdminEmail: currentUser?.email,
+        interruptionNote: 'Manual sign-out before shift cash count. Attribution and cash entries preserved.',
         cashSales,
         cashRefunds,
         mpesaSales,
         cardSales,
         totalSales: cashSales + mpesaSales + cardSales,
         transactionCount: shiftTxs.length,
-        closingNotes: 'Shift session closed automatically upon operator sign-out.',
+        isPendingCloudSync: !isOnlineRef.current,
       };
 
       updatedShiftsSnapshot = allShifts.map((s) =>
-        s.id === activeShift.id ? closedShift! : s
+        s.id === activeShift.id ? interruptedShift! : s
       );
       setAllShifts(updatedShiftsSnapshot);
     }
@@ -18731,14 +19027,14 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     localStorage.setItem(STORAGE_KEYS.IS_LOGGED_OUT, 'true');
     localStorage.setItem(STORAGE_KEYS.SESSION_CLEAN_EXIT, 'true');
 
-    // 2. Preserve shift closure + OPFS/outbox entry first, then perform serialized listener/auth teardown
+    // 2. Preserve interrupted shift snapshot + OPFS/outbox entry first, then perform serialized listener/auth teardown
     void runSerializedAuthOp(async () => {
-      if (closedShift) {
+      if (interruptedShift) {
         await preserveShiftBeforeTeardown(
-          closedShift,
+          interruptedShift,
           updatedShiftsSnapshot,
-          'shift_closed_logout',
-          `Shift #${closedShift.shiftNumber} closed on sign-out by ${closedShift.closedByCashierName || closedShift.cashierName}. Total sales: ${closedShift.totalSales || 0}.`
+          'shift_interrupted_logout',
+          `Shift #${interruptedShift.shiftNumber} left interrupted on manual sign-out by ${currentCashier?.name || interruptedShift.cashierName}. Total sales: ${interruptedShift.totalSales || 0}.`
         );
       }
       await resetClientSessionStateRef.current({
@@ -20887,6 +21183,10 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         setFirebaseEmailVerifiedState(false);
         setPendingVerificationEmail(null);
         setCurrentUser(null);
+        setHasOwnerPin(null);
+        setOwnerPinUpdatedAt(null);
+        setOwnerPinHasPasskey(false);
+        setIsOwnerPinLoading(false);
         productsPageCursorRef.current = {};
         searchedCloudTermsRef.current = {};
         setHasMoreCloudProductsByBiz({});
@@ -21241,9 +21541,17 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         currentCashier,
         setCurrentCashier,
         isPinLocked,
+        pinLockReason,
         setIsPinLocked,
         verifyPin,
         verifyOperatorPin,
+        isOwnerPinEligible,
+        hasOwnerPin,
+        ownerPinUpdatedAt,
+        ownerPinHasPasskey,
+        isOwnerPinLoading,
+        refreshOwnerPinStatus,
+        markOwnerPinConfigured,
 
         products,
         categories,
@@ -21388,6 +21696,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         closeShift,
         forceLogoutSession,
         resumeInterruptedShift,
+        syncPendingShiftsNow,
         isShiftModalOpen,
         setIsShiftModalOpen,
         openShiftManagement,

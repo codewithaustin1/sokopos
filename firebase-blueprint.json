@@ -1087,6 +1087,71 @@
         "dispatchedByName": { "type": "string", "maxLength": 160 }
       },
       "required": ["id", "businessId", "locationId", "dispatchType", "dateKey", "channel", "recipients", "status", "summarySnapshot", "dispatchedAt"]
+    },
+    "ShiftSession": {
+      "title": "ShiftSession",
+      "description": "Live, interrupted, and closed POS register shift sessions with opening float, cash drops, petty cash expenses, and cash variance reconciliation",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "shiftNumber": { "type": "string", "maxLength": 64 },
+        "businessId": { "type": "string", "maxLength": 128 },
+        "locationId": { "type": "string", "maxLength": 128 },
+        "locationName": { "type": "string", "maxLength": 160 },
+        "terminalName": { "type": "string", "maxLength": 160 },
+        "cashierId": { "type": "string", "maxLength": 128 },
+        "cashierName": { "type": "string", "maxLength": 160 },
+        "openedAt": { "type": "string", "maxLength": 64 },
+        "openingFloat": { "type": "number" },
+        "openingFloatDenominations": { "type": "object" },
+        "openingNotes": { "type": "string", "maxLength": 500 },
+        "status": { "type": "string", "enum": ["open", "interrupted", "closed"] },
+        "interruptedAt": { "type": "string", "maxLength": 64 },
+        "interruptionReason": { "type": "string", "enum": ["timeout", "admin_action", "system_restart"] },
+        "interruptedByAdminEmail": { "type": "string", "maxLength": 160 },
+        "interruptionNote": { "type": "string", "maxLength": 1000 },
+        "closedAt": { "type": "string", "maxLength": 64 },
+        "closedByCashierId": { "type": "string", "maxLength": 128 },
+        "closedByCashierName": { "type": "string", "maxLength": 160 },
+        "closingCountedCash": { "type": "number" },
+        "closingDenominations": { "type": "object" },
+        "expectedCash": { "type": "number" },
+        "cashVariance": { "type": "number" },
+        "closingNotes": { "type": "string", "maxLength": 1000 },
+        "handoverToCashierId": { "type": "string", "maxLength": 128 },
+        "handoverToCashierName": { "type": "string", "maxLength": 160 },
+        "cashDrops": { "type": "array", "maxItems": 200 },
+        "expenses": { "type": "array", "maxItems": 200 },
+        "cashSales": { "type": "number" },
+        "cashRefunds": { "type": "number" },
+        "mpesaSales": { "type": "number" },
+        "cardSales": { "type": "number" },
+        "totalSales": { "type": "number" },
+        "transactionCount": { "type": "number" },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": [
+        "id",
+        "shiftNumber",
+        "businessId",
+        "locationId",
+        "locationName",
+        "terminalName",
+        "cashierId",
+        "cashierName",
+        "openedAt",
+        "openingFloat",
+        "status",
+        "cashDrops",
+        "expenses",
+        "cashSales",
+        "cashRefunds",
+        "mpesaSales",
+        "cardSales",
+        "totalSales",
+        "transactionCount",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -1149,6 +1214,10 @@
     "/shift_summary_dispatches/{dispatchId}": {
       "schema": "ShiftSummaryDispatch",
       "description": "Automated shift and end-of-day email/WhatsApp dispatch ledger scoped by businessId"
+    },
+    "/shifts/{shiftId}": {
+      "schema": "ShiftSession",
+      "description": "Live, interrupted, and closed POS register shift sessions scoped by businessId"
     },
     "/sync_logs/{syncLogId}": {
       "schema": "SyncLog",

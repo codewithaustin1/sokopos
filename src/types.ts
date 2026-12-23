@@ -934,6 +934,7 @@ export interface ShiftSession {
   cardSales: number;
   totalSales: number;
   transactionCount: number;
+  updatedAt?: string;
   isPendingCloudSync?: boolean;
 }
 

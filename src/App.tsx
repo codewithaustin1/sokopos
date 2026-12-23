@@ -43,6 +43,7 @@ const SidebarNav = lazyWithRetry(() => import('./components/SidebarNav').then((m
 const MobileBottomNav = lazyWithRetry(() => import('./components/MobileBottomNav').then((m) => ({ default: m.MobileBottomNav })));
 const PendingSubscriptionBanner = lazyWithRetry(() => import('./components/common/PendingSubscriptionBanner').then((m) => ({ default: m.PendingSubscriptionBanner })));
 const ForeignOutboxWarningBanner = lazyWithRetry(() => import('./components/common/ForeignOutboxWarningBanner').then((m) => ({ default: m.ForeignOutboxWarningBanner })));
+const ShiftStatusBanner = lazyWithRetry(() => import('./components/shift/ShiftStatusBanner').then((m) => ({ default: m.ShiftStatusBanner })));
 
 const RegisterView = lazyWithRetry(() => import('./components/RegisterView').then((m) => ({ default: m.RegisterView })));
 const InventoryView = lazyWithRetry(() => import('./components/InventoryView').then((m) => ({ default: m.InventoryView })));
@@ -73,6 +74,7 @@ const MobileBentoMenuOverlay = lazyWithRetry(() => import('./components/common/M
 const AffiliatePortalModal = lazyWithRetry(() => import('./components/AffiliatePortalModal').then((m) => ({ default: m.AffiliatePortalModal })));
 const UpgradePromptModal = lazyWithRetry(() => import('./components/common/UpgradePromptModal').then((m) => ({ default: m.UpgradePromptModal })));
 const LegalConsentModal = lazyWithRetry(() => import('./components/LegalConsentModal').then((m) => ({ default: m.LegalConsentModal })));
+const OwnerPinModal = lazyWithRetry(() => import('./components/settings/OwnerPinModal').then((m) => ({ default: m.OwnerPinModal })));
 
 const PosWorkspaceFallback = () => (
   <div className="flex-1 flex flex-col items-center justify-center p-6 text-slate-500 dark:text-slate-400">
@@ -131,9 +133,15 @@ function PosAppContent() {
     isSellingMode,
     sessionEpoch,
     upgradePrompt,
+    isOwnerPinEligible,
+    hasOwnerPin,
+    isOwnerPinLoading,
+    ownerPinHasPasskey,
+    markOwnerPinConfigured,
   } = usePos();
 
   const [pwaUpdateReady, setPwaUpdateReady] = useState(false);
+  const [ownerPinSetupDismissedEpoch, setOwnerPinSetupDismissedEpoch] = useState<number | null>(null);
   const [isInstalledApp] = useState<boolean>(() => isInstalledAppLaunch());
 
   useEffect(() => {
@@ -936,6 +944,20 @@ function PosAppContent() {
         </Suspense>
       </SilentLazyBoundary>
 
+      {/* Concise Shift Sync & Variance Status Banner (outside Shifts tab and Focused Selling Mode) */}
+      {!isSellingMode && currentTab !== 'shifts' && !isDemoSession && (
+        <SilentLazyBoundary>
+          <Suspense fallback={null}>
+            <div className="px-3 sm:px-4 pt-2 shrink-0 empty:hidden">
+              <ShiftStatusBanner
+                compact
+                onViewHistory={() => handleSetCurrentTab('shifts')}
+              />
+            </div>
+          </Suspense>
+        </SilentLazyBoundary>
+      )}
+
       {/* Alert Banner if current tenant is suspended (Authenticated Sessions Only) */}
       {!isDemoSession && currentBusiness?.status === 'suspended' && isSuperAdmin && (
         <div className="bg-rose-900 text-white px-4 py-2 text-xs flex items-center justify-between border-b border-rose-800 shrink-0 z-30">
@@ -1259,6 +1281,34 @@ function PosAppContent() {
           </Suspense>
         </SilentLazyBoundary>
       )}
+
+      {/* Post-Login Personal 4-Digit PIN Setup Prompt for Unset Owners & Super Admins */}
+      {isOwnerPinEligible &&
+        !requiresLegalConsent &&
+        !isOwnerPinLoading &&
+        hasOwnerPin === false &&
+        ownerPinSetupDismissedEpoch !== sessionEpoch && (
+          <SilentLazyBoundary>
+            <Suspense fallback={null}>
+              <OwnerPinModal
+                isOpen={true}
+                mode="setup"
+                businessId={currentBusiness?.id}
+                userEmail={currentUser?.email}
+                roleLabel={currentUser?.role === 'super_admin' ? 'Super Admin' : 'Store Owner'}
+                hasPasskeyHint={ownerPinHasPasskey}
+                onClose={() => setOwnerPinSetupDismissedEpoch(sessionEpoch)}
+                onSuccess={({ updatedAt, emailWarning }) => {
+                  markOwnerPinConfigured(updatedAt);
+                  showToast(
+                    emailWarning || 'Personal 4-digit PIN created and confirmed by email.',
+                    emailWarning ? 'warning' : 'success'
+                  );
+                }}
+              />
+            </Suspense>
+          </SilentLazyBoundary>
+        )}
 
       {/* Controlled PWA Service Worker Update Banner */}
       <AnimatePresence>
