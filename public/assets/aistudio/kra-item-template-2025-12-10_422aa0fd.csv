@@ -1,0 +1,2 @@
+item_name,item_type_code,item_class_code,package_unit_code,quantity_unit_code,origin_nation_code,tax_type_code,default_unit_price,stock_quantity(optional),insurable(optional),bar_code(optional),callback_url(optional),levies(optional)
+[DigitaxSample],2,99020000,NT,U,KE,D,1000,100,FALSE,ITM-001-SMP,https://example.com/callback,CTL

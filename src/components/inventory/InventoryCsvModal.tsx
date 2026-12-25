@@ -8,6 +8,18 @@ import {
 } from '../../utils/inventoryCsv';
 import { getRequiredTierForProductCount } from '../../utils/subscriptionEntitlements';
 import { ModalOverlay } from '../common/MotionPrimitives';
+import { Product } from '../../types';
+
+const AUTO_CATEGORY_PALETTE = [
+  '#2563eb',
+  '#059669',
+  '#d97706',
+  '#7c3aed',
+  '#db2777',
+  '#0891b2',
+  '#4f46e5',
+  '#65a30d',
+];
 
 interface InventoryCsvModalProps {
   isOpen: boolean;
@@ -17,9 +29,11 @@ interface InventoryCsvModalProps {
 export const InventoryCsvModal: React.FC<InventoryCsvModalProps> = ({ isOpen, onClose }) => {
   const {
     products,
+    categories,
     suppliers,
     locations,
     currentLocation,
+    addCategory,
     bulkAddProducts,
     bulkUpdateProducts,
     showToast,
@@ -53,22 +67,34 @@ export const InventoryCsvModal: React.FC<InventoryCsvModalProps> = ({ isOpen, on
       return {
         headers: [] as string[],
         missingRequiredColumns: [] as string[],
+        detectedFormat: 'sokopos' as const,
+        newCategories: [] as string[],
         rows: [] as ParsedCsvProductRow[],
       };
     }
-    return analyzeImportedProductsCsv(csvText, products, suppliers, locations, currentLocation.id);
-  }, [csvText, products, suppliers, locations, currentLocation.id]);
+    return analyzeImportedProductsCsv(
+      csvText,
+      products,
+      suppliers,
+      locations,
+      currentLocation.id,
+      categories
+    );
+  }, [csvText, products, suppliers, locations, currentLocation.id, categories]);
 
   const counts = useMemo(() => {
     let validNew = 0;
     let duplicates = 0;
     let errors = 0;
+    let services = 0;
     parsed.rows.forEach((r) => {
-      if (r.status === 'new') validNew += 1;
-      else if (r.status === 'duplicate') duplicates += 1;
+      if (r.status === 'new') {
+        validNew += 1;
+        if (r.draft.itemTypeCode === '3') services += 1;
+      } else if (r.status === 'duplicate') duplicates += 1;
       else errors += 1;
     });
-    return { validNew, duplicates, errors };
+    return { validNew, duplicates, errors, services };
   }, [parsed.rows]);
 
   const branchStockColumnExample = useMemo(() => {
@@ -94,7 +120,7 @@ export const InventoryCsvModal: React.FC<InventoryCsvModalProps> = ({ isOpen, on
     onClose();
   };
 
-  const handleImportCommit = () => {
+  const handleImportCommit = async () => {
     if (parsed.missingRequiredColumns.length > 0) {
       showToast(
         `Missing required CSV columns: ${parsed.missingRequiredColumns.join(', ')}`,
@@ -108,9 +134,8 @@ export const InventoryCsvModal: React.FC<InventoryCsvModalProps> = ({ isOpen, on
       duplicatePolicy === 'update'
         ? parsed.rows
             .filter((r) => r.status === 'duplicate' && r.matchedProductId)
-            .map((r) => ({
-              id: r.matchedProductId!,
-              updates: {
+            .map((r) => {
+              const updates: Partial<Product> = {
                 name: r.draft.name,
                 category: r.draft.category,
                 supplierId: r.draft.supplierId,
@@ -120,8 +145,16 @@ export const InventoryCsvModal: React.FC<InventoryCsvModalProps> = ({ isOpen, on
                 unit: r.draft.unit,
                 reorderPoint: r.draft.reorderPoint,
                 description: r.draft.description,
-              },
-            }))
+              };
+              // Only overwrite optional KRA/DigiTax fields explicitly present in this CSV row
+              for (const field of r.providedOptionalFields) {
+                (updates as Record<string, unknown>)[field] = r.draft[field];
+              }
+              return {
+                id: r.matchedProductId!,
+                updates,
+              };
+            })
         : [];
 
     if (newDrafts.length === 0 && dupUpdates.length === 0) {
@@ -147,6 +180,43 @@ export const InventoryCsvModal: React.FC<InventoryCsvModalProps> = ({ isOpen, on
         });
         return;
       }
+    }
+
+    // Auto-create any categories referenced by rows that do not exist yet
+    const categoriesToCreate = new Map<string, string>();
+    const activeRows = [
+      ...parsed.rows.filter((r) => r.status === 'new'),
+      ...(duplicatePolicy === 'update'
+        ? parsed.rows.filter((r) => r.status === 'duplicate')
+        : []),
+    ];
+    const existingCatSet = new Set(categories.map((c) => c.trim().toLowerCase()));
+    existingCatSet.add('all');
+    for (const row of activeRows) {
+      const cat = row.draft.category?.trim();
+      if (!cat) continue;
+      const key = cat.toLowerCase();
+      if (!existingCatSet.has(key) && !categoriesToCreate.has(key)) {
+        categoriesToCreate.set(key, cat);
+      }
+    }
+
+    if (categoriesToCreate.size > 0) {
+      const names = Array.from(categoriesToCreate.values());
+      for (let i = 0; i < names.length; i += 1) {
+        try {
+          await addCategory({
+            name: names[i],
+            description: 'Created automatically during CSV import',
+            color: AUTO_CATEGORY_PALETTE[i % AUTO_CATEGORY_PALETTE.length],
+          });
+        } catch {
+          // Ignore duplicate race if category was added concurrently
+        }
+      }
+    }
+
+    if (newDrafts.length > 0) {
       bulkAddProducts(newDrafts);
     }
     if (dupUpdates.length > 0) {
@@ -186,7 +256,7 @@ export const InventoryCsvModal: React.FC<InventoryCsvModalProps> = ({ isOpen, on
                 Import Catalog from CSV
               </h3>
               <p className="text-xs text-slate-600 truncate">
-                Download product template, map stock columns, and bulk-upload SKUs
+                Auto-detects SokoPoS &amp; DigiTax eTIMS headers and creates missing categories
               </p>
             </div>
           </div>
@@ -205,13 +275,17 @@ export const InventoryCsvModal: React.FC<InventoryCsvModalProps> = ({ isOpen, on
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-slate-50 border border-slate-200 rounded-xl p-3.5">
             <div className="text-xs text-slate-700 space-y-1">
               <div className="font-semibold text-slate-900">
-                Required columns:{' '}
-                <span className="font-mono text-blue-700">Name</span>,{' '}
-                <span className="font-mono text-blue-700">Selling Price</span>
+                Required:{' '}
+                <span className="font-mono text-blue-700">Name</span> (or{' '}
+                <span className="font-mono text-blue-700">item_name</span>),{' '}
+                <span className="font-mono text-blue-700">Selling Price</span> (or{' '}
+                <span className="font-mono text-blue-700">default_unit_price</span>)
               </div>
               <p className="text-slate-600 leading-relaxed">
-                Optional: SKU, Barcode, Category, Supplier, Buying Price, Unit (piece, packet, kg,
-                litre, carton, box), Reorder Point, Description, {branchStockColumnExample}.
+                Optional: SKU, Barcode, Category, Supplier, Buying Price, Unit, Reorder Point,
+                Item Type (1/2/3), Tax Code (A–E), Item Class Code, Package/Quantity Unit, Origin
+                Country, Insurable, Levies, {branchStockColumnExample}. Missing categories are
+                auto-created on import.
               </p>
             </div>
             <button
@@ -257,7 +331,7 @@ export const InventoryCsvModal: React.FC<InventoryCsvModalProps> = ({ isOpen, on
                 {fileName ? `Loaded: ${fileName}` : 'Choose a CSV file from your computer'}
               </span>
               <span className="text-xs text-slate-600 mt-0.5">
-                Supports standard UTF-8 CSV exports from Excel or Google Sheets
+                Supports SokoPoS templates and DigiTax KRA item CSV exports
               </span>
               <input
                 type="file"
@@ -276,7 +350,7 @@ export const InventoryCsvModal: React.FC<InventoryCsvModalProps> = ({ isOpen, on
                 rows={6}
                 value={csvText}
                 onChange={(e) => setCsvText(e.target.value)}
-                placeholder={`Name,SKU,Barcode,Category,Buying Price,Selling Price,Unit,${branchStockColumnExample}\nJogoo Maize Meal 2kg,SKU-1042,6161100123456,Flour & Grains,145.00,180.00,packet,25`}
+                placeholder={`Name,SKU,Barcode,Category,Buying Price,Selling Price,Unit,Tax Code,${branchStockColumnExample}\nJogoo Maize Meal 2kg,SKU-1042,6161100123456,Flour & Grains,145.00,180.00,packet,C,25`}
                 className="w-full rounded-xl border border-slate-300 bg-slate-50 p-3 text-xs font-mono text-slate-900 focus:outline-none focus:border-blue-600 focus:bg-white"
               />
             </div>
@@ -302,7 +376,7 @@ export const InventoryCsvModal: React.FC<InventoryCsvModalProps> = ({ isOpen, on
           {parsed.rows.length > 0 && parsed.missingRequiredColumns.length === 0 && (
             <div className="space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                <div className="flex items-center gap-3">
+                <div className="flex flex-wrap items-center gap-2.5">
                   <span className="font-semibold text-emerald-700 tabular-nums">
                     {counts.validNew} new
                   </span>
@@ -312,6 +386,27 @@ export const InventoryCsvModal: React.FC<InventoryCsvModalProps> = ({ isOpen, on
                   <span className="font-semibold text-amber-700 tabular-nums">
                     {counts.duplicates} matching SKU/barcode
                   </span>
+                  {counts.services > 0 && (
+                    <>
+                      <span className="text-slate-400" aria-hidden="true">
+                        ·
+                      </span>
+                      <span className="font-semibold text-slate-700 tabular-nums">
+                        {counts.services} non-stock service{counts.services === 1 ? '' : 's'}
+                      </span>
+                    </>
+                  )}
+                  {parsed.newCategories.length > 0 && (
+                    <>
+                      <span className="text-slate-400" aria-hidden="true">
+                        ·
+                      </span>
+                      <span className="font-semibold text-blue-700 tabular-nums">
+                        {parsed.newCategories.length} new categor
+                        {parsed.newCategories.length === 1 ? 'y' : 'ies'} auto-created
+                      </span>
+                    </>
+                  )}
                   {counts.errors > 0 && (
                     <>
                       <span className="text-slate-400" aria-hidden="true">
@@ -322,6 +417,16 @@ export const InventoryCsvModal: React.FC<InventoryCsvModalProps> = ({ isOpen, on
                       </span>
                     </>
                   )}
+                  <span className="text-slate-400" aria-hidden="true">
+                    ·
+                  </span>
+                  <span className="text-slate-500">
+                    {parsed.detectedFormat === 'digitax'
+                      ? 'DigiTax headers detected'
+                      : parsed.detectedFormat === 'mixed'
+                      ? 'Mixed SokoPoS & DigiTax headers'
+                      : 'SokoPoS headers'}
+                  </span>
                 </div>
 
                 {counts.duplicates > 0 && (
@@ -353,6 +458,9 @@ export const InventoryCsvModal: React.FC<InventoryCsvModalProps> = ({ isOpen, on
                         Product
                       </th>
                       <th scope="col" className="py-2 px-3">
+                        Kind / Tax
+                      </th>
+                      <th scope="col" className="py-2 px-3">
                         SKU
                       </th>
                       <th scope="col" className="py-2 px-3 text-right">
@@ -369,7 +477,20 @@ export const InventoryCsvModal: React.FC<InventoryCsvModalProps> = ({ isOpen, on
                         <td className="py-2 px-3 font-mono tabular-nums text-slate-600">
                           {row.rowNumber}
                         </td>
-                        <td className="py-2 px-3 font-medium text-slate-900">{row.draft.name}</td>
+                        <td className="py-2 px-3 font-medium text-slate-900">
+                          <div>{row.draft.name}</div>
+                          {row.draft.category && row.draft.category !== 'All' && (
+                            <div className="text-[11px] text-slate-500">{row.draft.category}</div>
+                          )}
+                        </td>
+                        <td className="py-2 px-3 text-slate-600 font-mono text-[11px]">
+                          {row.draft.itemTypeCode === '3'
+                            ? 'Service'
+                            : row.draft.itemTypeCode === '1'
+                            ? 'Raw Mat'
+                            : 'Goods'}
+                          {row.draft.taxTypeCode ? ` · ${row.draft.taxTypeCode}` : ''}
+                        </td>
                         <td className="py-2 px-3 font-mono text-slate-700">{row.draft.sku}</td>
                         <td className="py-2 px-3 font-mono tabular-nums text-right text-slate-900">
                           {currentLocation.currency} {row.draft.sellingPrice.toFixed(2)}
@@ -410,7 +531,7 @@ export const InventoryCsvModal: React.FC<InventoryCsvModalProps> = ({ isOpen, on
           </button>
           <button
             type="button"
-            onClick={handleImportCommit}
+            onClick={() => void handleImportCommit()}
             disabled={actionCount === 0}
             className="min-h-[40px] px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold disabled:opacity-50 cursor-pointer focus-visible:outline-2 focus-visible:outline-blue-600"
           >

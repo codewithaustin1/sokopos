@@ -12,15 +12,24 @@ import {
   Loader2,
   AlertCircle,
   RotateCcw,
+  Search,
+  ChevronDown,
+  ChevronUp,
 } from 'lucide-react';
-import { KraTaxTypeCode, Product } from '../types';
+import { KraItemTypeCode, KraTaxTypeCode, Product } from '../types';
 import {
   DEFAULT_KRA_ITEM_CLASS_CODE,
   getExpectedTaxRateForCode,
   isValidKraItemClassCode,
   KRA_ITEM_CLASS_CODE_OPTIONS,
+  KRA_ITEM_TYPE_OPTIONS,
+  KRA_ORIGIN_COUNTRY_OPTIONS,
+  KRA_PACKAGE_UNIT_OPTIONS,
+  KRA_QUANTITY_UNIT_OPTIONS,
   LEGACY_INVALID_KRA_ITEM_CLASS_CODES,
   normalizeKraItemClassCode,
+  normalizeOriginNationCode,
+  parseKraLeviesInput,
 } from '../utils/etimsFiscalMapper';
 import { usePos } from '../context/PosContext';
 import { PackageScannerModal } from './PackageScannerModal';
@@ -87,9 +96,16 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
   const [sellingPrice, setSellingPrice] = useState('130');
   const [unit, setUnit] = useState('packet');
   const [taxTypeCode, setTaxTypeCode] = useState<'AUTO' | KraTaxTypeCode>('AUTO');
+  const [itemTypeCode, setItemTypeCode] = useState<KraItemTypeCode>('2');
   const [itemClassCode, setItemClassCode] = useState('');
+  const [classSearchQuery, setClassSearchQuery] = useState('');
+  const [isClassPickerOpen, setIsClassPickerOpen] = useState(false);
   const [packageUnitCode, setPackageUnitCode] = useState('CT');
   const [quantityUnitCode, setQuantityUnitCode] = useState('U');
+  const [originNationCode, setOriginNationCode] = useState('KE');
+  const [insurableSetting, setInsurableSetting] = useState<'UNSET' | 'TRUE' | 'FALSE'>('UNSET');
+  const [leviesInput, setLeviesInput] = useState('');
+  const [showAdvancedKraOptions, setShowAdvancedKraOptions] = useState(false);
   const [reorderPoint, setReorderPoint] = useState('15');
   const [description, setDescription] = useState('');
   const [initialStocks, setInitialStocks] = useState<Record<string, number>>({});
@@ -118,6 +134,21 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
     );
     return match?.color || null;
   }, [categoryList, category]);
+
+  const filteredKraClassOptions = useMemo(() => {
+    const q = classSearchQuery.trim().toLowerCase();
+    if (!q) return KRA_ITEM_CLASS_CODE_OPTIONS;
+    return KRA_ITEM_CLASS_CODE_OPTIONS.filter(
+      (opt) => opt.code.includes(q) || opt.label.toLowerCase().includes(q)
+    );
+  }, [classSearchQuery]);
+
+  const selectedKraClassLabel = useMemo(() => {
+    if (!itemClassCode) return '';
+    return KRA_ITEM_CLASS_CODE_OPTIONS.find((o) => o.code === itemClassCode)?.label || '';
+  }, [itemClassCode]);
+
+  const isServiceItem = itemTypeCode === '3';
 
   const stopCameraStream = useCallback(() => {
     if (cameraStreamRef.current) {
@@ -195,6 +226,7 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
       setSellingPrice(productToEdit.sellingPrice.toString());
       setUnit(productToEdit.unit);
       setTaxTypeCode(productToEdit.taxTypeCode || 'AUTO');
+      setItemTypeCode(productToEdit.itemTypeCode || '2');
       setItemClassCode(
         productToEdit.itemClassCode &&
           !LEGACY_INVALID_KRA_ITEM_CLASS_CODES.has(
@@ -203,8 +235,22 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
           ? normalizeKraItemClassCode(productToEdit.itemClassCode)
           : ''
       );
-      setPackageUnitCode(productToEdit.packageUnitCode || 'CT');
+      setClassSearchQuery('');
+      setIsClassPickerOpen(false);
+      setPackageUnitCode(productToEdit.packageUnitCode || (productToEdit.itemTypeCode === '3' ? 'NT' : 'CT'));
       setQuantityUnitCode(productToEdit.quantityUnitCode || 'U');
+      const editOrigin = normalizeOriginNationCode(productToEdit.originNationCode) || 'KE';
+      const editLevies = Array.isArray(productToEdit.levies) ? productToEdit.levies.join(', ') : '';
+      const editInsurable: 'UNSET' | 'TRUE' | 'FALSE' =
+        productToEdit.insurable === true
+          ? 'TRUE'
+          : productToEdit.insurable === false
+          ? 'FALSE'
+          : 'UNSET';
+      setOriginNationCode(editOrigin);
+      setLeviesInput(editLevies);
+      setInsurableSetting(editInsurable);
+      setShowAdvancedKraOptions(editOrigin !== 'KE' || Boolean(editLevies) || editInsurable !== 'UNSET');
       setReorderPoint(productToEdit.reorderPoint.toString());
       setDescription(productToEdit.description || '');
       setInitialStocks(productToEdit.stockByLocation);
@@ -223,6 +269,7 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
       setSellingPrice(String(initialDraftProduct.sellingPrice ?? 150));
       setUnit(initialDraftProduct.unit || 'packet');
       setTaxTypeCode(initialDraftProduct.taxTypeCode || 'AUTO');
+      setItemTypeCode(initialDraftProduct.itemTypeCode || '2');
       setItemClassCode(
         initialDraftProduct.itemClassCode &&
           !LEGACY_INVALID_KRA_ITEM_CLASS_CODES.has(
@@ -231,8 +278,22 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
           ? normalizeKraItemClassCode(initialDraftProduct.itemClassCode)
           : ''
       );
-      setPackageUnitCode(initialDraftProduct.packageUnitCode || 'CT');
+      setClassSearchQuery('');
+      setIsClassPickerOpen(false);
+      setPackageUnitCode(initialDraftProduct.packageUnitCode || (initialDraftProduct.itemTypeCode === '3' ? 'NT' : 'CT'));
       setQuantityUnitCode(initialDraftProduct.quantityUnitCode || 'U');
+      const draftOrigin = normalizeOriginNationCode(initialDraftProduct.originNationCode) || 'KE';
+      const draftLevies = Array.isArray(initialDraftProduct.levies) ? initialDraftProduct.levies.join(', ') : '';
+      const draftInsurable: 'UNSET' | 'TRUE' | 'FALSE' =
+        initialDraftProduct.insurable === true
+          ? 'TRUE'
+          : initialDraftProduct.insurable === false
+          ? 'FALSE'
+          : 'UNSET';
+      setOriginNationCode(draftOrigin);
+      setLeviesInput(draftLevies);
+      setInsurableSetting(draftInsurable);
+      setShowAdvancedKraOptions(draftOrigin !== 'KE' || Boolean(draftLevies) || draftInsurable !== 'UNSET');
       setReorderPoint(String(initialDraftProduct.reorderPoint ?? 15));
       setDescription(initialDraftProduct.description || '');
       setInitialStocks(
@@ -254,9 +315,16 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
       setSellingPrice('150');
       setUnit('packet');
       setTaxTypeCode('AUTO');
+      setItemTypeCode('2');
       setItemClassCode('');
+      setClassSearchQuery('');
+      setIsClassPickerOpen(false);
       setPackageUnitCode('CT');
       setQuantityUnitCode('U');
+      setOriginNationCode('KE');
+      setLeviesInput('');
+      setInsurableSetting('UNSET');
+      setShowAdvancedKraOptions(false);
       setReorderPoint('20');
       setDescription('');
       setAiPopulatedNotice(null);
@@ -509,6 +577,15 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
       return;
     }
 
+    const normalizedOrigin = normalizeOriginNationCode(originNationCode) || 'KE';
+    const parsedLevies = parseKraLeviesInput(leviesInput);
+    const resolvedInsurable =
+      insurableSetting === 'TRUE' ? true : insurableSetting === 'FALSE' ? false : undefined;
+    const effectiveStocks = isServiceItem
+      ? locations.reduce<Record<string, number>>((acc, loc) => ({ ...acc, [loc.id]: 0 }), {})
+      : initialStocks;
+    const effectiveReorder = isServiceItem ? 0 : reorder;
+
     if (productToEdit) {
       updateProduct(productToEdit.id, {
         name,
@@ -520,14 +597,18 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
         unit,
         ...(explicitRate !== undefined ? { taxRate: explicitRate } : {}),
         taxTypeCode: resolvedExplicitCode,
+        itemTypeCode,
         itemClassCode: cleanedItemClassCode || '',
-        packageUnitCode: packageUnitCode || 'CT',
+        packageUnitCode: packageUnitCode || (isServiceItem ? 'NT' : 'CT'),
         quantityUnitCode: quantityUnitCode || 'U',
-        reorderPoint: reorder,
+        originNationCode: normalizedOrigin,
+        ...(resolvedInsurable !== undefined ? { insurable: resolvedInsurable } : { insurable: undefined }),
+        levies: parsedLevies,
+        reorderPoint: effectiveReorder,
         description: description || '',
         supplierId: supplierId || null,
         supplierName: suppName,
-        stockByLocation: initialStocks,
+        stockByLocation: effectiveStocks,
         ...photoPatch,
       });
     } else {
@@ -542,14 +623,18 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
         unit,
         taxRate: explicitRate !== undefined ? explicitRate : 0.16,
         taxTypeCode: resolvedExplicitCode,
+        itemTypeCode,
         itemClassCode: cleanedItemClassCode || undefined,
-        packageUnitCode: packageUnitCode || 'CT',
+        packageUnitCode: packageUnitCode || (isServiceItem ? 'NT' : 'CT'),
         quantityUnitCode: quantityUnitCode || 'U',
-        reorderPoint: reorder,
+        originNationCode: normalizedOrigin,
+        ...(resolvedInsurable !== undefined ? { insurable: resolvedInsurable } : {}),
+        ...(parsedLevies.length > 0 ? { levies: parsedLevies } : {}),
+        reorderPoint: effectiveReorder,
         description: description || '',
         supplierId: supplierId || null,
         supplierName: suppName,
-        stockByLocation: initialStocks,
+        stockByLocation: effectiveStocks,
         ...photoPatch,
       });
     }
@@ -920,7 +1005,7 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
           </div>
 
           {/* KRA eTIMS Fiscal Classification & Units */}
-          <div className="p-3 bg-slate-50 border border-slate-200 rounded-xl space-y-2.5">
+          <div className="p-3 bg-slate-50 border border-slate-200 rounded-xl space-y-3">
             <div className="flex items-center justify-between gap-2">
               <span className="inline-flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-slate-500">
                 <FileCheck className="w-3.5 h-3.5 text-blue-600" />
@@ -937,10 +1022,143 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
               )}
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+            {/* What Kind? 3-card radio selector */}
+            <div className="space-y-1.5">
+              <span className="block text-[11px] font-semibold text-slate-600">
+                What kind?
+              </span>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2" role="radiogroup" aria-label="Item kind">
+                {KRA_ITEM_TYPE_OPTIONS.map((opt) => {
+                  const active = itemTypeCode === opt.code;
+                  return (
+                    <button
+                      key={opt.code}
+                      type="button"
+                      role="radio"
+                      aria-checked={active}
+                      onClick={() => {
+                        setItemTypeCode(opt.code);
+                        if (opt.code === '3' && packageUnitCode === 'CT') {
+                          setPackageUnitCode('NT');
+                        } else if (opt.code !== '3' && packageUnitCode === 'NT') {
+                          setPackageUnitCode('CT');
+                        }
+                      }}
+                      className={`text-left px-2.5 py-2 rounded-lg border transition cursor-pointer flex items-start gap-2 ${
+                        active
+                          ? 'bg-blue-50/70 border-blue-600 text-slate-900'
+                          : 'bg-white border-slate-200 hover:border-slate-300 text-slate-700'
+                      }`}
+                    >
+                      <span
+                        className={`mt-0.5 w-3.5 h-3.5 rounded-full border flex items-center justify-center shrink-0 ${
+                          active ? 'border-blue-600' : 'border-slate-300'
+                        }`}
+                        aria-hidden="true"
+                      >
+                        {active && <span className="w-1.5 h-1.5 rounded-full bg-blue-600" />}
+                      </span>
+                      <span className="min-w-0">
+                        <span className="block text-xs font-semibold leading-tight">{opt.label}</span>
+                        <span className="block text-[10px] text-slate-500 mt-0.5">{opt.description}</span>
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Searchable KRA Classification Picker + Direct Manual Code */}
+            <div className="grid grid-cols-1 sm:grid-cols-[1fr_140px] gap-2.5">
+              <div className="relative">
+                <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                  Classification (search common KRA codes)
+                </label>
+                <div className="relative">
+                  <Search
+                    className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none"
+                    aria-hidden="true"
+                  />
+                  <input
+                    type="text"
+                    value={classSearchQuery}
+                    onFocus={() => setIsClassPickerOpen(true)}
+                    onBlur={() => window.setTimeout(() => setIsClassPickerOpen(false), 150)}
+                    onChange={(e) => {
+                      setClassSearchQuery(e.target.value);
+                      setIsClassPickerOpen(true);
+                    }}
+                    placeholder={
+                      selectedKraClassLabel
+                        ? `${itemClassCode} · ${selectedKraClassLabel}`
+                        : 'Search e.g. dairy, hardware, pharmacy, service...'
+                    }
+                    className="w-full bg-white border border-slate-300 rounded-lg pl-8 pr-2.5 py-1.5 text-xs text-slate-800 placeholder:text-slate-400"
+                  />
+                </div>
+                {isClassPickerOpen && (
+                  <div className="absolute z-20 left-0 right-0 mt-1 max-h-48 overflow-y-auto bg-white border border-slate-200 rounded-lg shadow-lg divide-y divide-slate-100">
+                    <button
+                      type="button"
+                      onMouseDown={(e) => {
+                        e.preventDefault();
+                        setItemClassCode('');
+                        setClassSearchQuery('');
+                        setIsClassPickerOpen(false);
+                      }}
+                      className="w-full text-left px-3 py-1.5 text-xs text-slate-600 hover:bg-slate-50 cursor-pointer"
+                    >
+                      Auto (Category Rule / {DEFAULT_KRA_ITEM_CLASS_CODE})
+                    </button>
+                    {filteredKraClassOptions.length === 0 ? (
+                      <div className="px-3 py-2 text-xs text-slate-500">
+                        No presets matched. Enter an 8–10 digit code directly.
+                      </div>
+                    ) : (
+                      filteredKraClassOptions.map((opt) => (
+                        <button
+                          key={opt.code}
+                          type="button"
+                          onMouseDown={(e) => {
+                            e.preventDefault();
+                            setItemClassCode(opt.code);
+                            setClassSearchQuery('');
+                            setIsClassPickerOpen(false);
+                          }}
+                          className={`w-full text-left px-3 py-1.5 text-xs hover:bg-blue-50 cursor-pointer flex items-center justify-between gap-2 ${
+                            itemClassCode === opt.code ? 'bg-blue-50/70 font-semibold text-blue-800' : 'text-slate-800'
+                          }`}
+                        >
+                          <span className="truncate">{opt.label}</span>
+                          <span className="font-mono text-[10px] text-slate-500 shrink-0">{opt.code}</span>
+                        </button>
+                      ))
+                    )}
+                  </div>
+                )}
+              </div>
+
               <div>
                 <label className="block text-[11px] font-semibold text-slate-600 mb-1">
-                  KRA Tax Class
+                  KRA Code (optional)
+                </label>
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  maxLength={10}
+                  value={itemClassCode}
+                  onChange={(e) => setItemClassCode(e.target.value.replace(/[^\d]/g, '').slice(0, 10))}
+                  placeholder={DEFAULT_KRA_ITEM_CLASS_CODE}
+                  className="w-full bg-white border border-slate-300 rounded-lg px-2.5 py-1.5 text-xs font-mono font-semibold text-slate-800 placeholder:text-slate-400"
+                />
+              </div>
+            </div>
+
+            {/* Tax Code & Sold As ([Packaging] of [Unit]) */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              <div>
+                <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                  KRA Tax Code
                 </label>
                 <select
                   value={taxTypeCode}
@@ -958,89 +1176,119 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
 
               <div>
                 <label className="block text-[11px] font-semibold text-slate-600 mb-1">
-                  Package Code
+                  Sold As
                 </label>
-                <select
-                  value={packageUnitCode}
-                  onChange={(e) => setPackageUnitCode(e.target.value)}
-                  className="w-full bg-white border border-slate-300 rounded-lg px-2.5 py-1.5 text-xs font-mono font-semibold text-slate-800"
-                >
-                  <option value="CT">CT · Carton / Piece</option>
-                  <option value="BG">BG · Bag / Sack</option>
-                  <option value="PK">PK · Packet / Pouch</option>
-                  <option value="BX">BX · Box / Case</option>
-                  <option value="BO">BO · Bottle</option>
-                </select>
-              </div>
-
-              <div>
-                <label className="block text-[11px] font-semibold text-slate-600 mb-1">
-                  Quantity Unit Code
-                </label>
-                <select
-                  value={quantityUnitCode}
-                  onChange={(e) => setQuantityUnitCode(e.target.value)}
-                  className="w-full bg-white border border-slate-300 rounded-lg px-2.5 py-1.5 text-xs font-mono font-semibold text-slate-800"
-                >
-                  <option value="U">U · Unit / Each</option>
-                  <option value="KG">KG · Kilogram</option>
-                  <option value="L">L · Litre</option>
-                  <option value="M">M · Metre</option>
-                  <option value="G">G · Gram</option>
-                </select>
-              </div>
-            </div>
-
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-1">
-              <div>
-                <label className="block text-[11px] font-semibold text-slate-600 mb-1">
-                  Item Class Preset (KRA eTIMS)
-                </label>
-                <select
-                  value={
-                    KRA_ITEM_CLASS_CODE_OPTIONS.some((o) => o.code === itemClassCode)
-                      ? itemClassCode
-                      : itemClassCode
-                      ? 'CUSTOM'
-                      : ''
-                  }
-                  onChange={(e) => {
-                    const val = e.target.value;
-                    if (val === 'CUSTOM') return;
-                    setItemClassCode(val);
-                  }}
-                  className="w-full bg-white border border-slate-300 rounded-lg px-2.5 py-1.5 text-xs font-semibold text-slate-800"
-                >
-                  <option value="">Auto (Category Rule / {DEFAULT_KRA_ITEM_CLASS_CODE})</option>
-                  {KRA_ITEM_CLASS_CODE_OPTIONS.map((opt) => (
-                    <option key={opt.code} value={opt.code}>
-                      {opt.code} · {opt.label}
-                    </option>
-                  ))}
-                  {itemClassCode &&
-                    !KRA_ITEM_CLASS_CODE_OPTIONS.some((o) => o.code === itemClassCode) && (
-                      <option value="CUSTOM">Custom ({itemClassCode})</option>
+                <div className="flex items-center gap-1.5">
+                  <select
+                    aria-label="Packaging unit"
+                    value={packageUnitCode}
+                    onChange={(e) => setPackageUnitCode(e.target.value)}
+                    className="flex-1 min-w-0 bg-white border border-slate-300 rounded-lg px-2 py-1.5 text-xs font-mono font-semibold text-slate-800"
+                  >
+                    {KRA_PACKAGE_UNIT_OPTIONS.map((opt) => (
+                      <option key={opt.code} value={opt.code}>
+                        {opt.label}
+                      </option>
+                    ))}
+                    {!KRA_PACKAGE_UNIT_OPTIONS.some((o) => o.code === packageUnitCode) && (
+                      <option value={packageUnitCode}>{packageUnitCode}</option>
                     )}
-                </select>
-              </div>
-
-              <div>
-                <label className="block text-[11px] font-semibold text-slate-600 mb-1">
-                  Item Class Code (item_class_code)
-                </label>
-                <input
-                  type="text"
-                  inputMode="numeric"
-                  maxLength={10}
-                  value={itemClassCode}
-                  onChange={(e) => setItemClassCode(e.target.value.replace(/[^\d]/g, '').slice(0, 10))}
-                  placeholder={`Default: ${DEFAULT_KRA_ITEM_CLASS_CODE}`}
-                  className="w-full bg-white border border-slate-300 rounded-lg px-2.5 py-1.5 text-xs font-mono font-semibold text-slate-800 placeholder:text-slate-400"
-                />
+                  </select>
+                  <span className="text-[11px] italic text-slate-500 shrink-0">of</span>
+                  <select
+                    aria-label="Quantity unit"
+                    value={quantityUnitCode}
+                    onChange={(e) => setQuantityUnitCode(e.target.value)}
+                    className="flex-1 min-w-0 bg-white border border-slate-300 rounded-lg px-2 py-1.5 text-xs font-mono font-semibold text-slate-800"
+                  >
+                    {KRA_QUANTITY_UNIT_OPTIONS.map((opt) => (
+                      <option key={opt.code} value={opt.code}>
+                        {opt.label}
+                      </option>
+                    ))}
+                    {!KRA_QUANTITY_UNIT_OPTIONS.some((o) => o.code === quantityUnitCode) && (
+                      <option value={quantityUnitCode}>{quantityUnitCode}</option>
+                    )}
+                  </select>
+                </div>
               </div>
             </div>
+
+            {/* Collapsible Optional Origin / Levies / Insurable */}
+            <div className="pt-1 border-t border-slate-200/80">
+              <button
+                type="button"
+                onClick={() => setShowAdvancedKraOptions((prev) => !prev)}
+                className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-blue-700 hover:text-blue-800 cursor-pointer"
+              >
+                {showAdvancedKraOptions ? (
+                  <ChevronUp className="w-3.5 h-3.5" aria-hidden="true" />
+                ) : (
+                  <ChevronDown className="w-3.5 h-3.5" aria-hidden="true" />
+                )}
+                <span>
+                  {showAdvancedKraOptions
+                    ? 'Hide country, levies & insurance options'
+                    : '+ Country, levies & insurance options'}
+                </span>
+              </button>
+
+              {showAdvancedKraOptions && (
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 mt-2.5">
+                  <div>
+                    <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                      Country of Origin
+                    </label>
+                    <select
+                      value={
+                        KRA_ORIGIN_COUNTRY_OPTIONS.some((o) => o.code === originNationCode)
+                          ? originNationCode
+                          : 'KE'
+                      }
+                      onChange={(e) => setOriginNationCode(e.target.value)}
+                      className="w-full bg-white border border-slate-300 rounded-lg px-2 py-1.5 text-xs font-semibold text-slate-800"
+                    >
+                      {KRA_ORIGIN_COUNTRY_OPTIONS.map((opt) => (
+                        <option key={opt.code} value={opt.code}>
+                          {opt.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                      Levies (optional)
+                    </label>
+                    <input
+                      type="text"
+                      value={leviesInput}
+                      onChange={(e) => setLeviesInput(e.target.value)}
+                      placeholder="e.g. CTL"
+                      className="w-full bg-white border border-slate-300 rounded-lg px-2.5 py-1.5 text-xs font-mono text-slate-800 placeholder:text-slate-400"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                      Insurable (optional)
+                    </label>
+                    <select
+                      value={insurableSetting}
+                      onChange={(e) => setInsurableSetting(e.target.value as 'UNSET' | 'TRUE' | 'FALSE')}
+                      className="w-full bg-white border border-slate-300 rounded-lg px-2 py-1.5 text-xs font-semibold text-slate-800"
+                    >
+                      <option value="UNSET">Not specified</option>
+                      <option value="FALSE">No (FALSE)</option>
+                      <option value="TRUE">Yes (TRUE)</option>
+                    </select>
+                  </div>
+                </div>
+              )}
+            </div>
+
             <p className="text-[10px] text-slate-500">
-              Leave blank to inherit the matching category tax rule or default 10-digit DigiTax code ({DEFAULT_KRA_ITEM_CLASS_CODE}).
+              Leave classification blank to inherit the category tax rule or default code ({DEFAULT_KRA_ITEM_CLASS_CODE}). Optional fields are only forwarded to DigiTax when provided.
             </p>
           </div>
 
@@ -1099,33 +1347,41 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
               <span className="text-[11px] font-bold uppercase tracking-wider text-slate-400">
                 Multi-Location Initial Stock Counts
               </span>
-              <span className="text-[10px] text-slate-500">Cloud synched</span>
+              <span className="text-[10px] text-slate-500">
+                {isServiceItem ? 'Not tracked for Services' : 'Cloud synched'}
+              </span>
             </div>
 
-            <div className="grid grid-cols-2 gap-2">
-              {locations.map((loc) => (
-                <div key={loc.id} className="bg-white p-2 rounded-lg border border-slate-200">
-                  <span className="text-[11px] font-bold text-slate-800 block truncate">
-                    {loc.name}
-                  </span>
-                  <div className="flex items-center gap-2 mt-1">
-                    <span className="text-[10px] text-slate-400">Units:</span>
-                    <input
-                      type="number"
-                      min="0"
-                      value={initialStocks[loc.id] ?? 0}
-                      onChange={(e) =>
-                        setInitialStocks({
-                          ...initialStocks,
-                          [loc.id]: parseInt(e.target.value, 10) || 0,
-                        })
-                      }
-                      className="w-20 bg-slate-50 border border-slate-300 rounded px-2 py-1 text-xs font-mono font-bold"
-                    />
+            {isServiceItem ? (
+              <p className="text-xs text-slate-600 bg-white border border-slate-200 rounded-lg px-3 py-2.5">
+                Inventory tracking and DigiTax stock adjustments are skipped automatically for Service items (<span className="font-mono">item_type_code = 3</span>).
+              </p>
+            ) : (
+              <div className="grid grid-cols-2 gap-2">
+                {locations.map((loc) => (
+                  <div key={loc.id} className="bg-white p-2 rounded-lg border border-slate-200">
+                    <span className="text-[11px] font-bold text-slate-800 block truncate">
+                      {loc.name}
+                    </span>
+                    <div className="flex items-center gap-2 mt-1">
+                      <span className="text-[10px] text-slate-400">Units:</span>
+                      <input
+                        type="number"
+                        min="0"
+                        value={initialStocks[loc.id] ?? 0}
+                        onChange={(e) =>
+                          setInitialStocks({
+                            ...initialStocks,
+                            [loc.id]: parseInt(e.target.value, 10) || 0,
+                          })
+                        }
+                        className="w-20 bg-slate-50 border border-slate-300 rounded px-2 py-1 text-xs font-mono font-bold"
+                      />
+                    </div>
                   </div>
-                </div>
-              ))}
-            </div>
+                ))}
+              </div>
+            )}
           </div>
 
           {/* Footer Submit */}

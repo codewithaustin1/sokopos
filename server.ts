@@ -170,9 +170,13 @@ import {
   isValidKraItemClassCode,
   LEGACY_INVALID_KRA_ITEM_CLASS_CODES,
   normalizeKraItemClassCode,
+  normalizeKraItemTypeCode,
+  normalizeOriginNationCode,
+  parseKraLeviesInput,
   resolveEffectiveKraItemClassCode,
   resolveKraTaxTypeCode,
   roundCurrency2,
+  toDigitaxItemPayload,
   VALID_KRA_TAX_CODES,
   verifyDigitaxCreditNotePayloadServerSide,
   verifyDigitaxSalePayloadServerSide,
@@ -10605,10 +10609,24 @@ Extract:
         productItemClassCode: rawItemClassCode,
       });
 
-      const isStockItem = body.is_stock_item !== false;
+      const rawItemType = body.item_type_code;
+      const hasRawItemType = rawItemType !== undefined && rawItemType !== null && String(rawItemType).trim() !== '';
+      const normalizedItemType = hasRawItemType ? normalizeKraItemTypeCode(rawItemType) : '2';
+      if (hasRawItemType && !normalizedItemType) {
+        return res.status(422).json({
+          error: 'Invalid item_type_code. Expected 1 (Raw Material), 2 (Finished Product), or 3 (Service).',
+          code: 'FISCAL_VALIDATION_FAILED',
+        });
+      }
+
+      const isService = normalizedItemType === '3';
+      const isStockItem = isService ? false : body.is_stock_item !== false;
       const rawStockQty = body.stock_quantity;
       const hasStockQty =
-        rawStockQty !== undefined && rawStockQty !== null && String(rawStockQty).trim() !== '';
+        isStockItem &&
+        rawStockQty !== undefined &&
+        rawStockQty !== null &&
+        String(rawStockQty).trim() !== '';
       const parsedStockQty = hasStockQty ? Number(rawStockQty) : 0;
       if (hasStockQty && (!Number.isFinite(parsedStockQty) || parsedStockQty < 0)) {
         return res.status(422).json({
@@ -10617,22 +10635,24 @@ Extract:
         });
       }
 
-      const cleanPayload: Record<string, any> = {
+      const cleanPayload = toDigitaxItemPayload({
         item_name: itemName,
         item_class_code: effectiveItemClassCode,
-        item_type_code: ['1', '2', '3'].includes(String(body.item_type_code))
-          ? String(body.item_type_code)
-          : '2',
+        item_type_code: normalizedItemType || '2',
         tax_type_code: taxTypeCode,
-        origin_nation_code: String(body.origin_nation_code || 'KE').toUpperCase().slice(0, 4),
-        package_unit_code: String(body.package_unit_code || 'CT').slice(0, 8),
-        quantity_unit_code: String(body.quantity_unit_code || 'U').slice(0, 8),
-        default_unit_price: Math.round((defaultUnitPrice + Number.EPSILON) * 100) / 100,
+        origin_nation_code: normalizeOriginNationCode(body.origin_nation_code) || 'KE',
+        package_unit_code: body.package_unit_code,
+        quantity_unit_code: body.quantity_unit_code,
+        default_unit_price: defaultUnitPrice,
         is_stock_item: isStockItem,
-        ...(isStockItem && hasStockQty
-          ? { stock_quantity: Math.round((parsedStockQty + Number.EPSILON) * 100) / 100 }
-          : {}),
-      };
+        ...(isStockItem && hasStockQty ? { stock_quantity: parsedStockQty } : {}),
+        bar_code: typeof body.bar_code === 'string' ? body.bar_code : undefined,
+        ...(typeof body.insurable === 'boolean' ? { insurable: body.insurable } : {}),
+        levies:
+          Array.isArray(body.levies) || typeof body.levies === 'string'
+            ? parseKraLeviesInput(body.levies)
+            : undefined,
+      });
 
       const response = await fetch(`${DIGITAX_BASE_URL}/items`, {
         method: 'POST',

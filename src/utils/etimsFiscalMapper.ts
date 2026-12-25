@@ -1,6 +1,7 @@
 import type {
   BusinessTaxSettings,
   CartItem,
+  KraItemTypeCode,
   KraTaxTypeCode,
   PaymentMethod,
   Product,
@@ -35,9 +36,191 @@ export const KRA_ITEM_CLASS_CODE_OPTIONS: readonly KraItemClassOption[] = [
   { code: '9901200000', label: 'Zero-Rated Goods' },
   { code: '9902200000', label: 'Zero-Rated Services' },
   { code: '5000000000', label: 'Food, Beverage & Tobacco' },
+  { code: '5013170000', label: 'Dairy & Fresh Milk Products' },
+  { code: '5018190000', label: 'Bread, Flour & Bakery Goods' },
+  { code: '5020220000', label: 'Soft Drinks, Water & Juices' },
+  { code: '5110000000', label: 'Pharmacy, Medicine & Healthcare' },
   { code: '5310000000', label: 'Clothing & Apparel' },
+  { code: '5313160000', label: 'Personal Care, Soap & Cosmetics' },
+  { code: '3011160000', label: 'Hardware, Cement & Building Materials' },
+  { code: '4321000000', label: 'Electronics, Phones & Computers' },
+  { code: '4412000000', label: 'Stationery & Office Supplies' },
+  { code: '1510150000', label: 'Fuel, Gas & Lubricants' },
+  { code: '1017000000', label: 'Agricultural Inputs & Fertilizers' },
   { code: '8116000000', label: 'IT & Software Services' },
+  { code: '7210000000', label: 'Repair, Maintenance & Labour Services' },
 ] as const;
+
+export interface KraItemTypeOption {
+  code: KraItemTypeCode;
+  label: string;
+  description: string;
+}
+
+export const KRA_ITEM_TYPE_OPTIONS: readonly KraItemTypeOption[] = [
+  { code: '1', label: 'Raw Material', description: 'Used in production' },
+  { code: '2', label: 'Finished Product', description: 'Carries stock' },
+  { code: '3', label: 'Service', description: 'No inventory' },
+] as const;
+
+export interface KraCodeLabelOption {
+  code: string;
+  label: string;
+}
+
+export const KRA_PACKAGE_UNIT_OPTIONS: readonly KraCodeLabelOption[] = [
+  { code: 'NT', label: 'NT · None / Unpackaged' },
+  { code: 'CT', label: 'CT · Carton / Piece' },
+  { code: 'PK', label: 'PK · Packet / Pouch' },
+  { code: 'BG', label: 'BG · Bag / Sack' },
+  { code: 'BX', label: 'BX · Box / Case' },
+  { code: 'BO', label: 'BO · Bottle' },
+] as const;
+
+export const KRA_QUANTITY_UNIT_OPTIONS: readonly KraCodeLabelOption[] = [
+  { code: 'U', label: 'U · Unit / Each' },
+  { code: 'KG', label: 'KG · Kilogram' },
+  { code: 'G', label: 'G · Gram' },
+  { code: 'L', label: 'L · Litre' },
+  { code: 'ML', label: 'ML · Millilitre' },
+  { code: 'M', label: 'M · Metre' },
+] as const;
+
+export const KRA_ORIGIN_COUNTRY_OPTIONS: readonly KraCodeLabelOption[] = [
+  { code: 'KE', label: 'Kenya (KE)' },
+  { code: 'UG', label: 'Uganda (UG)' },
+  { code: 'TZ', label: 'Tanzania (TZ)' },
+  { code: 'RW', label: 'Rwanda (RW)' },
+  { code: 'CN', label: 'China (CN)' },
+  { code: 'IN', label: 'India (IN)' },
+  { code: 'AE', label: 'UAE (AE)' },
+  { code: 'ZA', label: 'South Africa (ZA)' },
+  { code: 'GB', label: 'United Kingdom (GB)' },
+  { code: 'US', label: 'United States (US)' },
+] as const;
+
+export function normalizeKraItemTypeCode(val?: string | number | null): KraItemTypeCode | undefined {
+  if (val === null || val === undefined) return undefined;
+  const cleaned = String(val).trim().toLowerCase();
+  if (!cleaned) return undefined;
+  if (cleaned === '1' || cleaned === 'raw' || cleaned.includes('raw material')) return '1';
+  if (
+    cleaned === '2' ||
+    cleaned === 'finished' ||
+    cleaned.includes('finished product') ||
+    cleaned === 'product' ||
+    cleaned === 'goods' ||
+    cleaned === 'good'
+  ) {
+    return '2';
+  }
+  if (cleaned === '3' || cleaned.includes('service')) return '3';
+  return undefined;
+}
+
+export function isServiceProduct(product?: Pick<Product, 'itemTypeCode'> | null): boolean {
+  return product?.itemTypeCode === '3';
+}
+
+export function normalizeOriginNationCode(code?: string | null): string | undefined {
+  const cleaned = String(code ?? '')
+    .trim()
+    .toUpperCase()
+    .replace(/[^A-Z]/g, '');
+  if (!cleaned) return undefined;
+  if (/^[A-Z]{2,3}$/.test(cleaned)) return cleaned;
+  return undefined;
+}
+
+export function parseKraLeviesInput(raw?: string | string[] | null): string[] {
+  if (!raw) return [];
+  const parts = Array.isArray(raw) ? raw : String(raw).split(/[;|,]+/);
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const part of parts) {
+    const token = String(part ?? '')
+      .trim()
+      .toUpperCase()
+      .replace(/[^A-Z0-9_-]/g, '')
+      .slice(0, 16);
+    if (!token || seen.has(token)) continue;
+    seen.add(token);
+    out.push(token);
+    if (out.length >= 10) break;
+  }
+  return out;
+}
+
+export interface DigitaxItemPayload {
+  item_name: string;
+  item_class_code: string;
+  item_type_code: KraItemTypeCode;
+  tax_type_code: KraTaxTypeCode;
+  origin_nation_code: string;
+  package_unit_code: string;
+  quantity_unit_code: string;
+  default_unit_price: number;
+  is_stock_item: boolean;
+  stock_quantity?: number;
+  bar_code?: string;
+  insurable?: boolean;
+  levies?: string[];
+}
+
+export function toDigitaxItemPayload(params: {
+  item_name: string;
+  tax_type_code: KraTaxTypeCode;
+  default_unit_price: number;
+  item_class_code?: string | null;
+  rule_item_class_code?: string | null;
+  item_type_code?: string | number | null;
+  origin_nation_code?: string | null;
+  package_unit_code?: string | null;
+  quantity_unit_code?: string | null;
+  is_stock_item?: boolean;
+  stock_quantity?: number;
+  bar_code?: string | null;
+  insurable?: boolean;
+  levies?: string[] | string | null;
+}): DigitaxItemPayload {
+  const itemTypeCode: KraItemTypeCode =
+    normalizeKraItemTypeCode(params.item_type_code) || '2';
+  const isService = itemTypeCode === '3';
+  const isStockItem = isService ? false : (params.is_stock_item ?? true);
+  const rawStockQty = params.stock_quantity;
+  const hasStockQty =
+    isStockItem && rawStockQty !== undefined && rawStockQty !== null && Number.isFinite(Number(rawStockQty));
+  const safeStockQty = hasStockQty
+    ? Math.max(0, roundCurrency2(Number(rawStockQty)))
+    : undefined;
+  const cleanBarcode = String(params.bar_code ?? '').trim().slice(0, 64);
+  const cleanLevies = parseKraLeviesInput(params.levies);
+  const originNationCode = normalizeOriginNationCode(params.origin_nation_code) || 'KE';
+  const packageUnitCode =
+    String(params.package_unit_code ?? '').trim().toUpperCase().slice(0, 8) ||
+    (isService ? 'NT' : 'CT');
+  const quantityUnitCode =
+    String(params.quantity_unit_code ?? '').trim().toUpperCase().slice(0, 8) || 'U';
+
+  return {
+    item_name: String(params.item_name ?? '').trim().slice(0, 180),
+    item_class_code: resolveEffectiveKraItemClassCode({
+      productItemClassCode: params.item_class_code,
+      ruleItemClassCode: params.rule_item_class_code,
+    }),
+    item_type_code: itemTypeCode,
+    tax_type_code: params.tax_type_code,
+    origin_nation_code: originNationCode,
+    package_unit_code: packageUnitCode,
+    quantity_unit_code: quantityUnitCode,
+    default_unit_price: roundCurrency2(Math.max(0, Number(params.default_unit_price) || 0)),
+    is_stock_item: isStockItem,
+    ...(safeStockQty !== undefined ? { stock_quantity: safeStockQty } : {}),
+    ...(cleanBarcode ? { bar_code: cleanBarcode } : {}),
+    ...(typeof params.insurable === 'boolean' ? { insurable: params.insurable } : {}),
+    ...(cleanLevies.length > 0 ? { levies: cleanLevies } : {}),
+  };
+}
 
 export function normalizeKraItemClassCode(code?: string | null): string {
   return String(code ?? '').trim().replace(/\s+/g, '');

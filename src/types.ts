@@ -187,6 +187,7 @@ export interface TaxRule {
 }
 
 export type KraTaxTypeCode = 'A' | 'B' | 'C' | 'D' | 'E';
+export type KraItemTypeCode = '1' | '2' | '3';
 
 export interface BusinessTaxSettings {
   taxLabel: string; // "VAT", "GST", "Sales Tax"
@@ -544,9 +545,13 @@ export interface Product {
   digitaxItemId?: string;
   etimsItemCode?: string;
   taxTypeCode?: KraTaxTypeCode;
+  itemTypeCode?: KraItemTypeCode;
   itemClassCode?: string;
   packageUnitCode?: string;
   quantityUnitCode?: string;
+  originNationCode?: string;
+  insurable?: boolean;
+  levies?: string[];
   digitaxSyncedAt?: string;
   digitaxSyncedEnv?: 'sandbox' | 'production';
   digitaxSyncedBranchId?: string;

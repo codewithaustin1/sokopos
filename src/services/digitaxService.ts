@@ -22,9 +22,11 @@ import {
   buildDigitaxSalePayload,
   DigitaxCreditNotePayload,
   DigitaxSalePayload,
+  isServiceProduct,
   resolveEffectiveKraItemClassCode,
   resolveKraTaxTypeCode,
   roundCurrency2,
+  toDigitaxItemPayload,
 } from '../utils/etimsFiscalMapper';
 import { resolveDynamicTaxRate } from '../utils/taxResolver';
 
@@ -166,6 +168,9 @@ export interface CreateDigitaxItemParams {
   default_unit_price: number;
   is_stock_item?: boolean;
   stock_quantity?: number;
+  bar_code?: string;
+  insurable?: boolean;
+  levies?: string[];
   sku?: string;
 }
 
@@ -472,25 +477,23 @@ class DigitaxService {
     scopeOrEnv?: 'sandbox' | 'production' | DigitaxRequestScope
   ): Promise<DigitaxItem> {
     const scope = normalizeScopeArg(scopeOrEnv);
-    const isStockItem = params.is_stock_item ?? true;
-    const rawStockQty = params.stock_quantity;
-    const safeStockQty =
-      isStockItem && rawStockQty !== undefined && Number.isFinite(Number(rawStockQty))
-        ? Math.max(0, roundCurrency2(Number(rawStockQty)))
-        : undefined;
-    const payload: CreateDigitaxItemParams = {
-      item_name: params.item_name.trim().slice(0, 180),
-      item_class_code: resolveEffectiveKraItemClassCode({
-        productItemClassCode: params.item_class_code,
-      }),
-      item_type_code: params.item_type_code || '2',
+    const mapped = toDigitaxItemPayload({
+      item_name: params.item_name,
+      item_class_code: params.item_class_code,
+      item_type_code: params.item_type_code,
       tax_type_code: params.tax_type_code,
-      origin_nation_code: params.origin_nation_code || 'KE',
-      package_unit_code: params.package_unit_code || 'CT',
-      quantity_unit_code: params.quantity_unit_code || 'U',
-      default_unit_price: roundCurrency2(Math.max(0, params.default_unit_price)),
-      is_stock_item: isStockItem,
-      ...(safeStockQty !== undefined ? { stock_quantity: safeStockQty } : {}),
+      origin_nation_code: params.origin_nation_code,
+      package_unit_code: params.package_unit_code,
+      quantity_unit_code: params.quantity_unit_code,
+      default_unit_price: params.default_unit_price,
+      is_stock_item: params.is_stock_item,
+      stock_quantity: params.stock_quantity,
+      bar_code: params.bar_code,
+      insurable: params.insurable,
+      levies: params.levies,
+    });
+    const payload: CreateDigitaxItemParams = {
+      ...mapped,
       sku: params.sku,
     };
 
@@ -579,6 +582,7 @@ class DigitaxService {
           String(params.resolvedItemIdsByProductId[p.id] || p.digitaxItemId || '') ===
           digitaxItemId
       );
+      if (isServiceProduct(matchingProd)) continue;
       const sokoBranchStock = Math.max(
         0,
         Number(matchingProd?.stockByLocation?.[params.locationId] ?? 0)
@@ -656,11 +660,17 @@ class DigitaxService {
       productId: string;
       name: string;
       sku: string;
+      barcode?: string;
       unitPrice: number;
       taxTypeCode: KraTaxTypeCode;
+      itemTypeCode?: '1' | '2' | '3';
       itemClassCode?: string;
       packageUnitCode?: string;
       quantityUnitCode?: string;
+      originNationCode?: string;
+      insurable?: boolean;
+      levies?: string[];
+      isStockItem: boolean;
       stockQuantity: number;
     }> = [];
 
@@ -711,19 +721,26 @@ class DigitaxService {
         continue;
       }
 
+      const isService = isServiceProduct(prod);
       needsLookup.push({
         productId: item.productId,
         name: displayName,
         sku: prod?.sku || item.sku,
+        barcode: prod?.barcode?.trim() || undefined,
         unitPrice: prod?.sellingPrice ?? item.unitPrice,
         taxTypeCode,
+        itemTypeCode: prod?.itemTypeCode,
         itemClassCode: resolveEffectiveKraItemClassCode({
           productItemClassCode: prod?.itemClassCode,
           ruleItemClassCode: resolvedTax.itemClassCode,
         }),
         packageUnitCode: prod?.packageUnitCode,
         quantityUnitCode: prod?.quantityUnitCode,
-        stockQuantity: Math.max(0, Number(prod?.stockByLocation?.[params.locationId] ?? 0)),
+        originNationCode: prod?.originNationCode,
+        insurable: prod?.insurable,
+        levies: prod?.levies,
+        isStockItem: !isService,
+        stockQuantity: isService ? 0 : Math.max(0, Number(prod?.stockByLocation?.[params.locationId] ?? 0)),
       });
     }
 
@@ -769,12 +786,17 @@ class DigitaxService {
         {
           item_name: entry.name,
           item_class_code: entry.itemClassCode,
+          item_type_code: entry.itemTypeCode,
           tax_type_code: entry.taxTypeCode,
+          origin_nation_code: entry.originNationCode,
           package_unit_code: entry.packageUnitCode,
           quantity_unit_code: entry.quantityUnitCode,
           default_unit_price: entry.unitPrice,
-          is_stock_item: true,
-          stock_quantity: entry.stockQuantity,
+          is_stock_item: entry.isStockItem,
+          ...(entry.isStockItem ? { stock_quantity: entry.stockQuantity } : {}),
+          ...(entry.barcode ? { bar_code: entry.barcode } : {}),
+          ...(typeof entry.insurable === 'boolean' ? { insurable: entry.insurable } : {}),
+          ...(entry.levies && entry.levies.length > 0 ? { levies: entry.levies } : {}),
           sku: entry.sku,
         },
         scope

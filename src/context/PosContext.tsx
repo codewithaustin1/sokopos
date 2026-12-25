@@ -13378,7 +13378,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     setAllProducts((prev) =>
       prev.map((prod) => {
         const qtyToDeduct = cartDeductions.get(prod.id);
-        if (!qtyToDeduct) return prod;
+        if (!qtyToDeduct || prod.itemTypeCode === '3') return prod;
         const currentStock = prod.stockByLocation[currentLocation.id] || 0;
         return {
           ...prod,
