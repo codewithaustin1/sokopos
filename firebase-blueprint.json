@@ -1152,6 +1152,56 @@
         "transactionCount",
         "updatedAt"
       ]
+    },
+    "TenantAuditLog": {
+      "title": "TenantAuditLog",
+      "description": "Immutable append-only tenant audit trail entry with dual offline/server timestamps",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-zA-Z0-9_.\\-]+$", "maxLength": 128 },
+        "businessId": { "type": "string", "pattern": "^[a-zA-Z0-9_.\\-]+$", "maxLength": 128 },
+        "eventFamily": { "type": "string", "enum": ["admin_activity", "supervisor_override", "inventory_adjustment", "shift_event"] },
+        "category": { "type": "string", "maxLength": 64 },
+        "action": { "type": "string", "maxLength": 80 },
+        "severity": { "type": "string", "enum": ["info", "warning", "critical"] },
+        "occurredAt": { "type": "string", "maxLength": 64 },
+        "recordedAt": { "type": "string", "description": "Server-enforced Firestore timestamp (request.time)" },
+        "actorId": { "type": "string", "maxLength": 128 },
+        "actorName": { "type": "string", "maxLength": 160 },
+        "actorRole": { "type": "string", "maxLength": 64 },
+        "actorEmail": { "type": "string", "maxLength": 160 },
+        "authorizingSupervisorId": { "type": "string", "maxLength": 128 },
+        "authorizingSupervisorName": { "type": "string", "maxLength": 160 },
+        "authorizingSupervisorRole": { "type": "string", "maxLength": 64 },
+        "locationId": { "type": "string", "maxLength": 128 },
+        "locationName": { "type": "string", "maxLength": 160 },
+        "shiftId": { "type": "string", "maxLength": 128 },
+        "recordType": { "type": "string", "maxLength": 64 },
+        "recordId": { "type": "string", "maxLength": 160 },
+        "receiptNumber": { "type": "string", "maxLength": 64 },
+        "refundNumber": { "type": "string", "maxLength": 64 },
+        "reason": { "type": "string", "maxLength": 1000 },
+        "description": { "type": "string", "maxLength": 1500 },
+        "amount": { "type": "number" },
+        "beforeValue": { "type": "object" },
+        "afterValue": { "type": "object" },
+        "details": { "type": "object" },
+        "sourceDevice": { "type": "string", "maxLength": 120 }
+      },
+      "required": [
+        "id",
+        "businessId",
+        "eventFamily",
+        "category",
+        "action",
+        "severity",
+        "occurredAt",
+        "recordedAt",
+        "actorId",
+        "actorName",
+        "actorRole",
+        "description"
+      ]
     }
   },
   "firestore": {
@@ -1286,6 +1336,10 @@
     "/daraja_c2b_receipts/{receiptId}": {
       "schema": "DarajaC2BReceipt",
       "description": "Real-time shared M-Pesa C2B Paybill and Buy Goods receipts per store with atomic cashier claim state"
+    },
+    "/tenant_audit_logs/{auditId}": {
+      "schema": "TenantAuditLog",
+      "description": "Immutable append-only tenant audit trail covering admin actions, supervisor overrides, inventory adjustments, and shift events; readable strictly by business owner and platform super admin"
     }
   }
 }

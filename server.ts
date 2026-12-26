@@ -254,7 +254,7 @@ async function startServer() {
         "font-src 'self' data: https://fonts.gstatic.com",
         "img-src 'self' data: blob: https:",
         "media-src 'self' data: blob: https:",
-        `connect-src 'self'${r2CspOrigin} https://*.r2.dev https://*.r2.cloudflarestorage.com https://*.googleapis.com https://*.storage.googleapis.com https://firebasestorage.googleapis.com https://storage.googleapis.com https://*.firebasestorage.app https://*.firebaseio.com https://*.firebaseapp.com https://identitytoolkit.googleapis.com https://securetoken.googleapis.com https://firestore.googleapis.com https://api.digitax.tech https://sandbox.safaricom.co.ke https://api.safaricom.co.ke https://cloudflareinsights.com https://static.cloudflareinsights.com`,
+        `connect-src 'self'${r2CspOrigin} https://*.r2.dev https://*.r2.cloudflarestorage.com https://apis.google.com https://*.googleapis.com https://*.storage.googleapis.com https://firebasestorage.googleapis.com https://storage.googleapis.com https://*.firebasestorage.app https://*.firebaseio.com https://*.firebaseapp.com https://identitytoolkit.googleapis.com https://securetoken.googleapis.com https://firestore.googleapis.com https://api.digitax.tech https://sandbox.safaricom.co.ke https://api.safaricom.co.ke https://cloudflareinsights.com https://static.cloudflareinsights.com`,
         "frame-src 'self' https://*.firebaseapp.com https://accounts.google.com https://www.youtube-nocookie.com https://www.youtube.com",
         "object-src 'none'",
         "base-uri 'self'",
@@ -3373,6 +3373,7 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
     'stocktake_audits',
     'sync_logs',
     'analytics_daily_rollups',
+    'tenant_audit_logs',
   ]);
   const STAFF_SYNC_MANAGER_COLLECTIONS = new Set(['locations', 'cashiers']);
 
@@ -3438,7 +3439,7 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
         else if (colName === 'transactions') touchedScopes.add('transactions');
         else if (colName === 'locations') touchedScopes.add('locations');
         else if (colName === 'cashiers') touchedScopes.add('business');
-        else touchedScopes.add('ops');
+        else if (colName !== 'tenant_audit_logs') touchedScopes.add('ops');
       };
 
       for (const mut of rawMutations) {
@@ -3474,6 +3475,10 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
         }
 
         if (op === 'delete') {
+          if (col === 'tenant_audit_logs') {
+            failed.push({ id: mutId, error: 'Audit logs are immutable and cannot be deleted.', retryable: false });
+            continue;
+          }
           if (col === 'transactions') {
             failed.push({ id: mutId, error: 'Staff terminals cannot delete posted transactions.', retryable: false });
             continue;
@@ -3687,6 +3692,116 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
             error: 'Only managers or owners can approve stocktake audits.',
             retryable: false,
           });
+          continue;
+        }
+
+        if (col === 'tenant_audit_logs') {
+          if (!/^[a-zA-Z0-9_.\-]{1,128}$/.test(docId)) {
+            failed.push({ id: mutId, error: 'Invalid audit log ID.', retryable: false });
+            continue;
+          }
+          const ALLOWED_AUDIT_KEYS = new Set([
+            'id', 'businessId', 'eventFamily', 'category', 'action', 'severity',
+            'occurredAt', 'actorId', 'actorName', 'actorRole', 'actorEmail',
+            'authorizingSupervisorId', 'authorizingSupervisorName', 'authorizingSupervisorRole',
+            'locationId', 'locationName', 'shiftId', 'recordType', 'recordId',
+            'receiptNumber', 'refundNumber', 'reason', 'description', 'amount',
+            'beforeValue', 'afterValue', 'details', 'sourceDevice',
+          ]);
+          const SECRET_KEY_RE = /(pin|pinhash|password|secret|apikey|api_key|token|passkey|credential|privatekey|private_key|authorization|bearer|webhookchallenge|salt|hash)/i;
+          const scrubAuditVal = (val: any, depth = 0): any => {
+            if (val === null || val === undefined) return null;
+            if (depth > 3) return '[truncated]';
+            if (typeof val === 'boolean' || typeof val === 'number') return val;
+            if (typeof val === 'string') return val.slice(0, 1500);
+            if (Array.isArray(val)) return val.slice(0, 20).map((item) => scrubAuditVal(item, depth + 1));
+            if (typeof val === 'object') {
+              const out: Record<string, any> = {};
+              for (const [k, v] of Object.entries(val).slice(0, 40)) {
+                if (v === undefined) continue;
+                out[k] = SECRET_KEY_RE.test(k) ? '[REDACTED]' : scrubAuditVal(v, depth + 1);
+              }
+              return out;
+            }
+            return String(val).slice(0, 120);
+          };
+          const validFamilies = new Set(['admin_activity', 'supervisor_override', 'inventory_adjustment', 'shift_event']);
+          const validSeverities = new Set(['info', 'warning', 'critical']);
+          const auditFields: Record<string, any> = {};
+          for (const [k, v] of Object.entries(cleanDoc)) {
+            if (!ALLOWED_AUDIT_KEYS.has(k) || v === undefined || v === null) continue;
+            if (k === 'beforeValue' || k === 'afterValue' || k === 'details') {
+              const scrubbed = scrubAuditVal(v);
+              auditFields[k] = toFirestoreValue(
+                typeof scrubbed === 'string' ? scrubbed.slice(0, 3800) : scrubbed
+              );
+            } else {
+              auditFields[k] = toFirestoreValue(v);
+            }
+          }
+          auditFields.id = toFirestoreValue(docId);
+          auditFields.businessId = toFirestoreValue(targetBizId);
+          if (!validFamilies.has(String(cleanDoc.eventFamily || ''))) {
+            auditFields.eventFamily = toFirestoreValue('admin_activity');
+          }
+          if (!validSeverities.has(String(cleanDoc.severity || ''))) {
+            auditFields.severity = toFirestoreValue('info');
+          }
+          if (!auditFields.occurredAt) {
+            auditFields.occurredAt = toFirestoreValue(new Date().toISOString());
+          }
+          if (!auditFields.actorId) auditFields.actorId = toFirestoreValue(String(tokenPayload.cashierId || 'staff').slice(0, 128));
+          if (!auditFields.actorName) auditFields.actorName = toFirestoreValue(String(tokenPayload.cashierId || 'Staff').slice(0, 160));
+          if (!auditFields.actorRole) auditFields.actorRole = toFirestoreValue(String(tokenPayload.role || 'cashier').slice(0, 64));
+          if (!auditFields.category) auditFields.category = toFirestoreValue('general');
+          if (!auditFields.action) auditFields.action = toFirestoreValue('activity');
+          if (!auditFields.description) auditFields.description = toFirestoreValue('Staff activity recorded');
+
+          const docFullName = `projects/${firebaseProjectId}/databases/${firestoreDatabaseId}/documents/tenant_audit_logs/${docId}`;
+          const commitUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(firebaseProjectId)}/databases/${encodeURIComponent(firestoreDatabaseId)}/documents:commit`;
+          try {
+            const commitResp = await fetch(commitUrl, {
+              method: 'POST',
+              headers: {
+                Authorization: `Bearer ${adminToken.token}`,
+                'Content-Type': 'application/json',
+              },
+              body: JSON.stringify({
+                writes: [
+                  {
+                    update: { name: docFullName, fields: auditFields },
+                    currentDocument: { exists: false },
+                    updateTransforms: [
+                      { fieldPath: 'recordedAt', setToServerValue: 'REQUEST_TIME' },
+                    ],
+                  },
+                ],
+              }),
+            });
+            if (commitResp.ok) {
+              recordAck(mutId, col);
+              continue;
+            }
+            const errBody = await commitResp.text().catch(() => '');
+            if (commitResp.status === 409 || /ALREADY_EXISTS|already exists/i.test(errBody)) {
+              // Idempotent retry of an already-recorded immutable audit entry
+              recordAck(mutId, col);
+              continue;
+            }
+            if (isServerFirestoreQuotaError(commitResp.status, errBody)) {
+              tripServerFirestoreQuotaCooldown(`COMMIT tenant_audit_logs/${docId} (${commitResp.status}): ${errBody}`);
+              return res.status(503).json({
+                success: false,
+                code: 'FIRESTORE_QUOTA_EXCEEDED',
+                retryAfterSeconds: getServerFirestoreQuotaStatus().retryAfterSeconds,
+                ackedIds,
+                error: 'Firestore quota exhausted mid-batch; pausing remaining mutations.',
+              });
+            }
+            failed.push({ id: mutId, error: `Audit commit returned HTTP ${commitResp.status}`, retryable: true });
+          } catch (auditErr: any) {
+            failed.push({ id: mutId, error: auditErr?.message || 'Audit commit failed', retryable: true });
+          }
           continue;
         }
 
@@ -22111,7 +22226,24 @@ Extract:
     });
   } else {
     const distPath = path.join(process.cwd(), 'dist');
-    app.use(express.static(distPath, { index: false }));
+    app.use(
+      express.static(distPath, {
+        index: false,
+        setHeaders: (res, filePath) => {
+          const normalized = filePath.replace(/\\/g, '/');
+          if (normalized.includes('/assets/') && !normalized.endsWith('.html')) {
+            res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+          } else if (
+            normalized.endsWith('.html') ||
+            normalized.endsWith('sw.js') ||
+            normalized.endsWith('registerSW.js') ||
+            normalized.endsWith('manifest.webmanifest')
+          ) {
+            res.setHeader('Cache-Control', 'no-cache');
+          }
+        },
+      })
+    );
     app.use((req, res, next) => {
       if (req.method !== 'GET' || req.originalUrl.startsWith('/api/')) {
         return next();

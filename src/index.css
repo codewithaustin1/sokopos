@@ -7,8 +7,8 @@
   --font-sans: 'Figtree', system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
   --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   --color-emerald-600: #28a745;
-  --color-emerald-700: #218838;
-  --color-emerald-800: #1e7e34;
+  --color-emerald-700: #15803d;
+  --color-emerald-800: #166534;
 }
 
 @layer base {

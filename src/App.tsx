@@ -54,6 +54,7 @@ const StaffManagementView = lazyWithRetry(() => import('./components/StaffManage
 const ShiftManagementView = lazyWithRetry(() => import('./components/ShiftManagementView').then((m) => ({ default: m.ShiftManagementView })));
 const CustomerManagementView = lazyWithRetry(() => import('./components/CustomerManagementView').then((m) => ({ default: m.CustomerManagementView })));
 const SupplierManagementView = lazyWithRetry(() => import('./components/SupplierManagementView').then((m) => ({ default: m.SupplierManagementView })));
+const ActivityHistoryView = lazyWithRetry(() => import('./components/ActivityHistoryView').then((m) => ({ default: m.ActivityHistoryView })));
 
 const BarcodeScannerModal = lazyWithRetry(() => import('./components/BarcodeScannerModal').then((m) => ({ default: m.BarcodeScannerModal })));
 const PaymentModal = lazyWithRetry(() => import('./components/PaymentModal').then((m) => ({ default: m.PaymentModal })));
@@ -479,13 +480,14 @@ function PosAppContent() {
     setCurrentPath('/pos');
   };
 
-  type AppTab = 'register' | 'inventory' | 'suppliers' | 'analytics' | 'reports' | 'cloud-sync' | 'staff' | 'shifts' | 'customers' | 'settings' | 'super-admin';
+  type AppTab = 'register' | 'inventory' | 'suppliers' | 'analytics' | 'reports' | 'activity-history' | 'cloud-sync' | 'staff' | 'shifts' | 'customers' | 'settings' | 'super-admin';
   const [currentTab, setCurrentTab] = useState<AppTab>('register');
 
   const handleSetCurrentTab = (tab: AppTab) => {
     if (requiresLegalConsent) return;
     if (isSellingMode && tab !== 'register') return;
     if (tab === 'super-admin' && (!isSuperAdmin || isDemoSession)) return;
+    if (tab === 'activity-history' && currentUser?.role !== 'business_owner' && !isSuperAdmin) return;
     if (tab === 'suppliers' && !requireCapability('suppliers')) return;
     if (tab === 'analytics' && !requireCapability('analytics')) return;
     setCurrentTab(tab);
@@ -499,7 +501,10 @@ function PosAppContent() {
     if (isDemoSession && currentTab === 'super-admin') {
       setCurrentTab('register');
     }
-  }, [isDemoSession, currentTab]);
+    if (currentTab === 'activity-history' && currentUser?.role !== 'business_owner' && !isSuperAdmin) {
+      setCurrentTab('register');
+    }
+  }, [isDemoSession, currentTab, currentUser?.role, isSuperAdmin]);
 
   useEffect(() => {
     if (isSellingMode) {
@@ -924,6 +929,7 @@ function PosAppContent() {
       {/* Main Top Header */}
       <Suspense fallback={<div className="h-14 border-b border-slate-200 dark:border-slate-800 shrink-0" />}>
         <Header
+          setCurrentTab={handleSetCurrentTab}
           openBarcodeScanner={() => setIsScannerOpen(true)}
           openSignOutModal={() => setIsSignOutModalOpen(true)}
           openSuperAdminModal={handleOpenSuperAdmin}
@@ -1086,6 +1092,7 @@ function PosAppContent() {
                   />
                 )}
                 {!isSellingMode && currentTab === 'reports' && <ReportsView />}
+                {!isSellingMode && currentTab === 'activity-history' && <ActivityHistoryView />}
                 {!isSellingMode && currentTab === 'cloud-sync' && <CloudSyncView />}
                 {!isSellingMode && currentTab === 'staff' && <StaffManagementView />}
                 {!isSellingMode && currentTab === 'shifts' && <ShiftManagementView />}

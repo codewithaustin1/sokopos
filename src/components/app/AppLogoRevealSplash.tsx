@@ -8,8 +8,8 @@ interface AppLogoRevealSplashProps {
 }
 
 const EASE_OUT_EXPO: [number, number, number, number] = [0.16, 1, 0.3, 1];
-const REVEAL_DURATION_MS = 1600;
-const REDUCED_MOTION_DURATION_MS = 450;
+const REVEAL_DURATION_MS = 750;
+const REDUCED_MOTION_DURATION_MS = 300;
 
 export const AppLogoRevealSplash: React.FC<AppLogoRevealSplashProps> = ({
   isHolding = false,
@@ -25,7 +25,7 @@ export const AppLogoRevealSplash: React.FC<AppLogoRevealSplashProps> = ({
     }
 
     const totalMs = prefersReducedMotion ? REDUCED_MOTION_DURATION_MS : REVEAL_DURATION_MS;
-    const skipTimer = window.setTimeout(() => setCanSkip(true), prefersReducedMotion ? 100 : 450);
+    const skipTimer = window.setTimeout(() => setCanSkip(true), 100);
     const doneTimer = window.setTimeout(() => {
       onComplete();
     }, totalMs);
@@ -211,8 +211,8 @@ export const AppLogoRevealSplash: React.FC<AppLogoRevealSplashProps> = ({
               initial={{ scaleX: 0 }}
               animate={{ scaleX: 1 }}
               transition={{
-                duration: prefersReducedMotion ? 0.35 : 1.35,
-                delay: prefersReducedMotion ? 0 : 0.1,
+                duration: prefersReducedMotion ? 0.2 : 0.65,
+                delay: 0,
                 ease: EASE_OUT_EXPO,
               }}
             />

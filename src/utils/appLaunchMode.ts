@@ -77,9 +77,23 @@ export function isInstalledAppLaunch(): boolean {
 }
 
 export function hasAppSplashCompleted(): boolean {
+  try {
+    if (typeof window !== 'undefined' && window.localStorage.getItem(APP_SPLASH_DONE_KEY) === '1') {
+      return true;
+    }
+  } catch {
+    // Ignore storage errors in restricted webviews
+  }
   return readSessionFlag(APP_SPLASH_DONE_KEY);
 }
 
 export function markAppSplashCompleted(): void {
+  try {
+    if (typeof window !== 'undefined') {
+      window.localStorage.setItem(APP_SPLASH_DONE_KEY, '1');
+    }
+  } catch {
+    // Ignore storage errors in restricted webviews
+  }
   writeSessionFlag(APP_SPLASH_DONE_KEY);
 }

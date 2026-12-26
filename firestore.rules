@@ -2291,6 +2291,98 @@ service cloud.firestore {
     }
 
     // -------------------------------------------------------------------------
+    // Immutable Append-Only Tenant Audit Trail (Owner & Super Admin Read Only)
+    // -------------------------------------------------------------------------
+    function isValidAuditSnapshotField(data, key) {
+      return !(key in data) ||
+             data[key] == null ||
+             (data[key] is string && data[key].size() <= 4000) ||
+             (data[key] is map && data[key].size() <= 60);
+    }
+
+    function isValidTenantAuditLog(data, auditId) {
+      return data.keys().hasAll([
+               'id', 'businessId', 'eventFamily', 'category', 'action',
+               'severity', 'occurredAt', 'recordedAt', 'actorId', 'actorName',
+               'actorRole', 'description'
+             ]) &&
+             data.keys().hasOnly([
+               'id', 'businessId', 'eventFamily', 'category', 'action',
+               'severity', 'occurredAt', 'recordedAt',
+               'actorId', 'actorName', 'actorRole', 'actorEmail',
+               'authorizingSupervisorId', 'authorizingSupervisorName', 'authorizingSupervisorRole',
+               'locationId', 'locationName', 'shiftId',
+               'recordType', 'recordId', 'receiptNumber', 'refundNumber',
+               'reason', 'description', 'amount',
+               'beforeValue', 'afterValue', 'details', 'sourceDevice'
+             ]) &&
+             isValidId(data.id) &&
+             data.id == auditId &&
+             isValidId(data.businessId) &&
+             data.businessId != 'biz-demo' &&
+             data.eventFamily in ['admin_activity', 'supervisor_override', 'inventory_adjustment', 'shift_event'] &&
+             data.category is string && data.category.size() > 0 && data.category.size() <= 64 &&
+             data.action is string && data.action.size() > 0 && data.action.size() <= 80 &&
+             data.severity in ['info', 'warning', 'critical'] &&
+             data.occurredAt is string && data.occurredAt.size() > 0 && data.occurredAt.size() <= 64 &&
+             data.recordedAt == request.time &&
+             data.actorId is string && data.actorId.size() > 0 && data.actorId.size() <= 128 &&
+             data.actorName is string && data.actorName.size() > 0 && data.actorName.size() <= 160 &&
+             data.actorRole is string && data.actorRole.size() > 0 && data.actorRole.size() <= 64 &&
+             (!('actorEmail' in data) || data.actorEmail == null || (data.actorEmail is string && data.actorEmail.size() <= 160)) &&
+             (!('authorizingSupervisorId' in data) || data.authorizingSupervisorId == null || (data.authorizingSupervisorId is string && data.authorizingSupervisorId.size() <= 128)) &&
+             (!('authorizingSupervisorName' in data) || data.authorizingSupervisorName == null || (data.authorizingSupervisorName is string && data.authorizingSupervisorName.size() <= 160)) &&
+             (!('authorizingSupervisorRole' in data) || data.authorizingSupervisorRole == null || (data.authorizingSupervisorRole is string && data.authorizingSupervisorRole.size() <= 64)) &&
+             (!('locationId' in data) || data.locationId == null || (data.locationId is string && data.locationId.size() <= 128)) &&
+             (!('locationName' in data) || data.locationName == null || (data.locationName is string && data.locationName.size() <= 160)) &&
+             (!('shiftId' in data) || data.shiftId == null || (data.shiftId is string && data.shiftId.size() <= 128)) &&
+             (!('recordType' in data) || data.recordType == null || (data.recordType is string && data.recordType.size() <= 64)) &&
+             (!('recordId' in data) || data.recordId == null || (data.recordId is string && data.recordId.size() <= 160)) &&
+             (!('receiptNumber' in data) || data.receiptNumber == null || (data.receiptNumber is string && data.receiptNumber.size() <= 64)) &&
+             (!('refundNumber' in data) || data.refundNumber == null || (data.refundNumber is string && data.refundNumber.size() <= 64)) &&
+             (!('reason' in data) || data.reason == null || (data.reason is string && data.reason.size() <= 1000)) &&
+             data.description is string && data.description.size() > 0 && data.description.size() <= 1500 &&
+             (!('amount' in data) || data.amount == null || (data.amount is number && data.amount >= -1000000000 && data.amount <= 1000000000)) &&
+             isValidAuditSnapshotField(data, 'beforeValue') &&
+             isValidAuditSnapshotField(data, 'afterValue') &&
+             isValidAuditSnapshotField(data, 'details') &&
+             (!('sourceDevice' in data) || data.sourceDevice == null || (data.sourceDevice is string && data.sourceDevice.size() <= 120));
+    }
+
+    match /tenant_audit_logs/{auditId} {
+      allow get: if isSignedIn() && isValidId(auditId) && (
+        isSuperAdmin() ||
+        (
+          isEmailVerified() &&
+          !isStaffPinSession() &&
+          resource != null &&
+          resource.data.businessId is string &&
+          resource.data.businessId != 'biz-demo' &&
+          isOwnerOf(resource.data.businessId)
+        )
+      );
+      allow list: if isSignedIn() && (
+        isSuperAdmin() ||
+        (
+          isEmailVerified() &&
+          !isStaffPinSession() &&
+          resource.data.businessId is string &&
+          resource.data.businessId != 'biz-demo' &&
+          isOwnerOf(resource.data.businessId)
+        )
+      );
+      allow create: if isValidId(auditId) &&
+        isValidTenantAuditLog(request.resource.data, auditId) && (
+          isSuperAdmin() ||
+          (
+            request.resource.data.businessId != 'biz-demo' &&
+            hasTenantAccess(request.resource.data.businessId)
+          )
+        );
+      allow update, delete: if false;
+    }
+
+    // -------------------------------------------------------------------------
     // Server-Only Multi-Container Coordination, Secrets & Payment Vault Collections
     // -------------------------------------------------------------------------
     match /system_leases/{docId} {

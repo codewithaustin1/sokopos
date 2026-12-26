@@ -123,7 +123,7 @@ export const ResilienceSyncBanner: React.FC<ResilienceSyncBannerProps> = ({
 
             <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 min-w-0">
               <span className="font-bold whitespace-nowrap">
-                {isQuotaAlert ? 'Firestore quota cooldown' : 'R2 Mirror Active'}
+                {isQuotaAlert ? 'Saving locally' : 'Backup catalog active'}
               </span>
 
               {isQuotaAlert ? (
@@ -137,10 +137,10 @@ export const ResilienceSyncBanner: React.FC<ResilienceSyncBannerProps> = ({
                         <span className="font-mono font-bold tabular-nums">
                           {pausedAtomicSalesCount}
                         </span>{' '}
-                        queued {pausedAtomicSalesCount === 1 ? 'sale' : 'sales'} safely paused
+                        {pausedAtomicSalesCount === 1 ? 'sale' : 'sales'} saved safely on this device
                       </>
                     ) : (
-                      'Queued sales & catalog writes safely paused locally'
+                      'New sales are saved safely on this device'
                     )}
                   </span>
                   {remainingMs > 0 && (
@@ -149,7 +149,7 @@ export const ResilienceSyncBanner: React.FC<ResilienceSyncBannerProps> = ({
                         ·
                       </span>
                       <span className="tabular-nums">
-                        Auto-resumes in{' '}
+                        Sync resumes in{' '}
                         <span className="font-mono font-bold tabular-nums">
                           {formatCountdownMmSs(remainingMs)}
                         </span>
@@ -162,7 +162,7 @@ export const ResilienceSyncBanner: React.FC<ResilienceSyncBannerProps> = ({
                         ·
                       </span>
                       <span className="font-semibold">
-                        R2 Mirror Active{formattedMirrorTime ? ` (${formattedMirrorTime})` : ''}
+                        Backup catalog active{formattedMirrorTime ? ` (${formattedMirrorTime})` : ''}
                       </span>
                     </>
                   )}
@@ -173,8 +173,8 @@ export const ResilienceSyncBanner: React.FC<ResilienceSyncBannerProps> = ({
                     ·
                   </span>
                   <span>
-                    Serving backed-up catalog until Firestore sync resumes
-                    {formattedMirrorTime ? ` (Snapshot ${formattedMirrorTime})` : ''}
+                    Using your saved catalog until live sync resumes
+                    {formattedMirrorTime ? ` (Saved ${formattedMirrorTime})` : ''}
                   </span>
                 </>
               )}
@@ -207,13 +207,13 @@ export const ResilienceSyncBanner: React.FC<ResilienceSyncBannerProps> = ({
             <DatabaseBackup className="w-4 h-4 text-slate-600 dark:text-slate-300 shrink-0 mt-0.5 sm:mt-0" />
             <div className="min-w-0">
               <p className="text-xs font-bold text-slate-900 dark:text-white">
-                Cloudflare R2 Inventory Fallback Mirror
+                Offline Catalog Backup
               </p>
               <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 tabular-nums">
                 {isR2Fallback
-                  ? 'Currently serving read fallback from R2 snapshot'
-                  : 'Standby failover mirror ready for catalog & search during Firestore cooldowns'}
-                {formattedMirrorTime ? ` · Last snapshot ${formattedMirrorTime}` : ' · Pending first snapshot'}
+                  ? 'Currently showing your saved product list while live sync recovers'
+                  : 'Keeps a backup copy of your products ready whenever internet or cloud sync slows down'}
+                {formattedMirrorTime ? ` · Last saved ${formattedMirrorTime}` : ' · Waiting for first backup'}
               </p>
             </div>
           </div>
@@ -226,7 +226,7 @@ export const ResilienceSyncBanner: React.FC<ResilienceSyncBannerProps> = ({
             className="min-h-[36px] px-3 py-1.5 rounded-lg text-xs font-semibold border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 transition inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed whitespace-nowrap shrink-0"
           >
             <RefreshCw className={`w-3.5 h-3.5 ${isWarmingMirror ? 'animate-spin' : ''}`} />
-            <span>{isWarmingMirror ? 'Syncing Mirror...' : 'Sync R2 Mirror'}</span>
+            <span>{isWarmingMirror ? 'Updating Backup...' : 'Refresh Backup'}</span>
           </button>
         </div>
       )}

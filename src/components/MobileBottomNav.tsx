@@ -12,8 +12,8 @@ import { usePos } from '../context/PosContext';
 import { useCheckout } from '../context/CheckoutContext';
 
 interface MobileBottomNavProps {
-  currentTab: 'register' | 'inventory' | 'suppliers' | 'analytics' | 'reports' | 'cloud-sync' | 'staff' | 'shifts' | 'customers' | 'settings' | 'super-admin';
-  setCurrentTab: (tab: 'register' | 'inventory' | 'suppliers' | 'analytics' | 'reports' | 'cloud-sync' | 'staff' | 'shifts' | 'customers' | 'settings' | 'super-admin') => void;
+  currentTab: 'register' | 'inventory' | 'suppliers' | 'analytics' | 'reports' | 'activity-history' | 'cloud-sync' | 'staff' | 'shifts' | 'customers' | 'settings' | 'super-admin';
+  setCurrentTab: (tab: 'register' | 'inventory' | 'suppliers' | 'analytics' | 'reports' | 'activity-history' | 'cloud-sync' | 'staff' | 'shifts' | 'customers' | 'settings' | 'super-admin') => void;
   openBarcodeScanner: () => void;
   onRequestSignOut: () => void;
 }
@@ -38,15 +38,15 @@ export const MobileBottomNav: React.FC<MobileBottomNavProps> = ({
   const totalCartItems = cart.reduce((acc, item) => acc + item.quantity, 0);
 
   const handleNavClick = (
-    tab: 'register' | 'inventory' | 'suppliers' | 'analytics' | 'reports' | 'cloud-sync' | 'staff' | 'shifts' | 'customers' | 'settings' | 'super-admin'
+    tab: 'register' | 'inventory' | 'suppliers' | 'analytics' | 'reports' | 'activity-history' | 'cloud-sync' | 'staff' | 'shifts' | 'customers' | 'settings' | 'super-admin'
   ) => {
     setCurrentTab(tab);
     setIsMobileMenuOpen(false);
   };
 
-  const registerLabel = t('nav_sell', 'Register');
-  const inventoryLabel = t('nav_inventory', 'Inventory');
-  const analyticsLabel = t('nav_analytics', 'Analytics');
+  const registerLabel = t('nav_sell', 'Sell');
+  const inventoryLabel = t('nav_inventory', 'Stock');
+  const analyticsLabel = t('nav_analytics', 'Stats');
   const syncLabel = !isOnline ? t('action_offline', 'Offline') : t('action_sync', 'Sync');
   const menuLabel = t('nav_settings', 'Menu');
 
@@ -54,7 +54,7 @@ export const MobileBottomNav: React.FC<MobileBottomNavProps> = ({
     <nav
       id="mobile-bottom-navigation"
       aria-label="Mobile Bottom Navigation"
-      className="fixed bottom-0 inset-x-0 z-40 bg-white/95 dark:bg-slate-900/95 backdrop-blur-md border-t border-slate-200 dark:border-slate-800 lg:hidden flex items-center justify-around px-2 py-1 safe-bottom"
+      className="fixed bottom-0 inset-x-0 z-40 bg-white/95 dark:bg-slate-900/95 backdrop-blur-md border-t border-slate-200 dark:border-slate-800 lg:hidden flex items-center justify-around px-1.5 py-1 safe-bottom"
     >
       {/* Register Tab */}
       <button
@@ -63,10 +63,10 @@ export const MobileBottomNav: React.FC<MobileBottomNavProps> = ({
         aria-label={registerLabel}
         aria-current={currentTab === 'register' ? 'page' : undefined}
         title={registerLabel}
-        className={`flex-1 min-h-[45px] flex items-center justify-center py-1 px-1 rounded-lg transition-colors duration-150 cursor-pointer relative ${
+        className={`flex-1 min-h-[48px] flex flex-col items-center justify-center gap-0.5 py-1 px-1 rounded-lg transition-colors duration-150 cursor-pointer relative ${
           currentTab === 'register'
             ? 'text-blue-600 dark:text-blue-400'
-            : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
+            : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
         }`}
       >
         <div className="relative">
@@ -77,6 +77,9 @@ export const MobileBottomNav: React.FC<MobileBottomNavProps> = ({
             </span>
           )}
         </div>
+        <span className="text-[10px] font-semibold leading-tight tracking-tight truncate max-w-full">
+          {registerLabel}
+        </span>
       </button>
 
       {/* Inventory Tab */}
@@ -86,13 +89,16 @@ export const MobileBottomNav: React.FC<MobileBottomNavProps> = ({
         aria-label={inventoryLabel}
         aria-current={currentTab === 'inventory' ? 'page' : undefined}
         title={inventoryLabel}
-        className={`flex-1 min-h-[45px] flex items-center justify-center py-1 px-1 rounded-lg transition-colors duration-150 cursor-pointer ${
+        className={`flex-1 min-h-[48px] flex flex-col items-center justify-center gap-0.5 py-1 px-1 rounded-lg transition-colors duration-150 cursor-pointer ${
           currentTab === 'inventory'
             ? 'text-blue-600 dark:text-blue-400'
-            : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
+            : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
         }`}
       >
         <Package className={`w-5 h-5 ${currentTab === 'inventory' ? 'stroke-[2.25]' : 'stroke-[1.75]'}`} aria-hidden="true" />
+        <span className="text-[10px] font-semibold leading-tight tracking-tight truncate max-w-full">
+          {inventoryLabel}
+        </span>
       </button>
 
       {/* Analytics Tab */}
@@ -102,10 +108,10 @@ export const MobileBottomNav: React.FC<MobileBottomNavProps> = ({
         aria-label={analyticsLabel}
         aria-current={currentTab === 'analytics' ? 'page' : undefined}
         title={analyticsLabel}
-        className={`flex-1 min-h-[45px] flex items-center justify-center py-1 px-1 rounded-lg transition-colors duration-150 cursor-pointer relative ${
+        className={`flex-1 min-h-[48px] flex flex-col items-center justify-center gap-0.5 py-1 px-1 rounded-lg transition-colors duration-150 cursor-pointer relative ${
           currentTab === 'analytics'
             ? 'text-blue-600 dark:text-blue-400'
-            : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
+            : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
         }`}
       >
         <div className="relative">
@@ -114,6 +120,9 @@ export const MobileBottomNav: React.FC<MobileBottomNavProps> = ({
             <Lock className="w-2.5 h-2.5 text-slate-400 dark:text-slate-500 absolute -top-1 -right-2" aria-label="Requires plan upgrade" />
           )}
         </div>
+        <span className="text-[10px] font-semibold leading-tight tracking-tight truncate max-w-full">
+          {analyticsLabel}
+        </span>
       </button>
 
       {/* Cloud Sync Tab */}
@@ -123,12 +132,12 @@ export const MobileBottomNav: React.FC<MobileBottomNavProps> = ({
         aria-label={syncLabel}
         aria-current={currentTab === 'cloud-sync' ? 'page' : undefined}
         title={syncLabel}
-        className={`flex-1 min-h-[45px] flex items-center justify-center py-1 px-1 rounded-lg transition-colors duration-150 cursor-pointer relative ${
+        className={`flex-1 min-h-[48px] flex flex-col items-center justify-center gap-0.5 py-1 px-1 rounded-lg transition-colors duration-150 cursor-pointer relative ${
           currentTab === 'cloud-sync'
             ? 'text-blue-600 dark:text-blue-400'
             : !isOnline
             ? 'text-amber-700 dark:text-amber-400'
-            : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
+            : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
         }`}
       >
         <div className="relative">
@@ -149,6 +158,9 @@ export const MobileBottomNav: React.FC<MobileBottomNavProps> = ({
             </span>
           )}
         </div>
+        <span className="text-[10px] font-semibold leading-tight tracking-tight truncate max-w-full">
+          {syncLabel}
+        </span>
       </button>
 
       {/* More Menu Drawer Trigger */}
@@ -158,13 +170,16 @@ export const MobileBottomNav: React.FC<MobileBottomNavProps> = ({
         aria-label={menuLabel}
         aria-expanded={isMobileMenuOpen}
         title={menuLabel}
-        className={`flex-1 min-h-[45px] flex items-center justify-center py-1 px-1 rounded-lg transition-colors duration-150 cursor-pointer ${
+        className={`flex-1 min-h-[48px] flex flex-col items-center justify-center gap-0.5 py-1 px-1 rounded-lg transition-colors duration-150 cursor-pointer ${
           isMobileMenuOpen
             ? 'text-blue-600 dark:text-blue-400'
-            : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
+            : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
         }`}
       >
         <Menu className="w-5 h-5 stroke-[1.75]" aria-hidden="true" />
+        <span className="text-[10px] font-semibold leading-tight tracking-tight truncate max-w-full">
+          {menuLabel}
+        </span>
       </button>
     </nav>
   );

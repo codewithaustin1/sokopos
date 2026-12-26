@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useState } from 'react';
 import {
   getSynchronouslyCachedObjectUrl,
+  isBrandingUrlFailed,
   isCdnHttpsUrl,
   isExpiredSignedUrl,
   isLegacyDataUri,
+  markBrandingUrlFailed,
   resolveBrandingAssetForDisplay,
 } from '../lib/r2StorageService';
 
@@ -28,6 +30,7 @@ export function useCachedBrandingAsset(
   const validCdnUrl =
     isCdnHttpsUrl(cdnUrl) && !isExpiredSignedUrl(cdnUrl) ? cdnUrl : null;
   const syncObjUrl = validCdnUrl ? getSynchronouslyCachedObjectUrl(validCdnUrl) : null;
+  const knownFailed = validCdnUrl ? isBrandingUrlFailed(validCdnUrl) : false;
 
   const [state, setState] = useState<{
     src: string;
@@ -35,10 +38,22 @@ export function useCachedBrandingAsset(
     cachedOffline: boolean;
     cdnFailed: boolean;
   }>(() => ({
-    src: isLegacyInline ? String(cdnUrl) : syncObjUrl || validCdnUrl || fallbackStaticUrl,
-    source: isLegacyInline ? 'legacy_inline' : syncObjUrl ? 'cache' : validCdnUrl ? 'cdn' : 'static',
+    src: isLegacyInline
+      ? String(cdnUrl)
+      : knownFailed
+      ? fallbackStaticUrl
+      : syncObjUrl || validCdnUrl || fallbackStaticUrl,
+    source: isLegacyInline
+      ? 'legacy_inline'
+      : knownFailed
+      ? 'static'
+      : syncObjUrl
+      ? 'cache'
+      : validCdnUrl
+      ? 'cdn'
+      : 'static',
     cachedOffline: Boolean(syncObjUrl || isLegacyInline),
-    cdnFailed: false,
+    cdnFailed: knownFailed,
   }));
 
   useEffect(() => {
@@ -58,6 +73,16 @@ export function useCachedBrandingAsset(
         source: 'static',
         cachedOffline: false,
         cdnFailed: false,
+      });
+      return;
+    }
+
+    if (isBrandingUrlFailed(validCdnUrl)) {
+      setState({
+        src: fallbackStaticUrl,
+        source: 'static',
+        cachedOffline: false,
+        cdnFailed: true,
       });
       return;
     }
@@ -88,6 +113,9 @@ export function useCachedBrandingAsset(
   }, [validCdnUrl, isLegacyInline, cdnUrl, fallbackStaticUrl]);
 
   const handleImageError = useCallback(() => {
+    if (validCdnUrl) {
+      markBrandingUrlFailed(validCdnUrl);
+    }
     setState((prev) => {
       if (prev.src === fallbackStaticUrl) return prev;
       return {

@@ -2505,7 +2505,7 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
                   <div className="flex flex-wrap items-center justify-center lg:justify-start gap-3 mb-4 w-full sm:w-auto">
                     <button
                       type="button"
-                      className="inline-flex items-center justify-center gap-2 px-6 py-3 min-h-[44px] rounded-full bg-[#28a745] hover:bg-[#218838] text-white text-sm font-bold shadow-md shadow-emerald-950/15 transition cursor-pointer whitespace-nowrap shrink-0 w-full sm:w-auto"
+                      className="inline-flex items-center justify-center gap-2 px-6 py-3 min-h-[44px] rounded-full bg-[#15803d] hover:bg-[#166534] text-white text-sm font-bold shadow-md shadow-emerald-950/15 transition cursor-pointer whitespace-nowrap shrink-0 w-full sm:w-auto"
                       id="demo"
                       onClick={handleLaunchDemoSandbox}
                     >
@@ -2769,7 +2769,7 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
                           type="button"
                           id="demo2"
                           onClick={handleLaunchDemoSandbox}
-                          className="px-4 py-2 min-h-[40px] rounded-full bg-[#28a745] hover:bg-[#218838] text-white text-xs font-bold transition cursor-pointer whitespace-nowrap shrink-0"
+                          className="px-4 py-2 min-h-[40px] rounded-full bg-[#15803d] hover:bg-[#166534] text-white text-xs font-bold transition cursor-pointer whitespace-nowrap shrink-0"
                         >
                           Try in Test Mode
                         </button>

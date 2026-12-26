@@ -15,6 +15,7 @@ import {
   documentId,
   onSnapshot,
   writeBatch,
+  serverTimestamp,
   Unsubscribe,
   DocumentReference,
   QueryDocumentSnapshot,
@@ -4566,6 +4567,36 @@ async function executeOutboxWriteToFirestore(entry: {
     }
     const cleanLedger = sanitizeForFirestore(rawLedger);
     await setDoc(doc(db, 'customers', customerId, 'ledger', entry.docId), cleanLedger, { merge: true });
+    return;
+  }
+
+  if (entry.collectionName === 'tenant_audit_logs') {
+    const cleanAudit: Record<string, any> = sanitizeForFirestore({
+      ...entry.payload,
+      id: entry.docId,
+      businessId: String(entry.payload?.businessId || entry.businessId || '').trim(),
+    });
+    delete cleanAudit.recordedAt;
+    try {
+      await setDoc(doc(db, 'tenant_audit_logs', entry.docId), {
+        ...cleanAudit,
+        recordedAt: serverTimestamp(),
+      });
+    } catch (auditErr: any) {
+      // Immutable doc retries hit permission-denied because update is forbidden; verify if already recorded.
+      if (auditErr?.code === 'permission-denied' || auditErr?.code === 'already-exists') {
+        try {
+          const existing = await getDoc(doc(db, 'tenant_audit_logs', entry.docId));
+          if (existing.exists()) {
+            return;
+          }
+        } catch {
+          // Staff/non-owner cannot read; if already-exists, treat as idempotent success.
+          if (auditErr?.code === 'already-exists') return;
+        }
+      }
+      throw auditErr;
+    }
     return;
   }
 

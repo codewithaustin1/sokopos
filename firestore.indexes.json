@@ -409,6 +409,32 @@
         { "fieldPath": "dateKey", "order": "ASCENDING" },
         { "fieldPath": "timestamp", "order": "DESCENDING" }
       ]
+    },
+    {
+      "collectionGroup": "tenant_audit_logs",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "businessId", "order": "ASCENDING" },
+        { "fieldPath": "occurredAt", "order": "DESCENDING" }
+      ]
+    },
+    {
+      "collectionGroup": "tenant_audit_logs",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "businessId", "order": "ASCENDING" },
+        { "fieldPath": "eventFamily", "order": "ASCENDING" },
+        { "fieldPath": "occurredAt", "order": "DESCENDING" }
+      ]
+    },
+    {
+      "collectionGroup": "tenant_audit_logs",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "businessId", "order": "ASCENDING" },
+        { "fieldPath": "locationId", "order": "ASCENDING" },
+        { "fieldPath": "occurredAt", "order": "DESCENDING" }
+      ]
     }
   ],
   "fieldOverrides": [
@@ -540,6 +566,31 @@
     {
       "collectionGroup": "purged_sales_backups",
       "fieldPath": "metadata",
+      "indexes": []
+    },
+    {
+      "collectionGroup": "tenant_audit_logs",
+      "fieldPath": "beforeValue",
+      "indexes": []
+    },
+    {
+      "collectionGroup": "tenant_audit_logs",
+      "fieldPath": "afterValue",
+      "indexes": []
+    },
+    {
+      "collectionGroup": "tenant_audit_logs",
+      "fieldPath": "description",
+      "indexes": []
+    },
+    {
+      "collectionGroup": "tenant_audit_logs",
+      "fieldPath": "reason",
+      "indexes": []
+    },
+    {
+      "collectionGroup": "tenant_audit_logs",
+      "fieldPath": "details",
       "indexes": []
     }
   ]

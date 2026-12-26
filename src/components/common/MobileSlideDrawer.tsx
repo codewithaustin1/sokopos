@@ -15,6 +15,7 @@ import {
   BarChart3,
   Clock,
   FileText,
+  History,
   Truck,
   Users,
   RefreshCw,
@@ -43,6 +44,7 @@ export interface MobileSlideDrawerProps {
       | 'suppliers'
       | 'analytics'
       | 'reports'
+      | 'activity-history'
       | 'cloud-sync'
       | 'staff'
       | 'shifts'
@@ -79,6 +81,7 @@ export const MobileSlideDrawer: React.FC<MobileSlideDrawerProps> = ({
   }
   const isSuperAdmin = posContext?.isSuperAdmin ?? false;
   const isDemoSession = posContext?.isDemoSession ?? false;
+  const isOwnerOrAdmin = posContext?.currentUser?.role === 'business_owner' || isSuperAdmin;
   const entitlements = posContext?.entitlements;
   const isCurrentlyPricing = currentPage === 'pricing' || Boolean(posContext?.isPricingPageOpen);
   const { isInstallable, isInstalled, isIOS, browserHint, install } = usePWAInstall();
@@ -364,6 +367,17 @@ export const MobileSlideDrawer: React.FC<MobileSlideDrawerProps> = ({
                 <FileText className="w-5 h-5 text-slate-400 group-hover:text-[#28a745] transition-colors shrink-0" />
                 <span className="truncate flex-1">Thermal Z-Reports</span>
               </button>
+
+              {isOwnerOrAdmin && (
+                <button
+                  type="button"
+                  onClick={() => handleItemClick(() => onNavigateTab!('activity-history'))}
+                  className="drawer-item flex items-center gap-3 px-3.5 py-3 rounded-xl text-slate-700 font-medium hover:bg-emerald-50 hover:text-[#28a745] transition-all cursor-pointer group text-sm w-full text-left"
+                >
+                  <History className="w-5 h-5 text-slate-400 group-hover:text-[#28a745] transition-colors shrink-0" />
+                  <span className="truncate flex-1">Activity &amp; History</span>
+                </button>
+              )}
 
               <button
                 type="button"

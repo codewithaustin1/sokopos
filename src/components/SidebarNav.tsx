@@ -10,6 +10,7 @@ import {
   RotateCcw,
   Clock,
   FileText,
+  History,
   Truck,
   Settings,
   ShieldAlert,
@@ -22,14 +23,14 @@ import { useCheckout } from '../context/CheckoutContext';
 import { SectionResizer, useResizablePaneSize } from './common/SectionResizer';
 
 interface SidebarNavProps {
-  currentTab: 'register' | 'inventory' | 'suppliers' | 'analytics' | 'reports' | 'cloud-sync' | 'staff' | 'shifts' | 'customers' | 'settings' | 'super-admin';
-  setCurrentTab: (tab: 'register' | 'inventory' | 'suppliers' | 'analytics' | 'reports' | 'cloud-sync' | 'staff' | 'shifts' | 'customers' | 'settings' | 'super-admin') => void;
+  currentTab: 'register' | 'inventory' | 'suppliers' | 'analytics' | 'reports' | 'activity-history' | 'cloud-sync' | 'staff' | 'shifts' | 'customers' | 'settings' | 'super-admin';
+  setCurrentTab: (tab: 'register' | 'inventory' | 'suppliers' | 'analytics' | 'reports' | 'activity-history' | 'cloud-sync' | 'staff' | 'shifts' | 'customers' | 'settings' | 'super-admin') => void;
   openBarcodeScanner?: () => void;
   openSuperAdminModal?: (tab?: 'tenants' | 'subscriptions' | 'pricing' | 'audit' | 'provision' | 'branding') => void;
 }
 
 const BACK_OFFICE_STORAGE_KEY = 'sokopos_sidebar_backoffice_expanded';
-const BACK_OFFICE_TABS = new Set(['suppliers', 'reports', 'cloud-sync', 'staff', 'settings', 'super-admin']);
+const BACK_OFFICE_TABS = new Set(['suppliers', 'reports', 'activity-history', 'cloud-sync', 'staff', 'settings', 'super-admin']);
 
 export const SidebarNav: React.FC<SidebarNavProps> = ({
   currentTab,
@@ -151,6 +152,16 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({
       badge: null,
       badgeTone: 'neutral' as const,
       allowed: can('viewReports'),
+      tierLocked: false,
+    },
+    {
+      id: 'activity-history',
+      tab: 'activity-history' as const,
+      label: t('nav_activity_history', 'Activity & History'),
+      icon: History,
+      badge: null,
+      badgeTone: 'neutral' as const,
+      allowed: isOwnerOrAdmin,
       tierLocked: false,
     },
     {

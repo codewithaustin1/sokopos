@@ -339,6 +339,11 @@ import {
   getShiftSummaryDispatchesFromFirestore,
 } from '../lib/firestoreService';
 import {
+  buildTenantAuditEntryFromAdmin,
+  buildTenantAuditEntryFromOverride,
+  enqueueTenantAuditLog,
+} from '../lib/tenantAuditService';
+import {
   BUNDLED_STATIC_FAVICON_PATH,
   BrandingSlotDiagnosticResult,
   R2StorageHealthResult,
@@ -3161,11 +3166,14 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         isAdministrative: true,
       };
       setAdminActivityLogs((prev) => [newEntry, ...prev]);
+      if (!isDemoSession && activeBusinessId && activeBusinessId !== 'biz-demo') {
+        void enqueueTenantAuditLog(buildTenantAuditEntryFromAdmin(newEntry));
+      }
     },
-    [activeBusinessId, businesses, currentUser, isSuperAdmin]
+    [activeBusinessId, businesses, currentUser, isSuperAdmin, isDemoSession]
   );
 
-  // 5.6 Supervisor Overrides Logging (Edge Case 1, persisted in IndexedDB)
+  // 5.6 Supervisor Overrides Logging (Edge Case 1, persisted in IndexedDB + cloud-synced immutable audit trail)
   const [supervisorOverrideLogs, setSupervisorOverrideLogs] = useState<SupervisorOverrideAuditEntry[]>([]);
 
   useEffect(() => {
@@ -3184,8 +3192,11 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         ...params,
       };
       setSupervisorOverrideLogs((prev) => [newEntry, ...prev]);
+      if (!isDemoSession && activeBusinessId && activeBusinessId !== 'biz-demo') {
+        void enqueueTenantAuditLog(buildTenantAuditEntryFromOverride(newEntry));
+      }
     },
-    [activeBusinessId]
+    [activeBusinessId, isDemoSession]
   );
 
   // 5.7 Voids Management & Attribution (Edge Case 1, persisted in IndexedDB)

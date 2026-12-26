@@ -18,6 +18,7 @@ import {
   Undo2,
   Redo2,
   UserCog,
+  RefreshCw,
 } from 'lucide-react';
 import { AnimatePresence, motion } from 'framer-motion';
 import { usePos } from '../context/PosContext';
@@ -37,14 +38,15 @@ import {
 import { isSuperAdminEmail } from '../data/initialData';
 
 interface HeaderProps {
-  currentTab?: 'register' | 'inventory' | 'suppliers' | 'analytics' | 'reports' | 'cloud-sync' | 'staff' | 'shifts' | 'customers' | 'settings' | 'super-admin';
-  setCurrentTab?: (tab: 'register' | 'inventory' | 'suppliers' | 'analytics' | 'reports' | 'cloud-sync' | 'staff' | 'shifts' | 'customers' | 'settings' | 'super-admin') => void;
+  currentTab?: 'register' | 'inventory' | 'suppliers' | 'analytics' | 'reports' | 'activity-history' | 'cloud-sync' | 'staff' | 'shifts' | 'customers' | 'settings' | 'super-admin';
+  setCurrentTab?: (tab: 'register' | 'inventory' | 'suppliers' | 'analytics' | 'reports' | 'activity-history' | 'cloud-sync' | 'staff' | 'shifts' | 'customers' | 'settings' | 'super-admin') => void;
   openBarcodeScanner: () => void;
   openSuperAdminModal: (tab?: 'tenants' | 'subscriptions' | 'pricing' | 'audit' | 'provision' | 'branding') => void;
   openSignOutModal?: () => void;
 }
 
 export const Header: React.FC<HeaderProps> = ({
+  setCurrentTab,
   openBarcodeScanner,
   openSuperAdminModal,
   openSignOutModal,
@@ -56,6 +58,8 @@ export const Header: React.FC<HeaderProps> = ({
     setIsPinLocked,
     isOnline,
     setIsOnline,
+    pendingOfflineCount,
+    syncStatus,
     currentUser,
     currentBusiness,
     activeShift,
@@ -238,8 +242,89 @@ export const Header: React.FC<HeaderProps> = ({
         </div>
       </div>
 
-      {/* Zone 2 & 3: Selling Mode Toggle + Quiet Shift/Sync Status Cluster + Consolidated User Menu */}
-      <div className="flex items-center gap-2 shrink-0">
+      {/* Zone 2 & 3: Live Status Pill + Selling Mode Toggle + Direct Scan + Undo/Redo + User Menu */}
+      <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+        {/* Persistent Plain-Language Online / Offline / Queued Status Pill */}
+        {(() => {
+          const isSyncingNow = isOnline && syncStatus === 'syncing';
+          const hasQueued = pendingOfflineCount > 0;
+          const canOpenSync = Boolean(setCurrentTab && !isSellingMode);
+          const pillLabel = !isOnline
+            ? hasQueued
+              ? `Offline · ${pendingOfflineCount}`
+              : 'Offline'
+            : isSyncingNow
+            ? 'Syncing…'
+            : hasQueued
+            ? `${pendingOfflineCount} queued`
+            : 'Online';
+          const pillTitle = !isOnline
+            ? hasQueued
+              ? `Offline — ${pendingOfflineCount} sale${pendingOfflineCount === 1 ? '' : 's'} saved on this device waiting to sync`
+              : 'Offline — new sales will save safely on this device'
+            : isSyncingNow
+            ? 'Syncing saved records with the cloud'
+            : hasQueued
+            ? `${pendingOfflineCount} saved record${pendingOfflineCount === 1 ? '' : 's'} waiting to sync`
+            : 'Connected — sales sync automatically';
+          const toneClass = !isOnline || hasQueued
+            ? 'bg-amber-50 dark:bg-amber-950/50 border-amber-300 dark:border-amber-700/80 text-amber-900 dark:text-amber-200 hover:bg-amber-100 dark:hover:bg-amber-900/60'
+            : isSyncingNow
+            ? 'bg-blue-50 dark:bg-blue-950/50 border-blue-200 dark:border-blue-800 text-blue-800 dark:text-blue-200 hover:bg-blue-100 dark:hover:bg-blue-900/60'
+            : 'bg-emerald-50 dark:bg-emerald-950/50 border-emerald-200 dark:border-emerald-800/80 text-emerald-800 dark:text-emerald-200 hover:bg-emerald-100/80 dark:hover:bg-emerald-900/50';
+          return (
+            <button
+              id="header-connection-status-btn"
+              type="button"
+              onClick={() => {
+                if (canOpenSync && setCurrentTab) setCurrentTab('cloud-sync');
+              }}
+              disabled={!canOpenSync}
+              role="status"
+              aria-live="polite"
+              aria-label={pillTitle}
+              title={pillTitle}
+              className={`inline-flex items-center gap-1.5 px-2.5 min-h-[36px] sm:min-h-[40px] rounded-full border text-[11px] sm:text-xs font-semibold transition-colors duration-150 whitespace-nowrap shrink-0 tabular-nums ${toneClass} ${
+                canOpenSync ? 'cursor-pointer' : 'cursor-default'
+              } focus-visible:outline-2 focus-visible:outline-blue-600`}
+            >
+              {!isOnline ? (
+                <WifiOff className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+              ) : isSyncingNow || hasQueued ? (
+                <RefreshCw className={`w-3.5 h-3.5 shrink-0 ${isSyncingNow ? 'animate-spin' : ''}`} aria-hidden="true" />
+              ) : (
+                <Wifi className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+              )}
+              <span className="hidden sm:inline">{pillLabel}</span>
+              {(!isOnline || hasQueued) && (
+                <span className="sm:hidden">{hasQueued ? pendingOfflineCount : 'Off'}</span>
+              )}
+            </button>
+          );
+        })()}
+
+        {/* Promoted 1-Tap Barcode Scanner Button (F2) with clear shift-gate hint */}
+        {(() => {
+          const shiftReady = Boolean(activeShift && activeShift.status === 'open');
+          return (
+            <button
+              id="header-top-scan-btn"
+              type="button"
+              onClick={handleOpenScanner}
+              aria-label={shiftReady ? 'Open barcode scanner (F2)' : 'Open a shift to scan barcodes'}
+              title={shiftReady ? 'Scan barcode (F2)' : 'Open a shift first to scan barcodes'}
+              className={`inline-flex items-center gap-1.5 px-2.5 min-h-[40px] rounded-lg border text-xs font-semibold transition-colors duration-150 cursor-pointer whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-blue-600 ${
+                shiftReady
+                  ? 'bg-slate-50 dark:bg-slate-800/80 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-800 dark:text-slate-100 border-slate-200/90 dark:border-slate-700/80'
+                  : 'bg-slate-50/70 dark:bg-slate-800/40 text-slate-400 dark:text-slate-500 border-dashed border-slate-300 dark:border-slate-700 hover:text-slate-700 dark:hover:text-slate-300'
+              }`}
+            >
+              <Scan className="w-4 h-4 shrink-0" aria-hidden="true" />
+              <span className="hidden md:inline">Scan</span>
+            </button>
+          );
+        })()}
+
         {/* Top Header Selling Mode Toggle (1-click ON; PIN required to exit) */}
         <button
           id="header-selling-mode-btn"
@@ -606,29 +691,31 @@ export const Header: React.FC<HeaderProps> = ({
                         </span>
                       </button>
 
-                      <button
-                        id="header-toggle-offline-btn"
-                        type="button"
-                        onClick={() => setIsOnline(!isOnline)}
-                        className="w-full flex items-center justify-between px-3 py-2 rounded-lg text-left font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800/80 transition-colors duration-150 cursor-pointer"
-                        title="Toggle Network Simulation (Online/Offline Mode)"
-                      >
-                        <span className="flex items-center gap-2.5">
-                          {isOnline ? (
-                            <Wifi className="w-4 h-4 text-slate-500 dark:text-slate-400 shrink-0" />
-                          ) : (
-                            <WifiOff className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
-                          )}
-                          <span>Network Mode</span>
-                        </span>
-                        <span
-                          className={`text-[11px] font-medium ${
-                            isOnline ? 'text-emerald-700 dark:text-emerald-400' : 'text-amber-700 dark:text-amber-400'
-                          }`}
+                      {(isDemoSession || isSuperAdmin) && (
+                        <button
+                          id="header-toggle-offline-btn"
+                          type="button"
+                          onClick={() => setIsOnline(!isOnline)}
+                          className="w-full flex items-center justify-between px-3 py-2 rounded-lg text-left font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800/80 transition-colors duration-150 cursor-pointer"
+                          title="Toggle Network Simulation (Online/Offline Mode)"
                         >
-                          {isOnline ? 'Online' : 'Simulated Offline'}
-                        </span>
-                      </button>
+                          <span className="flex items-center gap-2.5">
+                            {isOnline ? (
+                              <Wifi className="w-4 h-4 text-slate-500 dark:text-slate-400 shrink-0" />
+                            ) : (
+                              <WifiOff className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
+                            )}
+                            <span>Simulate Network</span>
+                          </span>
+                          <span
+                            className={`text-[11px] font-medium ${
+                              isOnline ? 'text-emerald-700 dark:text-emerald-400' : 'text-amber-700 dark:text-amber-400'
+                            }`}
+                          >
+                            {isOnline ? 'Online' : 'Simulated Offline'}
+                          </span>
+                        </button>
+                      )}
 
                       <div className="px-3 py-1.5">
                         <GoogleTranslateWidget />

@@ -63,4 +63,10 @@ Non-super-admin users cannot list, read, create, update, or delete records belon
 12. **Normalized Indexing & Write-Amplification Exemptions (`firestore.indexes.json`)**:
    - Product search indexes use scalar lowercase equality/prefix fields (`nameLower`, `skuLower`, `barcodeNormalized`) and explicit boolean `isDeleted` instead of legacy `searchTokens` / `searchPrefixes` array indexes.
    - Large nested maps and line-item arrays (`transactions.items`, `products.description`, `products.stockByLocation`, `purchase_orders.items`, `goods_received_notes.items`, `stocktake_audits.items`, `businesses.*Settings`, `purged_sales_backups.transactions`) are exempted via `fieldOverrides` (`indexes: []`) to prevent index fan-out and stay under per-document index entry limits.
+13. **Immutable Append-Only Tenant Audit Trail (`tenant_audit_logs`)**:
+   - Tracks tenant activity (`admin_activity`, `supervisor_override`, `inventory_adjustment`, `shift_event`) across owner devices and staff PIN terminals (via the authenticated `/api/staff/sync-outbox` relay with `REQUEST_TIME` server transform).
+   - Strict dual-timestamp integrity: client-supplied `occurredAt` preserves offline chronological ordering while `recordedAt == request.time` is enforced on every write.
+   - Read access (`get` and `list`) is strictly restricted to the verified Shop Owner (`isOwnerOf(businessId)`) and Platform Super Admin (`isSuperAdmin()`); staff PIN sessions, cashiers, supervisors, and managers have zero read access.
+   - Strictly immutable: `allow update, delete: if false;` permanently prevents modification or erasure of historical audit records.
+   - Sensitive credentials (PINs, API keys, OAuth tokens, passkeys, secrets) are recursively stripped before persistence, and `beforeValue`/`afterValue`/`details` snapshots are exempted from Firestore indexing to avoid write amplification.
 

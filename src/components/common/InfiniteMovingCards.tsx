@@ -117,9 +117,9 @@ export const InfiniteMovingCards: React.FC<InfiniteMovingCardsProps> = ({
             </div>
           )}
         </div>
-        <h4 className="w-full font-semibold text-[11px] sm:text-xs text-slate-700 dark:text-slate-200 leading-tight truncate shrink-0">
+        <h3 className="w-full font-sans font-semibold text-[11px] sm:text-xs text-slate-700 dark:text-slate-200 leading-tight truncate shrink-0">
           {item.name}
-        </h4>
+        </h3>
       </div>
     );
   };

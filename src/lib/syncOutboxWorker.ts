@@ -46,6 +46,7 @@ export function isEtimsOutboxCollection(collectionName: OutboxCollectionName): b
 
 function getOutboxPriorityRank(collectionName: OutboxCollectionName): number {
   if (collectionName === 'atomic_sales') return 0;
+  if (collectionName === 'tenant_audit_logs') return 2;
   if (collectionName === 'etims_sales') return 2;
   if (collectionName === 'etims_credit_notes') return 3;
   return 1;

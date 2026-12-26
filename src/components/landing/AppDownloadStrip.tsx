@@ -147,7 +147,7 @@ const DeviceShowcasePreview: React.FC = () => (
             </div>
           </div>
           <div className="p-1.5 pt-0">
-            <div className="rounded bg-emerald-600 text-white text-center py-1 text-[7px] font-bold">
+            <div className="rounded bg-emerald-700 text-white text-center py-1 text-[7px] font-bold">
               Synced Offline
             </div>
           </div>

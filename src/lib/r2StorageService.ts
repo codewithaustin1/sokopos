@@ -105,6 +105,18 @@ export interface BrandingSlotDiagnosticResult {
 
 const sessionObjectUrlMap = new Map<string, string>();
 const inFlightResolutionMap = new Map<string, Promise<ResolvedBrandingAsset>>();
+const failedBrandingUrlSet = new Set<string>();
+
+export function isBrandingUrlFailed(cdnUrl?: string | null): boolean {
+  if (!cdnUrl || typeof cdnUrl !== 'string') return false;
+  return failedBrandingUrlSet.has(cdnUrl.trim());
+}
+
+export function markBrandingUrlFailed(cdnUrl?: string | null): void {
+  if (!cdnUrl || typeof cdnUrl !== 'string') return;
+  const trimmed = cdnUrl.trim();
+  if (trimmed) failedBrandingUrlSet.add(trimmed);
+}
 
 export function isCdnHttpsUrl(val?: string | null): val is string {
   if (typeof val !== 'string') return false;
@@ -1265,6 +1277,10 @@ export async function resolveBrandingAssetForDisplay(
     return { src: existingObjUrl, source: 'cache', cachedOffline: true };
   }
 
+  if (failedBrandingUrlSet.has(trimmed)) {
+    return { src: fallbackStaticUrl, source: 'static', cachedOffline: false };
+  }
+
   const pending = inFlightResolutionMap.get(trimmed);
   if (pending) return pending;
 
@@ -1305,6 +1321,9 @@ export async function resolveBrandingAssetForDisplay(
         signal: controller.signal,
       });
       if (!resp.ok) {
+        if (resp.status === 404 || resp.status === 410 || resp.status === 403) {
+          failedBrandingUrlSet.add(trimmed);
+        }
         return { src: fallbackStaticUrl, source: 'static', cachedOffline: false };
       }
       const blob = await resp.clone().blob();
@@ -1329,6 +1348,7 @@ export async function resolveBrandingAssetForDisplay(
       if (imgLoadsCleanly) {
         return { src: trimmed, source: 'cdn', cachedOffline: false };
       }
+      failedBrandingUrlSet.add(trimmed);
       return { src: fallbackStaticUrl, source: 'static', cachedOffline: false };
     } finally {
       if (timer !== null && typeof window !== 'undefined') {
