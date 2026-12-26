@@ -1,4 +1,5 @@
 import React, { useState } from 'react';
+import { createPortal } from 'react-dom';
 import { Download, X, CheckCircle2, Copy, Check } from 'lucide-react';
 import { BrowserInstallHint, usePWAInstall } from '../hooks/usePWAInstall';
 import { ModalOverlay } from './common/MotionPrimitives';
@@ -13,66 +14,75 @@ interface IOSInstallGuideModalProps {
   onClose: () => void;
 }
 
-export const IOSInstallGuideModal: React.FC<IOSInstallGuideModalProps> = ({ isOpen, onClose }) => (
-  <ModalOverlay isOpen={isOpen} onBackdropClick={onClose}>
-    <div className="w-full max-w-sm rounded-2xl bg-white p-5 shadow-2xl text-left border border-slate-100">
-      <div className="flex items-center justify-between pb-3 border-b border-slate-100">
-        <div className="flex items-center gap-2">
-          <div className="w-8 h-8 rounded-lg bg-[#1565d8] text-white font-black flex items-center justify-center text-sm shadow-2xs">
-            S
+export const IOSInstallGuideModal: React.FC<IOSInstallGuideModalProps> = ({ isOpen, onClose }) => {
+  if (typeof document === 'undefined') return null;
+
+  return createPortal(
+    <ModalOverlay
+      isOpen={isOpen}
+      onBackdropClick={onClose}
+      containerClassName="fixed inset-0 z-[100] flex items-center justify-center p-3 sm:p-4 overflow-y-auto"
+    >
+      <div className="w-full max-w-sm rounded-2xl bg-white p-5 shadow-2xl text-left border border-slate-100">
+        <div className="flex items-center justify-between pb-3 border-b border-slate-100">
+          <div className="flex items-center gap-2">
+            <div className="w-8 h-8 rounded-lg bg-[#1565d8] text-white font-black flex items-center justify-center text-sm shadow-2xs">
+              S
+            </div>
+            <div>
+              <h3 className="text-sm font-black text-slate-900 leading-tight">Install on iPhone / iPad</h3>
+              <p className="text-[11px] text-slate-500 font-medium">Enables 100% offline loading</p>
+            </div>
           </div>
-          <div>
-            <h3 className="text-sm font-black text-slate-900 leading-tight">Install on iPhone / iPad</h3>
-            <p className="text-[11px] text-slate-500 font-medium">Enables 100% offline loading</p>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Close install guide"
+            className="p-1 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100 transition cursor-pointer"
+          >
+            <X className="w-5 h-5" />
+          </button>
+        </div>
+
+        <div className="mt-4 space-y-3 text-xs text-slate-700">
+          <div className="flex items-start gap-2.5">
+            <span className="w-5 h-5 rounded-full bg-blue-100 text-[#1565d8] font-bold text-xs flex items-center justify-center shrink-0 mt-0.5">
+              1
+            </span>
+            <span>
+              Tap the <strong>Share</strong> button (box with upward arrow) in the Safari toolbar.
+            </span>
+          </div>
+          <div className="flex items-start gap-2.5">
+            <span className="w-5 h-5 rounded-full bg-blue-100 text-[#1565d8] font-bold text-xs flex items-center justify-center shrink-0 mt-0.5">
+              2
+            </span>
+            <span>
+              Scroll down and select <strong>Add to Home Screen</strong>.
+            </span>
+          </div>
+          <div className="flex items-start gap-2.5">
+            <span className="w-5 h-5 rounded-full bg-blue-100 text-[#1565d8] font-bold text-xs flex items-center justify-center shrink-0 mt-0.5">
+              3
+            </span>
+            <span>
+              Tap <strong>Add</strong>. SokoPoS will launch like a native app even without internet!
+            </span>
           </div>
         </div>
+
         <button
           type="button"
           onClick={onClose}
-          aria-label="Close install guide"
-          className="p-1 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100 transition cursor-pointer"
+          className="mt-5 w-full py-2.5 rounded-xl bg-[#1565d8] hover:bg-[#1255b5] text-white font-bold text-xs transition cursor-pointer"
         >
-          <X className="w-5 h-5" />
+          Got it
         </button>
       </div>
-
-      <div className="mt-4 space-y-3 text-xs text-slate-700">
-        <div className="flex items-start gap-2.5">
-          <span className="w-5 h-5 rounded-full bg-blue-100 text-[#1565d8] font-bold text-xs flex items-center justify-center shrink-0 mt-0.5">
-            1
-          </span>
-          <span>
-            Tap the <strong>Share</strong> button (box with upward arrow) in the Safari toolbar.
-          </span>
-        </div>
-        <div className="flex items-start gap-2.5">
-          <span className="w-5 h-5 rounded-full bg-blue-100 text-[#1565d8] font-bold text-xs flex items-center justify-center shrink-0 mt-0.5">
-            2
-          </span>
-          <span>
-            Scroll down and select <strong>Add to Home Screen</strong>.
-          </span>
-        </div>
-        <div className="flex items-start gap-2.5">
-          <span className="w-5 h-5 rounded-full bg-blue-100 text-[#1565d8] font-bold text-xs flex items-center justify-center shrink-0 mt-0.5">
-            3
-          </span>
-          <span>
-            Tap <strong>Add</strong>. SokoPoS will launch like a native app even without internet!
-          </span>
-        </div>
-      </div>
-
-      <button
-        type="button"
-        onClick={onClose}
-        className="mt-5 w-full py-2.5 rounded-xl bg-[#1565d8] hover:bg-[#1255b5] text-white font-bold text-xs transition cursor-pointer"
-      >
-        Got it
-      </button>
-    </div>
-  </ModalOverlay>
-);
+    </ModalOverlay>,
+    document.body
+  );
+};
 
 interface BrowserInstallGuideModalProps {
   isOpen: boolean;
@@ -113,8 +123,14 @@ export const BrowserInstallGuideModal: React.FC<BrowserInstallGuideModalProps> =
     }
   };
 
-  return (
-    <ModalOverlay isOpen={isOpen} onBackdropClick={onClose}>
+  if (typeof document === 'undefined') return null;
+
+  return createPortal(
+    <ModalOverlay
+      isOpen={isOpen}
+      onBackdropClick={onClose}
+      containerClassName="fixed inset-0 z-[100] flex items-center justify-center p-3 sm:p-4 overflow-y-auto"
+    >
       <div className="w-full max-w-sm rounded-2xl bg-white p-5 shadow-2xl border border-slate-200 text-left">
         <div className="flex items-start justify-between gap-3 pb-3 border-b border-slate-100">
           <div>
@@ -213,7 +229,8 @@ export const BrowserInstallGuideModal: React.FC<BrowserInstallGuideModalProps> =
           </button>
         </div>
       </div>
-    </ModalOverlay>
+    </ModalOverlay>,
+    document.body
   );
 };
 
