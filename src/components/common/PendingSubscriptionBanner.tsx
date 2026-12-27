@@ -116,7 +116,17 @@ export const PendingSubscriptionBanner: React.FC = () => {
           </span>
           <span aria-hidden="true" className="opacity-40">·</span>
           <span>
-            {planName} ({pendingSubscriptionCheckout.billingCycle === 'annual' ? 'Annual' : 'Monthly'})
+            {planName} (
+            {pendingSubscriptionCheckout.billingCycle === 'one_time'
+              ? 'One-Time License'
+              : pendingSubscriptionCheckout.billingCycle === 'maintenance'
+              ? 'Maintenance'
+              : pendingSubscriptionCheckout.billingCycle === 'addon'
+              ? 'Add-On'
+              : pendingSubscriptionCheckout.billingCycle === 'annual'
+              ? 'Annual'
+              : 'Monthly'}
+            )
           </span>
           <span aria-hidden="true" className="opacity-40">·</span>
           <span className="font-mono tabular-nums font-medium">

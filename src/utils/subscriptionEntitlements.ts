@@ -28,9 +28,14 @@ export interface SubscriptionEntitlements {
   tierId: CanonicalTierId;
   tierName: string;
   tierAlias: string;
+  licenseType: 'subscription' | 'perpetual';
+  purchasedAddOns: SubscriptionCapabilityKey[];
   isActive: boolean;
   isSuspended: boolean;
   isExpired: boolean;
+  isMaintenanceExpired: boolean;
+  maintenanceExpiresAt?: string;
+  cloudSyncAllowed: boolean;
   limits: TierQuotaLimits;
   capabilities: Record<SubscriptionCapabilityKey, boolean>;
 }
@@ -40,6 +45,7 @@ export interface UpgradePromptRequest {
   description: string;
   requiredTier: CanonicalTierId;
   featureLabel: string;
+  capabilityKey?: SubscriptionCapabilityKey;
   quotaMetric?: {
     label: string;
     used: number;
@@ -194,9 +200,45 @@ export function resolveBusinessEntitlements(
 
   const isSuspended = !isPrivilegedDemoOrAdmin && business?.status === 'suspended';
 
+  const isPerpetual =
+    !isPrivilegedDemoOrAdmin &&
+    baseTierId !== 'free' &&
+    (business?.subscription?.licenseType === 'perpetual' ||
+      business?.subscription?.billingCycle === 'one_time' ||
+      business?.subscription?.billingCycle === 'maintenance' ||
+      business?.subscription?.billingCycle === 'addon');
+  const licenseType: 'subscription' | 'perpetual' = isPerpetual ? 'perpetual' : 'subscription';
+
+  const rawAddOns = Array.isArray(business?.subscription?.purchasedAddOns)
+    ? business!.subscription!.purchasedAddOns!
+    : [];
+  const purchasedAddOns = rawAddOns.filter(
+    (k): k is SubscriptionCapabilityKey =>
+      k === 'loyaltyAndStoreCredit' ||
+      k === 'suppliers' ||
+      k === 'advancedReportsAndExport'
+  );
+  const purchasedAddOnSet = new Set<SubscriptionCapabilityKey>(purchasedAddOns);
+
   let isExpired = false;
+  let isMaintenanceExpired = false;
+  const maintenanceExpiresAt =
+    isPerpetual
+      ? business?.subscription?.maintenanceExpiresAt || business?.subscription?.expiresAt
+      : undefined;
+
   if (!isPrivilegedDemoOrAdmin && business?.subscription) {
-    if (business.subscription.status === 'expired') {
+    if (isPerpetual) {
+      // Perpetual licenses NEVER lose local tier/add-on checkout access when maintenance lapses.
+      if (maintenanceExpiresAt) {
+        const maintExpMs = new Date(maintenanceExpiresAt).getTime();
+        if (Number.isFinite(maintExpMs) && maintExpMs < Date.now()) {
+          isMaintenanceExpired = true;
+        }
+      } else if (business.subscription.status === 'expired') {
+        isMaintenanceExpired = true;
+      }
+    } else if (business.subscription.status === 'expired') {
       isExpired = true;
     } else if (business.subscription.expiresAt && baseTierId !== 'free') {
       const expMs = new Date(business.subscription.expiresAt).getTime();
@@ -206,7 +248,8 @@ export function resolveBusinessEntitlements(
     }
   }
 
-  // Expired paid subscriptions fall back to free entitlements until renewed
+  // Expired SaaS subscriptions fall back to free entitlements until renewed.
+  // Perpetual licenses keep their purchased tier & add-ons active offline even if maintenance lapses.
   const effectiveTierId: CanonicalTierId = isExpired ? 'free' : baseTierId;
 
   const tierDef =
@@ -238,29 +281,24 @@ export function resolveBusinessEntitlements(
     maxProducts: defaultProductCap,
   };
 
+  const hasCap = (key: SubscriptionCapabilityKey) =>
+    isTierAtLeast(effectiveTierId, CAPABILITY_MIN_TIER[key]) ||
+    (isPerpetual && purchasedAddOnSet.has(key));
+
   const capabilities: Record<SubscriptionCapabilityKey, boolean> = {
-    unlimitedProducts: isTierAtLeast(effectiveTierId, CAPABILITY_MIN_TIER.unlimitedProducts),
-    multiBranch: isTierAtLeast(effectiveTierId, CAPABILITY_MIN_TIER.multiBranch),
-    stockTransfers: isTierAtLeast(effectiveTierId, CAPABILITY_MIN_TIER.stockTransfers),
-    suppliers: isTierAtLeast(effectiveTierId, CAPABILITY_MIN_TIER.suppliers),
-    loyaltyAndStoreCredit: isTierAtLeast(
-      effectiveTierId,
-      CAPABILITY_MIN_TIER.loyaltyAndStoreCredit
-    ),
-    advancedTaxRules: isTierAtLeast(effectiveTierId, CAPABILITY_MIN_TIER.advancedTaxRules),
-    advancedReportsAndExport: isTierAtLeast(
-      effectiveTierId,
-      CAPABILITY_MIN_TIER.advancedReportsAndExport
-    ),
-    returnsAndRefunds: isTierAtLeast(effectiveTierId, CAPABILITY_MIN_TIER.returnsAndRefunds),
-    analytics: isTierAtLeast(effectiveTierId, CAPABILITY_MIN_TIER.analytics),
-    granularRbac: isTierAtLeast(effectiveTierId, CAPABILITY_MIN_TIER.granularRbac),
-    customReceiptBranding: isTierAtLeast(
-      effectiveTierId,
-      CAPABILITY_MIN_TIER.customReceiptBranding
-    ),
-    multiCurrency: isTierAtLeast(effectiveTierId, CAPABILITY_MIN_TIER.multiCurrency),
-    enterpriseAudit: isTierAtLeast(effectiveTierId, CAPABILITY_MIN_TIER.enterpriseAudit),
+    unlimitedProducts: hasCap('unlimitedProducts'),
+    multiBranch: hasCap('multiBranch'),
+    stockTransfers: hasCap('stockTransfers'),
+    suppliers: hasCap('suppliers'),
+    loyaltyAndStoreCredit: hasCap('loyaltyAndStoreCredit'),
+    advancedTaxRules: hasCap('advancedTaxRules'),
+    advancedReportsAndExport: hasCap('advancedReportsAndExport'),
+    returnsAndRefunds: hasCap('returnsAndRefunds'),
+    analytics: hasCap('analytics'),
+    granularRbac: hasCap('granularRbac'),
+    customReceiptBranding: hasCap('customReceiptBranding'),
+    multiCurrency: hasCap('multiCurrency'),
+    enterpriseAudit: hasCap('enterpriseAudit'),
   };
 
   return {
@@ -268,9 +306,14 @@ export function resolveBusinessEntitlements(
     tierId: effectiveTierId,
     tierName: tierDef.name,
     tierAlias: tierDef.alias,
+    licenseType,
+    purchasedAddOns,
     isActive: !isSuspended && !isExpired,
     isSuspended,
     isExpired,
+    isMaintenanceExpired,
+    ...(maintenanceExpiresAt ? { maintenanceExpiresAt } : {}),
+    cloudSyncAllowed: !isSuspended && !isMaintenanceExpired,
     limits,
     capabilities,
   };

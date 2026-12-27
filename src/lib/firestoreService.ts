@@ -4021,7 +4021,8 @@ export interface PaymentRecordSnapshot {
   status: 'pending' | 'pay_offline' | 'success' | 'failed' | 'abandoned';
   businessId: string;
   planId?: string;
-  billingCycle?: 'monthly' | 'annual';
+  billingCycle?: 'monthly' | 'annual' | 'one_time' | 'maintenance' | 'addon';
+  addOnKey?: 'loyaltyAndStoreCredit' | 'suppliers' | 'advancedReportsAndExport';
   mpesaReceiptNumber?: string;
   phone?: string;
   resolvedBy?: string;

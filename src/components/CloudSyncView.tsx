@@ -24,6 +24,7 @@ import { OutboxMutationEntry } from '../types/storage';
 import { OutboxPayloadDrawer } from './cloud-sync/OutboxPayloadDrawer';
 import { ResilienceSyncBanner } from './common/ResilienceSyncBanner';
 import { isSuperAdminEmail } from '../data/initialData';
+import { calculatePerpetualMaintenanceKes } from '../types/pricing';
 
 type OutboxFilterTab = 'all' | 'pending' | 'etims' | 'dead_letter';
 
@@ -78,6 +79,10 @@ export const CloudSyncView: React.FC = () => {
     verifyOpfsSnapshotIntegrity,
     downloadOpfsArchive,
     exportFullLocalStore,
+    entitlements,
+    pricingTiers,
+    selectCheckoutPackage,
+    setIsSubscriptionModalOpen,
   } = usePos();
 
   const [isSeeding, setIsSeeding] = useState(false);
@@ -254,6 +259,38 @@ export const CloudSyncView: React.FC = () => {
 
       {/* Main Content */}
       <div className="p-4 sm:p-6 space-y-6 pb-24 md:pb-8 max-w-7xl w-full mx-auto">
+        {entitlements.licenseType === 'perpetual' && entitlements.isMaintenanceExpired && !isSuperAdmin && (
+          <div className="rounded-xl border border-amber-300 dark:border-amber-800/80 bg-amber-50 dark:bg-amber-950/30 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="flex items-start gap-3 min-w-0">
+              <AlertTriangle className="w-5 h-5 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+              <div className="min-w-0">
+                <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100">
+                  Cloud Sync Paused — Annual Maintenance Due
+                </h3>
+                <p className="text-xs text-slate-600 dark:text-slate-300 mt-0.5 leading-relaxed">
+                  Offline checkout on this device remains live with your {entitlements.tierAlias} license. Renew annual cloud maintenance to resume multi-branch sync, backups, and software updates.
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              id="cloud-sync-renew-maintenance-btn"
+              onClick={() => {
+                selectCheckoutPackage(entitlements.tierId, 'maintenance', null);
+                setIsSubscriptionModalOpen(true);
+              }}
+              className="px-4 py-2 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-xs font-semibold whitespace-nowrap cursor-pointer shrink-0 transition font-mono tabular-nums"
+            >
+              Renew (KES{' '}
+              {calculatePerpetualMaintenanceKes({
+                tierId: entitlements.tierId,
+                purchasedAddOns: entitlements.purchasedAddOns,
+                pricingTiers,
+              }).totalMaintenanceKes.toLocaleString()}
+              /yr)
+            </button>
+          </div>
+        )}
         <ResilienceSyncBanner variant="card" showMirrorUtility />
 
         {/* 4-Column Storage & Outbox Telemetry Strip */}

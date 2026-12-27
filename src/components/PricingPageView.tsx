@@ -5,7 +5,13 @@ import { AppFooter } from './common/AppFooter';
 import { WhatsAppFloatingButton } from './landing/WhatsAppFloatingButton';
 import { PricingFeatureText } from './pricing/PricingFeatureText';
 import { usePos } from '../context/PosContext';
-import { DEFAULT_PRICING_TIERS, PricingTier } from '../types/pricing';
+import {
+  DEFAULT_PRICING_TIERS,
+  PricingTier,
+  ONE_TIME_ADD_ON_CATALOG,
+  AddOnCapabilityKey,
+  calculatePerpetualUpgradeQuote,
+} from '../types/pricing';
 import { scrollToTop } from '../utils/scrollUtils';
 import { trackPlatformEvent } from '../lib/telemetryService';
 
@@ -23,6 +29,8 @@ interface TierDefinition {
   bundleLabel?: string;
   m: number;
   a: number;
+  ot: number;
+  maint: number;
   setup?: number;
   setupNote?: string;
   tagline: string;
@@ -44,6 +52,8 @@ function mapTierToDefinition(t: PricingTier): TierDefinition {
     bundleLabel: t.bundleLabel,
     m: t.monthlyPrice,
     a: t.annualPrice,
+    ot: t.oneTimeLicensePrice ?? 0,
+    maint: t.annualMaintenancePrice ?? 0,
     setup: isFree ? (t.consultationFee ?? 1999) : t.consultationFee,
     setupNote: t.consultationDescription,
     tagline: t.tagline,
@@ -74,6 +84,8 @@ export const PricingPageView: React.FC<PricingPageViewProps> = ({
 }) => {
   const {
     currentUser,
+    currentBusiness,
+    entitlements,
     pricingTiers,
     refreshPricingTiers,
     setIsSubscriptionModalOpen,
@@ -86,7 +98,7 @@ export const PricingPageView: React.FC<PricingPageViewProps> = ({
     refreshPricingTiers(false).catch(() => {});
   }, [refreshPricingTiers]);
 
-  const [billing, setBilling] = useState<'monthly' | 'annual'>('monthly');
+  const [billing, setBilling] = useState<'monthly' | 'annual' | 'one_time'>('monthly');
   const [selectedBranches, setSelectedBranches] = useState<number | null>(null);
   const [recommendedId, setRecommendedId] = useState<string | null>(null);
   const [statusMessage, setStatusMessage] = useState<string>('');
@@ -128,7 +140,7 @@ export const PricingPageView: React.FC<PricingPageViewProps> = ({
 
   const handleCtaClick = (tier: TierDefinition) => {
     const selectedPlan = tier.id as 'free' | 'starter' | 'business' | 'premium';
-    selectCheckoutPackage(selectedPlan, billing);
+    selectCheckoutPackage(selectedPlan, billing === 'one_time' ? 'one_time' : billing);
 
     if (tier.id === 'free') {
       const setupKes = fmt.format(tier.setup ?? 1999);
@@ -142,18 +154,46 @@ export const PricingPageView: React.FC<PricingPageViewProps> = ({
       return;
     }
 
+    const cycleLabel =
+      billing === 'one_time'
+        ? 'One-Time License'
+        : billing === 'annual'
+        ? 'Annual'
+        : 'Monthly';
+    const amountForAuth =
+      billing === 'one_time' ? tier.ot : billing === 'annual' ? tier.a : tier.m;
+
     if (currentUser) {
-      showToast(`Selected ${tier.name} Plan (${billing === 'annual' ? 'Annual' : 'Monthly'}). Opening checkout...`, 'info');
+      showToast(`Selected ${tier.name} Plan (${cycleLabel}). Opening checkout...`, 'info');
       setIsSubscriptionModalOpen(true);
     } else {
       const paidPlanId = selectedPlan as 'starter' | 'business' | 'premium';
-      requestCheckoutAuth(paidPlanId, billing, tier.name, billing === 'annual' ? tier.a : tier.m);
+      requestCheckoutAuth(paidPlanId, billing, tier.name, amountForAuth);
       if (onSelectPlan) {
         onSelectPlan(tier.id);
       } else {
         onBackToLogin();
       }
     }
+  };
+
+  const handleBuyAddOn = (addOnKey: AddOnCapabilityKey, title: string, price: number) => {
+    if (!currentUser) {
+      requestCheckoutAuth('starter', 'addon', title, price, addOnKey);
+      if (onSelectPlan) {
+        onSelectPlan('starter');
+      } else {
+        onBackToLogin();
+      }
+      return;
+    }
+    if (entitlements.licenseType !== 'perpetual' || entitlements.tierId !== 'starter') {
+      showToast('Single-feature add-ons are available for Starter One-Time License stores.', 'info');
+      return;
+    }
+    selectCheckoutPackage('starter', 'addon', addOnKey);
+    showToast(`Selected add-on: ${title}. Opening checkout...`, 'info');
+    setIsSubscriptionModalOpen(true);
   };
 
   const navigateToSection = (sectionId: string) => {
@@ -195,6 +235,9 @@ export const PricingPageView: React.FC<PricingPageViewProps> = ({
   };
 
   const isYearly = billing === 'annual';
+  const isOneTime = billing === 'one_time';
+  const isCurrentPerpetual = Boolean(currentUser && entitlements.licenseType === 'perpetual');
+  const tierRankMap: Record<string, number> = { free: 0, starter: 1, business: 2, premium: 3 };
 
   return (
     <div
@@ -494,6 +537,14 @@ export const PricingPageView: React.FC<PricingPageViewProps> = ({
                 <span>Yearly</span>
                 <span className="sp-chip">Save {savePercentage}%</span>
               </button>
+              <button
+                type="button"
+                data-v="one_time"
+                aria-pressed={billing === 'one_time'}
+                onClick={() => setBilling('one_time')}
+              >
+                <span>One-Time License</span>
+              </button>
             </div>
           </div>
 
@@ -539,8 +590,29 @@ export const PricingPageView: React.FC<PricingPageViewProps> = ({
         {/* 4 Cards Grid */}
         <section className="sp-grid" aria-label="Plans">
           {liveTiers.map((t) => {
-            const big = isYearly ? t.a : t.m;
-            const per = t.m === 0 ? '/month' : isYearly ? '/year' : '/month';
+            const isPaidTier = t.id !== 'free' && t.ot > 0;
+            const isPerpetualUpgradeOption =
+              isOneTime &&
+              isCurrentPerpetual &&
+              isPaidTier &&
+              (tierRankMap[t.id] ?? 0) > (tierRankMap[entitlements.tierId] ?? 0);
+
+            const upgradeQuote = isPerpetualUpgradeOption
+              ? calculatePerpetualUpgradeQuote({
+                  currentTierId: entitlements.tierId,
+                  targetTierId: t.id as 'starter' | 'business' | 'premium',
+                  currentLicensePaidKes: Number(currentBusiness?.subscription?.licensePaidAmount || 0) || undefined,
+                  purchasedAddOns: entitlements.purchasedAddOns,
+                  pricingTiers,
+                })
+              : null;
+
+            const big = isOneTime && isPaidTier
+              ? (upgradeQuote ? upgradeQuote.netUpgradeAmountKes : t.ot)
+              : isYearly
+              ? t.a
+              : t.m;
+            const per = t.m === 0 ? '/month' : isOneTime ? 'one-time' : isYearly ? '/year' : '/month';
             const isRec = recommendedId === t.id;
 
             let sub: React.ReactNode;
@@ -550,6 +622,22 @@ export const PricingPageView: React.FC<PricingPageViewProps> = ({
                   <strong>+ Ksh {fmt.format(t.setup)}</strong> one-time setup. {t.setupNote}
                 </span>
               );
+            } else if (isOneTime && isPaidTier) {
+              if (upgradeQuote) {
+                sub = (
+                  <span>
+                    Upgrade difference from {entitlements.tierAlias}. Year 2+ maintenance:{' '}
+                    <strong>Ksh {fmt.format(t.maint)}/yr</strong>.
+                  </span>
+                );
+              } else {
+                sub = (
+                  <span>
+                    Year 1 cloud maintenance included · Then{' '}
+                    <strong>Ksh {fmt.format(t.maint)}/yr</strong>.
+                  </span>
+                );
+              }
             } else if (isYearly) {
               const savings = Math.max(0, t.m * 12 - t.a);
               sub = (
@@ -559,8 +647,23 @@ export const PricingPageView: React.FC<PricingPageViewProps> = ({
                 </span>
               );
             } else {
-              sub = <span>Or Ksh {fmt.format(t.a)} a year.</span>;
+              sub = (
+                <span>
+                  Or Ksh {fmt.format(t.a)}/yr · One-Time Ksh {fmt.format(t.ot)}.
+                </span>
+              );
             }
+
+            const ctaLabel =
+              t.id === 'free'
+                ? t.cta
+                : isOneTime
+                ? upgradeQuote
+                  ? `Upgrade for Ksh ${fmt.format(upgradeQuote.netUpgradeAmountKes)}`
+                  : isCurrentPerpetual && entitlements.tierId === t.id
+                  ? 'Current License'
+                  : `Buy ${t.name} License`
+                : t.cta;
 
             return (
               <article
@@ -634,11 +737,12 @@ export const PricingPageView: React.FC<PricingPageViewProps> = ({
                 {/* Action CTA Button */}
                 <button
                   type="button"
-                  className="sp-cta cursor-pointer"
+                  className="sp-cta cursor-pointer disabled:opacity-60 disabled:cursor-default"
                   data-id={t.id}
+                  disabled={isOneTime && isCurrentPerpetual && entitlements.tierId === t.id}
                   onClick={() => handleCtaClick(t)}
                 >
-                  {t.cta}
+                  {ctaLabel}
                   <span className="sp-sr"> for the {t.name} plan</span>
                 </button>
               </article>
@@ -646,9 +750,80 @@ export const PricingPageView: React.FC<PricingPageViewProps> = ({
           })}
         </section>
 
+        {/* Optional Starter One-Time Add-Ons */}
+        {isOneTime && (
+          <section
+            aria-labelledby="starter-addons-heading"
+            className="mt-10 bg-white border border-[#e2e8f0] rounded-2xl p-6"
+          >
+            <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3 mb-5">
+              <div>
+                <h2 id="starter-addons-heading" className="sp-display text-xl sm:text-2xl font-bold text-[#0e1a2b]">
+                  Optional Starter Add-Ons
+                </h2>
+                <p className="text-sm text-[#4c5a6b] mt-1 max-w-[60ch]">
+                  On a Starter One-Time License and only need one Business feature? Unlock it individually now—every shilling paid credits 100% toward a future Business upgrade.
+                </p>
+              </div>
+              <span className="text-xs font-semibold text-[#14532d] bg-[#ecfdf5] border border-[#bbf7d0] rounded-lg px-3 py-1.5 whitespace-nowrap self-start sm:self-auto">
+                100% upgrade credit included
+              </span>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+              {ONE_TIME_ADD_ON_CATALOG.map((addon) => {
+                const alreadyOwned =
+                  isCurrentPerpetual &&
+                  (entitlements.tierId === 'business' ||
+                    entitlements.tierId === 'premium' ||
+                    entitlements.purchasedAddOns.includes(addon.key));
+                const canDirectBuy =
+                  !currentUser || (isCurrentPerpetual && entitlements.tierId === 'starter' && !alreadyOwned);
+                return (
+                  <div
+                    key={addon.key}
+                    className="flex flex-col justify-between p-4 rounded-xl border border-[#e2e8f0] bg-[#f8fafc]"
+                  >
+                    <div>
+                      <h3 className="text-sm font-bold text-[#0e1a2b]">{addon.title}</h3>
+                      <p className="text-xs text-[#4c5a6b] mt-1 leading-relaxed">{addon.description}</p>
+                    </div>
+                    <div className="mt-4 pt-3 border-t border-[#e2e8f0] flex items-center justify-between gap-3">
+                      <div className="tabular-nums">
+                        <div className="sp-display font-bold text-lg text-[#0e1a2b] leading-none">
+                          Ksh {fmt.format(addon.oneTimePrice)}
+                        </div>
+                        <div className="text-[11px] text-[#4c5a6b] mt-1">
+                          one-time · +Ksh {fmt.format(addon.annualMaintenancePrice)}/yr
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={alreadyOwned}
+                        onClick={() => handleBuyAddOn(addon.key, addon.title, addon.oneTimePrice)}
+                        className={`px-3 py-2 rounded-lg text-xs font-semibold transition whitespace-nowrap ${
+                          alreadyOwned
+                            ? 'bg-emerald-50 text-emerald-800 border border-emerald-200 cursor-default'
+                            : canDirectBuy
+                            ? 'bg-[#28a745] hover:brightness-105 text-white cursor-pointer'
+                            : 'bg-white text-[#4c5a6b] border border-[#d9e1e6] cursor-pointer hover:bg-slate-100'
+                        }`}
+                      >
+                        {alreadyOwned ? 'Unlocked' : currentUser ? 'Unlock Add-On' : 'Choose Add-On'}
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </section>
+        )}
+
         {/* Explanatory Footnote */}
-        <p className="mt-7 text-[#4c5a6b] text-sm max-w-[70ch] leading-relaxed">
-          Yearly billing covers ten months instead of twelve. The free plan has no monthly fee; the one-time setup session is paid once.
+        <p className="mt-7 text-[#4c5a6b] text-sm max-w-[74ch] leading-relaxed">
+          {isOneTime
+            ? 'One-Time Licenses include Year 1 cloud maintenance and updates. From Year 2, renew annual cloud maintenance to keep multi-branch sync and updates active—if a renewal lapses, offline checkout on your device stays live.'
+            : 'Yearly billing covers ten months instead of twelve. The free plan has no monthly fee; the one-time setup session is paid once. Prefer to own your license? Switch to One-Time License above.'}
         </p>
 
 

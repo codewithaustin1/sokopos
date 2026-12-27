@@ -43,7 +43,9 @@ export interface ExistingPendingIntent {
   provider: ClientRecordProvider;
   channel: ClientPaymentChannel;
   planId?: string;
-  billingCycle?: 'monthly' | 'annual';
+  billingCycle?: 'monthly' | 'annual' | 'one_time' | 'maintenance' | 'addon';
+  addOnKey?: 'loyaltyAndStoreCredit' | 'suppliers' | 'advancedReportsAndExport';
+  purchaseKind?: 'subscription' | 'one_time_license' | 'tier_upgrade' | 'maintenance_renewal' | 'addon';
   amountKes: number;
   phone?: string;
   status: 'pending' | 'pay_offline' | 'success' | 'failed' | 'abandoned';
@@ -57,7 +59,9 @@ export interface PendingSubscriptionCheckout {
   businessId: string;
   businessName?: string;
   planId: 'free' | 'starter' | 'business' | 'premium';
-  billingCycle: 'monthly' | 'annual';
+  billingCycle: 'monthly' | 'annual' | 'one_time' | 'maintenance' | 'addon';
+  addOnKey?: 'loyaltyAndStoreCredit' | 'suppliers' | 'advancedReportsAndExport';
+  purchaseKind?: 'subscription' | 'one_time_license' | 'tier_upgrade' | 'maintenance_renewal' | 'addon';
   amountKes: number;
   provider?: ClientRecordProvider;
   channel: ClientPaymentChannel;
@@ -76,7 +80,9 @@ export interface SubscriptionPaymentRecord {
   status: 'pending' | 'pay_offline' | 'success' | 'failed' | 'abandoned';
   businessId: string;
   planId?: string;
-  billingCycle?: 'monthly' | 'annual';
+  billingCycle?: 'monthly' | 'annual' | 'one_time' | 'maintenance' | 'addon';
+  addOnKey?: 'loyaltyAndStoreCredit' | 'suppliers' | 'advancedReportsAndExport';
+  purchaseKind?: 'subscription' | 'one_time_license' | 'tier_upgrade' | 'maintenance_renewal' | 'addon';
   durationDays?: number;
   checkoutRequestId?: string;
   authorizationUrl?: string;
@@ -117,7 +123,9 @@ export interface VerifyPaymentResponse {
   amountKes?: number;
   currency?: string;
   channel?: string;
-  billingCycle?: 'monthly' | 'annual';
+  billingCycle?: 'monthly' | 'annual' | 'one_time' | 'maintenance' | 'addon';
+  addOnKey?: 'loyaltyAndStoreCredit' | 'suppliers' | 'advancedReportsAndExport';
+  purchaseKind?: 'subscription' | 'one_time_license' | 'tier_upgrade' | 'maintenance_renewal' | 'addon';
   phone?: string;
   createdAt?: string;
   resolvedBy?: string;

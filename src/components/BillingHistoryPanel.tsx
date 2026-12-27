@@ -149,7 +149,7 @@ export const BillingHistoryPanel: React.FC = () => {
 
   const handlePrintRow = (record: SubscriptionPaymentRecord) => {
     const tierName = formatTierDisplayName(normalizePlanTier(record.planId || currentBusiness?.plan));
-    const billingCycle = record.billingCycle === 'annual' ? 'annual' : 'monthly';
+    const billingCycle = record.billingCycle || 'monthly';
     printSubscriptionReceipt({
       businessName: currentBusiness?.name || 'Store',
       businessCode: currentBusiness?.code,
@@ -404,7 +404,18 @@ export const BillingHistoryPanel: React.FC = () => {
                   const tierLabel = rec.planId
                     ? formatTierDisplayName(normalizePlanTier(rec.planId))
                     : 'Plan';
-                  const cycleLabel = rec.billingCycle === 'annual' ? 'Annual' : 'Monthly';
+                  const cycleLabel =
+                    rec.billingCycle === 'one_time'
+                      ? rec.purchaseKind === 'tier_upgrade'
+                        ? 'Upgrade'
+                        : 'One-Time License'
+                      : rec.billingCycle === 'maintenance'
+                      ? 'Maintenance'
+                      : rec.billingCycle === 'addon'
+                      ? 'Add-On'
+                      : rec.billingCycle === 'annual'
+                      ? 'Annual'
+                      : 'Monthly';
                   const copyTarget = rec.mpesaReceiptNumber || rec.reference;
                   const isVerifying = verifyingRef === rec.reference;
 

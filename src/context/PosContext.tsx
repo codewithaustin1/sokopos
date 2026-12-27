@@ -160,6 +160,8 @@ import {
   BusinessPlanTier,
   DEFAULT_PRICING_TIERS,
   PendingCheckoutIntent,
+  BillingCycle,
+  AddOnCapabilityKey,
   DigitaxEtimsData,
   DigitaxCreditNoteData,
   PermissionKey,
@@ -669,8 +671,13 @@ interface PosContextType {
   isSubscriptionModalOpen: boolean;
   setIsSubscriptionModalOpen: React.Dispatch<React.SetStateAction<boolean>>;
   selectedCheckoutPlan: 'free' | 'starter' | 'business' | 'premium';
-  selectedCheckoutBilling: 'monthly' | 'annual';
-  selectCheckoutPackage: (plan: 'free' | 'starter' | 'business' | 'premium', billing?: 'monthly' | 'annual') => void;
+  selectedCheckoutBilling: BillingCycle;
+  selectedCheckoutAddOnKey: AddOnCapabilityKey | null;
+  selectCheckoutPackage: (
+    plan: 'free' | 'starter' | 'business' | 'premium',
+    billing?: BillingCycle,
+    addOnKey?: AddOnCapabilityKey | null
+  ) => void;
   pendingCheckoutIntent: PendingCheckoutIntent | null;
   setPendingCheckoutIntent: (intent: PendingCheckoutIntent | null) => void;
   clearPendingCheckoutIntent: () => void;
@@ -678,9 +685,10 @@ interface PosContextType {
   setCheckoutAuthRequested: React.Dispatch<React.SetStateAction<boolean>>;
   requestCheckoutAuth: (
     plan: 'starter' | 'business' | 'premium',
-    billing: 'monthly' | 'annual',
+    billing: BillingCycle,
     planName: string,
-    amountKes: number
+    amountKes: number,
+    addOnKey?: AddOnCapabilityKey
   ) => void;
   activateBusinessSubscription: (
     businessId: string,
@@ -3004,6 +3012,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         description: customContext?.description || meta.description,
         requiredTier,
         featureLabel: customContext?.featureLabel || meta.title,
+        capabilityKey: customContext?.capabilityKey || cap,
         quotaMetric: customContext?.quotaMetric,
       });
       return false;
@@ -16438,6 +16447,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       isStorageHydrated &&
       activeBusinessId &&
       !isDemoBusinessId(activeBusinessId) &&
+      (isSuperAdmin || entitlements.cloudSyncAllowed) &&
       ((auth.currentUser && isActiveTenantSubscriptionAuthorized) ||
         (!auth.currentUser &&
           currentUserProvider === 'credentials' &&
@@ -21077,13 +21087,19 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     }
     return 'business';
   });
-  const [selectedCheckoutBilling, setSelectedCheckoutBilling] = useState<'monthly' | 'annual'>(() => {
+  const [selectedCheckoutBilling, setSelectedCheckoutBilling] = useState<BillingCycle>(() => {
     if (typeof window !== 'undefined') {
       try {
         const raw = sessionStorage.getItem('sokopos_selected_checkout_pkg');
         if (raw) {
           const parsed = JSON.parse(raw);
-          if (parsed?.billing === 'annual' || parsed?.billing === 'monthly') {
+          if (
+            parsed?.billing === 'annual' ||
+            parsed?.billing === 'monthly' ||
+            parsed?.billing === 'one_time' ||
+            parsed?.billing === 'maintenance' ||
+            parsed?.billing === 'addon'
+          ) {
             return parsed.billing;
           }
         }
@@ -21093,14 +21109,42 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     }
     return 'monthly';
   });
+  const [selectedCheckoutAddOnKey, setSelectedCheckoutAddOnKey] = useState<AddOnCapabilityKey | null>(() => {
+    if (typeof window !== 'undefined') {
+      try {
+        const raw = sessionStorage.getItem('sokopos_selected_checkout_pkg');
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          if (
+            parsed?.addOnKey === 'loyaltyAndStoreCredit' ||
+            parsed?.addOnKey === 'suppliers' ||
+            parsed?.addOnKey === 'advancedReportsAndExport'
+          ) {
+            return parsed.addOnKey;
+          }
+        }
+      } catch {
+        // ignore storage errors
+      }
+    }
+    return null;
+  });
 
   const selectCheckoutPackage = useCallback(
-    (plan: 'free' | 'starter' | 'business' | 'premium', billing: 'monthly' | 'annual' = 'monthly') => {
+    (
+      plan: 'free' | 'starter' | 'business' | 'premium',
+      billing: BillingCycle = 'monthly',
+      addOnKey: AddOnCapabilityKey | null = null
+    ) => {
       setSelectedCheckoutPlan(plan);
       setSelectedCheckoutBilling(billing);
+      setSelectedCheckoutAddOnKey(billing === 'addon' ? addOnKey : null);
       if (typeof window !== 'undefined') {
         try {
-          sessionStorage.setItem('sokopos_selected_checkout_pkg', JSON.stringify({ plan, billing }));
+          sessionStorage.setItem(
+            'sokopos_selected_checkout_pkg',
+            JSON.stringify({ plan, billing, addOnKey: billing === 'addon' ? addOnKey : null })
+          );
         } catch {
           // ignore storage errors
         }
@@ -21150,17 +21194,19 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
   const requestCheckoutAuth = useCallback(
     (
       plan: 'starter' | 'business' | 'premium',
-      billing: 'monthly' | 'annual',
+      billing: BillingCycle,
       planName: string,
-      amountKes: number
+      amountKes: number,
+      addOnKey?: AddOnCapabilityKey
     ) => {
-      selectCheckoutPackage(plan, billing);
+      selectCheckoutPackage(plan, billing, addOnKey || null);
       setPendingCheckoutIntent({
         planId: plan,
         billingCycle: billing,
         planName,
         amountKes,
         timestamp: Date.now(),
+        ...(addOnKey ? { addOnKey } : {}),
       });
       setCheckoutAuthRequested(true);
     },
@@ -21170,11 +21216,19 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
   // Keep any open unauthenticated checkout intent synchronized if live prices update
   useEffect(() => {
     if (!pendingCheckoutIntent) return;
+    if (
+      pendingCheckoutIntent.billingCycle === 'addon' ||
+      pendingCheckoutIntent.billingCycle === 'maintenance'
+    ) {
+      return;
+    }
     const liveTier = pricingTiers.find((t) => t.id === pendingCheckoutIntent.planId);
     if (!liveTier) return;
     const liveAmount =
       pendingCheckoutIntent.planId === 'free'
         ? (liveTier.consultationFee ?? 1999)
+        : pendingCheckoutIntent.billingCycle === 'one_time'
+        ? (liveTier.oneTimeLicensePrice ?? liveTier.annualPrice)
         : pendingCheckoutIntent.billingCycle === 'annual'
         ? liveTier.annualPrice
         : liveTier.monthlyPrice;
@@ -21945,6 +21999,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         setIsSubscriptionModalOpen,
         selectedCheckoutPlan,
         selectedCheckoutBilling,
+        selectedCheckoutAddOnKey,
         selectCheckoutPackage,
         pendingCheckoutIntent,
         setPendingCheckoutIntent,

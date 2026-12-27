@@ -3249,7 +3249,21 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
                   <div className="p-3 rounded-[10px] bg-[#ecfdf5] border border-[#a7f3d0] text-[#15803d] text-xs font-semibold flex items-start gap-2">
                     <Zap className="w-4 h-4 shrink-0 mt-0.5 text-[#28a745]" />
                     <span>
-                      Your <strong>{pendingCheckoutIntent.planName} Plan ({pendingCheckoutIntent.billingCycle === 'annual' ? 'Annual' : 'Monthly'})</strong> choice is saved—payment opens as soon as you confirm.
+                      Your{' '}
+                      <strong>
+                        {pendingCheckoutIntent.planName} (
+                        {pendingCheckoutIntent.billingCycle === 'one_time'
+                          ? 'One-Time License'
+                          : pendingCheckoutIntent.billingCycle === 'maintenance'
+                          ? 'Maintenance'
+                          : pendingCheckoutIntent.billingCycle === 'addon'
+                          ? 'Add-On'
+                          : pendingCheckoutIntent.billingCycle === 'annual'
+                          ? 'Annual'
+                          : 'Monthly'}
+                        )
+                      </strong>{' '}
+                      choice is saved—payment opens as soon as you confirm.
                     </span>
                   </div>
                 )}
@@ -4573,7 +4587,17 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
                 </h2>
                 <p className="text-[13px] text-[#475569] leading-relaxed mb-4 text-left">
                   {isCheckoutContextActive && pendingCheckoutIntent
-                    ? `Name your shop first—then pay for ${pendingCheckoutIntent.planName} (${pendingCheckoutIntent.billingCycle === 'annual' ? 'Annual' : 'Monthly'}) via M-Pesa or card.`
+                    ? `Name your shop first—then pay for ${pendingCheckoutIntent.planName} (${
+                        pendingCheckoutIntent.billingCycle === 'one_time'
+                          ? 'One-Time License'
+                          : pendingCheckoutIntent.billingCycle === 'maintenance'
+                          ? 'Maintenance'
+                          : pendingCheckoutIntent.billingCycle === 'addon'
+                          ? 'Add-On'
+                          : pendingCheckoutIntent.billingCycle === 'annual'
+                          ? 'Annual'
+                          : 'Monthly'
+                      }) via M-Pesa or card.`
                     : 'Takes under 2 minutes. Track every shilling, M-Pesa sale, and stock item from day one.'}
                 </p>
                 {capturedReferral && (

@@ -2470,7 +2470,7 @@ export const SuperAdminDashboardModal: React.FC<SuperAdminDashboardModalProps> =
                               </div>
                             </div>
 
-                            {currentTier.id === 'free' && (
+                            {currentTier.id === 'free' ? (
                               <div className="mt-4 grid grid-cols-1 sm:grid-cols-2 gap-4">
                                 <div>
                                   <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
@@ -2493,6 +2493,64 @@ export const SuperAdminDashboardModal: React.FC<SuperAdminDashboardModalProps> =
                                   </div>
                                   <span className="text-[11px] text-slate-400 dark:text-slate-500 mt-1 block">
                                     Charged once for 1-on-1 store setup &amp; hardware onboarding
+                                  </span>
+                                </div>
+                              </div>
+                            ) : (
+                              <div className="mt-4 pt-4 border-t border-slate-100 dark:border-slate-800 grid grid-cols-1 sm:grid-cols-2 gap-4">
+                                <div>
+                                  <label
+                                    htmlFor={`superadmin-onetime-price-${currentTier.id}`}
+                                    className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1"
+                                  >
+                                    One-Time License Fee ({currentTier.currency})
+                                  </label>
+                                  <div className="relative">
+                                    <span className="absolute left-3 top-1/2 -translate-y-1/2 text-xs font-mono text-slate-400 dark:text-slate-500">
+                                      {currentTier.currency}
+                                    </span>
+                                    <input
+                                      id={`superadmin-onetime-price-${currentTier.id}`}
+                                      type="number"
+                                      min="0"
+                                      value={currentTier.oneTimeLicensePrice ?? 0}
+                                      onChange={(e) => {
+                                        const val = Math.max(0, Number(e.target.value) || 0);
+                                        updatePricingTier(currentTier.id, { oneTimeLicensePrice: val });
+                                      }}
+                                      className="w-full pl-12 pr-3 py-2 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-xs font-mono tabular-nums font-medium text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-500"
+                                    />
+                                  </div>
+                                  <span className="text-[11px] text-slate-400 dark:text-slate-500 mt-1 block">
+                                    Perpetual license price (includes Year 1 maintenance)
+                                  </span>
+                                </div>
+
+                                <div>
+                                  <label
+                                    htmlFor={`superadmin-maintenance-price-${currentTier.id}`}
+                                    className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1"
+                                  >
+                                    Annual Cloud Maintenance ({currentTier.currency}/yr)
+                                  </label>
+                                  <div className="relative">
+                                    <span className="absolute left-3 top-1/2 -translate-y-1/2 text-xs font-mono text-slate-400 dark:text-slate-500">
+                                      {currentTier.currency}
+                                    </span>
+                                    <input
+                                      id={`superadmin-maintenance-price-${currentTier.id}`}
+                                      type="number"
+                                      min="0"
+                                      value={currentTier.annualMaintenancePrice ?? 0}
+                                      onChange={(e) => {
+                                        const val = Math.max(0, Number(e.target.value) || 0);
+                                        updatePricingTier(currentTier.id, { annualMaintenancePrice: val });
+                                      }}
+                                      className="w-full pl-12 pr-3 py-2 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-xs font-mono tabular-nums font-medium text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-500"
+                                    />
+                                  </div>
+                                  <span className="text-[11px] text-slate-400 dark:text-slate-500 mt-1 block">
+                                    Year 1 included · billed from Year 2 for cloud sync &amp; updates
                                   </span>
                                 </div>
                               </div>

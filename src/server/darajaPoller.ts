@@ -10,7 +10,9 @@ export interface PendingDarajaSubscriptionTask {
   checkoutSignature?: string;
   businessId?: string;
   planId?: string;
-  billingCycle?: 'monthly' | 'annual';
+  billingCycle?: 'monthly' | 'annual' | 'one_time' | 'maintenance' | 'addon';
+  addOnKey?: 'loyaltyAndStoreCredit' | 'suppliers' | 'advancedReportsAndExport';
+  purchaseKind?: 'subscription' | 'one_time_license' | 'tier_upgrade' | 'maintenance_renewal' | 'addon';
   durationDays?: number;
   amountKes: number;
   phone?: string;

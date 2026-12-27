@@ -17,7 +17,14 @@ import {
   ExternalLink,
 } from 'lucide-react';
 import { usePos } from '../context/PosContext';
-import { DEFAULT_PRICING_TIERS } from '../types/pricing';
+import {
+  DEFAULT_PRICING_TIERS,
+  BillingCycle,
+  AddOnCapabilityKey,
+  ONE_TIME_ADD_ON_MAP,
+  calculatePerpetualUpgradeQuote,
+  calculatePerpetualMaintenanceKes,
+} from '../types/pricing';
 import { safeExternalHttpUrl } from '../utils/urlSafety';
 import {
   getPaymentGatewayConfig,
@@ -70,6 +77,8 @@ export const SubscriptionActivationModal: React.FC<SubscriptionActivationModalPr
     refreshPricingTiers,
     selectedCheckoutPlan,
     selectedCheckoutBilling,
+    selectedCheckoutAddOnKey,
+    entitlements,
     openPricingPage,
     pendingSubscriptionCheckout,
     trackPendingSubscription,
@@ -87,8 +96,11 @@ export const SubscriptionActivationModal: React.FC<SubscriptionActivationModalPr
   const [selectedPlanId, setSelectedPlanId] = useState<'free' | 'starter' | 'business' | 'premium'>(
     selectedCheckoutPlan || 'business'
   );
-  const [billingCycle, setBillingCycle] = useState<'monthly' | 'annual'>(
+  const [billingCycle, setBillingCycle] = useState<BillingCycle>(
     selectedCheckoutBilling || 'monthly'
+  );
+  const [selectedAddOnKey, setSelectedAddOnKey] = useState<AddOnCapabilityKey | null>(
+    selectedCheckoutAddOnKey || null
   );
 
   const [gatewayConfig, setGatewayConfig] = useState<PaymentConfigResponse | null>(null);
@@ -137,19 +149,88 @@ export const SubscriptionActivationModal: React.FC<SubscriptionActivationModalPr
     DEFAULT_PRICING_TIERS.find((t) => t.id === selectedPlanId) ||
     DEFAULT_PRICING_TIERS[2];
   const isFree = selectedPlanId === 'free';
+  const activeAddOn =
+    billingCycle === 'addon' && selectedAddOnKey ? ONE_TIME_ADD_ON_MAP[selectedAddOnKey] : null;
+  const tierRankMap: Record<string, number> = { free: 0, starter: 1, business: 2, premium: 3 };
+  const isPerpetualUpgrade =
+    billingCycle === 'one_time' &&
+    entitlements.licenseType === 'perpetual' &&
+    (tierRankMap[selectedPlanId] ?? 0) > (tierRankMap[entitlements.tierId] ?? 0);
+  const upgradeQuote = isPerpetualUpgrade
+    ? calculatePerpetualUpgradeQuote({
+        currentTierId: entitlements.tierId,
+        targetTierId: selectedPlanId,
+        currentLicensePaidKes:
+          Number(currentBusiness?.subscription?.licensePaidAmount || 0) || undefined,
+        purchasedAddOns: entitlements.purchasedAddOns,
+        pricingTiers: activeTierList,
+      })
+    : null;
+  const maintenanceQuote =
+    billingCycle === 'maintenance'
+      ? calculatePerpetualMaintenanceKes({
+          tierId: entitlements.tierId,
+          purchasedAddOns: entitlements.purchasedAddOns,
+          pricingTiers: activeTierList,
+        })
+      : null;
 
-  const payableAmount = isFree
-    ? (selectedTier.consultationFee ?? 1999)
-    : billingCycle === 'annual'
-    ? selectedTier.annualPrice
-    : selectedTier.monthlyPrice;
+  const payableAmount =
+    billingCycle === 'addon' && activeAddOn
+      ? activeAddOn.oneTimePrice
+      : billingCycle === 'maintenance' && maintenanceQuote
+      ? maintenanceQuote.totalMaintenanceKes
+      : billingCycle === 'one_time'
+      ? upgradeQuote
+        ? upgradeQuote.netUpgradeAmountKes
+        : selectedTier.oneTimeLicensePrice ?? selectedTier.annualPrice
+      : isFree
+      ? selectedTier.consultationFee ?? 1999
+      : billingCycle === 'annual'
+      ? selectedTier.annualPrice
+      : selectedTier.monthlyPrice;
 
-  const durationDays = isFree ? 3650 : billingCycle === 'annual' ? 365 : 30;
-  const durationLabel = isFree
-    ? 'Lifetime Free Software'
-    : billingCycle === 'annual'
-    ? '365 Days (1 Year)'
-    : '30 Days';
+  const durationDays =
+    isFree && billingCycle !== 'addon' && billingCycle !== 'maintenance'
+      ? 3650
+      : billingCycle === 'annual' ||
+        billingCycle === 'one_time' ||
+        billingCycle === 'maintenance' ||
+        billingCycle === 'addon'
+      ? 365
+      : 30;
+  const cycleDisplayName =
+    billingCycle === 'addon'
+      ? 'Add-On'
+      : billingCycle === 'maintenance'
+      ? 'Maintenance'
+      : billingCycle === 'one_time'
+      ? upgradeQuote
+        ? 'License Upgrade'
+        : 'One-Time License'
+      : billingCycle === 'annual'
+      ? 'Annual'
+      : 'Monthly';
+  const durationLabel =
+    billingCycle === 'addon'
+      ? `One-Time Unlock · +KES ${(activeAddOn?.annualMaintenancePrice ?? 1000).toLocaleString()}/yr`
+      : billingCycle === 'maintenance'
+      ? '365 Days Cloud Sync & Updates'
+      : billingCycle === 'one_time'
+      ? upgradeQuote
+        ? `Pay-the-Difference Upgrade (Year 2+ KES ${upgradeQuote.nextAnnualMaintenanceKes.toLocaleString()}/yr)`
+        : `Perpetual License · Year 1 Maintenance Included`
+      : isFree
+      ? 'Lifetime Free Software'
+      : billingCycle === 'annual'
+      ? '365 Days (1 Year)'
+      : '30 Days';
+  const checkoutItemTitle =
+    billingCycle === 'addon' && activeAddOn
+      ? activeAddOn.title
+      : billingCycle === 'maintenance'
+      ? `${entitlements.tierAlias} Cloud Maintenance`
+      : selectedTier.name;
 
   const completeActivation = useCallback(
     async (
@@ -312,13 +393,14 @@ export const SubscriptionActivationModal: React.FC<SubscriptionActivationModalPr
 
       if (matchingPending) {
         const restoredPlan = normalizePlanTier(matchingPending.planId) as 'free' | 'starter' | 'business' | 'premium';
-        const restoredBilling = matchingPending.billingCycle === 'annual' ? 'annual' : 'monthly';
+        const restoredBilling: BillingCycle = matchingPending.billingCycle || 'monthly';
         const restoredProvider: 'daraja' | 'intasend' =
           matchingPending.provider === 'intasend' ? 'intasend' : 'daraja';
         const restoredChannel: 'mpesa_stk' | 'card' =
           matchingPending.channel === 'card' ? 'card' : 'mpesa_stk';
         setSelectedPlanId(restoredPlan);
         setBillingCycle(restoredBilling);
+        setSelectedAddOnKey(matchingPending.addOnKey || null);
         setSelectedProvider(restoredProvider);
         setSelectedChannel(restoredChannel);
         setConfirmedProvider(restoredProvider);
@@ -383,6 +465,7 @@ export const SubscriptionActivationModal: React.FC<SubscriptionActivationModalPr
       } else {
         setSelectedPlanId(selectedCheckoutPlan || 'business');
         setBillingCycle(selectedCheckoutBilling || 'monthly');
+        setSelectedAddOnKey(selectedCheckoutAddOnKey || null);
         setSelectedChannel('mpesa_stk');
         setPendingAuthorizationUrl('');
         setPaymentStep('select');
@@ -609,6 +692,7 @@ export const SubscriptionActivationModal: React.FC<SubscriptionActivationModalPr
             billingCycle,
             durationDays,
             businessName: currentBusiness?.name,
+            ...(selectedAddOnKey && billingCycle === 'addon' ? { addOnKey: selectedAddOnKey } : {}),
             ...(shouldForceNew ? { forceNew: true } : {}),
           },
         },
@@ -627,7 +711,8 @@ export const SubscriptionActivationModal: React.FC<SubscriptionActivationModalPr
             businessId: currentBusiness?.id || 'biz-default',
             businessName: currentBusiness?.name,
             planId: normalizePlanTier(existing.planId || selectedPlanId) as any,
-            billingCycle: existing.billingCycle === 'annual' ? 'annual' : 'monthly',
+            billingCycle: (existing.billingCycle || 'monthly') as BillingCycle,
+            ...(existing.addOnKey ? { addOnKey: existing.addOnKey } : {}),
             amountKes: existing.amountKes || payableAmount,
             provider: existingProvider,
             channel: existingChannel,
@@ -693,6 +778,7 @@ export const SubscriptionActivationModal: React.FC<SubscriptionActivationModalPr
         businessName: currentBusiness?.name,
         planId: selectedPlanId,
         billingCycle,
+        ...(selectedAddOnKey && billingCycle === 'addon' ? { addOnKey: selectedAddOnKey } : {}),
         amountKes: payableAmount,
         provider: activeProvider,
         channel: effectiveChannel,
@@ -901,7 +987,7 @@ export const SubscriptionActivationModal: React.FC<SubscriptionActivationModalPr
                       Payment Verified &amp; Subscription Active
                     </h3>
                     <p className="text-xs text-slate-500 mt-0.5">
-                      {currentBusiness?.name || 'Your store'} · {formatTierDisplayName(normalizePlanTier(selectedPlanId))} Plan ({billingCycle === 'annual' ? 'Annual' : 'Monthly'})
+                      {currentBusiness?.name || 'Your store'} · {checkoutItemTitle} ({cycleDisplayName})
                     </p>
                   </div>
                 </div>
@@ -1049,13 +1135,18 @@ export const SubscriptionActivationModal: React.FC<SubscriptionActivationModalPr
                       Selected Package
                     </span>
                     <span className="px-2 py-0.5 rounded-full text-[10px] font-black uppercase bg-indigo-600 text-white">
-                      {selectedTier.name}
+                      {checkoutItemTitle}
                     </span>
                   </div>
                   <p className="text-xs font-bold text-slate-900 tabular-nums">
                     Ksh {payableAmount.toLocaleString()}{' '}
                     <span className="text-slate-500 font-medium">({durationLabel})</span>
                   </p>
+                  {upgradeQuote && (
+                    <p className="text-[11px] text-emerald-700 font-medium tabular-nums">
+                      Includes credit: −Ksh {(upgradeQuote.currentLicenseCreditKes + upgradeQuote.addOnCreditKes).toLocaleString()}
+                    </p>
+                  )}
                 </div>
 
                 <button

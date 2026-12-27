@@ -813,14 +813,79 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
     premium: { maxBranches: -1, maxStaffUsers: -1, maxProducts: -1 },
   };
 
+  type ServerBillingCycle = 'monthly' | 'annual' | 'one_time' | 'maintenance' | 'addon';
+  type ServerAddOnKey = 'loyaltyAndStoreCredit' | 'suppliers' | 'advancedReportsAndExport';
+  type ServerPurchaseKind =
+    | 'subscription'
+    | 'one_time_license'
+    | 'tier_upgrade'
+    | 'maintenance_renewal'
+    | 'addon';
+
+  function normalizeServerBillingCycle(raw: unknown): ServerBillingCycle {
+    const clean = String(raw || '').trim().toLowerCase();
+    if (clean === 'annual') return 'annual';
+    if (clean === 'one_time' || clean === 'onetime' || clean === 'perpetual') return 'one_time';
+    if (clean === 'maintenance') return 'maintenance';
+    if (clean === 'addon' || clean === 'add_on') return 'addon';
+    return 'monthly';
+  }
+
+  function isServerAddOnKey(raw: unknown): raw is ServerAddOnKey {
+    return (
+      raw === 'loyaltyAndStoreCredit' ||
+      raw === 'suppliers' ||
+      raw === 'advancedReportsAndExport'
+    );
+  }
+
+  const SERVER_ADD_ON_PRICING: Record<
+    ServerAddOnKey,
+    { oneTimePrice: number; annualMaintenancePrice: number }
+  > = {
+    loyaltyAndStoreCredit: { oneTimePrice: 7500, annualMaintenancePrice: 1000 },
+    suppliers: { oneTimePrice: 7500, annualMaintenancePrice: 1000 },
+    advancedReportsAndExport: { oneTimePrice: 7500, annualMaintenancePrice: 1000 },
+  };
+
   const DEFAULT_SERVER_TIER_PRICING: Record<
     CanonicalServerTier,
-    { monthlyPrice: number; annualPrice: number; consultationFee: number }
+    {
+      monthlyPrice: number;
+      annualPrice: number;
+      oneTimeLicensePrice: number;
+      annualMaintenancePrice: number;
+      consultationFee: number;
+    }
   > = {
-    free: { monthlyPrice: 0, annualPrice: 0, consultationFee: 1999 },
-    starter: { monthlyPrice: 999, annualPrice: 9990, consultationFee: 0 },
-    business: { monthlyPrice: 1999, annualPrice: 19990, consultationFee: 0 },
-    premium: { monthlyPrice: 2999, annualPrice: 29990, consultationFee: 0 },
+    free: {
+      monthlyPrice: 0,
+      annualPrice: 0,
+      oneTimeLicensePrice: 0,
+      annualMaintenancePrice: 0,
+      consultationFee: 1999,
+    },
+    starter: {
+      monthlyPrice: 999,
+      annualPrice: 9990,
+      oneTimeLicensePrice: 22500,
+      annualMaintenancePrice: 4500,
+      consultationFee: 0,
+    },
+    business: {
+      monthlyPrice: 1999,
+      annualPrice: 19990,
+      oneTimeLicensePrice: 49500,
+      annualMaintenancePrice: 8500,
+      consultationFee: 0,
+    },
+    premium: {
+      monthlyPrice: 2999,
+      annualPrice: 29990,
+      oneTimeLicensePrice: 79500,
+      annualMaintenancePrice: 12500,
+      consultationFee: 0,
+    },
   };
 
   const SERVER_CAPABILITY_MIN_TIER: Record<ServerCapabilityKey, CanonicalServerTier> = {
@@ -842,7 +907,16 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
   const SERVER_PRICING_TIERS_TTL_MS = 30 * 1000;
   let cachedServerPricingCatalog: {
     limits: Record<CanonicalServerTier, { maxBranches: number; maxStaffUsers: number; maxProducts: number }>;
-    pricing: Record<CanonicalServerTier, { monthlyPrice: number; annualPrice: number; consultationFee: number }>;
+    pricing: Record<
+      CanonicalServerTier,
+      {
+        monthlyPrice: number;
+        annualPrice: number;
+        oneTimeLicensePrice: number;
+        annualMaintenancePrice: number;
+        consultationFee: number;
+      }
+    >;
     fetchedAt: number;
   } | null = null;
 
@@ -941,7 +1015,16 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
     preferredBearerToken?: string
   ): Promise<{
     limits: Record<CanonicalServerTier, { maxBranches: number; maxStaffUsers: number; maxProducts: number }>;
-    pricing: Record<CanonicalServerTier, { monthlyPrice: number; annualPrice: number; consultationFee: number }>;
+    pricing: Record<
+      CanonicalServerTier,
+      {
+        monthlyPrice: number;
+        annualPrice: number;
+        oneTimeLicensePrice: number;
+        annualMaintenancePrice: number;
+        consultationFee: number;
+      }
+    >;
   }> {
     if (
       cachedServerPricingCatalog &&
@@ -965,7 +1048,13 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
 
     const nextPricing: Record<
       CanonicalServerTier,
-      { monthlyPrice: number; annualPrice: number; consultationFee: number }
+      {
+        monthlyPrice: number;
+        annualPrice: number;
+        oneTimeLicensePrice: number;
+        annualMaintenancePrice: number;
+        consultationFee: number;
+      }
     > = {
       free: { ...DEFAULT_SERVER_TIER_PRICING.free },
       starter: { ...DEFAULT_SERVER_TIER_PRICING.starter },
@@ -1025,10 +1114,24 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
           typeof t.annualPrice === 'number' && Number.isFinite(t.annualPrice) && t.annualPrice >= 0
             ? t.annualPrice
             : defPrice.annualPrice;
+        const oneTimePrice =
+          typeof t.oneTimeLicensePrice === 'number' &&
+          Number.isFinite(t.oneTimeLicensePrice) &&
+          t.oneTimeLicensePrice >= 0
+            ? t.oneTimeLicensePrice
+            : defPrice.oneTimeLicensePrice;
+        const maintPrice =
+          typeof t.annualMaintenancePrice === 'number' &&
+          Number.isFinite(t.annualMaintenancePrice) &&
+          t.annualMaintenancePrice >= 0
+            ? t.annualMaintenancePrice
+            : defPrice.annualMaintenancePrice;
 
         nextPricing[id] = {
           monthlyPrice: mPrice,
           annualPrice: aPrice,
+          oneTimeLicensePrice: oneTimePrice,
+          annualMaintenancePrice: maintPrice,
           consultationFee:
             typeof t.consultationFee === 'number' && Number.isFinite(t.consultationFee) && t.consultationFee >= 0
               ? t.consultationFee
@@ -1056,42 +1159,218 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
     return catalog.limits;
   }
 
-  async function getServerSubscriptionExpectedAmountKes(
-    tierId: CanonicalServerTier,
-    billingCycle: 'monthly' | 'annual',
-    preferredBearerToken?: string
-  ): Promise<number> {
-    const { pricing } = await getServerPricingCatalogMap(preferredBearerToken);
-    const tierPrice = pricing[tierId] || DEFAULT_SERVER_TIER_PRICING[tierId];
-    if (tierId === 'free') {
-      return Math.max(1, Math.round(tierPrice.consultationFee || 1999));
+  function isServerBizPerpetual(bizDoc?: Record<string, any> | null): boolean {
+    if (!bizDoc) return false;
+    const baseTier = normalizeServerPlanTier(bizDoc.plan, bizDoc.subscription?.planId);
+    if (baseTier === 'free') return false;
+    const sub = bizDoc.subscription;
+    return (
+      sub?.licenseType === 'perpetual' ||
+      sub?.billingCycle === 'one_time' ||
+      sub?.billingCycle === 'maintenance' ||
+      sub?.billingCycle === 'addon'
+    );
+  }
+
+  function getServerBizPurchasedAddOns(bizDoc?: Record<string, any> | null): ServerAddOnKey[] {
+    const raw = Array.isArray(bizDoc?.subscription?.purchasedAddOns)
+      ? bizDoc!.subscription!.purchasedAddOns
+      : [];
+    const out: ServerAddOnKey[] = [];
+    const seen = new Set<string>();
+    for (const item of raw) {
+      if (isServerAddOnKey(item) && !seen.has(item)) {
+        seen.add(item);
+        out.push(item);
+      }
     }
-    if (billingCycle === 'annual') {
+    return out;
+  }
+
+  async function getServerSubscriptionExpectedQuote(params: {
+    tierId: CanonicalServerTier;
+    billingCycle: ServerBillingCycle;
+    addOnKey?: ServerAddOnKey;
+    bizDoc?: Record<string, any> | null;
+    preferredBearerToken?: string;
+  }): Promise<{
+    amountKes: number;
+    durationDays: number;
+    purchaseKind: ServerPurchaseKind;
+    error?: string;
+  }> {
+    const { pricing } = await getServerPricingCatalogMap(params.preferredBearerToken);
+    const tierPrice = pricing[params.tierId] || DEFAULT_SERVER_TIER_PRICING[params.tierId];
+    const bizDoc = params.bizDoc;
+    const isPerpetual = isServerBizPerpetual(bizDoc);
+    const currentTier = normalizeServerPlanTier(bizDoc?.plan, bizDoc?.subscription?.planId);
+    const existingAddOns = getServerBizPurchasedAddOns(bizDoc);
+
+    if (params.tierId === 'free' && params.billingCycle !== 'addon' && params.billingCycle !== 'maintenance') {
+      return {
+        amountKes: Math.max(1, Math.round(tierPrice.consultationFee || 1999)),
+        durationDays: 3650,
+        purchaseKind: 'subscription',
+      };
+    }
+
+    if (params.billingCycle === 'addon') {
+      if (!params.addOnKey || !isServerAddOnKey(params.addOnKey)) {
+        return {
+          amountKes: 0,
+          durationDays: 365,
+          purchaseKind: 'addon',
+          error: 'A valid add-on feature key is required.',
+        };
+      }
+      if (!isPerpetual || currentTier !== 'starter') {
+        return {
+          amountKes: 0,
+          durationDays: 365,
+          purchaseKind: 'addon',
+          error:
+            currentTier === 'business' || currentTier === 'premium'
+              ? 'This feature is already included in your current plan.'
+              : 'Single-feature add-ons are available for Starter One-Time License stores.',
+        };
+      }
+      if (existingAddOns.includes(params.addOnKey)) {
+        return {
+          amountKes: 0,
+          durationDays: 365,
+          purchaseKind: 'addon',
+          error: 'This add-on feature is already unlocked for your store.',
+        };
+      }
+      return {
+        amountKes: Math.max(1, Math.round(SERVER_ADD_ON_PRICING[params.addOnKey].oneTimePrice)),
+        durationDays: 365,
+        purchaseKind: 'addon',
+      };
+    }
+
+    if (params.billingCycle === 'maintenance') {
+      if (!isPerpetual) {
+        return {
+          amountKes: 0,
+          durationDays: 365,
+          purchaseKind: 'maintenance_renewal',
+          error: 'Annual cloud maintenance renewal applies to One-Time License stores only.',
+        };
+      }
+      const baseMaint = (pricing[currentTier] || DEFAULT_SERVER_TIER_PRICING[currentTier]).annualMaintenancePrice;
+      const addOnMaint =
+        SERVER_TIER_RANK[currentTier] < SERVER_TIER_RANK.business
+          ? existingAddOns.reduce((sum, key) => sum + SERVER_ADD_ON_PRICING[key].annualMaintenancePrice, 0)
+          : 0;
+      return {
+        amountKes: Math.max(1, Math.round(baseMaint + addOnMaint)),
+        durationDays: 365,
+        purchaseKind: 'maintenance_renewal',
+      };
+    }
+
+    if (params.billingCycle === 'one_time') {
+      const targetLicensePrice = Math.max(
+        1,
+        Math.round(tierPrice.oneTimeLicensePrice || DEFAULT_SERVER_TIER_PRICING[params.tierId].oneTimeLicensePrice)
+      );
+      if (isPerpetual && SERVER_TIER_RANK[params.tierId] > SERVER_TIER_RANK[currentTier]) {
+        const currentCatalogPrice =
+          (pricing[currentTier] || DEFAULT_SERVER_TIER_PRICING[currentTier]).oneTimeLicensePrice;
+        const paidRaw = Number(bizDoc?.subscription?.licensePaidAmount || 0);
+        const licenseCredit = Math.min(
+          paidRaw > 0 ? paidRaw : currentCatalogPrice,
+          targetLicensePrice
+        );
+        const addOnCredit =
+          SERVER_TIER_RANK[currentTier] < SERVER_TIER_RANK.business &&
+          SERVER_TIER_RANK[params.tierId] >= SERVER_TIER_RANK.business
+            ? existingAddOns.reduce((sum, key) => sum + SERVER_ADD_ON_PRICING[key].oneTimePrice, 0)
+            : 0;
+        const diff = Math.max(1, Math.round(targetLicensePrice - licenseCredit - addOnCredit));
+        return {
+          amountKes: diff,
+          durationDays: 365,
+          purchaseKind: 'tier_upgrade',
+        };
+      }
+      return {
+        amountKes: targetLicensePrice,
+        durationDays: 365,
+        purchaseKind: 'one_time_license',
+      };
+    }
+
+    if (params.billingCycle === 'annual') {
       const annual = tierPrice.annualPrice > 0 ? tierPrice.annualPrice : tierPrice.monthlyPrice * 10;
-      return Math.max(1, Math.round(annual));
+      return {
+        amountKes: Math.max(1, Math.round(annual)),
+        durationDays: 365,
+        purchaseKind: 'subscription',
+      };
     }
-    return Math.max(1, Math.round(tierPrice.monthlyPrice));
+    return {
+      amountKes: Math.max(1, Math.round(tierPrice.monthlyPrice)),
+      durationDays: 30,
+      purchaseKind: 'subscription',
+    };
   }
 
   function resolveEffectiveServerPlanTier(bizDoc?: Record<string, any> | null): {
     tierId: CanonicalServerTier;
+    licenseType: 'subscription' | 'perpetual';
+    purchasedAddOns: ServerAddOnKey[];
     isSuspended: boolean;
     isExpired: boolean;
+    isMaintenanceExpired: boolean;
+    cloudSyncAllowed: boolean;
     isPrivileged: boolean;
   } {
     if (!bizDoc) {
-      return { tierId: 'free', isSuspended: false, isExpired: false, isPrivileged: false };
+      return {
+        tierId: 'free',
+        licenseType: 'subscription',
+        purchasedAddOns: [],
+        isSuspended: false,
+        isExpired: false,
+        isMaintenanceExpired: false,
+        cloudSyncAllowed: true,
+        isPrivileged: false,
+      };
     }
     const bizId = String(bizDoc.id || '').trim();
     const ownerEmail = String(bizDoc.ownerEmail || '').trim().toLowerCase();
     if (bizId === 'biz-demo' || bizId === 'biz-upfront' || ownerEmail === SUPER_ADMIN_EMAIL) {
-      return { tierId: 'premium', isSuspended: false, isExpired: false, isPrivileged: true };
+      return {
+        tierId: 'premium',
+        licenseType: 'subscription',
+        purchasedAddOns: [],
+        isSuspended: false,
+        isExpired: false,
+        isMaintenanceExpired: false,
+        cloudSyncAllowed: true,
+        isPrivileged: true,
+      };
     }
     const baseTier = normalizeServerPlanTier(bizDoc.plan, bizDoc.subscription?.planId);
     const isSuspended = bizDoc.status === 'suspended';
+    const isPerpetual = isServerBizPerpetual(bizDoc);
+    const purchasedAddOns = isPerpetual ? getServerBizPurchasedAddOns(bizDoc) : [];
     let isExpired = false;
+    let isMaintenanceExpired = false;
     if (bizDoc.subscription && baseTier !== 'free') {
-      if (bizDoc.subscription.status === 'expired') {
+      if (isPerpetual) {
+        const maintExpRaw = bizDoc.subscription.maintenanceExpiresAt || bizDoc.subscription.expiresAt;
+        if (maintExpRaw) {
+          const maintExpMs = new Date(String(maintExpRaw)).getTime();
+          if (Number.isFinite(maintExpMs) && maintExpMs < Date.now()) {
+            isMaintenanceExpired = true;
+          }
+        } else if (bizDoc.subscription.status === 'expired') {
+          isMaintenanceExpired = true;
+        }
+      } else if (bizDoc.subscription.status === 'expired') {
         isExpired = true;
       } else if (bizDoc.subscription.expiresAt) {
         const expMs = new Date(String(bizDoc.subscription.expiresAt)).getTime();
@@ -1100,8 +1379,18 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
         }
       }
     }
+    // Perpetual licenses retain their purchased tier and add-ons offline even if annual maintenance lapses.
     const tierId: CanonicalServerTier = isSuspended || isExpired ? 'free' : baseTier;
-    return { tierId, isSuspended, isExpired, isPrivileged: false };
+    return {
+      tierId,
+      licenseType: isPerpetual ? 'perpetual' : 'subscription',
+      purchasedAddOns,
+      isSuspended,
+      isExpired,
+      isMaintenanceExpired,
+      cloudSyncAllowed: !isSuspended && !isMaintenanceExpired,
+      isPrivileged: false,
+    };
   }
 
   async function resolveServerTierEntitlements(
@@ -1109,8 +1398,12 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
     preferredBearerToken?: string
   ): Promise<{
     tierId: CanonicalServerTier;
+    licenseType: 'subscription' | 'perpetual';
+    purchasedAddOns: ServerAddOnKey[];
     isSuspended: boolean;
     isExpired: boolean;
+    isMaintenanceExpired: boolean;
+    cloudSyncAllowed: boolean;
     isPrivileged: boolean;
     limits: { maxBranches: number; maxStaffUsers: number; maxProducts: number };
     capabilities: Record<ServerCapabilityKey, boolean>;
@@ -1118,11 +1411,13 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
     const resolved = resolveEffectiveServerPlanTier(bizDoc);
     const limitsMap = await getServerPricingTierLimitsMap(preferredBearerToken);
     const limits = limitsMap[resolved.tierId] || DEFAULT_SERVER_TIER_LIMITS[resolved.tierId];
+    const addOnSet = new Set<string>(resolved.purchasedAddOns);
     const capabilities = {} as Record<ServerCapabilityKey, boolean>;
     (Object.keys(SERVER_CAPABILITY_MIN_TIER) as ServerCapabilityKey[]).forEach((cap) => {
       capabilities[cap] =
         resolved.isPrivileged ||
-        SERVER_TIER_RANK[resolved.tierId] >= SERVER_TIER_RANK[SERVER_CAPABILITY_MIN_TIER[cap]];
+        SERVER_TIER_RANK[resolved.tierId] >= SERVER_TIER_RANK[SERVER_CAPABILITY_MIN_TIER[cap]] ||
+        (resolved.licenseType === 'perpetual' && addOnSet.has(cap));
     });
     return {
       ...resolved,
@@ -13291,7 +13586,9 @@ Extract:
     ownerEmail?: string;
     customerEmail?: string;
     planId?: string;
-    billingCycle?: 'monthly' | 'annual';
+    billingCycle?: ServerBillingCycle;
+    addOnKey?: ServerAddOnKey;
+    purchaseKind?: ServerPurchaseKind;
     durationDays?: number;
     checkoutRequestId?: string;
     merchantRequestId?: string;
@@ -13346,6 +13643,8 @@ Extract:
       customerEmail: intent.customerEmail,
       planId: intent.planId,
       billingCycle: intent.billingCycle,
+      addOnKey: intent.addOnKey,
+      purchaseKind: intent.purchaseKind,
       durationDays: intent.durationDays,
       checkoutRequestId: intent.checkoutRequestId,
       merchantRequestId: intent.merchantRequestId,
@@ -13452,7 +13751,9 @@ Extract:
     provider: PaymentRecordProvider;
     businessId?: string;
     planId?: string;
-    billingCycle?: 'monthly' | 'annual';
+    billingCycle?: ServerBillingCycle;
+    addOnKey?: ServerAddOnKey;
+    purchaseKind?: ServerPurchaseKind;
     durationDays?: number;
     amountKes: number;
     channel: PaymentRecordChannel;
@@ -13462,10 +13763,13 @@ Extract:
     telemetrySessionPrefix?: string;
   }): Promise<Record<string, any> | undefined> {
     if (!params.businessId) return undefined;
-    const resolvedPlan = normalizeServerPlanTier(params.planId, undefined);
-    const cycle: 'monthly' | 'annual' = params.billingCycle === 'annual' ? 'annual' : 'monthly';
+    const requestedPlan = normalizeServerPlanTier(params.planId, undefined);
+    const cycle: ServerBillingCycle = normalizeServerBillingCycle(params.billingCycle);
     const durationDays =
-      Number(params.durationDays) || (cycle === 'annual' ? 365 : 30);
+      Number(params.durationDays) ||
+      (cycle === 'annual' || cycle === 'one_time' || cycle === 'maintenance' || cycle === 'addon'
+        ? 365
+        : 30);
     const cachedIntent =
       paymentIntents.get(params.reference) ||
       (await getSubscriptionIntentByRefAsync(params.reference).catch(() => null)) ||
@@ -13517,13 +13821,18 @@ Extract:
           }
         : existingSubscription;
 
+      const resolvedExistingPlan = normalizeServerPlanTier(
+        mergedSub.plan || mergedSub.planId || requestedPlan,
+        undefined
+      );
+
       if (needsReceiptBackfill || (verifiedVaultSub && !verifiedVaultSub.firestoreSynced && params.preferredBearerToken)) {
         const syncedNow = await patchFirestoreDoc(
           'businesses',
           params.businessId,
           {
             status: 'active',
-            plan: resolvedPlan,
+            plan: resolvedExistingPlan,
             subscription: mergedSub,
           },
           ['status', 'plan', 'subscription'],
@@ -13531,7 +13840,7 @@ Extract:
         );
         await saveVerifiedBusinessSubscription({
           businessId: params.businessId,
-          plan: resolvedPlan,
+          plan: resolvedExistingPlan,
           status: 'active',
           subscription: mergedSub,
           firestoreSynced: syncedNow || Boolean(verifiedVaultSub?.firestoreSynced),
@@ -13542,6 +13851,12 @@ Extract:
     }
 
     const nowIso = params.paidAt || new Date().toISOString();
+    const prevSub = existingBiz?.subscription || verifiedVaultSub?.subscription || {};
+    const prevTier = normalizeServerPlanTier(existingBiz?.plan, prevSub?.planId);
+    const prevAddOns = getServerBizPurchasedAddOns({
+      plan: existingBiz?.plan || prevSub?.plan,
+      subscription: prevSub,
+    });
     const firestoreExpMs = existingBiz?.subscription?.expiresAt
       ? new Date(String(existingBiz.subscription.expiresAt)).getTime()
       : 0;
@@ -13550,33 +13865,146 @@ Extract:
       verifiedVaultSub?.subscription?.expiresAt
         ? new Date(String(verifiedVaultSub.subscription.expiresAt)).getTime()
         : 0;
+    const prevMaintMs = prevSub?.maintenanceExpiresAt
+      ? new Date(String(prevSub.maintenanceExpiresAt)).getTime()
+      : 0;
     const isCurrentlyActive =
       existingBiz?.subscription?.status === 'active' ||
       verifiedVaultSub?.subscription?.status === 'active';
     const existingExpMs = Math.max(
       Number.isFinite(firestoreExpMs) ? firestoreExpMs : 0,
-      Number.isFinite(vaultExpMs) ? vaultExpMs : 0
+      Number.isFinite(vaultExpMs) ? vaultExpMs : 0,
+      Number.isFinite(prevMaintMs) ? prevMaintMs : 0
     );
-    const renewalBaseMs =
-      isCurrentlyActive && existingExpMs > Date.now() ? existingExpMs : Date.now();
-    const expiresAt = new Date(renewalBaseMs + durationDays * 24 * 60 * 60 * 1000).toISOString();
-    const activatedSubscription: Record<string, any> = {
-      status: 'active',
-      plan: resolvedPlan,
-      planId: resolvedPlan,
-      billingCycle: cycle,
-      amountKes: params.amountKes,
-      activatedAt: nowIso,
-      expiresAt,
-      lastPaymentReference: params.reference,
-      paymentProvider: params.provider,
-      ...(params.mpesaReceiptNumber
-        ? {
-            mpesaReceiptNumber: params.mpesaReceiptNumber,
-            lastMpesaReceipt: params.mpesaReceiptNumber,
-          }
-        : {}),
+
+    let resolvedPlan: CanonicalServerTier = requestedPlan;
+    let activatedSubscription: Record<string, any>;
+    const pricingCatalog = await getServerPricingCatalogMap(params.preferredBearerToken).catch(() => null);
+    const getMaintAmount = (tier: CanonicalServerTier, addOns: ServerAddOnKey[]) => {
+      const base =
+        pricingCatalog?.pricing?.[tier]?.annualMaintenancePrice ??
+        DEFAULT_SERVER_TIER_PRICING[tier].annualMaintenancePrice;
+      const extra =
+        SERVER_TIER_RANK[tier] < SERVER_TIER_RANK.business
+          ? addOns.reduce((sum, key) => sum + SERVER_ADD_ON_PRICING[key].annualMaintenancePrice, 0)
+          : 0;
+      return base + extra;
     };
+
+    if (cycle === 'addon' && params.addOnKey && isServerAddOnKey(params.addOnKey)) {
+      resolvedPlan = prevTier !== 'free' ? prevTier : 'starter';
+      const nextAddOns = Array.from(new Set<ServerAddOnKey>([...prevAddOns, params.addOnKey]));
+      const keptExpiry =
+        prevSub?.maintenanceExpiresAt ||
+        prevSub?.expiresAt ||
+        new Date(Date.now() + 365 * 24 * 60 * 60 * 1000).toISOString();
+      activatedSubscription = {
+        ...prevSub,
+        status: 'active',
+        plan: resolvedPlan,
+        planId: resolvedPlan,
+        billingCycle: 'one_time',
+        licenseType: 'perpetual',
+        purchasedAddOns: nextAddOns,
+        addOnPaidTotal: Number(prevSub?.addOnPaidTotal || 0) + Number(params.amountKes || 0),
+        maintenanceExpiresAt: keptExpiry,
+        maintenanceRenewalAmount: getMaintAmount(resolvedPlan, nextAddOns),
+        expiresAt: keptExpiry,
+        amountKes: params.amountKes,
+        lastPaymentReference: params.reference,
+        paymentProvider: params.provider,
+        activatedAt: prevSub?.activatedAt || nowIso,
+        ...(params.mpesaReceiptNumber
+          ? {
+              mpesaReceiptNumber: params.mpesaReceiptNumber,
+              lastMpesaReceipt: params.mpesaReceiptNumber,
+            }
+          : {}),
+      };
+    } else if (cycle === 'maintenance') {
+      resolvedPlan = prevTier !== 'free' ? prevTier : requestedPlan;
+      const renewalBaseMs = existingExpMs > Date.now() ? existingExpMs : Date.now();
+      const renewedExpiresAt = new Date(renewalBaseMs + 365 * 24 * 60 * 60 * 1000).toISOString();
+      activatedSubscription = {
+        ...prevSub,
+        status: 'active',
+        plan: resolvedPlan,
+        planId: resolvedPlan,
+        billingCycle: 'one_time',
+        licenseType: 'perpetual',
+        purchasedAddOns: prevAddOns,
+        maintenanceExpiresAt: renewedExpiresAt,
+        maintenanceRenewalAmount: getMaintAmount(resolvedPlan, prevAddOns),
+        expiresAt: renewedExpiresAt,
+        amountKes: params.amountKes,
+        lastPaymentReference: params.reference,
+        paymentProvider: params.provider,
+        activatedAt: prevSub?.activatedAt || nowIso,
+        ...(params.mpesaReceiptNumber
+          ? {
+              mpesaReceiptNumber: params.mpesaReceiptNumber,
+              lastMpesaReceipt: params.mpesaReceiptNumber,
+            }
+          : {}),
+      };
+    } else if (cycle === 'one_time') {
+      const wasPerpetual = isServerBizPerpetual({ plan: prevTier, subscription: prevSub });
+      const targetCatalogPrice =
+        pricingCatalog?.pricing?.[resolvedPlan]?.oneTimeLicensePrice ??
+        DEFAULT_SERVER_TIER_PRICING[resolvedPlan].oneTimeLicensePrice;
+      const nextAddOns =
+        SERVER_TIER_RANK[resolvedPlan] >= SERVER_TIER_RANK.business ? [] : prevAddOns;
+      // Preserve existing future maintenance date on mid-year upgrade; grant Year 1 included for new licenses
+      const maintExpiresAt =
+        wasPerpetual && existingExpMs > Date.now()
+          ? new Date(existingExpMs).toISOString()
+          : new Date(Date.now() + 365 * 24 * 60 * 60 * 1000).toISOString();
+      activatedSubscription = {
+        status: 'active',
+        plan: resolvedPlan,
+        planId: resolvedPlan,
+        billingCycle: 'one_time',
+        licenseType: 'perpetual',
+        licensePaidAmount: targetCatalogPrice,
+        purchasedAddOns: nextAddOns,
+        addOnPaidTotal: nextAddOns.length === 0 ? 0 : Number(prevSub?.addOnPaidTotal || 0),
+        maintenanceExpiresAt: maintExpiresAt,
+        maintenanceRenewalAmount: getMaintAmount(resolvedPlan, nextAddOns),
+        amountKes: params.amountKes,
+        activatedAt: wasPerpetual && prevSub?.activatedAt ? prevSub.activatedAt : nowIso,
+        expiresAt: maintExpiresAt,
+        lastPaymentReference: params.reference,
+        paymentProvider: params.provider,
+        ...(params.mpesaReceiptNumber
+          ? {
+              mpesaReceiptNumber: params.mpesaReceiptNumber,
+              lastMpesaReceipt: params.mpesaReceiptNumber,
+            }
+          : {}),
+      };
+    } else {
+      const renewalBaseMs =
+        isCurrentlyActive && existingExpMs > Date.now() ? existingExpMs : Date.now();
+      const expiresAt = new Date(renewalBaseMs + durationDays * 24 * 60 * 60 * 1000).toISOString();
+      activatedSubscription = {
+        status: 'active',
+        plan: resolvedPlan,
+        planId: resolvedPlan,
+        billingCycle: cycle,
+        licenseType: 'subscription',
+        amountKes: params.amountKes,
+        activatedAt: nowIso,
+        expiresAt,
+        lastPaymentReference: params.reference,
+        paymentProvider: params.provider,
+        ...(params.mpesaReceiptNumber
+          ? {
+              mpesaReceiptNumber: params.mpesaReceiptNumber,
+              lastMpesaReceipt: params.mpesaReceiptNumber,
+            }
+          : {}),
+      };
+    }
 
     const firestoreSynced = await patchFirestoreDoc(
       'businesses',
@@ -13662,7 +14090,9 @@ Extract:
           checkoutSignature: item.checkoutSignature,
           businessId: item.businessId,
           planId: item.planId,
-          billingCycle: item.billingCycle === 'annual' ? 'annual' : 'monthly',
+          billingCycle: normalizeServerBillingCycle(item.billingCycle),
+          ...(item.addOnKey ? { addOnKey: item.addOnKey } : {}),
+          ...(item.purchaseKind ? { purchaseKind: item.purchaseKind } : {}),
           durationDays: item.durationDays,
           amountKes: Number(item.amountKes || 0),
           phone: item.phone,
@@ -13701,7 +14131,8 @@ Extract:
               status: 'pending',
               businessId: doc.businessId ? String(doc.businessId) : undefined,
               planId: doc.planId ? String(doc.planId) : undefined,
-              billingCycle: doc.billingCycle === 'annual' ? 'annual' : 'monthly',
+              billingCycle: normalizeServerBillingCycle(doc.billingCycle),
+              ...(isServerAddOnKey(doc.addOnKey) ? { addOnKey: doc.addOnKey } : {}),
               durationDays: doc.durationDays ? Number(doc.durationDays) : undefined,
               checkoutRequestId,
               merchantRequestId: doc.merchantRequestId ? String(doc.merchantRequestId) : undefined,
@@ -13718,7 +14149,8 @@ Extract:
               channel: docChannel,
               businessId: doc.businessId ? String(doc.businessId) : undefined,
               planId: doc.planId ? String(doc.planId) : undefined,
-              billingCycle: doc.billingCycle === 'annual' ? 'annual' : 'monthly',
+              billingCycle: normalizeServerBillingCycle(doc.billingCycle),
+              ...(isServerAddOnKey(doc.addOnKey) ? { addOnKey: doc.addOnKey } : {}),
               durationDays: doc.durationDays ? Number(doc.durationDays) : undefined,
               amountKes: Number(doc.amountKes || 0),
               phone: doc.phone ? String(doc.phone) : undefined,
@@ -13822,6 +14254,8 @@ Extract:
           businessId: task.businessId,
           planId: task.planId,
           billingCycle: task.billingCycle,
+          addOnKey: task.addOnKey,
+          purchaseKind: task.purchaseKind,
           durationDays: task.durationDays,
           amountKes: task.amountKes,
           channel: resolvedChannel,
@@ -14139,7 +14573,9 @@ Extract:
           currentBusinessPlan: biz?.plan ? String(biz.plan) : undefined,
           currentBusinessStatus: biz?.status ? String(biz.status) : undefined,
           planId: doc.planId ? String(doc.planId) : undefined,
-          billingCycle: doc.billingCycle === 'annual' ? 'annual' : 'monthly',
+          billingCycle: normalizeServerBillingCycle(doc.billingCycle),
+          ...(isServerAddOnKey(doc.addOnKey) ? { addOnKey: doc.addOnKey } : {}),
+          ...(doc.purchaseKind ? { purchaseKind: String(doc.purchaseKind) as ServerPurchaseKind } : {}),
           durationDays: doc.durationDays ? Number(doc.durationDays) : undefined,
           checkoutRequestId: doc.checkoutRequestId ? String(doc.checkoutRequestId) : undefined,
           merchantRequestId: doc.merchantRequestId ? String(doc.merchantRequestId) : undefined,
@@ -14855,7 +15291,9 @@ Extract:
         businessId: memRecord?.businessId || (dbRecord?.businessId ? String(dbRecord.businessId) : undefined),
         ownerEmail: memRecord?.ownerEmail || (dbRecord?.ownerEmail ? String(dbRecord.ownerEmail) : undefined),
         planId: memRecord?.planId || (dbRecord?.planId ? String(dbRecord.planId) : undefined),
-        billingCycle: (memRecord?.billingCycle || (dbRecord?.billingCycle === 'annual' ? 'annual' : 'monthly')) as 'monthly' | 'annual',
+        billingCycle: memRecord?.billingCycle || normalizeServerBillingCycle(dbRecord?.billingCycle),
+        addOnKey: memRecord?.addOnKey || (isServerAddOnKey(dbRecord?.addOnKey) ? dbRecord.addOnKey : undefined),
+        purchaseKind: memRecord?.purchaseKind || (dbRecord?.purchaseKind ? String(dbRecord.purchaseKind) as ServerPurchaseKind : undefined),
         durationDays: memRecord?.durationDays || (dbRecord?.durationDays ? Number(dbRecord.durationDays) : undefined),
         checkoutRequestId: memRecord?.checkoutRequestId || (dbRecord?.checkoutRequestId ? String(dbRecord.checkoutRequestId) : undefined),
         merchantRequestId: memRecord?.merchantRequestId || (dbRecord?.merchantRequestId ? String(dbRecord.merchantRequestId) : undefined),
@@ -14923,6 +15361,8 @@ Extract:
           businessId: baseRecord.businessId,
           planId: baseRecord.planId,
           billingCycle: baseRecord.billingCycle,
+          addOnKey: baseRecord.addOnKey,
+          purchaseKind: baseRecord.purchaseKind,
           durationDays: baseRecord.durationDays,
           amountKes: baseRecord.amountKes,
           channel: baseRecord.channel,
@@ -16857,21 +17297,44 @@ Extract:
         });
       }
 
-      const billingCycle: 'monthly' | 'annual' =
-        metadata?.billingCycle === 'annual' ? 'annual' : 'monthly';
+      const billingCycle: ServerBillingCycle = normalizeServerBillingCycle(metadata?.billingCycle);
+      const requestedAddOnKey: ServerAddOnKey | undefined = isServerAddOnKey(metadata?.addOnKey)
+        ? metadata.addOnKey
+        : undefined;
       const normalizedPlanId: CanonicalServerTier | undefined =
         resolvedFlow === 'subscription'
           ? normalizeServerPlanTier(planId, metadata?.planId)
           : undefined;
 
+      let subscriptionOwnerEmail = verifiedCaller?.email || '';
+      let bizDocForOwner: Record<string, any> | null = null;
+      if (resolvedFlow === 'subscription' && businessId) {
+        const cleanSubBizId = String(businessId).trim();
+        bizDocForOwner = await getFirestoreDoc('businesses', cleanSubBizId, bearerToken).catch(() => null);
+        if (bizDocForOwner?.ownerEmail) {
+          subscriptionOwnerEmail = String(bizDocForOwner.ownerEmail).trim().toLowerCase();
+        }
+      }
+
       let effectiveAmountKes: number;
       let durationDays: number | undefined;
+      let resolvedPurchaseKind: ServerPurchaseKind | undefined;
       if (resolvedFlow === 'subscription' && normalizedPlanId) {
-        const expectedAmountKes = await getServerSubscriptionExpectedAmountKes(
-          normalizedPlanId,
+        const quote = await getServerSubscriptionExpectedQuote({
+          tierId: normalizedPlanId,
           billingCycle,
-          bearerToken
-        );
+          addOnKey: requestedAddOnKey,
+          bizDoc: bizDocForOwner,
+          preferredBearerToken: bearerToken,
+        });
+        if (quote.error) {
+          return res.status(400).json({
+            success: false,
+            code: 'INVALID_LICENSE_PURCHASE',
+            error: quote.error,
+          });
+        }
+        const expectedAmountKes = quote.amountKes;
         const submittedAmount = Number(amountKes);
         if (
           amountKes !== undefined &&
@@ -16882,11 +17345,12 @@ Extract:
             success: false,
             code: 'PRICE_MISMATCH',
             expectedAmountKes,
-            error: `Subscription price verification failed. Expected KES ${expectedAmountKes.toLocaleString()} for the ${normalizedPlanId.toUpperCase()} (${billingCycle}) plan.`,
+            error: `Subscription price verification failed. Expected KES ${expectedAmountKes.toLocaleString()} for the ${normalizedPlanId.toUpperCase()} (${billingCycle}) checkout.`,
           });
         }
         effectiveAmountKes = expectedAmountKes;
-        durationDays = normalizedPlanId === 'free' ? 3650 : billingCycle === 'annual' ? 365 : 30;
+        durationDays = quote.durationDays;
+        resolvedPurchaseKind = quote.purchaseKind;
       } else {
         const numericAmount = Number(amountKes);
         if (!Number.isFinite(numericAmount) || numericAmount < 1 || numericAmount > 10_000_000) {
@@ -16895,13 +17359,8 @@ Extract:
         effectiveAmountKes = Math.round(numericAmount * 100) / 100;
       }
 
-      let subscriptionOwnerEmail = verifiedCaller?.email || '';
       if (resolvedFlow === 'subscription' && businessId) {
         const cleanSubBizId = String(businessId).trim();
-        const bizDocForOwner = await getFirestoreDoc('businesses', cleanSubBizId, bearerToken).catch(() => null);
-        if (bizDocForOwner?.ownerEmail) {
-          subscriptionOwnerEmail = String(bizDocForOwner.ownerEmail).trim().toLowerCase();
-        }
 
         if (metadata?.forceNew) {
           const abandonedInVault = await markSupersededSubscriptionIntentsAbandoned(cleanSubBizId);
@@ -16999,7 +17458,9 @@ Extract:
                     businessId: cleanSubBizId,
                     ownerEmail: doc.ownerEmail ? String(doc.ownerEmail) : subscriptionOwnerEmail,
                     planId: doc.planId ? String(doc.planId) : undefined,
-                    billingCycle: doc.billingCycle === 'annual' ? 'annual' : 'monthly',
+                    billingCycle: normalizeServerBillingCycle(doc.billingCycle),
+                    ...(isServerAddOnKey(doc.addOnKey) ? { addOnKey: doc.addOnKey } : {}),
+                    ...(doc.purchaseKind ? { purchaseKind: String(doc.purchaseKind) as ServerPurchaseKind } : {}),
                     durationDays: doc.durationDays ? Number(doc.durationDays) : undefined,
                     checkoutRequestId: doc.checkoutRequestId ? String(doc.checkoutRequestId) : undefined,
                     authorizationUrl: doc.authorizationUrl ? String(doc.authorizationUrl) : undefined,
@@ -17058,7 +17519,14 @@ Extract:
         ...(resolvedPosLocationId ? { locationId: resolvedPosLocationId } : {}),
         ...(resolvedPosDarajaEnv ? { darajaEnv: resolvedPosDarajaEnv } : {}),
         planId: normalizedPlanId || planId || undefined,
-        ...(resolvedFlow === 'subscription' ? { billingCycle, durationDays } : {}),
+        ...(resolvedFlow === 'subscription'
+          ? {
+              billingCycle,
+              durationDays,
+              ...(requestedAddOnKey ? { addOnKey: requestedAddOnKey } : {}),
+              ...(resolvedPurchaseKind ? { purchaseKind: resolvedPurchaseKind } : {}),
+            }
+          : {}),
       };
 
       const callbackInfo = resolveDarajaCallbackOriginInfo(req);
@@ -17107,6 +17575,8 @@ Extract:
           customerEmail: payerEmail,
           planId: normalizedPlanId || planId,
           billingCycle,
+          ...(requestedAddOnKey ? { addOnKey: requestedAddOnKey } : {}),
+          ...(resolvedPurchaseKind ? { purchaseKind: resolvedPurchaseKind } : {}),
           durationDays,
           checkoutRequestId: hostedResult.checkoutId,
           checkoutSignature: hostedResult.signature,
@@ -17136,6 +17606,8 @@ Extract:
             ownerEmail: subscriptionOwnerEmail || verifiedCaller?.email || payerEmail,
             planId: normalizedPlanId || planId || '',
             billingCycle,
+            ...(requestedAddOnKey ? { addOnKey: requestedAddOnKey } : {}),
+            ...(resolvedPurchaseKind ? { purchaseKind: resolvedPurchaseKind } : {}),
             durationDays: durationDays || 30,
             checkoutRequestId: hostedResult.checkoutId || '',
             authorizationUrl: hostedResult.checkoutUrl,
@@ -17158,6 +17630,8 @@ Extract:
             businessId,
             planId: normalizedPlanId || planId,
             billingCycle,
+            ...(requestedAddOnKey ? { addOnKey: requestedAddOnKey } : {}),
+            ...(resolvedPurchaseKind ? { purchaseKind: resolvedPurchaseKind } : {}),
             durationDays,
             amountKes: effectiveAmountKes,
             phone: phone ? String(phone) : undefined,
@@ -17258,6 +17732,8 @@ Extract:
         customerEmail: payerEmail,
         planId: normalizedPlanId || planId,
         billingCycle: resolvedFlow === 'subscription' ? billingCycle : undefined,
+        ...(resolvedFlow === 'subscription' && requestedAddOnKey ? { addOnKey: requestedAddOnKey } : {}),
+        ...(resolvedFlow === 'subscription' && resolvedPurchaseKind ? { purchaseKind: resolvedPurchaseKind } : {}),
         durationDays,
         checkoutRequestId: result.checkoutRequestId,
         merchantRequestId: result.merchantRequestId,
@@ -17306,6 +17782,8 @@ Extract:
           ownerEmail: subscriptionOwnerEmail || verifiedCaller?.email || payerEmail,
           planId: normalizedPlanId || planId || '',
           billingCycle: resolvedFlow === 'subscription' ? billingCycle : '',
+          ...(resolvedFlow === 'subscription' && requestedAddOnKey ? { addOnKey: requestedAddOnKey } : {}),
+          ...(resolvedFlow === 'subscription' && resolvedPurchaseKind ? { purchaseKind: resolvedPurchaseKind } : {}),
           durationDays: durationDays || 30,
           checkoutRequestId: result.checkoutRequestId || '',
           merchantRequestId: result.merchantRequestId || '',
@@ -17332,6 +17810,8 @@ Extract:
           businessId,
           planId: normalizedPlanId || planId,
           billingCycle,
+          ...(requestedAddOnKey ? { addOnKey: requestedAddOnKey } : {}),
+          ...(resolvedPurchaseKind ? { purchaseKind: resolvedPurchaseKind } : {}),
           durationDays,
           amountKes: effectiveAmountKes,
           phone: String(phone || ''),
@@ -17454,7 +17934,9 @@ Extract:
                 ? dbDoc.darajaEnv
                 : undefined,
             planId: dbDoc.planId ? String(dbDoc.planId) : undefined,
-            billingCycle: dbDoc.billingCycle === 'annual' ? 'annual' : 'monthly',
+            billingCycle: normalizeServerBillingCycle(dbDoc.billingCycle),
+            ...(isServerAddOnKey(dbDoc.addOnKey) ? { addOnKey: dbDoc.addOnKey } : {}),
+            ...(dbDoc.purchaseKind ? { purchaseKind: String(dbDoc.purchaseKind) as ServerPurchaseKind } : {}),
             durationDays: dbDoc.durationDays ? Number(dbDoc.durationDays) : undefined,
             checkoutRequestId: dbDoc.checkoutRequestId ? String(dbDoc.checkoutRequestId) : undefined,
             authorizationUrl: dbDoc.authorizationUrl ? String(dbDoc.authorizationUrl) : undefined,
@@ -17633,6 +18115,8 @@ Extract:
             businessId: intent.businessId,
             planId: intent.planId,
             billingCycle: intent.billingCycle,
+            addOnKey: intent.addOnKey,
+            purchaseKind: intent.purchaseKind,
             durationDays: intent.durationDays,
             amountKes: intent.amountKes || paidKes,
             channel: resolvedChannel,
@@ -17773,7 +18257,9 @@ Extract:
                 ? doc.darajaEnv
                 : undefined,
             planId: doc.planId ? String(doc.planId) : undefined,
-            billingCycle: doc.billingCycle === 'annual' ? 'annual' : 'monthly',
+            billingCycle: normalizeServerBillingCycle(doc.billingCycle),
+            ...(isServerAddOnKey(doc.addOnKey) ? { addOnKey: doc.addOnKey } : {}),
+            ...(doc.purchaseKind ? { purchaseKind: String(doc.purchaseKind) as ServerPurchaseKind } : {}),
             durationDays: doc.durationDays ? Number(doc.durationDays) : undefined,
             checkoutRequestId: parsed.checkoutRequestId,
             merchantRequestId: parsed.merchantRequestId || doc.merchantRequestId,
@@ -17905,6 +18391,8 @@ Extract:
             businessId: updatedIntent.businessId,
             planId: updatedIntent.planId,
             billingCycle: updatedIntent.billingCycle,
+            addOnKey: updatedIntent.addOnKey,
+            purchaseKind: updatedIntent.purchaseKind,
             durationDays: updatedIntent.durationDays,
             amountKes: updatedIntent.amountKes || parsed.amountKes || 0,
             channel: 'mpesa_stk',
@@ -18059,7 +18547,9 @@ Extract:
                 ? dbRecord.darajaEnv
                 : undefined,
             planId: dbRecord.planId ? String(dbRecord.planId) : undefined,
-            billingCycle: dbRecord.billingCycle === 'annual' ? 'annual' : 'monthly',
+            billingCycle: normalizeServerBillingCycle(dbRecord.billingCycle),
+            ...(isServerAddOnKey(dbRecord.addOnKey) ? { addOnKey: dbRecord.addOnKey } : {}),
+            ...(dbRecord.purchaseKind ? { purchaseKind: String(dbRecord.purchaseKind) as ServerPurchaseKind } : {}),
             durationDays: dbRecord.durationDays ? Number(dbRecord.durationDays) : undefined,
             checkoutRequestId: dbRecord.checkoutRequestId ? String(dbRecord.checkoutRequestId) : undefined,
             merchantRequestId: dbRecord.merchantRequestId ? String(dbRecord.merchantRequestId) : undefined,
@@ -18134,6 +18624,8 @@ Extract:
             businessId: cached.businessId,
             planId: normalizedCachedPlan,
             billingCycle: cached.billingCycle,
+            addOnKey: cached.addOnKey,
+            purchaseKind: cached.purchaseKind,
             durationDays: cached.durationDays,
             amountKes: cached.amountKes,
             channel: cached.channel,
@@ -18272,10 +18764,15 @@ Extract:
         resolvedFlowType === 'subscription'
           ? normalizeServerPlanTier(rawPlanId, verification.metadata?.planId as string | undefined)
           : rawPlanId;
-      const billingCycle: 'monthly' | 'annual' =
-        cached?.billingCycle === 'annual' || verification.metadata?.billingCycle === 'annual'
-          ? 'annual'
-          : 'monthly';
+      const billingCycle: ServerBillingCycle = normalizeServerBillingCycle(
+        cached?.billingCycle || verification.metadata?.billingCycle
+      );
+      const addOnKey: ServerAddOnKey | undefined =
+        cached?.addOnKey ||
+        (isServerAddOnKey(verification.metadata?.addOnKey) ? verification.metadata.addOnKey : undefined);
+      const purchaseKind: ServerPurchaseKind | undefined =
+        cached?.purchaseKind ||
+        (verification.metadata?.purchaseKind ? String(verification.metadata.purchaseKind) as ServerPurchaseKind : undefined);
 
       if (resolvedFlowType === 'subscription' && resolvedBusinessId && !verifiedVerifyCaller) {
         verifiedVerifyCaller = await requireVerifiedCaller(req, res, { unverifiedStatus: 401 });
@@ -18317,7 +18814,9 @@ Extract:
 
         const durationDays =
           Number(cached?.durationDays || verification.metadata?.durationDays) ||
-          (billingCycle === 'annual' ? 365 : 30);
+          (billingCycle === 'annual' || billingCycle === 'one_time' || billingCycle === 'maintenance' || billingCycle === 'addon'
+            ? 365
+            : 30);
 
         const resolvedVerifyChannel: PaymentRecordChannel =
           cached?.channel === 'card' || verification.channel === 'card' ? 'card' : 'mpesa_stk';
@@ -18328,6 +18827,8 @@ Extract:
           businessId: resolvedBusinessId,
           planId: normalizedPlanId,
           billingCycle,
+          addOnKey,
+          purchaseKind,
           durationDays,
           amountKes: paidKes,
           channel: resolvedVerifyChannel,
@@ -18548,7 +19049,9 @@ Extract:
           status: rec.status || 'pending',
           businessId: String(rec.businessId || cleanBusinessId),
           planId: rec.planId,
-          billingCycle: rec.billingCycle === 'annual' ? 'annual' : 'monthly',
+          billingCycle: normalizeServerBillingCycle(rec.billingCycle),
+          ...(isServerAddOnKey(rec.addOnKey) ? { addOnKey: rec.addOnKey } : {}),
+          ...(rec.purchaseKind ? { purchaseKind: rec.purchaseKind } : {}),
           durationDays: rec.durationDays,
           checkoutRequestId: rec.checkoutRequestId,
           authorizationUrl: rec.authorizationUrl,

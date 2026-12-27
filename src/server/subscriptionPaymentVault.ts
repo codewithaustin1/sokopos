@@ -20,7 +20,9 @@ export interface PersistedSubscriptionIntent {
   gatewayEnv?: 'sandbox' | 'production';
   ownerEmail?: string;
   planId?: string;
-  billingCycle?: 'monthly' | 'annual';
+  billingCycle?: 'monthly' | 'annual' | 'one_time' | 'maintenance' | 'addon';
+  addOnKey?: 'loyaltyAndStoreCredit' | 'suppliers' | 'advancedReportsAndExport';
+  purchaseKind?: 'subscription' | 'one_time_license' | 'tier_upgrade' | 'maintenance_renewal' | 'addon';
   durationDays?: number;
   checkoutRequestId?: string;
   merchantRequestId?: string;

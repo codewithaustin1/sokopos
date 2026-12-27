@@ -389,6 +389,12 @@ export interface Business {
     plan?: BusinessPlanTier;
     planId?: string;
     billingCycle?: string;
+    licenseType?: 'subscription' | 'perpetual';
+    licensePaidAmount?: number;
+    purchasedAddOns?: string[];
+    addOnPaidTotal?: number;
+    maintenanceExpiresAt?: string;
+    maintenanceRenewalAmount?: number;
     isSimulatedPayment?: boolean;
     [key: string]: any;
   };

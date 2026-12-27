@@ -1,12 +1,75 @@
 export type PackageTierId = 'free' | 'starter' | 'business' | 'premium';
+export type BillingCycle = 'monthly' | 'annual' | 'one_time' | 'maintenance' | 'addon';
+export type LicenseType = 'subscription' | 'perpetual';
+export type AddOnCapabilityKey =
+  | 'loyaltyAndStoreCredit'
+  | 'suppliers'
+  | 'advancedReportsAndExport';
+export type PurchaseKind =
+  | 'subscription'
+  | 'one_time_license'
+  | 'tier_upgrade'
+  | 'maintenance_renewal'
+  | 'addon';
 
 export interface PendingCheckoutIntent {
   planId: PackageTierId;
-  billingCycle: 'monthly' | 'annual';
+  billingCycle: BillingCycle;
   planName: string;
   amountKes: number;
   timestamp: number;
+  addOnKey?: AddOnCapabilityKey;
+  purchaseKind?: PurchaseKind;
 }
+
+export interface OneTimeAddOnDefinition {
+  key: AddOnCapabilityKey;
+  title: string;
+  shortLabel: string;
+  description: string;
+  oneTimePrice: number;
+  annualMaintenancePrice: number;
+  includedFromTier: 'business';
+}
+
+export const ONE_TIME_ADD_ON_CATALOG: OneTimeAddOnDefinition[] = [
+  {
+    key: 'loyaltyAndStoreCredit',
+    title: 'Loyalty & Store Credit (Daftari)',
+    shortLabel: 'Loyalty & Daftari',
+    description: 'Points earning/redemption rules and customer Daftari credit tabs with ledgers.',
+    oneTimePrice: 7500,
+    annualMaintenancePrice: 1000,
+    includedFromTier: 'business',
+  },
+  {
+    key: 'suppliers',
+    title: 'Suppliers & Purchase Orders',
+    shortLabel: 'Suppliers & POs',
+    description: 'Vendor directory, purchase orders, stock delivery receiving, and supplier balances.',
+    oneTimePrice: 7500,
+    annualMaintenancePrice: 1000,
+    includedFromTier: 'business',
+  },
+  {
+    key: 'advancedReportsAndExport',
+    title: 'Advanced Reports & CSV/PDF Export',
+    shortLabel: 'Reports & Export',
+    description: '15+ margin, tax, and inventory reports plus accountant CSV/PDF downloads.',
+    oneTimePrice: 7500,
+    annualMaintenancePrice: 1000,
+    includedFromTier: 'business',
+  },
+];
+
+export const ONE_TIME_ADD_ON_MAP: Record<AddOnCapabilityKey, OneTimeAddOnDefinition> =
+  ONE_TIME_ADD_ON_CATALOG.reduce(
+    (acc, item) => {
+      acc[item.key] = item;
+      return acc;
+    },
+    {} as Record<AddOnCapabilityKey, OneTimeAddOnDefinition>
+  );
 
 export interface PricingTierFeature {
   id: string;
@@ -28,6 +91,8 @@ export interface PricingTier {
   isPopular?: boolean;
   monthlyPrice: number; // e.g. 0, 999, 1999, 2999
   annualPrice: number; // e.g. 0, 9990, 19990, 29990
+  oneTimeLicensePrice?: number; // e.g. 22500, 49500, 79500 (Year 1 maintenance included)
+  annualMaintenancePrice?: number; // e.g. 4500, 8500, 12500 (billed from Year 2)
   consultationFee?: number; // e.g. 1999 for free account
   consultationDescription?: string;
   currency: string; // "KES"
@@ -79,6 +144,8 @@ export const DEFAULT_PRICING_TIERS: PricingTier[] = [
     isPopular: false,
     monthlyPrice: 999,
     annualPrice: 9990,
+    oneTimeLicensePrice: 22500,
+    annualMaintenancePrice: 4500,
     currency: 'KES',
     tagline: 'For solo shops, kiosks & single counters.',
     description: 'Fast barcode checkout, unlimited SKUs, thermal receipts, and daily shift cash audits.',
@@ -105,6 +172,8 @@ export const DEFAULT_PRICING_TIERS: PricingTier[] = [
     isPopular: true,
     monthlyPrice: 1999,
     annualPrice: 19990,
+    oneTimeLicensePrice: 49500,
+    annualMaintenancePrice: 8500,
     currency: 'KES',
     tagline: 'For busy mini-marts & multi-counter shops.',
     description: 'Multi-branch stock transfers, 15+ KRA reports, supplier POs, and customer loyalty.',
@@ -131,6 +200,8 @@ export const DEFAULT_PRICING_TIERS: PricingTier[] = [
     isPopular: false,
     monthlyPrice: 2999,
     annualPrice: 29990,
+    oneTimeLicensePrice: 79500,
+    annualMaintenancePrice: 12500,
     currency: 'KES',
     tagline: 'For supermarkets, franchises & wholesale hubs.',
     description: 'Unlimited branches, granular RBAC permissions, batch expiry alerts, and 24/7 support.',
@@ -299,6 +370,18 @@ export function normalizePricingTiersArray(rawTiers: unknown): PricingTier[] | n
       if (monthlyPrice === 1299) monthlyPrice = 1999;
       if (annualPrice === 12990) annualPrice = 19990;
     }
+    const oneTimeLicensePrice =
+      typeof remote.oneTimeLicensePrice === 'number' &&
+      Number.isFinite(remote.oneTimeLicensePrice) &&
+      remote.oneTimeLicensePrice >= 0
+        ? remote.oneTimeLicensePrice
+        : defTier.oneTimeLicensePrice;
+    const annualMaintenancePrice =
+      typeof remote.annualMaintenancePrice === 'number' &&
+      Number.isFinite(remote.annualMaintenancePrice) &&
+      remote.annualMaintenancePrice >= 0
+        ? remote.annualMaintenancePrice
+        : defTier.annualMaintenancePrice;
     const consultationFee =
       typeof remote.consultationFee === 'number' &&
       Number.isFinite(remote.consultationFee) &&
@@ -343,6 +426,8 @@ export function normalizePricingTiersArray(rawTiers: unknown): PricingTier[] | n
       id: defTier.id,
       monthlyPrice,
       annualPrice,
+      ...(oneTimeLicensePrice !== undefined ? { oneTimeLicensePrice } : {}),
+      ...(annualMaintenancePrice !== undefined ? { annualMaintenancePrice } : {}),
       tagline,
       description,
       ...(consultationFee !== undefined ? { consultationFee } : {}),
@@ -363,4 +448,156 @@ export function normalizePricingTiersArray(rawTiers: unknown): PricingTier[] | n
   });
 
   return merged;
+}
+
+const LICENSE_TIER_RANK: Record<PackageTierId, number> = {
+  free: 0,
+  starter: 1,
+  business: 2,
+  premium: 3,
+};
+
+export function isOneTimeAddOnKey(value: unknown): value is AddOnCapabilityKey {
+  return (
+    value === 'loyaltyAndStoreCredit' ||
+    value === 'suppliers' ||
+    value === 'advancedReportsAndExport'
+  );
+}
+
+export function getTierOneTimeLicensePrice(
+  tierId: PackageTierId,
+  pricingTiers: PricingTier[] = DEFAULT_PRICING_TIERS
+): number {
+  const tier =
+    pricingTiers.find((t) => t.id === tierId) ||
+    DEFAULT_PRICING_TIERS.find((t) => t.id === tierId);
+  if (typeof tier?.oneTimeLicensePrice === 'number' && tier.oneTimeLicensePrice > 0) {
+    return tier.oneTimeLicensePrice;
+  }
+  const fallback = DEFAULT_PRICING_TIERS.find((t) => t.id === tierId);
+  return Number(fallback?.oneTimeLicensePrice || 0);
+}
+
+export function getTierAnnualMaintenancePrice(
+  tierId: PackageTierId,
+  pricingTiers: PricingTier[] = DEFAULT_PRICING_TIERS
+): number {
+  const tier =
+    pricingTiers.find((t) => t.id === tierId) ||
+    DEFAULT_PRICING_TIERS.find((t) => t.id === tierId);
+  if (typeof tier?.annualMaintenancePrice === 'number' && tier.annualMaintenancePrice >= 0) {
+    return tier.annualMaintenancePrice;
+  }
+  const fallback = DEFAULT_PRICING_TIERS.find((t) => t.id === tierId);
+  return Number(fallback?.annualMaintenancePrice || 0);
+}
+
+export interface PerpetualUpgradeQuote {
+  currentTierId: PackageTierId;
+  targetTierId: PackageTierId;
+  targetLicensePriceKes: number;
+  currentLicenseCreditKes: number;
+  baseUpgradeDiffKes: number;
+  addOnCreditKes: number;
+  creditedAddOns: AddOnCapabilityKey[];
+  netUpgradeAmountKes: number;
+  nextAnnualMaintenanceKes: number;
+}
+
+export function calculatePerpetualUpgradeQuote(params: {
+  currentTierId: PackageTierId;
+  targetTierId: PackageTierId;
+  currentLicensePaidKes?: number;
+  purchasedAddOns?: string[];
+  pricingTiers?: PricingTier[];
+}): PerpetualUpgradeQuote {
+  const pricingTiers = params.pricingTiers || DEFAULT_PRICING_TIERS;
+  const { currentTierId, targetTierId } = params;
+  const targetLicensePriceKes = getTierOneTimeLicensePrice(targetTierId, pricingTiers);
+  const currentCatalogPriceKes = getTierOneTimeLicensePrice(currentTierId, pricingTiers);
+
+  const isUpgrade = LICENSE_TIER_RANK[targetTierId] > LICENSE_TIER_RANK[currentTierId];
+  const rawCredit =
+    typeof params.currentLicensePaidKes === 'number' &&
+    Number.isFinite(params.currentLicensePaidKes) &&
+    params.currentLicensePaidKes > 0
+      ? Math.min(params.currentLicensePaidKes, targetLicensePriceKes)
+      : currentCatalogPriceKes;
+
+  const currentLicenseCreditKes =
+    currentTierId === 'free' || !isUpgrade ? 0 : Math.min(rawCredit, targetLicensePriceKes);
+  const baseUpgradeDiffKes = Math.max(0, targetLicensePriceKes - currentLicenseCreditKes);
+
+  // Add-ons purchased on Starter are included from Business upward; credit 100% of their catalog price
+  const creditedAddOns: AddOnCapabilityKey[] = [];
+  let addOnCreditKes = 0;
+  if (
+    isUpgrade &&
+    LICENSE_TIER_RANK[currentTierId] < LICENSE_TIER_RANK.business &&
+    LICENSE_TIER_RANK[targetTierId] >= LICENSE_TIER_RANK.business &&
+    Array.isArray(params.purchasedAddOns)
+  ) {
+    const seen = new Set<string>();
+    for (const rawKey of params.purchasedAddOns) {
+      if (isOneTimeAddOnKey(rawKey) && !seen.has(rawKey)) {
+        seen.add(rawKey);
+        creditedAddOns.push(rawKey);
+        addOnCreditKes += ONE_TIME_ADD_ON_MAP[rawKey].oneTimePrice;
+      }
+    }
+  }
+
+  const netUpgradeAmountKes = Math.max(0, baseUpgradeDiffKes - addOnCreditKes);
+  const nextAnnualMaintenanceKes = getTierAnnualMaintenancePrice(targetTierId, pricingTiers);
+
+  return {
+    currentTierId,
+    targetTierId,
+    targetLicensePriceKes,
+    currentLicenseCreditKes,
+    baseUpgradeDiffKes,
+    addOnCreditKes,
+    creditedAddOns,
+    netUpgradeAmountKes,
+    nextAnnualMaintenanceKes,
+  };
+}
+
+export function calculatePerpetualMaintenanceKes(params: {
+  tierId: PackageTierId;
+  purchasedAddOns?: string[];
+  pricingTiers?: PricingTier[];
+}): {
+  baseMaintenanceKes: number;
+  addOnMaintenanceKes: number;
+  totalMaintenanceKes: number;
+  activeAddOnCount: number;
+} {
+  const pricingTiers = params.pricingTiers || DEFAULT_PRICING_TIERS;
+  const baseMaintenanceKes = getTierAnnualMaintenancePrice(params.tierId, pricingTiers);
+
+  // Once on Business or Premium, those add-ons are bundled in the base tier maintenance
+  let addOnMaintenanceKes = 0;
+  let activeAddOnCount = 0;
+  if (
+    LICENSE_TIER_RANK[params.tierId] < LICENSE_TIER_RANK.business &&
+    Array.isArray(params.purchasedAddOns)
+  ) {
+    const seen = new Set<string>();
+    for (const rawKey of params.purchasedAddOns) {
+      if (isOneTimeAddOnKey(rawKey) && !seen.has(rawKey)) {
+        seen.add(rawKey);
+        activeAddOnCount += 1;
+        addOnMaintenanceKes += ONE_TIME_ADD_ON_MAP[rawKey].annualMaintenancePrice;
+      }
+    }
+  }
+
+  return {
+    baseMaintenanceKes,
+    addOnMaintenanceKes,
+    totalMaintenanceKes: baseMaintenanceKes + addOnMaintenanceKes,
+    activeAddOnCount,
+  };
 }

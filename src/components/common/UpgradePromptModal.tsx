@@ -1,7 +1,12 @@
 import React, { useEffect, useRef } from 'react';
 import { Lock, ArrowUpRight, Check, X, ShieldCheck } from 'lucide-react';
 import { usePos } from '../../context/PosContext';
-import { DEFAULT_PRICING_TIERS } from '../../types/pricing';
+import {
+  DEFAULT_PRICING_TIERS,
+  ONE_TIME_ADD_ON_MAP,
+  calculatePerpetualUpgradeQuote,
+  isOneTimeAddOnKey,
+} from '../../types/pricing';
 import { formatTierDisplayName } from '../../utils/subscriptionEntitlements';
 import { PricingFeatureText } from '../pricing/PricingFeatureText';
 import { ModalOverlay } from './MotionPrimitives';
@@ -38,9 +43,41 @@ export const UpgradePromptModal: React.FC = () => {
     DEFAULT_PRICING_TIERS.find((t) => t.id === activePrompt?.requiredTier) ||
     DEFAULT_PRICING_TIERS[2];
 
+  const isPerpetual = entitlements.licenseType === 'perpetual';
+  const upgradeQuote =
+    isPerpetual && activePrompt
+      ? calculatePerpetualUpgradeQuote({
+          currentTierId: entitlements.tierId,
+          targetTierId: activePrompt.requiredTier,
+          currentLicensePaidKes: Number(currentBusiness?.subscription?.licensePaidAmount || 0) || undefined,
+          purchasedAddOns: entitlements.purchasedAddOns,
+          pricingTiers,
+        })
+      : null;
+
+  const eligibleAddOn =
+    isPerpetual &&
+    entitlements.tierId === 'starter' &&
+    activePrompt?.capabilityKey &&
+    isOneTimeAddOnKey(activePrompt.capabilityKey) &&
+    !entitlements.purchasedAddOns.includes(activePrompt.capabilityKey)
+      ? ONE_TIME_ADD_ON_MAP[activePrompt.capabilityKey]
+      : null;
+
   const handleProceedToUpgrade = () => {
     if (!activePrompt) return;
-    selectCheckoutPackage(activePrompt.requiredTier, 'monthly');
+    selectCheckoutPackage(
+      activePrompt.requiredTier,
+      isPerpetual ? 'one_time' : 'monthly',
+      null
+    );
+    closeUpgradePrompt();
+    setIsSubscriptionModalOpen(true);
+  };
+
+  const handleUnlockSingleAddOn = () => {
+    if (!eligibleAddOn) return;
+    selectCheckoutPackage('starter', 'addon', eligibleAddOn.key);
     closeUpgradePrompt();
     setIsSubscriptionModalOpen(true);
   };
@@ -157,11 +194,67 @@ export const UpgradePromptModal: React.FC = () => {
               </div>
               <div className="text-right font-mono tabular-nums shrink-0">
                 <div className="text-base font-bold text-slate-900 dark:text-slate-100">
-                  KES {targetTier.monthlyPrice.toLocaleString()}
+                  KES{' '}
+                  {(upgradeQuote
+                    ? upgradeQuote.netUpgradeAmountKes
+                    : targetTier.monthlyPrice
+                  ).toLocaleString()}
                 </div>
-                <div className="text-[11px] text-slate-500 dark:text-slate-400">per month</div>
+                <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                  {upgradeQuote ? 'one-time difference' : 'per month'}
+                </div>
               </div>
             </div>
+
+            {upgradeQuote && (
+              <div className="text-[11px] text-slate-600 dark:text-slate-300 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-md px-3 py-2 space-y-1">
+                <div className="flex justify-between gap-2">
+                  <span>{targetTier.alias} One-Time License</span>
+                  <span className="font-mono tabular-nums">
+                    KES {upgradeQuote.targetLicensePriceKes.toLocaleString()}
+                  </span>
+                </div>
+                <div className="flex justify-between gap-2 text-emerald-700 dark:text-emerald-400">
+                  <span>Credit: your {entitlements.tierAlias} license</span>
+                  <span className="font-mono tabular-nums">
+                    −KES {upgradeQuote.currentLicenseCreditKes.toLocaleString()}
+                  </span>
+                </div>
+                {upgradeQuote.addOnCreditKes > 0 && (
+                  <div className="flex justify-between gap-2 text-emerald-700 dark:text-emerald-400">
+                    <span>
+                      Credit: {upgradeQuote.creditedAddOns.length} purchased add-on
+                      {upgradeQuote.creditedAddOns.length === 1 ? '' : 's'}
+                    </span>
+                    <span className="font-mono tabular-nums">
+                      −KES {upgradeQuote.addOnCreditKes.toLocaleString()}
+                    </span>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {eligibleAddOn && (
+              <div className="flex items-center justify-between gap-3 bg-emerald-50 dark:bg-emerald-950/35 border border-emerald-200 dark:border-emerald-800/80 rounded-md px-3 py-2.5">
+                <div className="min-w-0">
+                  <div className="text-xs font-semibold text-emerald-950 dark:text-emerald-200">
+                    Or unlock only {eligibleAddOn.shortLabel}
+                  </div>
+                  <div className="text-[11px] text-emerald-800/90 dark:text-emerald-300/90 tabular-nums">
+                    KES {eligibleAddOn.oneTimePrice.toLocaleString()} one-time · +KES{' '}
+                    {eligibleAddOn.annualMaintenancePrice.toLocaleString()}/yr · 100% upgrade credit
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  id="upgrade-prompt-addon-btn"
+                  onClick={handleUnlockSingleAddOn}
+                  className="px-3 py-1.5 rounded-md bg-emerald-700 hover:bg-emerald-800 text-white text-[11px] font-semibold whitespace-nowrap cursor-pointer shrink-0 transition"
+                >
+                  Unlock Add-On
+                </button>
+              </div>
+            )}
 
             <div className="pt-2 border-t border-slate-200 dark:border-slate-800 space-y-2.5">
               {targetTier.bundleLabel && (
@@ -227,7 +320,11 @@ export const UpgradePromptModal: React.FC = () => {
               onClick={handleProceedToUpgrade}
               className="inline-flex items-center gap-1.5 px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold rounded-lg transition cursor-pointer whitespace-nowrap"
             >
-              <span>Upgrade to {targetTier.alias}</span>
+              <span>
+                {upgradeQuote
+                  ? `Upgrade for KES ${upgradeQuote.netUpgradeAmountKes.toLocaleString()}`
+                  : `Upgrade to ${targetTier.alias}`}
+              </span>
               <ArrowUpRight className="w-3.5 h-3.5" />
             </button>
           </div>
