@@ -190,6 +190,8 @@ import {
   validateKraPinStrict,
 } from './src/utils/privacyAndKraSecurity';
 import { searchTenantProductsServer } from './src/server/productSearchServer';
+import { searchTenantCustomersServer } from './src/server/customerSearchServer';
+import { withNormalizedCustomerSearchFields } from './src/lib/customerSearchUtils';
 import { commitAtomicSaleServer } from './src/server/atomicSaleServer';
 import {
   flushAllRollupDeltas,
@@ -3374,6 +3376,7 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
     'sync_logs',
     'analytics_daily_rollups',
     'tenant_audit_logs',
+    'stock_movements',
   ]);
   const STAFF_SYNC_MANAGER_COLLECTIONS = new Set(['locations', 'cashiers']);
 
@@ -3439,7 +3442,7 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
         else if (colName === 'transactions') touchedScopes.add('transactions');
         else if (colName === 'locations') touchedScopes.add('locations');
         else if (colName === 'cashiers') touchedScopes.add('business');
-        else if (colName !== 'tenant_audit_logs') touchedScopes.add('ops');
+        else if (colName !== 'tenant_audit_logs' && colName !== 'stock_movements') touchedScopes.add('ops');
       };
 
       for (const mut of rawMutations) {
@@ -3475,8 +3478,8 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
         }
 
         if (op === 'delete') {
-          if (col === 'tenant_audit_logs') {
-            failed.push({ id: mutId, error: 'Audit logs are immutable and cannot be deleted.', retryable: false });
+          if (col === 'tenant_audit_logs' || col === 'stock_movements') {
+            failed.push({ id: mutId, error: `${col} entries are immutable and cannot be deleted.`, retryable: false });
             continue;
           }
           if (col === 'transactions') {
@@ -3685,6 +3688,7 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
             }
           }
         } else if (col === 'customers') {
+          Object.assign(cleanDoc, withNormalizedCustomerSearchFields(cleanDoc));
           delete cleanDoc.ledger;
         } else if (col === 'stocktake_audits' && cleanDoc.status === 'approved' && !isManagerRole) {
           failed.push({
@@ -3801,6 +3805,127 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
             failed.push({ id: mutId, error: `Audit commit returned HTTP ${commitResp.status}`, retryable: true });
           } catch (auditErr: any) {
             failed.push({ id: mutId, error: auditErr?.message || 'Audit commit failed', retryable: true });
+          }
+          continue;
+        }
+
+        if (col === 'stock_movements') {
+          if (!/^[a-zA-Z0-9_.\-]{1,128}$/.test(docId)) {
+            failed.push({ id: mutId, error: 'Invalid stock movement ID.', retryable: false });
+            continue;
+          }
+          const ALLOWED_MOVEMENT_KEYS = new Set([
+            'id', 'businessId', 'locationId', 'locationName',
+            'productId', 'productName', 'sku', 'movementType',
+            'previousQty', 'deltaQty', 'newQty', 'unitCost', 'totalValue',
+            'occurredAt', 'actorId', 'actorName', 'actorRole', 'authorizingSupervisorName',
+            'referenceType', 'referenceId', 'referenceCode',
+            'counterpartyLocationId', 'counterpartyLocationName',
+            'reason', 'sourceDevice',
+          ]);
+          const validMovementTypes = new Set([
+            'sale', 'refund_restock', 'void_restock', 'manual_adjustment',
+            'write_off', 'transfer_out', 'transfer_in', 'grn_receipt',
+            'stocktake_adjustment',
+          ]);
+          const validRefTypes = new Set([
+            'transaction', 'refund', 'void', 'stock_transfer',
+            'grn', 'stocktake_audit', 'manual',
+          ]);
+
+          const productId = String(cleanDoc.productId || '').trim();
+          const locationId = String(cleanDoc.locationId || '').trim();
+          const prevQty = Number(cleanDoc.previousQty);
+          const deltaQty = Number(cleanDoc.deltaQty);
+          const nextQty = Number(cleanDoc.newQty);
+          if (
+            !/^[a-zA-Z0-9_.\-]{1,128}$/.test(productId) ||
+            !/^[a-zA-Z0-9_.\-]{1,128}$/.test(locationId) ||
+            !validMovementTypes.has(String(cleanDoc.movementType || '')) ||
+            !validRefTypes.has(String(cleanDoc.referenceType || '')) ||
+            !Number.isFinite(prevQty) ||
+            !Number.isFinite(deltaQty) ||
+            !Number.isFinite(nextQty)
+          ) {
+            failed.push({ id: mutId, error: 'Invalid stock movement payload.', retryable: false });
+            continue;
+          }
+
+          const moveFields: Record<string, any> = {};
+          for (const [k, v] of Object.entries(cleanDoc)) {
+            if (!ALLOWED_MOVEMENT_KEYS.has(k) || v === undefined || v === null) continue;
+            if (typeof v === 'string') {
+              const maxLen =
+                k === 'reason' ? 600 :
+                k === 'productName' ? 200 :
+                k === 'locationName' || k === 'counterpartyLocationName' || k === 'actorName' || k === 'authorizingSupervisorName' || k === 'referenceId' ? 160 :
+                k === 'sku' || k === 'sourceDevice' ? 120 :
+                k === 'referenceCode' ? 80 :
+                k === 'occurredAt' || k === 'actorRole' ? 64 : 128;
+              moveFields[k] = toFirestoreValue(v.slice(0, maxLen));
+            } else {
+              moveFields[k] = toFirestoreValue(v);
+            }
+          }
+          moveFields.id = toFirestoreValue(docId);
+          moveFields.businessId = toFirestoreValue(targetBizId);
+          moveFields.productId = toFirestoreValue(productId);
+          moveFields.locationId = toFirestoreValue(locationId);
+          moveFields.previousQty = toFirestoreValue(prevQty);
+          moveFields.deltaQty = toFirestoreValue(deltaQty);
+          moveFields.newQty = toFirestoreValue(nextQty);
+          if (!moveFields.locationName) moveFields.locationName = toFirestoreValue(locationId.slice(0, 160));
+          if (!moveFields.productName) moveFields.productName = toFirestoreValue('Item');
+          if (!moveFields.sku) moveFields.sku = toFirestoreValue('');
+          if (!moveFields.occurredAt) moveFields.occurredAt = toFirestoreValue(new Date().toISOString());
+          if (!moveFields.actorId) moveFields.actorId = toFirestoreValue(String(tokenPayload.cashierId || 'staff').slice(0, 128));
+          if (!moveFields.actorName) moveFields.actorName = toFirestoreValue(String(tokenPayload.cashierId || 'Staff').slice(0, 160));
+          if (!moveFields.actorRole) moveFields.actorRole = toFirestoreValue(String(tokenPayload.role || 'cashier').slice(0, 64));
+          if (!moveFields.referenceId) moveFields.referenceId = toFirestoreValue(docId);
+
+          const docFullName = `projects/${firebaseProjectId}/databases/${firestoreDatabaseId}/documents/stock_movements/${docId}`;
+          const commitUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(firebaseProjectId)}/databases/${encodeURIComponent(firestoreDatabaseId)}/documents:commit`;
+          try {
+            const commitResp = await fetch(commitUrl, {
+              method: 'POST',
+              headers: {
+                Authorization: `Bearer ${adminToken.token}`,
+                'Content-Type': 'application/json',
+              },
+              body: JSON.stringify({
+                writes: [
+                  {
+                    update: { name: docFullName, fields: moveFields },
+                    currentDocument: { exists: false },
+                    updateTransforms: [
+                      { fieldPath: 'recordedAt', setToServerValue: 'REQUEST_TIME' },
+                    ],
+                  },
+                ],
+              }),
+            });
+            if (commitResp.ok) {
+              recordAck(mutId, col);
+              continue;
+            }
+            const errBody = await commitResp.text().catch(() => '');
+            if (commitResp.status === 409 || /ALREADY_EXISTS|already exists/i.test(errBody)) {
+              recordAck(mutId, col);
+              continue;
+            }
+            if (isServerFirestoreQuotaError(commitResp.status, errBody)) {
+              tripServerFirestoreQuotaCooldown(`COMMIT stock_movements/${docId} (${commitResp.status}): ${errBody}`);
+              return res.status(503).json({
+                success: false,
+                code: 'FIRESTORE_QUOTA_EXCEEDED',
+                retryAfterSeconds: getServerFirestoreQuotaStatus().retryAfterSeconds,
+                ackedIds,
+                error: 'Firestore quota exhausted mid-batch; pausing remaining mutations.',
+              });
+            }
+            failed.push({ id: mutId, error: `Stock movement commit returned HTTP ${commitResp.status}`, retryable: true });
+          } catch (moveErr: any) {
+            failed.push({ id: mutId, error: moveErr?.message || 'Stock movement commit failed', retryable: true });
           }
           continue;
         }
@@ -4087,6 +4212,59 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
       return res.status(500).json({
         success: false,
         error: 'Failed to execute server-side product search.',
+      });
+    }
+  });
+
+  // Indexed & Tenant-Scoped Server-Side Customer Search (Owners, Managers & PIN-Only Staff Terminals)
+  app.post('/api/customers/search', async (req, res) => {
+    try {
+      const targetBizId = String(req.body?.businessId || '').trim();
+      const caller = await resolveTenantSearchOrPosCaller(req, res, targetBizId);
+      if (!caller) return;
+
+      const cleanQuery = typeof req.body?.query === 'string' ? req.body.query.trim() : '';
+      if (cleanQuery.length < 2) {
+        return res.json({
+          success: true,
+          customers: [],
+          hasMore: false,
+          source: 'firestore',
+        });
+      }
+
+      const result = await searchTenantCustomersServer({
+        businessId: caller.businessId,
+        query: cleanQuery,
+        limit: typeof req.body?.limit === 'number' ? req.body.limit : 25,
+        fallbackBearerToken: caller.fallbackBearerToken,
+      });
+
+      if (!result.ok) {
+        if (result.retryAfterSeconds) {
+          res.setHeader('Retry-After', String(result.retryAfterSeconds));
+        }
+        return res.status(503).json({
+          success: false,
+          code: result.quotaExhausted ? 'FIRESTORE_QUOTA_EXCEEDED' : 'SEARCH_UNAVAILABLE',
+          ...(result.retryAfterSeconds ? { retryAfterSeconds: result.retryAfterSeconds } : {}),
+          error: result.error || 'Server-side customer search unavailable.',
+        });
+      }
+
+      return res.json({
+        success: true,
+        customers: result.customers,
+        hasMore: result.hasMore,
+        source: result.source,
+        quotaExhausted: Boolean(result.quotaExhausted),
+        ...(result.retryAfterSeconds ? { retryAfterSeconds: result.retryAfterSeconds } : {}),
+      });
+    } catch (err: any) {
+      console.error('Error in /api/customers/search:', err);
+      return res.status(500).json({
+        success: false,
+        error: 'Failed to execute server-side customer search.',
       });
     }
   });

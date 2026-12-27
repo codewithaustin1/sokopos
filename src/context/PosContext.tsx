@@ -222,6 +222,11 @@ import {
   redactPiiInText,
   validateKraPinStrict,
 } from '../utils/privacyAndKraSecurity';
+import { withNormalizedCustomerSearchFields } from '../lib/customerSearchUtils';
+import {
+  searchCustomersOnServer,
+  type ServerCustomerSearchResponse,
+} from '../lib/posServerApi';
 import { normalizePathname, resolveLegacyHashToPath } from '../utils/seoConfig';
 import {
   BUILTIN_SECTION_SLOT_IDS,
@@ -343,6 +348,10 @@ import {
   buildTenantAuditEntryFromOverride,
   enqueueTenantAuditLog,
 } from '../lib/tenantAuditService';
+import {
+  buildStockMovementEntry,
+  enqueueStockMovements,
+} from '../lib/stockMovementService';
 import {
   BUNDLED_STATIC_FAVICON_PATH,
   BrandingSlotDiagnosticResult,
@@ -1005,6 +1014,8 @@ interface PosContextType {
   adjustCustomerCredit: (customerId: string, amountChange: number, reason: string, referenceId?: string) => Promise<void>;
   redeemCustomerLoyaltyPoints: (customerId: string, pointsToRedeem: number) => Promise<boolean>;
   refreshTenantCustomers: (force?: boolean) => Promise<void>;
+  mergeCustomersIntoDirectory: (incoming: Customer[]) => void;
+  searchCustomersInCloud: (query: string, signal?: AbortSignal) => Promise<ServerCustomerSearchResponse>;
   isCustomersLoading: boolean;
 
   // Barcode Scanning & Unified Unknown-Barcode Workflow
@@ -8160,6 +8171,34 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     });
 
     const delta = roundCurrency2(Math.max(0, newStock) - oldStock);
+    if (Math.abs(delta) > 0.0001) {
+      const targetLoc = locations.find((l) => l.id === locationId);
+      const isWriteOff =
+        delta < 0 && /write.?off|damage|expired|spoil|theft|loss|shrink/i.test(reason || '');
+      const adjId = `adj-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      void enqueueStockMovements([
+        buildStockMovementEntry({
+          businessId: target.businessId || activeBusinessId,
+          productId: target.id,
+          productName: target.name,
+          sku: target.sku,
+          locationId,
+          locationName: targetLoc?.name || locationId,
+          movementType: isWriteOff ? 'write_off' : 'manual_adjustment',
+          previousQty: oldStock,
+          deltaQty: delta,
+          newQty: Math.max(0, newStock),
+          unitCost: target.buyingPrice ?? null,
+          referenceType: 'manual',
+          referenceId: adjId,
+          referenceCode: adjId.slice(-8).toUpperCase(),
+          reason: reason || 'Manual stock adjustment',
+          actorId: currentCashier?.id || currentUser?.id || 'staff',
+          actorName: currentCashier?.name || currentUser?.name || 'Staff',
+          actorRole: currentCashier?.role || currentUser?.role || 'staff',
+        }),
+      ]);
+    }
     if (
       Math.abs(delta) > 0.0001 &&
       isOnline &&
@@ -8270,6 +8309,67 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       payload: transferRecord,
       label: `Transfer ${quantity} × ${target.name}`,
     });
+
+    if (quantity > 0) {
+      const fromLoc = locations.find((l) => l.id === fromLocId);
+      const toLoc = locations.find((l) => l.id === toLocId);
+      const fromName = fromLoc?.name || fromLocId;
+      const toName = toLoc?.name || toLocId;
+      const xferActorId = currentCashier?.id || currentUser?.id || 'staff';
+      const xferActorName = currentCashier?.name || currentUser?.name || 'Staff';
+      const xferActorRole = currentCashier?.role || currentUser?.role || 'staff';
+      const xferRefCode = transferRecord.id.slice(-8).toUpperCase();
+      void enqueueStockMovements([
+        buildStockMovementEntry({
+          id: `mov-${transferRecord.id}-out`,
+          businessId: target.businessId || activeBusinessId,
+          productId: target.id,
+          productName: target.name,
+          sku: target.sku,
+          locationId: fromLocId,
+          locationName: fromName,
+          movementType: 'transfer_out',
+          previousQty: fromStock,
+          deltaQty: -quantity,
+          newQty: fromStock - quantity,
+          unitCost: target.buyingPrice ?? null,
+          referenceType: 'stock_transfer',
+          referenceId: transferRecord.id,
+          referenceCode: xferRefCode,
+          counterpartyLocationId: toLocId,
+          counterpartyLocationName: toName,
+          reason: `Transferred to ${toName}`,
+          actorId: xferActorId,
+          actorName: xferActorName,
+          actorRole: xferActorRole,
+          occurredAt: transferRecord.timestamp,
+        }),
+        buildStockMovementEntry({
+          id: `mov-${transferRecord.id}-in`,
+          businessId: target.businessId || activeBusinessId,
+          productId: target.id,
+          productName: target.name,
+          sku: target.sku,
+          locationId: toLocId,
+          locationName: toName,
+          movementType: 'transfer_in',
+          previousQty: toStock,
+          deltaQty: quantity,
+          newQty: toStock + quantity,
+          unitCost: target.buyingPrice ?? null,
+          referenceType: 'stock_transfer',
+          referenceId: transferRecord.id,
+          referenceCode: xferRefCode,
+          counterpartyLocationId: fromLocId,
+          counterpartyLocationName: fromName,
+          reason: `Received from ${fromName}`,
+          actorId: xferActorId,
+          actorName: xferActorName,
+          actorRole: xferActorRole,
+          occurredAt: transferRecord.timestamp,
+        }),
+      ]);
+    }
 
     if (isSuperAdmin) {
       logSuperAdminAction(
@@ -8413,6 +8513,73 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     [activeBusinessId, isOnline]
   );
 
+  const mergeCustomersIntoDirectory = useCallback(
+    (incoming: Customer[]) => {
+      if (!Array.isArray(incoming) || incoming.length === 0 || !activeBusinessId) return;
+      const scopedIncoming = incoming.filter(
+        (c) => c && c.id && c.businessId === activeBusinessId && !isCustomerAnonymized(c)
+      );
+      if (scopedIncoming.length === 0) return;
+
+      setAllCustomers((prev) => {
+        const others = prev.filter((c) => c.businessId !== activeBusinessId);
+        const map = new Map<string, Customer>();
+        prev.filter((c) => c.businessId === activeBusinessId).forEach((c) => map.set(c.id, c));
+        scopedIncoming.forEach((rc) => {
+          const existing = map.get(rc.id);
+          map.set(rc.id, {
+            ...existing,
+            ...rc,
+            ...(existing?.ledger && existing.ledger.length > 0 && !rc.ledger ? { ledger: existing.ledger } : {}),
+          });
+        });
+        return [...others, ...Array.from(map.values())];
+      });
+    },
+    [activeBusinessId]
+  );
+
+  const searchCustomersInCloud = useCallback(
+    async (query: string, signal?: AbortSignal): Promise<ServerCustomerSearchResponse> => {
+      const cleanQuery = String(query || '').trim();
+      if (!activeBusinessId || isDemoBusinessId(activeBusinessId) || cleanQuery.length < 2) {
+        return { ok: true, customers: [], hasMore: false, source: 'firestore' };
+      }
+      if (!isOnline) {
+        return {
+          ok: false,
+          customers: [],
+          hasMore: false,
+          networkError: true,
+          error: 'Offline — searching saved customers only.',
+        };
+      }
+      if (isFirestoreQuotaCooldownActive()) {
+        return {
+          ok: false,
+          customers: [],
+          hasMore: false,
+          quotaExhausted: true,
+          error: 'Cloud search temporarily paused due to daily quota.',
+        };
+      }
+
+      const res = await searchCustomersOnServer({
+        businessId: activeBusinessId,
+        query: cleanQuery,
+        limit: 25,
+        signal,
+      });
+
+      if (res.ok && res.customers.length > 0) {
+        mergeCustomersIntoDirectory(res.customers);
+      }
+
+      return res;
+    },
+    [activeBusinessId, isOnline, mergeCustomersIntoDirectory]
+  );
+
   const addCustomer = async (
     data: Omit<Customer, 'id' | 'businessId' | 'totalSpent' | 'visitCount' | 'firstVisitAt' | 'lastVisitAt' | 'createdAt'>
   ): Promise<Customer> => {
@@ -8459,7 +8626,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
             recordedByCashierName: currentCashier?.name,
           }
         : null;
-    const newCust: Customer = {
+    const newCust: Customer = withNormalizedCustomerSearchFields({
       ...data,
       name: trimmedName,
       phone: trimmedPhone,
@@ -8478,8 +8645,10 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       firstVisitAt: nowIso,
       lastVisitAt: nowIso,
       createdAt: nowIso,
-      ledger: openingLedgerEntry ? [openingLedgerEntry] : [],
-    };
+    }) as Customer;
+    if (openingLedgerEntry) {
+      newCust.ledger = [openingLedgerEntry];
+    }
 
     setAllCustomers((prev) => [newCust, ...prev]);
     void queueMutationToOutbox({
@@ -8548,16 +8717,19 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     }
 
     const updatedCust: Customer = {
-      ...target,
-      ...updates,
-      name: updates.name !== undefined ? clampStringField(updates.name, 120) || target.name : target.name,
-      phone: updates.phone !== undefined ? clampStringField(updates.phone, 32) || target.phone : target.phone,
-      email: updates.email !== undefined ? clampStringField(updates.email, 160) : target.email,
-      address: updates.address !== undefined ? clampStringField(updates.address, 250) : target.address,
-      notes: updates.notes !== undefined ? clampStringField(updates.notes, 500) : target.notes,
-      kraPin: resolvedKraPin,
-      updatedAt: new Date().toISOString(),
-    };
+      ...withNormalizedCustomerSearchFields({
+        ...target,
+        ...updates,
+        name: updates.name !== undefined ? clampStringField(updates.name, 120) || target.name : target.name,
+        phone: updates.phone !== undefined ? clampStringField(updates.phone, 32) || target.phone : target.phone,
+        email: updates.email !== undefined ? clampStringField(updates.email, 160) : target.email,
+        address: updates.address !== undefined ? clampStringField(updates.address, 250) : target.address,
+        notes: updates.notes !== undefined ? clampStringField(updates.notes, 500) : target.notes,
+        kraPin: resolvedKraPin,
+        updatedAt: new Date().toISOString(),
+      }),
+      ...(target.ledger ? { ledger: target.ledger } : {}),
+    } as Customer;
 
     setAllCustomers((prev) => prev.map((c) => (c.id === id ? updatedCust : c)));
 
@@ -8595,18 +8767,21 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     const anonymizedPhone = buildAnonymizedPhoneToken(id);
 
     const anonymizedCust: Customer = {
-      ...target,
-      name: ANONYMIZED_CUSTOMER_NAME,
-      phone: anonymizedPhone,
-      email: undefined,
-      address: undefined,
-      notes: 'Personal identifiers scrubbed under Kenya DPA 2019.',
-      kraPin: undefined,
-      isAnonymized: true,
-      anonymizedAt: nowIso,
-      anonymizedBy: currentUser?.email || currentUser?.name || 'System Admin',
-      updatedAt: nowIso,
-    };
+      ...withNormalizedCustomerSearchFields({
+        ...target,
+        name: ANONYMIZED_CUSTOMER_NAME,
+        phone: anonymizedPhone,
+        email: undefined,
+        address: undefined,
+        notes: 'Personal identifiers scrubbed under Kenya DPA 2019.',
+        kraPin: undefined,
+        isAnonymized: true,
+        anonymizedAt: nowIso,
+        anonymizedBy: currentUser?.email || currentUser?.name || 'System Admin',
+        updatedAt: nowIso,
+      }),
+      ...(target.ledger ? { ledger: target.ledger } : {}),
+    } as Customer;
 
     setAllCustomers((prev) => prev.map((c) => (c.id === id ? anonymizedCust : c)));
     if (checkoutBridgeRef.current?.getSelectedCustomer()?.id === id) {
@@ -11107,6 +11282,32 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         setAllProducts((prev) => prev.map((p) => prodUpdates.get(p.id) || p));
         setAllPurchaseOrders((prev) => prev.map((p) => (p.id === po.id ? updatedPo : p)));
         setAllGoodsReceivedNotes((prev) => [newGrn, ...prev]);
+        void enqueueStockMovements(
+          grnLines.map((line, idx) =>
+            buildStockMovementEntry({
+              id: `mov-${newGrn.id}-${idx}`,
+              businessId: activeBusinessId,
+              productId: line.productId,
+              productName: line.productName,
+              sku: line.sku,
+              locationId: targetLocId,
+              locationName: targetLoc.name,
+              movementType: 'grn_receipt',
+              previousQty: line.previousStock,
+              deltaQty: line.receivedQty,
+              newQty: line.newStock,
+              unitCost: line.unitCost,
+              referenceType: 'grn',
+              referenceId: newGrn.id,
+              referenceCode: newGrn.grnNumber,
+              reason: `GRN received from ${po.supplierName} (PO #${po.poNumber})`,
+              actorId: currentCashier.id,
+              actorName: currentCashier.name,
+              actorRole: currentCashier.role,
+              occurredAt: nowIso,
+            })
+          )
+        );
         setAllSuppliers((prev) =>
           prev.map((s) =>
             s.id === po.supplierId
@@ -11201,6 +11402,37 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       setAllGoodsReceivedNotes((prev) =>
         prev.some((g) => g.id === apiRes.grn!.id) ? prev : [apiRes.grn!, ...prev]
       );
+
+      if (apiRes.grn.items && apiRes.grn.items.length > 0) {
+        void enqueueStockMovements(
+          apiRes.grn.items
+            .filter((line) => Number(line.receivedQty || 0) > 0)
+            .map((line, idx) =>
+              buildStockMovementEntry({
+                id: `mov-${apiRes.grn!.id}-${idx}`,
+                businessId: activeBusinessId,
+                productId: line.productId,
+                productName: line.productName,
+                sku: line.sku,
+                locationId: targetLocId,
+                locationName: targetLoc.name,
+                movementType: 'grn_receipt',
+                previousQty: Number(line.previousStock ?? 0),
+                deltaQty: Number(line.receivedQty || 0),
+                newQty: Number(line.newStock ?? Number(line.previousStock ?? 0) + Number(line.receivedQty || 0)),
+                unitCost: Number(line.unitCost ?? 0),
+                referenceType: 'grn',
+                referenceId: apiRes.grn!.id,
+                referenceCode: apiRes.grn!.grnNumber,
+                reason: `GRN received from ${po.supplierName} (PO #${po.poNumber})`,
+                actorId: currentCashier.id,
+                actorName: currentCashier.name,
+                actorRole: currentCashier.role,
+                occurredAt: apiRes.grn!.receivedAt || nowIso,
+              })
+            )
+        );
+      }
 
       logAdminActivity({
         category: 'inventory',
@@ -11556,6 +11788,35 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         };
         if (prodUpdates.size > 0) {
           setAllProducts((prev) => prev.map((p) => prodUpdates.get(p.id) || p));
+          void enqueueStockMovements(
+            updatedItems
+              .filter((line) => Math.abs(Number(line.varianceQty || 0)) > 0.0001)
+              .map((line, idx) =>
+                buildStockMovementEntry({
+                  id: `mov-${target.id}-${idx}`,
+                  businessId: activeBusinessId,
+                  productId: line.productId,
+                  productName: line.productName,
+                  sku: line.sku,
+                  locationId: target.locationId,
+                  locationName: target.locationName,
+                  movementType: 'stocktake_adjustment',
+                  previousQty: Number(line.expectedQtyAtApproval ?? line.expectedQtyAtSubmit ?? 0),
+                  deltaQty: Number(line.varianceQty || 0),
+                  newQty: Number(line.countedQty ?? 0),
+                  unitCost: Number(line.buyingPrice ?? 0),
+                  referenceType: 'stocktake_audit',
+                  referenceId: target.id,
+                  referenceCode: target.auditNumber,
+                  reason: params.reviewNotes || `Stocktake #${target.auditNumber} approved`,
+                  actorId: currentCashier.id,
+                  actorName: currentCashier.name,
+                  actorRole: currentCashier.role,
+                  authorizingSupervisorName: currentCashier.name,
+                  occurredAt: nowIso,
+                })
+              )
+          );
         }
         setAllStocktakeAudits((prev) => prev.map((a) => (a.id === target.id ? approved : a)));
         soundFx.playSuccess();
@@ -11629,6 +11890,39 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       setAllStocktakeAudits((prev) =>
         prev.map((a) => (a.id === apiRes.updatedAudit!.id ? apiRes.updatedAudit! : a))
       );
+
+      if (params.action === 'approve' && apiRes.updatedAudit.items?.length) {
+        const approvalMovements = apiRes.updatedAudit.items
+          .filter((line) => Math.abs(Number(line.varianceQty || 0)) > 0.0001)
+          .map((line, idx) =>
+            buildStockMovementEntry({
+              id: `mov-${target.id}-${idx}`,
+              businessId: activeBusinessId,
+              productId: line.productId,
+              productName: line.productName,
+              sku: line.sku,
+              locationId: target.locationId,
+              locationName: target.locationName,
+              movementType: 'stocktake_adjustment',
+              previousQty: Number(line.expectedQtyAtApproval ?? line.expectedQtyAtSubmit ?? 0),
+              deltaQty: Number(line.varianceQty || 0),
+              newQty: Number(line.countedQty ?? 0),
+              unitCost: Number(line.buyingPrice ?? 0),
+              referenceType: 'stocktake_audit',
+              referenceId: target.id,
+              referenceCode: target.auditNumber,
+              reason: params.reviewNotes || `Stocktake #${target.auditNumber} approved`,
+              actorId: currentCashier.id,
+              actorName: currentCashier.name,
+              actorRole: currentCashier.role,
+              authorizingSupervisorName: currentCashier.name,
+              occurredAt: apiRes.updatedAudit!.reviewedAt || new Date().toISOString(),
+            })
+          );
+        if (approvalMovements.length > 0) {
+          void enqueueStockMovements(approvalMovements);
+        }
+      }
 
       logAdminActivity({
         category: 'inventory',
@@ -13386,6 +13680,37 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       cartDeductions.set(ci.productId, (cartDeductions.get(ci.productId) || 0) + ci.quantity);
     }
 
+    const saleMovements: ReturnType<typeof buildStockMovementEntry>[] = [];
+    allProducts.forEach((prod) => {
+      const qtyToDeduct = cartDeductions.get(prod.id);
+      if (!qtyToDeduct || prod.itemTypeCode === '3') return;
+      const currentStock = prod.stockByLocation[currentLocation.id] || 0;
+      const nextStock = Math.max(0, currentStock - qtyToDeduct);
+      saleMovements.push(
+        buildStockMovementEntry({
+          id: `mov-${newTx.id}-${saleMovements.length}`,
+          businessId: activeBusinessId,
+          productId: prod.id,
+          productName: prod.name,
+          sku: prod.sku,
+          locationId: currentLocation.id,
+          locationName: currentLocation.name,
+          movementType: 'sale',
+          previousQty: currentStock,
+          deltaQty: nextStock - currentStock,
+          newQty: nextStock,
+          unitCost: prod.buyingPrice ?? null,
+          referenceType: 'transaction',
+          referenceId: newTx.id,
+          referenceCode: newTx.receiptNumber,
+          reason: `POS Sale #${newTx.receiptNumber}`,
+          actorId: currentCashier.id,
+          actorName: currentCashier.name,
+          actorRole: currentCashier.role,
+          occurredAt: nowIso,
+        })
+      );
+    });
     setAllProducts((prev) =>
       prev.map((prod) => {
         const qtyToDeduct = cartDeductions.get(prod.id);
@@ -13401,6 +13726,9 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         };
       })
     );
+    if (saleMovements.length > 0) {
+      void enqueueStockMovements(saleMovements);
+    }
 
     const nextTxsAfterSale = [newTx, ...allTransactions];
     setAllTransactions((prev) => [newTx, ...prev]);
@@ -14358,15 +14686,41 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
 
       // Restock products to inventory if restockToInventory is enabled
       const restockedProducts: { name: string; qty: number }[] = [];
+      const refundMovements: ReturnType<typeof buildStockMovementEntry>[] = [];
       const updatedProductsState = allProducts.map((prod) => {
         const returnItem = refundItemsRecord.find(
           (ri) => ri.productId === prod.id && ri.restockToInventory
         );
         if (!returnItem) return prod;
         const targetLocId = returnItem.restockLocationId || currentLocation.id;
+        const targetLoc = locations.find((l) => l.id === targetLocId);
         const currentLocStock = prod.stockByLocation[targetLocId] || 0;
         const newStock = currentLocStock + returnItem.quantity;
         restockedProducts.push({ name: prod.name, qty: returnItem.quantity });
+        refundMovements.push(
+          buildStockMovementEntry({
+            id: `mov-${refundRefNumber || targetTx.id}-ref-${refundMovements.length}`,
+            businessId: prod.businessId || activeBusinessId,
+            productId: prod.id,
+            productName: prod.name,
+            sku: prod.sku,
+            locationId: targetLocId,
+            locationName: targetLoc?.name || currentLocation.name,
+            movementType: 'refund_restock',
+            previousQty: currentLocStock,
+            deltaQty: returnItem.quantity,
+            newQty: newStock,
+            unitCost: prod.buyingPrice ?? null,
+            referenceType: 'refund',
+            referenceId: refundRefNumber || targetTx.id,
+            referenceCode: refundRefNumber || targetTx.receiptNumber,
+            reason: `Refund restock for #${targetTx.receiptNumber}`,
+            actorId: currentCashier.id,
+            actorName: currentCashier.name,
+            actorRole: currentCashier.role,
+            occurredAt: timestamp,
+          })
+        );
         return {
           ...prod,
           stockByLocation: {
@@ -14376,6 +14730,9 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         };
       });
       setAllProducts(updatedProductsState);
+      if (refundMovements.length > 0) {
+        void enqueueStockMovements(refundMovements);
+      }
 
       // Transactional Outbox + Cloud Firestore synchronization
       void queueMutationToOutbox({
@@ -21778,6 +22135,8 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         adjustCustomerCredit,
         redeemCustomerLoyaltyPoints,
         refreshTenantCustomers,
+        mergeCustomersIntoDirectory,
+        searchCustomersInCloud,
         isCustomersLoading,
 
         handleBarcodeScanned,

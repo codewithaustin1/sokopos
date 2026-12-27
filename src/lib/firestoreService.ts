@@ -85,6 +85,7 @@ import {
   sanitizeManualMpesaForFirestore,
   sanitizeManualMpesaNumber,
 } from '../utils/manualMpesaConfig';
+import { withNormalizedCustomerSearchFields } from './customerSearchUtils';
 
 function sanitizeCashierAvatarFields(
   raw: Record<string, any>,
@@ -2647,7 +2648,7 @@ function normalizeOutboxDocumentPayload(
       return withNormalizedProductSearchFields(rawPayload);
     }
   } else if (collectionName === 'customers') {
-    delete rawPayload.ledger;
+    return withNormalizedCustomerSearchFields(rawPayload);
   }
 
   if (collectionName === 'cashiers') {
@@ -4596,6 +4597,34 @@ async function executeOutboxWriteToFirestore(entry: {
         }
       }
       throw auditErr;
+    }
+    return;
+  }
+
+  if (entry.collectionName === 'stock_movements') {
+    const cleanMovement: Record<string, any> = sanitizeForFirestore({
+      ...entry.payload,
+      id: entry.docId,
+      businessId: String(entry.payload?.businessId || entry.businessId || '').trim(),
+    });
+    delete cleanMovement.recordedAt;
+    try {
+      await setDoc(doc(db, 'stock_movements', entry.docId), {
+        ...cleanMovement,
+        recordedAt: serverTimestamp(),
+      });
+    } catch (moveErr: any) {
+      if (moveErr?.code === 'permission-denied' || moveErr?.code === 'already-exists') {
+        try {
+          const existing = await getDoc(doc(db, 'stock_movements', entry.docId));
+          if (existing.exists()) {
+            return;
+          }
+        } catch {
+          if (moveErr?.code === 'already-exists') return;
+        }
+      }
+      throw moveErr;
     }
     return;
   }

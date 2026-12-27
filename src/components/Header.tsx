@@ -46,6 +46,7 @@ interface HeaderProps {
 }
 
 export const Header: React.FC<HeaderProps> = ({
+  currentTab,
   setCurrentTab,
   openBarcodeScanner,
   openSuperAdminModal,
@@ -303,8 +304,8 @@ export const Header: React.FC<HeaderProps> = ({
           );
         })()}
 
-        {/* Promoted 1-Tap Barcode Scanner Button (F2) with clear shift-gate hint */}
-        {(() => {
+        {/* Promoted 1-Tap Barcode Scanner Button (F2) hidden on Register/Selling Mode where inline Scan already lives */}
+        {!isSellingMode && currentTab !== 'register' && (() => {
           const shiftReady = Boolean(activeShift && activeShift.status === 'open');
           return (
             <button

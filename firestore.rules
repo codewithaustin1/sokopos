@@ -668,7 +668,8 @@ service cloud.firestore {
     function isValidCustomer(data) {
       return data.keys().hasAll(['id', 'businessId', 'name', 'phone']) &&
              data.keys().hasOnly([
-               'id', 'businessId', 'name', 'phone', 'email', 'address', 'notes', 'tags',
+               'id', 'businessId', 'name', 'phone', 'nameLower', 'phoneNormalized',
+               'email', 'address', 'notes', 'tags',
                'loyaltyPoints', 'storeCreditBalance', 'creditLimit', 'isCreditAllowed',
                'totalSpent', 'visitCount', 'firstVisitAt', 'lastVisitAt', 'kraPin',
                'isAnonymized', 'anonymizedAt', 'anonymizedBy', 'createdAt', 'updatedAt',
@@ -678,6 +679,8 @@ service cloud.firestore {
              isValidId(data.businessId) &&
              data.name is string && data.name.size() > 0 && data.name.size() <= 120 &&
              data.phone is string && data.phone.size() > 0 && data.phone.size() <= 32 &&
+             (!('nameLower' in data) || data.nameLower == null || (data.nameLower is string && data.nameLower.size() <= 120)) &&
+             (!('phoneNormalized' in data) || data.phoneNormalized == null || (data.phoneNormalized is string && data.phoneNormalized.size() <= 32)) &&
              (!('email' in data) || data.email == null || (data.email is string && data.email.size() <= 160)) &&
              (!('address' in data) || data.address == null || (data.address is string && data.address.size() <= 250)) &&
              (!('notes' in data) || data.notes == null || (data.notes is string && data.notes.size() <= 500)) &&
@@ -2373,6 +2376,102 @@ service cloud.firestore {
       );
       allow create: if isValidId(auditId) &&
         isValidTenantAuditLog(request.resource.data, auditId) && (
+          isSuperAdmin() ||
+          (
+            request.resource.data.businessId != 'biz-demo' &&
+            hasTenantAccess(request.resource.data.businessId)
+          )
+        );
+      allow update, delete: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // Immutable Append-Only Per-SKU Stock Movements Ledger
+    // (Read: Manager, Inventory Clerk, Owner, Super Admin; Update/Delete: Denied)
+    // -------------------------------------------------------------------------
+    function canReadStockMovements(bizId) {
+      return isSuperAdmin() || (
+        bizId is string &&
+        bizId.size() > 0 &&
+        bizId != 'biz-demo' && (
+          isOwnerOf(bizId) ||
+          (
+            isStaffPinForTenant(bizId) &&
+            'role' in request.auth.token &&
+            request.auth.token.role in ['manager', 'supervisor', 'inventory_clerk']
+          ) ||
+          (
+            isEmailVerified() &&
+            !isStaffPinSession() &&
+            exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+            get(/databases/$(database)/documents/users/$(request.auth.uid)).data.businessId == bizId &&
+            get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role in ['business_owner', 'manager', 'supervisor', 'inventory_clerk']
+          )
+        )
+      );
+    }
+
+    function isValidStockMovement(data, movementId) {
+      return data.keys().hasAll([
+               'id', 'businessId', 'locationId', 'locationName',
+               'productId', 'productName', 'sku', 'movementType',
+               'previousQty', 'deltaQty', 'newQty',
+               'occurredAt', 'recordedAt',
+               'actorId', 'actorName', 'actorRole',
+               'referenceType', 'referenceId'
+             ]) &&
+             data.keys().hasOnly([
+               'id', 'businessId', 'locationId', 'locationName',
+               'productId', 'productName', 'sku', 'movementType',
+               'previousQty', 'deltaQty', 'newQty', 'unitCost', 'totalValue',
+               'occurredAt', 'recordedAt',
+               'actorId', 'actorName', 'actorRole', 'authorizingSupervisorName',
+               'referenceType', 'referenceId', 'referenceCode',
+               'counterpartyLocationId', 'counterpartyLocationName',
+               'reason', 'sourceDevice'
+             ]) &&
+             isValidId(data.id) &&
+             data.id == movementId &&
+             isValidId(data.businessId) &&
+             data.businessId != 'biz-demo' &&
+             isValidId(data.locationId) &&
+             data.locationName is string && data.locationName.size() <= 160 &&
+             isValidId(data.productId) &&
+             data.productName is string && data.productName.size() > 0 && data.productName.size() <= 200 &&
+             data.sku is string && data.sku.size() <= 120 &&
+             data.movementType in [
+               'sale', 'refund_restock', 'void_restock', 'manual_adjustment',
+               'write_off', 'transfer_out', 'transfer_in', 'grn_receipt',
+               'stocktake_adjustment'
+             ] &&
+             data.previousQty is number && data.previousQty >= -100000000 && data.previousQty <= 100000000 &&
+             data.deltaQty is number && data.deltaQty >= -100000000 && data.deltaQty <= 100000000 &&
+             data.newQty is number && data.newQty >= -100000000 && data.newQty <= 100000000 &&
+             (!('unitCost' in data) || data.unitCost == null || (data.unitCost is number && data.unitCost >= 0 && data.unitCost <= 100000000)) &&
+             (!('totalValue' in data) || data.totalValue == null || (data.totalValue is number && data.totalValue >= -1000000000 && data.totalValue <= 1000000000)) &&
+             data.occurredAt is string && data.occurredAt.size() > 0 && data.occurredAt.size() <= 64 &&
+             data.recordedAt == request.time &&
+             data.actorId is string && data.actorId.size() > 0 && data.actorId.size() <= 128 &&
+             data.actorName is string && data.actorName.size() > 0 && data.actorName.size() <= 160 &&
+             data.actorRole is string && data.actorRole.size() > 0 && data.actorRole.size() <= 64 &&
+             (!('authorizingSupervisorName' in data) || data.authorizingSupervisorName == null || (data.authorizingSupervisorName is string && data.authorizingSupervisorName.size() <= 160)) &&
+             data.referenceType in ['transaction', 'refund', 'void', 'stock_transfer', 'grn', 'stocktake_audit', 'manual'] &&
+             data.referenceId is string && data.referenceId.size() > 0 && data.referenceId.size() <= 160 &&
+             (!('referenceCode' in data) || data.referenceCode == null || (data.referenceCode is string && data.referenceCode.size() <= 80)) &&
+             (!('counterpartyLocationId' in data) || data.counterpartyLocationId == null || (data.counterpartyLocationId is string && data.counterpartyLocationId.size() <= 128)) &&
+             (!('counterpartyLocationName' in data) || data.counterpartyLocationName == null || (data.counterpartyLocationName is string && data.counterpartyLocationName.size() <= 160)) &&
+             (!('reason' in data) || data.reason == null || (data.reason is string && data.reason.size() <= 600)) &&
+             (!('sourceDevice' in data) || data.sourceDevice == null || (data.sourceDevice is string && data.sourceDevice.size() <= 120));
+    }
+
+    match /stock_movements/{movementId} {
+      allow get: if isSignedIn() && isValidId(movementId) && (
+        isSuperAdmin() ||
+        (resource != null && resource.data.businessId is string && canReadStockMovements(resource.data.businessId))
+      );
+      allow list: if isSignedIn() && canReadStockMovements(resource.data.businessId);
+      allow create: if isValidId(movementId) &&
+        isValidStockMovement(request.resource.data, movementId) && (
           isSuperAdmin() ||
           (
             request.resource.data.businessId != 'biz-demo' &&

@@ -929,6 +929,7 @@ function PosAppContent() {
       {/* Main Top Header */}
       <Suspense fallback={<div className="h-14 border-b border-slate-200 dark:border-slate-800 shrink-0" />}>
         <Header
+          currentTab={currentTab}
           setCurrentTab={handleSetCurrentTab}
           openBarcodeScanner={() => setIsScannerOpen(true)}
           openSignOutModal={() => setIsSignOutModalOpen(true)}

@@ -69,4 +69,10 @@ Non-super-admin users cannot list, read, create, update, or delete records belon
    - Read access (`get` and `list`) is strictly restricted to the verified Shop Owner (`isOwnerOf(businessId)`) and Platform Super Admin (`isSuperAdmin()`); staff PIN sessions, cashiers, supervisors, and managers have zero read access.
    - Strictly immutable: `allow update, delete: if false;` permanently prevents modification or erasure of historical audit records.
    - Sensitive credentials (PINs, API keys, OAuth tokens, passkeys, secrets) are recursively stripped before persistence, and `beforeValue`/`afterValue`/`details` snapshots are exempted from Firestore indexing to avoid write amplification.
+14. **Immutable Append-Only Per-SKU Stock Movements Ledger (`stock_movements`)**:
+   - Tracks every unit-level stock change (`sale`, `refund_restock`, `void_restock`, `manual_adjustment`, `write_off`, `transfer_out`, `transfer_in`, `grn_receipt`, `stocktake_adjustment`) with `previousQty`, signed `deltaQty`, and `newQty` snapshots per branch and SKU.
+   - Dual-timestamp integrity (`occurredAt` ISO preserved offline + server-enforced `recordedAt == request.time`).
+   - Read access (`get` and `list`) is restricted strictly to tenant-scoped **Managers**, **Inventory Clerks**, **Shop Owners**, and **Platform Super Admin** (verified via user record or staff PIN token role). Cashiers cannot query the ledger directly.
+   - Append-only immutability: `allow update, delete: if false;` prevents tampering with historical stock balances.
+   - Staff PIN terminal writes route through `/api/staff/sync-outbox` with create-only `exists: false` semantics and `REQUEST_TIME` transform.
 

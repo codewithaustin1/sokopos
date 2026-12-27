@@ -31,6 +31,10 @@ import {
   mapTransactionToUnified,
   resolveActivityDateWindow,
 } from '../lib/tenantAuditService';
+import {
+  getLocalSessionStockMovements,
+  mapStockMovementToUnified,
+} from '../lib/stockMovementService';
 import type {
   ActivityDatePreset,
   ActivitySortOrder,
@@ -45,6 +49,7 @@ const NATURE_TABS: Array<{ id: UnifiedActivityNature; label: string }> = [
   { id: 'overrides_voids', label: 'Overrides & Voids' },
   { id: 'shifts', label: 'Shifts' },
   { id: 'inventory_ops', label: 'Inventory Ops' },
+  { id: 'stock_movements', label: 'Stock Movements' },
   { id: 'admin_changes', label: 'Admin Changes' },
 ];
 
@@ -181,6 +186,7 @@ export const ActivityHistoryView: React.FC = () => {
   const [cursors, setCursors] = useState<ActivityStreamCursors>({});
   const [hasMore, setHasMore] = useState<ActivityStreamHasMore>({
     tenant_audit_logs: false,
+    stock_movements: false,
     transactions: false,
     shifts: false,
     stock_transfers: false,
@@ -223,6 +229,7 @@ export const ActivityHistoryView: React.FC = () => {
         setPendingOutboxItems([]);
         setHasMore({
           tenant_audit_logs: false,
+          stock_movements: false,
           transactions: false,
           shifts: false,
           stock_transfers: false,
@@ -316,6 +323,12 @@ export const ActivityHistoryView: React.FC = () => {
       if (o.businessId && activeBusinessId && o.businessId !== activeBusinessId) return;
       out.push(mapAuditLogToUnified(buildTenantAuditEntryFromOverride(o), syncState, 'local_pending'));
     });
+
+    if (activeBusinessId) {
+      getLocalSessionStockMovements(activeBusinessId).forEach((m) => {
+        out.push(mapStockMovementToUnified(m, isDemoSession ? 'local_only' : 'pending_sync'));
+      });
+    }
 
     // In demo mode or quota cooldown, also include in-memory operational records directly
     if (isDemoSession || quotaHit || streamErrors.length > 0) {

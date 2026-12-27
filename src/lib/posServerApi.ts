@@ -49,6 +49,24 @@ export interface ServerProductSearchResponse {
   networkError?: boolean;
 }
 
+export interface ServerCustomerSearchRequest {
+  businessId: string;
+  query: string;
+  limit?: number;
+  signal?: AbortSignal;
+}
+
+export interface ServerCustomerSearchResponse {
+  ok: boolean;
+  customers: Customer[];
+  hasMore: boolean;
+  source?: 'firestore';
+  quotaExhausted?: boolean;
+  retryAfterSeconds?: number;
+  error?: string;
+  networkError?: boolean;
+}
+
 export interface R2MirrorSyncRequest {
   businessId: string;
   products: Product[];
@@ -272,6 +290,86 @@ export async function searchProductsOnServer(
       nextCursor: null,
       hasMore: false,
       error: err?.message || 'Network error while querying server product index.',
+      networkError: true,
+    };
+  }
+}
+
+export async function searchCustomersOnServer(
+  params: ServerCustomerSearchRequest
+): Promise<ServerCustomerSearchResponse> {
+  const cleanQuery = String(params.query || '').trim();
+  if (!params.businessId || cleanQuery.length < 2) {
+    return { ok: true, customers: [], hasMore: false, source: 'firestore' };
+  }
+
+  const token = await resolvePosCallerBearerToken();
+  if (!token) {
+    return {
+      ok: false,
+      customers: [],
+      hasMore: false,
+      error: 'Authentication session required for cloud customer search.',
+    };
+  }
+
+  try {
+    const resp = await fetch(resolveApiUrl('/api/customers/search'), {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({
+        businessId: params.businessId,
+        query: cleanQuery,
+        limit: params.limit ?? 25,
+      }),
+      signal: params.signal,
+    });
+
+    const data: any = await resp.json().catch(() => ({}));
+    const retryAfterSec =
+      typeof data?.retryAfterSeconds === 'number' && data.retryAfterSeconds > 0
+        ? data.retryAfterSeconds
+        : undefined;
+    const isQuotaExceeded =
+      resp.status === 429 ||
+      data?.code === 'FIRESTORE_QUOTA_EXCEEDED' ||
+      Boolean(data?.quotaExhausted);
+
+    if (isQuotaExceeded) {
+      markFirestoreQuotaExceeded(retryAfterSec ? retryAfterSec * 1000 : undefined);
+    }
+
+    if (!resp.ok || !data?.success) {
+      return {
+        ok: false,
+        customers: [],
+        hasMore: false,
+        quotaExhausted: isQuotaExceeded,
+        retryAfterSeconds: retryAfterSec,
+        error: data?.error || `Server customer search returned HTTP ${resp.status}`,
+      };
+    }
+
+    return {
+      ok: true,
+      customers: Array.isArray(data.customers) ? (data.customers as Customer[]) : [],
+      hasMore: Boolean(data.hasMore),
+      source: 'firestore',
+      quotaExhausted: Boolean(data.quotaExhausted),
+      retryAfterSeconds: retryAfterSec,
+    };
+  } catch (err: any) {
+    if (err?.name === 'AbortError') {
+      return { ok: false, customers: [], hasMore: false, error: 'aborted' };
+    }
+    return {
+      ok: false,
+      customers: [],
+      hasMore: false,
+      error: err?.message || 'Network error while querying cloud customer directory.',
       networkError: true,
     };
   }

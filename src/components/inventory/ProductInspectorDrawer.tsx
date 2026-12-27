@@ -19,6 +19,7 @@ import { usePos } from '../../context/PosContext';
 import { BarcodeRenderer } from '../BarcodeRenderer';
 import { DrawerOverlay } from '../common/MotionPrimitives';
 import { ProductThumbnail } from '../common/ProductThumbnail';
+import { ProductStockLedgerTab } from './ProductStockLedgerTab';
 
 interface ProductInspectorDrawerProps {
   product: Product | null;
@@ -43,6 +44,11 @@ export const ProductInspectorDrawer: React.FC<ProductInspectorDrawerProps> = ({
     locations,
     categoryList,
     currentLocation,
+    currentUser,
+    currentCashier,
+    isSuperAdmin,
+    isDemoSession,
+    activeBusinessId,
     updateProduct,
     adjustStock,
     can,
@@ -51,7 +57,12 @@ export const ProductInspectorDrawer: React.FC<ProductInspectorDrawerProps> = ({
   const canManage = can('manageInventory');
   const canViewCost = can('viewCostPrice');
   const canTransfer = can('stockTransfers');
+  const activeRole = String(currentCashier?.role || currentUser?.role || '').toLowerCase();
+  const canReadStockLedger =
+    isSuperAdmin ||
+    ['business_owner', 'manager', 'supervisor', 'inventory_clerk'].includes(activeRole);
 
+  const [drawerTab, setDrawerTab] = useState<'overview' | 'ledger'>('overview');
   const [isQuickEditingPrices, setIsQuickEditingPrices] = useState(false);
   const [buyingInput, setBuyingInput] = useState('');
   const [sellingInput, setSellingInput] = useState('');
@@ -62,6 +73,7 @@ export const ProductInspectorDrawer: React.FC<ProductInspectorDrawerProps> = ({
   useEffect(() => {
     if (!product) return;
     setIsQuickEditingPrices(false);
+    setDrawerTab((prev) => (prev === 'ledger' && canReadStockLedger ? 'ledger' : 'overview'));
     setBuyingInput(String(product.buyingPrice));
     setSellingInput(String(product.sellingPrice));
     setReorderInput(String(product.reorderPoint));
@@ -182,8 +194,49 @@ export const ProductInspectorDrawer: React.FC<ProductInspectorDrawerProps> = ({
           </button>
         </div>
 
+        {/* Segmented Tabs (shown when user can read stock_movements ledger) */}
+        {canReadStockLedger && (
+          <div className="px-5 py-2.5 border-b border-slate-200 bg-slate-50/70 shrink-0">
+            <div className="grid grid-cols-2 p-0.5 rounded-lg bg-slate-200/70">
+              <button
+                type="button"
+                onClick={() => setDrawerTab('overview')}
+                className={`py-1.5 text-xs font-semibold rounded-md transition cursor-pointer ${
+                  drawerTab === 'overview'
+                    ? 'bg-white text-slate-900 shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                Overview
+              </button>
+              <button
+                type="button"
+                onClick={() => setDrawerTab('ledger')}
+                className={`py-1.5 text-xs font-semibold rounded-md transition cursor-pointer ${
+                  drawerTab === 'ledger'
+                    ? 'bg-white text-slate-900 shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                Stock Ledger
+              </button>
+            </div>
+          </div>
+        )}
+
         {/* Scrollable Content */}
         <div className="flex-1 overflow-y-auto px-5 py-4 space-y-5">
+          {drawerTab === 'ledger' && canReadStockLedger ? (
+            <ProductStockLedgerTab
+              product={activeProduct}
+              businessId={activeBusinessId}
+              locations={locations}
+              currency={currentLocation.currency}
+              isDemoSession={isDemoSession}
+              canViewCost={canViewCost}
+            />
+          ) : (
+            <>
           {/* Pricing & Margin Summary */}
           <section className="border border-slate-200 rounded-xl p-4 space-y-3">
             <div className="flex items-center justify-between">
@@ -443,6 +496,8 @@ export const ProductInspectorDrawer: React.FC<ProductInspectorDrawerProps> = ({
               <BarcodeRenderer value={activeProduct.barcode || activeProduct.sku} height={38} width={1.5} />
             </div>
           </section>
+            </>
+          )}
         </div>
 
         {/* Footer Actions */}

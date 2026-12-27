@@ -43,6 +43,14 @@ import {
   maskPhoneNumber,
 } from '../../utils/privacyAndKraSecurity';
 import { CHART_COLORS, SERIES_PALETTE } from '../charts/MicroCharts';
+import {
+  applyAuditStructuredFilters,
+  buildStructuredAuditRecords,
+  DEFAULT_AUDIT_REPORT_FILTERS,
+  type AuditReportFilters,
+  type StructuredAuditRecord,
+} from './AuditLogReportSection';
+import type { TenantAuditLogEntry } from '../../types/activity';
 
 interface UseActiveReportPayloadParams {
   activeReportId: ReportType;
@@ -67,6 +75,10 @@ interface UseActiveReportPayloadParams {
   searchQuery: string;
   activeChartFilter?: ReportChartFilter | null;
   canViewCost?: boolean;
+  tenantCloudAuditLogs?: TenantAuditLogEntry[];
+  pendingTenantAuditLogs?: TenantAuditLogEntry[];
+  auditStructuredFilters?: AuditReportFilters;
+  isDemoSession?: boolean;
 }
 
 export interface ActiveReportResult extends ReportPrintData {
@@ -133,6 +145,10 @@ export function useActiveReportPayload({
   searchQuery,
   activeChartFilter = null,
   canViewCost = true,
+  tenantCloudAuditLogs = [],
+  pendingTenantAuditLogs = [],
+  auditStructuredFilters,
+  isDemoSession = false,
 }: UseActiveReportPayloadParams): ActiveReportResult {
   const fullReportPayload = useMemo<InternalReportPayload>(() => {
     const generatedBy =
@@ -1860,78 +1876,47 @@ export function useActiveReportPayload({
         const headers = [
           'Timestamp',
           'Classification',
+          'Severity',
           'Performing Operator / Admin',
           'Authorizing Supervisor',
           'Action',
           'Audit Description & Details',
         ];
 
-        type UnifiedAuditRow = {
-          timestamp: string;
-          classification: string;
-          classGroup: string;
-          actor: string;
-          supervisor: string;
-          action: string;
-          description: string;
-        };
-
-        const combinedList: UnifiedAuditRow[] = [];
-
-        adminActivityLogs.forEach((a) => {
-          const maskedEmail = isSuperAdminEmail(a.adminEmail)
-            ? 'support@sokopos.co.ke'
-            : maskEmailAddress(a.adminEmail);
-          const maskedRole = a.adminRole === 'super_admin' ? 'Platform Support' : a.adminRole;
-          combinedList.push({
-            timestamp: a.timestamp,
-            classification: 'Administrative Activity (Back-Office)',
-            classGroup: 'Administrative',
-            actor: `${a.adminName} (${maskedEmail}) [${maskedRole}]`,
-            supervisor: 'N/A (Admin Initiated)',
-            action: `${a.category.toUpperCase()}:${a.action.toUpperCase()}`,
-            description: `${redactPiiInText(a.description)} [${a.recordType} #${a.recordId.slice(-6)}] • EXCLUDED FROM SHIFT ACTIVITY`,
-          });
+        const scopedRecords = buildStructuredAuditRecords({
+          businessId: activeBusinessObj.id,
+          dateRange,
+          selectedLocationId,
+          currency,
+          cloudLogs: tenantCloudAuditLogs || [],
+          pendingCloudLogs: pendingTenantAuditLogs || [],
+          adminActivityLogs,
+          supervisorOverrideLogs,
+          auditLogs,
+          isDemoSession: Boolean(isDemoSession),
         });
 
-        supervisorOverrideLogs.forEach((s) => {
-          combinedList.push({
-            timestamp: s.timestamp,
-            classification: `Supervisor Override (${s.overrideType.toUpperCase()})`,
-            classGroup: 'Supervisor Override',
-            actor: `${s.performingOperatorName} (${s.performingOperatorRole})`,
-            supervisor: `${s.authorizingSupervisorName} (${s.authorizingSupervisorRole})`,
-            action: `OVERRIDE_${s.overrideType.toUpperCase()}`,
-            description: `Reason: ${redactPiiInText(s.reason)}${s.transactionId ? ` | Tx: ${s.transactionId.slice(-8)}` : ''}${
-              s.details.amount ? ` | Amount: ${currency} ${s.details.amount}` : ''
-            }`,
-          });
-        });
-
-        auditLogs.forEach((l) => {
-          combinedList.push({
-            timestamp: l.timestamp,
-            classification: 'Security & Tenant Ledger',
-            classGroup: 'Security Ledger',
-            actor: isSuperAdminEmail(l.adminEmail)
-              ? 'support@sokopos.co.ke'
-              : maskEmailAddress(l.adminEmail),
-            supervisor: 'System / Platform Support',
-            action: l.action.toUpperCase(),
-            description: `${redactPiiInText(l.description)} [${l.recordType}:${l.recordId}]`,
-          });
-        });
-
-        combinedList.sort(
-          (a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime()
+        const combinedList: StructuredAuditRecord[] = applyAuditStructuredFilters(
+          scopedRecords,
+          auditStructuredFilters || DEFAULT_AUDIT_REPORT_FILTERS,
+          ''
         );
 
         const classCounts = new Map<string, number>();
         const dayCounts = new Map<string, { label: string; count: number }>();
         const rowTags: RowTagMap[] = [];
+        let adminCount = 0;
+        let overrideCount = 0;
+        let inventoryAdjustCount = 0;
+        let criticalCount = 0;
 
         const rows = combinedList.map((entry) => {
           classCounts.set(entry.classGroup, (classCounts.get(entry.classGroup) || 0) + 1);
+          if (entry.classGroup === 'Administrative') adminCount += 1;
+          if (entry.classGroup === 'Supervisor Override') overrideCount += 1;
+          if (entry.classGroup === 'Inventory Adjustment') inventoryAdjustCount += 1;
+          if (entry.severity === 'critical') criticalCount += 1;
+
           const dk = toLocalDateKey(entry.timestamp) || 'unknown';
           const dLabel = new Date(entry.timestamp).toLocaleDateString(undefined, {
             month: 'short',
@@ -1941,21 +1926,36 @@ export function useActiveReportPayload({
           curDay.count += 1;
           dayCounts.set(dk, curDay);
 
-          rowTags.push({ classification: entry.classGroup, dateBucket: dk });
+          rowTags.push({
+            classification: entry.classGroup,
+            severity: entry.severity,
+            dateBucket: dk,
+          });
+
+          const diffSummary =
+            entry.diffRows && entry.diffRows.length > 0
+              ? ` | Diff: ${entry.diffRows
+                  .filter((d) => d.changed)
+                  .slice(0, 3)
+                  .map((d) => `${d.field} ${d.before} -> ${d.after}`)
+                  .join('; ')}`
+              : '';
 
           return [
             new Date(entry.timestamp).toLocaleString(),
             entry.classification,
+            entry.severity.toUpperCase(),
             entry.actor,
             entry.supervisor,
             entry.action,
-            entry.description,
+            `${entry.description}${diffSummary}`,
           ];
         });
 
         const classColorMap: Record<string, string> = {
           Administrative: CHART_COLORS.blue,
           'Supervisor Override': CHART_COLORS.amber,
+          'Inventory Adjustment': CHART_COLORS.emerald,
           'Security Ledger': CHART_COLORS.slate,
         };
 
@@ -1990,40 +1990,28 @@ export function useActiveReportPayload({
           summaryCards: [
             {
               label: 'Administrative Actions',
-              value: adminActivityLogs.length,
-              sub: 'Excluded from shift activity',
+              value: adminCount,
+              sub: 'Tenant-scoped back-office changes',
             },
             {
               label: 'Supervisor Overrides',
-              value: supervisorOverrideLogs.length,
+              value: overrideCount,
               sub: 'Voids, refunds, discounts',
             },
             {
-              label: 'Total Audit Logs',
-              value: combinedList.length,
-              sub: 'Non-repudiable audit trail',
+              label: 'Stock Adjustments',
+              value: inventoryAdjustCount,
+              sub: 'Counts & manual corrections',
             },
             {
-              label: 'Attribution Policy',
-              value: 'Enforced',
-              sub: 'Shared logins prohibited',
+              label: 'Critical Events',
+              value: criticalCount,
+              sub: `${combinedList.length} total in range`,
             },
           ],
           tableHeaders: headers,
-          tableRows:
-            rows.length > 0
-              ? rows
-              : [
-                  [
-                    new Date().toLocaleString(),
-                    'Administrative Activity',
-                    generatedBy,
-                    'N/A',
-                    'SYSTEM_INIT',
-                    'Audit trail initialized and compliant with non-repudiable operator attribution',
-                  ],
-                ],
-          rowTags: rows.length > 0 ? rowTags : [{ classification: 'Administrative', dateBucket: toLocalDateKey(new Date()) }],
+          tableRows: rows,
+          rowTags,
           charts: [
             {
               id: 'audit-classification-donut',
@@ -2291,6 +2279,10 @@ export function useActiveReportPayload({
     currentUserEmail,
     currency,
     canViewCost,
+    tenantCloudAuditLogs,
+    pendingTenantAuditLogs,
+    auditStructuredFilters,
+    isDemoSession,
   ]);
 
   // Step 2: Apply active chart cross-filter + deferred text search without recomputing report metrics/charts

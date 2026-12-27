@@ -567,6 +567,8 @@
         "businessId": { "type": "string", "maxLength": 128 },
         "name": { "type": "string", "maxLength": 120 },
         "phone": { "type": "string", "maxLength": 32 },
+        "nameLower": { "type": "string", "maxLength": 120 },
+        "phoneNormalized": { "type": "string", "maxLength": 32 },
         "email": { "type": "string", "maxLength": 160 },
         "address": { "type": "string", "maxLength": 250 },
         "kraPin": { "type": "string", "pattern": "^[AP][0-9]{9}[A-Z]$", "maxLength": 11 },
@@ -1202,6 +1204,75 @@
         "actorRole",
         "description"
       ]
+    },
+    "StockMovement": {
+      "title": "StockMovement",
+      "description": "Immutable append-only per-SKU inventory movement ledger entry with running balance snapshot and dual timestamps",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-zA-Z0-9_.\\-]+$", "maxLength": 128 },
+        "businessId": { "type": "string", "pattern": "^[a-zA-Z0-9_.\\-]+$", "maxLength": 128 },
+        "locationId": { "type": "string", "pattern": "^[a-zA-Z0-9_.\\-]+$", "maxLength": 128 },
+        "locationName": { "type": "string", "maxLength": 160 },
+        "productId": { "type": "string", "pattern": "^[a-zA-Z0-9_.\\-]+$", "maxLength": 128 },
+        "productName": { "type": "string", "maxLength": 200 },
+        "sku": { "type": "string", "maxLength": 120 },
+        "movementType": {
+          "type": "string",
+          "enum": [
+            "sale",
+            "refund_restock",
+            "void_restock",
+            "manual_adjustment",
+            "write_off",
+            "transfer_out",
+            "transfer_in",
+            "grn_receipt",
+            "stocktake_adjustment"
+          ]
+        },
+        "previousQty": { "type": "number" },
+        "deltaQty": { "type": "number" },
+        "newQty": { "type": "number" },
+        "unitCost": { "type": "number" },
+        "totalValue": { "type": "number" },
+        "occurredAt": { "type": "string", "maxLength": 64 },
+        "recordedAt": { "type": "string", "description": "Server-enforced Firestore timestamp (request.time)" },
+        "actorId": { "type": "string", "maxLength": 128 },
+        "actorName": { "type": "string", "maxLength": 160 },
+        "actorRole": { "type": "string", "maxLength": 64 },
+        "authorizingSupervisorName": { "type": "string", "maxLength": 160 },
+        "referenceType": {
+          "type": "string",
+          "enum": ["transaction", "refund", "void", "stock_transfer", "grn", "stocktake_audit", "manual"]
+        },
+        "referenceId": { "type": "string", "maxLength": 160 },
+        "referenceCode": { "type": "string", "maxLength": 80 },
+        "counterpartyLocationId": { "type": "string", "maxLength": 128 },
+        "counterpartyLocationName": { "type": "string", "maxLength": 160 },
+        "reason": { "type": "string", "maxLength": 600 },
+        "sourceDevice": { "type": "string", "maxLength": 120 }
+      },
+      "required": [
+        "id",
+        "businessId",
+        "locationId",
+        "locationName",
+        "productId",
+        "productName",
+        "sku",
+        "movementType",
+        "previousQty",
+        "deltaQty",
+        "newQty",
+        "occurredAt",
+        "recordedAt",
+        "actorId",
+        "actorName",
+        "actorRole",
+        "referenceType",
+        "referenceId"
+      ]
     }
   },
   "firestore": {
@@ -1340,6 +1411,10 @@
     "/tenant_audit_logs/{auditId}": {
       "schema": "TenantAuditLog",
       "description": "Immutable append-only tenant audit trail covering admin actions, supervisor overrides, inventory adjustments, and shift events; readable strictly by business owner and platform super admin"
+    },
+    "/stock_movements/{movementId}": {
+      "schema": "StockMovement",
+      "description": "Immutable append-only per-SKU stock movement ledger with previous/delta/new quantities; readable by managers, inventory clerks, owners, and platform super admin"
     }
   }
 }

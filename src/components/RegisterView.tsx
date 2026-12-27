@@ -48,7 +48,6 @@ import { CustomerSelectModal } from './CustomerSelectModal';
 import { CartLineItem } from './CartLineItem';
 import { ShiftInitializationCard } from './shift/ShiftInitializationCard';
 import { SetupChecklistCard } from './common/SetupChecklistCard';
-import { ResilienceSyncBanner } from './common/ResilienceSyncBanner';
 import { SectionResizer, useResizablePaneSize } from './common/SectionResizer';
 import { LiveC2BBanner } from './pos/LiveC2BBanner';
 import { SharedC2BInboxDrawer } from './pos/SharedC2BInboxDrawer';
@@ -1072,7 +1071,6 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
         }`}
       >
         <SetupChecklistCard onNavigateTab={onNavigateTab} className="shrink-0" />
-        <ResilienceSyncBanner variant="strip" />
 
         {!isDemoSession && (
           <LiveC2BBanner
@@ -1106,9 +1104,6 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
                 <div className="min-w-0 flex items-center gap-1.5 flex-wrap">
                   <span className="text-xs sm:text-sm font-bold text-slate-900 dark:text-slate-100 truncate">
                     Walk-in Customer
-                  </span>
-                  <span className="hidden sm:inline text-xs text-slate-500 dark:text-slate-400">
-                    · Tap to assign loyalty or credit tab
                   </span>
                 </div>
               </div>
@@ -1189,12 +1184,12 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
               id="register-search-input"
               ref={searchInputRef}
               type="text"
-              placeholder={t('reg_search_placeholder', 'Product name / SKU / Barcode...')}
+              aria-label={t('reg_search_placeholder', 'Search by product name, SKU, or barcode')}
               value={searchQuery}
               onFocus={() => setIsSearchFocused(true)}
               onChange={(e) => setSearchQuery(e.target.value)}
               onKeyDown={handleSearchKeyDown}
-              className="w-full min-h-[44px] bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-xl py-2 pl-9 pr-28 sm:pr-32 text-base sm:text-xs font-semibold text-slate-900 dark:text-slate-100 placeholder:text-slate-500 dark:placeholder:text-slate-400 focus:outline-none focus:border-[#1d4ed8] focus:ring-2 focus:ring-blue-100 dark:focus:ring-blue-900/40 transition"
+              className="w-full min-h-[44px] bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-xl py-2 pl-9 pr-28 sm:pr-32 text-base sm:text-xs font-semibold text-slate-900 dark:text-slate-100 focus:outline-none focus:border-[#1d4ed8] focus:ring-2 focus:ring-blue-100 dark:focus:ring-blue-900/40 transition"
             />
             <div className="absolute right-1.5 top-1/2 -translate-y-1/2 flex items-center gap-1">
               {parsedSearchInput.bulkQty && (
@@ -1307,30 +1302,30 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
               type="button"
               onClick={() => handleSelectCatalogViewMode('cards')}
               aria-pressed={catalogViewMode === 'cards'}
+              aria-label="Visual Product Cards"
               title="Visual Product Cards (Best for loose & un-barcoded goods)"
-              className={`min-h-[40px] px-2.5 rounded-lg text-xs font-bold flex items-center gap-1.5 transition-colors duration-150 cursor-pointer whitespace-nowrap ${
+              className={`min-w-[40px] min-h-[40px] px-2.5 rounded-lg text-xs font-bold flex items-center justify-center transition-colors duration-150 cursor-pointer shrink-0 ${
                 catalogViewMode === 'cards'
                   ? 'bg-[#1d4ed8] text-white'
                   : 'text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
               }`}
             >
-              <LayoutGrid className="w-3.5 h-3.5 shrink-0" />
-              <span className="hidden lg:inline">Cards</span>
+              <LayoutGrid className="w-4 h-4 shrink-0" aria-hidden="true" />
             </button>
             <button
               id="register-express-table-toggle"
               type="button"
               onClick={() => handleSelectCatalogViewMode('table')}
               aria-pressed={catalogViewMode === 'table'}
+              aria-label="Express Table"
               title="Express Table (High-density barcode & tabular entry)"
-              className={`min-h-[40px] px-2.5 rounded-lg text-xs font-bold flex items-center gap-1.5 transition-colors duration-150 cursor-pointer whitespace-nowrap ${
+              className={`min-w-[40px] min-h-[40px] px-2.5 rounded-lg text-xs font-bold flex items-center justify-center transition-colors duration-150 cursor-pointer shrink-0 ${
                 catalogViewMode === 'table'
                   ? 'bg-[#1d4ed8] text-white'
                   : 'text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
               }`}
             >
-              <Table2 className="w-3.5 h-3.5 shrink-0" />
-              <span className="hidden sm:inline">Express</span>
+              <Table2 className="w-4 h-4 shrink-0" aria-hidden="true" />
             </button>
           </div>
 
@@ -1446,8 +1441,6 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
                     : 'text-[#047857] dark:text-emerald-400'
                 }`}
               />
-              <span className="font-bold truncate">{currentLocation.name} Pace</span>
-              <span className="text-slate-300 dark:text-slate-600" aria-hidden="true">·</span>
               <span className="font-mono font-semibold tabular-nums">
                 {registerTargetPacing.revenueRemaining <= 0
                   ? `Month goal met (${registerTargetPacing.revenuePct.toFixed(0)}%)`

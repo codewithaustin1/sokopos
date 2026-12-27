@@ -21,6 +21,8 @@ export interface Customer {
   businessId: string;
   name: string;
   phone: string; // primary unique identifier (+254 7XX...)
+  nameLower?: string; // lowercase trimmed name for fast indexed Firestore prefix queries
+  phoneNormalized?: string; // canonical normalized phone key (e.g. 07XXXXXXXX)
   email?: string;
   address?: string;
   notes?: string;

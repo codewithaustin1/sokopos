@@ -44,10 +44,12 @@ export type UnifiedActivityNature =
   | 'overrides_voids'
   | 'shifts'
   | 'inventory_ops'
-  | 'admin_changes';
+  | 'admin_changes'
+  | 'stock_movements';
 
 export type UnifiedActivitySource =
   | 'tenant_audit_logs'
+  | 'stock_movements'
   | 'transactions'
   | 'shifts'
   | 'stock_transfers'
@@ -97,3 +99,52 @@ export interface UnifiedActivityItem {
 export type ActivityDatePreset = 'today' | '7d' | '30d' | '90d' | 'custom';
 
 export type ActivitySortOrder = 'newest' | 'oldest' | 'amount_desc';
+
+export type StockMovementType =
+  | 'sale'
+  | 'refund_restock'
+  | 'void_restock'
+  | 'manual_adjustment'
+  | 'write_off'
+  | 'transfer_out'
+  | 'transfer_in'
+  | 'grn_receipt'
+  | 'stocktake_adjustment';
+
+export type StockMovementReferenceType =
+  | 'transaction'
+  | 'refund'
+  | 'void'
+  | 'stock_transfer'
+  | 'grn'
+  | 'stocktake_audit'
+  | 'manual';
+
+export interface StockMovementEntry {
+  id: string;
+  businessId: string;
+  productId: string;
+  productName: string;
+  sku: string;
+  locationId: string;
+  locationName: string;
+  movementType: StockMovementType;
+  previousQty: number;
+  deltaQty: number;
+  newQty: number;
+  unitCost?: number | null;
+  totalValue?: number | null;
+  referenceType: StockMovementReferenceType;
+  referenceId: string;
+  referenceCode?: string | null;
+  counterpartyLocationId?: string | null;
+  counterpartyLocationName?: string | null;
+  reason?: string | null;
+  actorId: string;
+  actorName: string;
+  actorRole: string;
+  authorizingSupervisorName?: string | null;
+  occurredAt: string;
+  recordedAt?: string | null;
+  sourceDevice?: string | null;
+}

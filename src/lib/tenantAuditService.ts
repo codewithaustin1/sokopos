@@ -33,6 +33,7 @@ import type {
 } from '../types';
 import type {
   ActivityDatePreset,
+  StockMovementEntry,
   TenantAuditEventFamily,
   TenantAuditLogEntry,
   TenantAuditSeverity,
@@ -41,6 +42,10 @@ import type {
   UnifiedActivitySource,
 } from '../types/activity';
 import type { OutboxMutationEntry } from '../types/storage';
+import {
+  fetchPendingLocalStockMovements,
+  mapStockMovementToUnified,
+} from './stockMovementService';
 
 const SENSITIVE_KEY_PATTERN =
   /(pin|pinhash|password|secret|apikey|api_key|token|passkey|credential|privatekey|private_key|authorization|bearer|webhookchallenge|salt|hash)/i;
@@ -736,6 +741,7 @@ export function mapStocktakeToUnified(
 
 export interface ActivityStreamCursors {
   tenant_audit_logs?: QueryDocumentSnapshot | null;
+  stock_movements?: QueryDocumentSnapshot | null;
   transactions?: QueryDocumentSnapshot | null;
   shifts?: QueryDocumentSnapshot | null;
   stock_transfers?: QueryDocumentSnapshot | null;
@@ -746,6 +752,7 @@ export interface ActivityStreamCursors {
 
 export interface ActivityStreamHasMore {
   tenant_audit_logs: boolean;
+  stock_movements: boolean;
   transactions: boolean;
   shifts: boolean;
   stock_transfers: boolean;
@@ -776,24 +783,141 @@ export async function fetchPendingLocalAuditItems(
   businessId: string
 ): Promise<UnifiedActivityItem[]> {
   try {
-    const outbox = await getAllOutboxEntries();
-    return outbox
+    const [outbox, pendingMovements] = await Promise.all([
+      getAllOutboxEntries(),
+      fetchPendingLocalStockMovements(businessId),
+    ]);
+    const auditItems = outbox
       .filter((e) => e.collectionName === 'tenant_audit_logs' && e.businessId === businessId)
       .map((e) => mapAuditLogToUnified(e.payload as TenantAuditLogEntry, 'pending_sync', 'local_pending'));
+    const movementItems = pendingMovements.map((m) => mapStockMovementToUnified(m, 'pending_sync'));
+    return [...auditItems, ...movementItems];
   } catch {
     return [];
   }
 }
 
+export interface FetchTenantAuditLogsPageParams {
+  businessId: string;
+  startIso: string;
+  endIso: string;
+  locationId?: string;
+  pageSize?: number;
+  cursor?: QueryDocumentSnapshot | null;
+}
+
+export interface FetchTenantAuditLogsPageResult {
+  items: TenantAuditLogEntry[];
+  nextCursor: QueryDocumentSnapshot | null;
+  hasMore: boolean;
+  error: string | null;
+  quotaHit: boolean;
+}
+
+/**
+ * Quota-safe tenant-scoped cloud query against immutable `tenant_audit_logs`
+ * strictly bounded by date range and optional branch.
+ */
+export async function fetchTenantAuditLogsPage(
+  params: FetchTenantAuditLogsPageParams
+): Promise<FetchTenantAuditLogsPageResult> {
+  if (!db || !auth.currentUser || !params.businessId || isDemoBusinessId(params.businessId)) {
+    return { items: [], nextCursor: null, hasMore: false, error: null, quotaHit: false };
+  }
+  if (isFirestoreQuotaCooldownActive()) {
+    return {
+      items: [],
+      nextCursor: null,
+      hasMore: false,
+      error: 'Cloud read quota cooldown is active. Showing locally cached and pending audit entries.',
+      quotaHit: true,
+    };
+  }
+
+  const pageSize = Math.min(Math.max(params.pageSize || 50, 10), 100);
+  const constraints: QueryConstraint[] = [
+    where('businessId', '==', params.businessId),
+  ];
+  if (params.locationId && params.locationId !== 'all') {
+    constraints.push(where('locationId', '==', params.locationId));
+  }
+  constraints.push(
+    where('occurredAt', '>=', params.startIso),
+    where('occurredAt', '<=', params.endIso),
+    orderBy('occurredAt', 'desc'),
+    orderBy(documentId(), 'desc'),
+    limit(pageSize)
+  );
+  if (params.cursor) {
+    constraints.push(startAfter(params.cursor));
+  }
+
+  try {
+    const snap = await getDocs(query(collection(db, 'tenant_audit_logs'), ...constraints));
+    const items = snap.docs.map((docSnap) => {
+      const raw = docSnap.data() as Record<string, any>;
+      return {
+        ...raw,
+        id: raw.id || docSnap.id,
+        occurredAt: normalizeTimestampToIso(raw.occurredAt),
+        recordedAt: normalizeTimestampToIso(raw.recordedAt) || null,
+      } as TenantAuditLogEntry;
+    });
+    const hasMore = snap.docs.length === pageSize;
+    return {
+      items,
+      nextCursor: hasMore ? snap.docs[snap.docs.length - 1] : null,
+      hasMore,
+      error: null,
+      quotaHit: false,
+    };
+  } catch (err: any) {
+    if (isFirestoreQuotaError(err)) {
+      markFirestoreQuotaExceeded();
+      return {
+        items: [],
+        nextCursor: null,
+        hasMore: false,
+        error: 'Cloud read quota reached. Showing locally cached and pending audit entries.',
+        quotaHit: true,
+      };
+    }
+    const code = String(err?.code || '');
+    if (code === 'permission-denied') {
+      try {
+        handleFirestoreError(err, OperationType.LIST, 'tenant_audit_logs');
+      } catch {
+        // Keep UI graceful
+      }
+      return {
+        items: [],
+        nextCursor: null,
+        hasMore: false,
+        error: 'Audit log cloud access requires Shop Owner or Platform Super Admin permissions.',
+        quotaHit: false,
+      };
+    }
+    console.warn('[AuditLogReport] Cloud query notice:', err);
+    return {
+      items: [],
+      nextCursor: null,
+      hasMore: false,
+      error: 'Could not fetch cloud audit logs for this range right now.',
+      quotaHit: false,
+    };
+  }
+}
+
 /**
  * Quota-safe bounded multi-stream query merging immutable tenant_audit_logs
- * with operational collections (transactions, shifts, transfers, GRNs, POs, stocktakes).
+ * and stock_movements with operational collections.
  */
 export async function fetchUnifiedActivityBatch(
   params: FetchUnifiedActivityParams
 ): Promise<FetchUnifiedActivityResult> {
   const emptyHasMore: ActivityStreamHasMore = {
     tenant_audit_logs: false,
+    stock_movements: false,
     transactions: false,
     shifts: false,
     stock_transfers: false,
@@ -836,6 +960,7 @@ export async function fetchUnifiedActivityBatch(
     nature === 'overrides_voids' ||
     nature === 'inventory_ops' ||
     nature === 'shifts';
+  const shouldFetchStockMovements = nature === 'all' || nature === 'stock_movements';
   const shouldFetchTx = nature === 'all' || nature === 'sales_payments' || nature === 'overrides_voids';
   const shouldFetchShifts = nature === 'all' || nature === 'shifts';
   const shouldFetchInvOps = nature === 'all' || nature === 'inventory_ops';
@@ -878,7 +1003,7 @@ export async function fetchUnifiedActivityBatch(
         const normalized = {
           ...raw,
           id: raw.id || docSnap.id,
-          ...(colName === 'tenant_audit_logs'
+          ...(colName === 'tenant_audit_logs' || colName === 'stock_movements'
             ? {
                 occurredAt: normalizeTimestampToIso(raw.occurredAt),
                 recordedAt: normalizeTimestampToIso(raw.recordedAt) || null,
@@ -934,6 +1059,21 @@ export async function fetchUnifiedActivityBatch(
         locationId && locationId !== 'all'
           ? (item) => !item.locationId || item.locationId === locationId
           : undefined
+      )
+    );
+  }
+
+  if (shouldFetchStockMovements) {
+    const movExtra: QueryConstraint[] = [];
+    if (locationId && locationId !== 'all') {
+      movExtra.push(where('locationId', '==', locationId));
+    }
+    tasks.push(
+      runStream<StockMovementEntry>(
+        'stock_movements',
+        'occurredAt',
+        movExtra,
+        (docData) => mapStockMovementToUnified(docData, 'synced')
       )
     );
   }

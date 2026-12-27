@@ -27,6 +27,16 @@ import { ReportNavigationBar } from './ReportNavigationBar';
 import { ReportSummaryGrid } from './ReportSummaryGrid';
 import { ReportChartBand } from './ReportChartBand';
 import { ReportDataDisplay, SortState, CloudPaginationControls } from './ReportDataDisplay';
+import {
+  applyAuditStructuredFilters,
+  AuditLogReportSection,
+  buildStructuredAuditRecords,
+  DEFAULT_AUDIT_REPORT_FILTERS,
+  type AuditReportFilters,
+} from './AuditLogReportSection';
+import { fetchPendingLocalAuditItems, fetchTenantAuditLogsPage } from '../../lib/tenantAuditService';
+import type { TenantAuditLogEntry } from '../../types/activity';
+import type { QueryDocumentSnapshot } from 'firebase/firestore';
 
 interface ReportViewContainerProps {
   transactions: Transaction[];
@@ -100,11 +110,14 @@ export const ReportViewContainer: React.FC<ReportViewContainerProps> = ({
     lookupCloudTransaction,
     entitlements,
     isSuperAdmin,
+    isDemoSession,
+    currentUser,
     requireCapability,
     can,
   } = usePos();
 
   const canUseAdvancedReports = isSuperAdmin || entitlements.capabilities.advancedReportsAndExport;
+  const canReadAudit = currentUser?.role === 'business_owner' || isSuperAdmin;
   const canViewCost = can('viewCostPrice');
   const audio = soundFx || directSoundFx;
 
@@ -117,6 +130,17 @@ export const ReportViewContainer: React.FC<ReportViewContainerProps> = ({
   const [currentPage, setCurrentPage] = useState<number>(1);
   const [pageSize, setPageSize] = useState<number>(25);
   const [isPrintModalOpen, setIsPrintModalOpen] = useState<boolean>(false);
+
+  // Dedicated tenant-scoped cloud state for audit_log report
+  const [auditFilters, setAuditFilters] = useState<AuditReportFilters>(DEFAULT_AUDIT_REPORT_FILTERS);
+  const [cloudAuditLogs, setCloudAuditLogs] = useState<TenantAuditLogEntry[]>([]);
+  const [pendingAuditLogs, setPendingAuditLogs] = useState<TenantAuditLogEntry[]>([]);
+  const [auditCursor, setAuditCursor] = useState<QueryDocumentSnapshot | null>(null);
+  const [auditHasMore, setAuditHasMore] = useState(false);
+  const [isLoadingAudit, setIsLoadingAudit] = useState(false);
+  const [isLoadingMoreAudit, setIsLoadingMoreAudit] = useState(false);
+  const [auditError, setAuditError] = useState<string | null>(null);
+  const [auditRefreshNonce, setAuditRefreshNonce] = useState(0);
 
   const isReportLocked = useCallback(
     (meta: ReportMeta) => !canUseAdvancedReports && !FREE_CORE_REPORT_IDS.has(meta.id),
@@ -253,6 +277,120 @@ export const ReportViewContainer: React.FC<ReportViewContainerProps> = ({
     return REPORT_REGISTRY.filter((r) => phaseFilter === 'all' || r.category === phaseFilter);
   }, [phaseFilter]);
 
+  // Load tenant-scoped cloud audit logs when viewing audit_log report
+  useEffect(() => {
+    if (activeReportId !== 'audit_log' || !canReadAudit) return;
+    let cancelled = false;
+
+    const loadAuditCloud = async () => {
+      setIsLoadingAudit(true);
+      setAuditError(null);
+      setAuditCursor(null);
+
+      if (isDemoSession || !activeBusinessObj.id || activeBusinessObj.id === 'biz-demo') {
+        setCloudAuditLogs([]);
+        setPendingAuditLogs([]);
+        setAuditHasMore(false);
+        setIsLoadingAudit(false);
+        return;
+      }
+
+      const [pendingItems, page] = await Promise.all([
+        fetchPendingLocalAuditItems(activeBusinessObj.id),
+        fetchTenantAuditLogsPage({
+          businessId: activeBusinessObj.id,
+          startIso: dateRange.start.toISOString(),
+          endIso: dateRange.end.toISOString(),
+          locationId: selectedLocationId,
+          pageSize: 50,
+        }),
+      ]);
+
+      if (cancelled) return;
+      const pendingRaw = pendingItems
+        .filter((it) => it.eventFamily !== 'stock_movement' && it.raw)
+        .map((it) => it.raw as TenantAuditLogEntry);
+      setPendingAuditLogs(pendingRaw);
+      setCloudAuditLogs(page.items);
+      setAuditCursor(page.nextCursor);
+      setAuditHasMore(page.hasMore);
+      setAuditError(page.error);
+      setIsLoadingAudit(false);
+    };
+
+    void loadAuditCloud();
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    activeReportId,
+    canReadAudit,
+    isDemoSession,
+    activeBusinessObj.id,
+    dateRange.start,
+    dateRange.end,
+    selectedLocationId,
+    auditRefreshNonce,
+  ]);
+
+  const handleLoadMoreAuditLogs = useCallback(async () => {
+    if (!auditCursor || isLoadingMoreAudit || isDemoSession || !activeBusinessObj.id) return;
+    setIsLoadingMoreAudit(true);
+    const page = await fetchTenantAuditLogsPage({
+      businessId: activeBusinessObj.id,
+      startIso: dateRange.start.toISOString(),
+      endIso: dateRange.end.toISOString(),
+      locationId: selectedLocationId,
+      pageSize: 50,
+      cursor: auditCursor,
+    });
+    setCloudAuditLogs((prev) => {
+      const seen = new Set(prev.map((r) => r.id));
+      const merged = [...prev];
+      page.items.forEach((it) => {
+        if (!seen.has(it.id)) merged.push(it);
+      });
+      return merged;
+    });
+    setAuditCursor(page.nextCursor);
+    setAuditHasMore(page.hasMore);
+    if (page.error) setAuditError(page.error);
+    setIsLoadingMoreAudit(false);
+  }, [auditCursor, isLoadingMoreAudit, isDemoSession, activeBusinessObj.id, dateRange.start, dateRange.end, selectedLocationId]);
+
+  const allStructuredAuditRecords = useMemo(() => {
+    if (activeReportId !== 'audit_log') return [];
+    return buildStructuredAuditRecords({
+      businessId: activeBusinessObj.id,
+      dateRange,
+      selectedLocationId,
+      currency,
+      cloudLogs: cloudAuditLogs,
+      pendingCloudLogs: pendingAuditLogs,
+      adminActivityLogs,
+      supervisorOverrideLogs,
+      auditLogs,
+      isDemoSession,
+    });
+  }, [
+    activeReportId,
+    activeBusinessObj.id,
+    dateRange,
+    selectedLocationId,
+    currency,
+    cloudAuditLogs,
+    pendingAuditLogs,
+    adminActivityLogs,
+    supervisorOverrideLogs,
+    auditLogs,
+    isDemoSession,
+  ]);
+
+  const filteredStructuredAuditRecords = useMemo(() => {
+    if (activeReportId !== 'audit_log') return [];
+    return applyAuditStructuredFilters(allStructuredAuditRecords, auditFilters, deferredSearchQuery);
+  }, [activeReportId, allStructuredAuditRecords, auditFilters, deferredSearchQuery]);
+
   const reportPayload = useActiveReportPayload({
     activeReportId,
     activeMeta,
@@ -276,6 +414,10 @@ export const ReportViewContainer: React.FC<ReportViewContainerProps> = ({
     searchQuery: deferredSearchQuery,
     activeChartFilter,
     canViewCost,
+    tenantCloudAuditLogs: cloudAuditLogs,
+    pendingTenantAuditLogs: pendingAuditLogs,
+    auditStructuredFilters: auditFilters,
+    isDemoSession,
   });
 
   const handleSelectReport = useCallback(
@@ -366,6 +508,7 @@ export const ReportViewContainer: React.FC<ReportViewContainerProps> = ({
           </div>
 
           {/* Export & Print Controls */}
+          {!(activeReportId === 'audit_log' && !canReadAudit) && (
           <div className="flex items-center gap-2 self-start lg:self-auto flex-wrap">
             <button
               type="button"
@@ -451,43 +594,81 @@ export const ReportViewContainer: React.FC<ReportViewContainerProps> = ({
               <span>Print / PDF (A4)</span>
             </button>
           </div>
+          )}
         </div>
 
-        {/* Live KPI Summary Cards */}
-        <ReportSummaryGrid cards={reportPayload.summaryCards} />
+        {activeReportId === 'audit_log' ? (
+          <>
+            {canReadAudit && (
+              <>
+                <ReportSummaryGrid cards={reportPayload.summaryCards} />
+                <ReportChartBand
+                  charts={reportPayload.charts}
+                  currency={currency}
+                  activeFilter={activeChartFilter}
+                  onToggleFilter={handleToggleChartFilter}
+                  onClearFilter={() => setActiveChartFilter(null)}
+                  isLoading={isLoadingAudit}
+                />
+              </>
+            )}
+            <AuditLogReportSection
+              canReadAudit={canReadAudit}
+              allRecords={allStructuredAuditRecords}
+              filteredRecords={filteredStructuredAuditRecords}
+              filters={auditFilters}
+              onFiltersChange={setAuditFilters}
+              searchQuery={searchQuery}
+              onSearchChange={setSearchQuery}
+              currency={currency}
+              isLoading={isLoadingAudit}
+              isLoadingMore={isLoadingMoreAudit}
+              hasMore={auditHasMore}
+              errorMsg={auditError}
+              isDemoSession={isDemoSession}
+              onRefresh={() => setAuditRefreshNonce((n) => n + 1)}
+              onLoadMore={() => void handleLoadMoreAuditLogs()}
+            />
+          </>
+        ) : (
+          <>
+            {/* Live KPI Summary Cards */}
+            <ReportSummaryGrid cards={reportPayload.summaryCards} />
 
-        {/* Interactive Report Charts (Click bars/slices to cross-filter table) */}
-        <ReportChartBand
-          charts={reportPayload.charts}
-          currency={currency}
-          activeFilter={activeChartFilter}
-          onToggleFilter={handleToggleChartFilter}
-          onClearFilter={() => setActiveChartFilter(null)}
-          isLoading={Boolean(activeCloudPagination?.isLoading)}
-        />
+            {/* Interactive Report Charts (Click bars/slices to cross-filter table) */}
+            <ReportChartBand
+              charts={reportPayload.charts}
+              currency={currency}
+              activeFilter={activeChartFilter}
+              onToggleFilter={handleToggleChartFilter}
+              onClearFilter={() => setActiveChartFilter(null)}
+              isLoading={Boolean(activeCloudPagination?.isLoading)}
+            />
 
-        {/* Responsive, Sortable, Paginated Report Data */}
-        <ReportDataDisplay
-          reportTitle={activeMeta.title}
-          activeReportId={activeReportId}
-          tableHeaders={reportPayload.tableHeaders}
-          tableRows={reportPayload.tableRows}
-          searchQuery={searchQuery}
-          onSearchChange={setSearchQuery}
-          sortState={sortState}
-          onToggleSort={handleToggleSort}
-          currentPage={currentPage}
-          pageSize={activeCloudPagination?.enabled && cloudPageSize ? cloudPageSize : pageSize}
-          onPageChange={setCurrentPage}
-          onPageSizeChange={
-            activeCloudPagination?.enabled && onCloudPageSizeChange
-              ? onCloudPageSizeChange
-              : setPageSize
-          }
-          onReprintTransaction={handleReprintTransaction}
-          branchName={activeLocationObj.name}
-          cloudPagination={activeCloudPagination}
-        />
+            {/* Responsive, Sortable, Paginated Report Data */}
+            <ReportDataDisplay
+              reportTitle={activeMeta.title}
+              activeReportId={activeReportId}
+              tableHeaders={reportPayload.tableHeaders}
+              tableRows={reportPayload.tableRows}
+              searchQuery={searchQuery}
+              onSearchChange={setSearchQuery}
+              sortState={sortState}
+              onToggleSort={handleToggleSort}
+              currentPage={currentPage}
+              pageSize={activeCloudPagination?.enabled && cloudPageSize ? cloudPageSize : pageSize}
+              onPageChange={setCurrentPage}
+              onPageSizeChange={
+                activeCloudPagination?.enabled && onCloudPageSizeChange
+                  ? onCloudPageSizeChange
+                  : setPageSize
+              }
+              onReprintTransaction={handleReprintTransaction}
+              branchName={activeLocationObj.name}
+              cloudPagination={activeCloudPagination}
+            />
+          </>
+        )}
       </section>
 
       {/* A4 Print & PDF Preview Modal */}

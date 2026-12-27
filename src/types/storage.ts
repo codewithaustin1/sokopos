@@ -65,7 +65,8 @@ export type OutboxCollectionName =
   | 'atomic_sales'
   | 'etims_sales'
   | 'etims_credit_notes'
-  | 'tenant_audit_logs';
+  | 'tenant_audit_logs'
+  | 'stock_movements';
 
 export type OutboxStatus = 'pending' | 'in_flight' | 'retry_scheduled' | 'dead_letter';
 
