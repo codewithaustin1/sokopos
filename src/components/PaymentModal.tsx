@@ -25,6 +25,7 @@ import {
   RefreshCw,
   Award,
   Radio,
+  Building2,
 } from 'lucide-react';
 import { safeConfetti } from '../utils/confetti';
 import { formatTaxBreakdownLabel, resolveDisplayKraTaxCode } from '../utils/taxResolver';
@@ -40,7 +41,7 @@ import {
 import { SaleStockConflictError, usePos } from '../context/PosContext';
 import { useCheckout } from '../context/CheckoutContext';
 import type { SaleStockConflict } from '../lib/posServerApi';
-import { maskPhoneNumber } from '../utils/privacyAndKraSecurity';
+import { maskPhoneNumber, validateKraPinStrict } from '../utils/privacyAndKraSecurity';
 import { auth } from '../lib/firebase';
 import { calculatePaymentGuardrails, roundCashHalfUp } from '../utils/cashRounding';
 import { CustomerFacingMpesaQrModal } from './CustomerFacingMpesaQrModal';
@@ -191,6 +192,68 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
   const [isCustomerSelectOpen, setIsCustomerSelectOpen] = useState(false);
   const [selectedC2BReceipt, setSelectedC2BReceipt] = useState<DarajaC2BReceipt | null>(null);
   const appliedC2BOnOpenRef = useRef(false);
+
+  // Inline B2B Buyer KRA PIN Tax Invoice state
+  const [isB2BTaxInvoice, setIsB2BTaxInvoice] = useState(false);
+  const [buyerKraPin, setBuyerKraPin] = useState('');
+  const [buyerLegalName, setBuyerLegalName] = useState('');
+  const [saveBuyerPinToCustomer, setSaveBuyerPinToCustomer] = useState(true);
+  const [b2bPinError, setB2BPinError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!isOpen) {
+      setIsB2BTaxInvoice(false);
+      setBuyerKraPin('');
+      setBuyerLegalName('');
+      setSaveBuyerPinToCustomer(true);
+      setB2BPinError(null);
+      return;
+    }
+    if (selectedCustomer?.kraPin) {
+      setIsB2BTaxInvoice(true);
+      setBuyerKraPin(selectedCustomer.kraPin.toUpperCase());
+      setBuyerLegalName(selectedCustomer.name || '');
+    } else if (selectedCustomer) {
+      setBuyerLegalName((prev) => prev || selectedCustomer.name || '');
+    }
+  }, [isOpen, selectedCustomer]);
+
+  const validateB2BFields = useCallback(() => {
+    const trimmedPin = buyerKraPin.trim();
+    if (!trimmedPin) {
+      setB2BPinError(null);
+      return {
+        ok: true,
+        fields: {} as {
+          buyerKraPin?: string;
+          buyerLegalName?: string;
+          saveBuyerKraPinToCustomer?: boolean;
+        },
+      };
+    }
+    const pinCheck = validateKraPinStrict(trimmedPin, {
+      required: false,
+      allowPlaceholderInSandbox: isDemoMode,
+    });
+    if (!pinCheck.isValid) {
+      const msg =
+        pinCheck.reason ||
+        'Buyer KRA PIN must be 11 characters (letter A/P + 9 digits + letter, e.g. P051234567X).';
+      setB2BPinError(msg);
+      return { ok: false, error: msg, fields: {} };
+    }
+    setB2BPinError(null);
+    return {
+      ok: true,
+      fields: {
+        buyerKraPin: pinCheck.normalized,
+        buyerLegalName: buyerLegalName.trim() || undefined,
+        saveBuyerKraPinToCustomer: Boolean(
+          selectedCustomer && pinCheck.normalized && saveBuyerPinToCustomer
+        ),
+      },
+    };
+  }, [buyerKraPin, buyerLegalName, isDemoMode, selectedCustomer, saveBuyerPinToCustomer]);
 
   const availableC2BReceipts = useMemo(
     () => (c2bReceipts || []).filter((r) => r.status === 'available'),
@@ -639,6 +702,7 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
 
       if (!hasZeroStock && activeShift?.status === 'open' && cart.length > 0) {
         try {
+          const b2bCheck = validateB2BFields();
           const committedTx = await processPayment('mpesa', {
             mpesaPhone: mpesaSubMode === 'stk' ? `+254 ${mpesaPhone}` : 'Customer QR Scan',
             mpesaCode: mpesaReceipt || confirmedRef,
@@ -652,6 +716,7 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
             paymentReference: confirmedRef,
             roundingDifference: 0,
             deferReceiptModal: true,
+            ...(b2bCheck.ok ? b2bCheck.fields : {}),
           });
 
           setStkConfirmedTx(committedTx);
@@ -687,6 +752,7 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
       activeShift,
       cart.length,
       processPayment,
+      validateB2BFields,
       mpesaSubMode,
       mpesaPhone,
       mpesaQrType,
@@ -924,6 +990,13 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
       }
     }
 
+    const b2bCheck = validateB2BFields();
+    if (!b2bCheck.ok) {
+      soundFx?.playError?.();
+      showToast(b2bCheck.error || 'Please verify Buyer KRA PIN before completing sale.', 'error');
+      return;
+    }
+
     const matchedMpesaCode =
       selectedMethod === 'mpesa'
         ? manualMpesaCode.trim().toUpperCase()
@@ -1119,7 +1192,10 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
 
     let completedTx;
     try {
-      completedTx = await processPayment(selectedMethod, details);
+      completedTx = await processPayment(selectedMethod, {
+        ...details,
+        ...b2bCheck.fields,
+      });
     } catch (err: any) {
       if (c2bReceiptToClaim) {
         void releaseClaimedC2BReceipt(c2bReceiptToClaim.transId);
@@ -1154,6 +1230,7 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
     onClose();
   }, [
     isProcessing,
+    stkConfirmedTx,
     hasZeroStock,
     isDemoMode,
     selectedMethod,
@@ -1172,6 +1249,7 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
     cardNetwork,
     cardAuthCode,
     processPayment,
+    validateB2BFields,
     onClose,
     activeShift,
     showToast,
@@ -1273,14 +1351,14 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
       isOpen={isOpen}
       onBackdropClick={onClose}
       id="payment-checkout-modal"
-      containerClassName="fixed inset-0 z-50 flex items-center justify-center p-2 sm:p-4"
+      containerClassName="fixed inset-0 z-50 flex items-end sm:items-center justify-center p-0 sm:p-4"
       backdropClassName="bg-slate-950/55 dark:bg-slate-950/75 soko-frosted-backdrop"
-      panelClassName="relative z-10 w-full max-w-3xl"
+      panelClassName="relative z-10 w-full sm:max-w-3xl"
       backdropInitial={{ opacity: 0 }}
       backdropAnimate={{ opacity: 1, transition: SPRING_ENTER_TRANSITION }}
       backdropExit={{ opacity: 0, transition: QUICK_EXIT_TRANSITION }}
       panelInitial={
-        prefersReducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.94, y: 18 }
+        prefersReducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.96, y: 24 }
       }
       panelAnimate={
         prefersReducedMotion
@@ -1290,12 +1368,18 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
       panelExit={
         prefersReducedMotion
           ? { opacity: 0, transition: { duration: 0.08 } }
-          : { opacity: 0, scale: 0.96, y: 12, transition: MODAL_SPRING_EXIT }
+          : { opacity: 0, scale: 0.97, y: 18, transition: MODAL_SPRING_EXIT }
       }
     >
-      <div className="bg-white dark:bg-slate-900 w-full max-w-3xl rounded-2xl shadow-lg overflow-hidden border border-slate-200 dark:border-slate-800 flex flex-col max-h-[96vh] sm:max-h-[92vh]">
+      <div className="bg-white dark:bg-slate-900 w-full max-w-3xl rounded-t-3xl sm:rounded-2xl shadow-lg overflow-hidden border border-slate-200 dark:border-slate-800 flex flex-col max-h-[94dvh] sm:max-h-[92vh]">
+        {/* Mobile Sheet Drag Handle */}
+        <div
+          className="sm:hidden w-10 h-1 rounded-full bg-slate-300 dark:bg-slate-700 mx-auto mt-2.5 mb-0.5 shrink-0"
+          aria-hidden="true"
+        />
+
         {/* Header */}
-        <div className="bg-white dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 h-16 px-4 sm:px-6 flex items-center justify-between shrink-0">
+        <div className="bg-white dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 h-14 sm:h-16 px-4 sm:px-6 flex items-center justify-between shrink-0">
           <div className="flex items-center gap-3 min-w-0">
             <button
               onClick={onClose}
@@ -1327,7 +1411,7 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
         </div>
 
         {/* Content */}
-        <div className="flex-1 flex flex-col md:flex-row p-4 sm:p-6 gap-4 sm:gap-6 overflow-y-auto">
+        <div className="flex-1 min-h-0 flex flex-col md:flex-row p-4 sm:p-6 gap-4 sm:gap-6 overflow-y-auto overscroll-contain">
           {/* Payment Method Selector & Inputs (60%) */}
           <div className="flex-1 md:w-[60%] flex flex-col gap-4">
             {(!activeShift || activeShift.status !== 'open') && (
@@ -1429,13 +1513,121 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
               </div>
             </div>
 
+            {/* Inline B2B Buyer KRA PIN Toggle (for Tax Invoice & Input VAT) */}
+            <div className="border border-slate-200 dark:border-slate-800 rounded-xl bg-white dark:bg-slate-900 overflow-hidden">
+              <button
+                id="checkout-b2b-toggle-btn"
+                type="button"
+                aria-expanded={isB2BTaxInvoice}
+                onClick={() => {
+                  setIsB2BTaxInvoice((prev) => !prev);
+                  setB2BPinError(null);
+                }}
+                className="w-full min-h-[44px] px-3 py-2 flex items-center justify-between gap-2 text-left hover:bg-slate-50 dark:hover:bg-slate-800/60 transition cursor-pointer"
+              >
+                <span className="flex items-center gap-2 min-w-0">
+                  <Building2
+                    className={`w-4 h-4 shrink-0 ${
+                      buyerKraPin.trim()
+                        ? 'text-blue-600 dark:text-blue-400'
+                        : 'text-slate-400 dark:text-slate-500'
+                    }`}
+                  />
+                  <span className="text-xs font-semibold text-slate-800 dark:text-slate-100 truncate">
+                    B2B Tax Invoice (Buyer KRA PIN)
+                  </span>
+                </span>
+                <span
+                  className={`text-[11px] font-mono tabular-nums shrink-0 ${
+                    b2bPinError
+                      ? 'text-rose-600 dark:text-rose-400 font-semibold'
+                      : buyerKraPin.trim()
+                      ? 'text-blue-700 dark:text-blue-400 font-semibold'
+                      : 'text-slate-500 dark:text-slate-400'
+                  }`}
+                >
+                  {b2bPinError
+                    ? 'Invalid PIN'
+                    : buyerKraPin.trim()
+                    ? buyerKraPin.trim().toUpperCase()
+                    : isB2BTaxInvoice
+                    ? 'Hide'
+                    : 'Optional'}
+                </span>
+              </button>
+
+              {isB2BTaxInvoice && (
+                <div className="px-3 pb-3 pt-2 border-t border-slate-100 dark:border-slate-800 space-y-2.5 bg-slate-50/70 dark:bg-slate-950/50">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    <div>
+                      <label
+                        htmlFor="checkout-buyer-kra-pin-input"
+                        className="block text-[11px] font-medium text-slate-600 dark:text-slate-300 mb-1"
+                      >
+                        Buyer KRA PIN
+                      </label>
+                      <input
+                        id="checkout-buyer-kra-pin-input"
+                        type="text"
+                        maxLength={11}
+                        value={buyerKraPin}
+                        onChange={(e) => {
+                          setBuyerKraPin(e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, ''));
+                          setB2BPinError(null);
+                        }}
+                        placeholder="e.g. P051234567X"
+                        className="w-full min-h-[44px] px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono uppercase tabular-nums text-base sm:text-xs font-semibold text-slate-900 dark:text-slate-100 focus:outline-hidden focus:border-blue-600"
+                      />
+                    </div>
+                    <div>
+                      <label
+                        htmlFor="checkout-buyer-legal-name-input"
+                        className="block text-[11px] font-medium text-slate-600 dark:text-slate-300 mb-1"
+                      >
+                        Business / Legal Name (Optional)
+                      </label>
+                      <input
+                        id="checkout-buyer-legal-name-input"
+                        type="text"
+                        maxLength={120}
+                        value={buyerLegalName}
+                        onChange={(e) => setBuyerLegalName(e.target.value)}
+                        placeholder="e.g. Savanna Retailers Ltd"
+                        className="w-full min-h-[44px] px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-base sm:text-xs text-slate-900 dark:text-slate-100 focus:outline-hidden focus:border-blue-600"
+                      />
+                    </div>
+                  </div>
+
+                  {b2bPinError && (
+                    <p className="text-[11px] font-semibold text-rose-700 dark:text-rose-400">
+                      {b2bPinError}
+                    </p>
+                  )}
+
+                  {selectedCustomer &&
+                    buyerKraPin.trim() &&
+                    buyerKraPin.trim().toUpperCase() !== (selectedCustomer.kraPin || '').toUpperCase() && (
+                      <label className="flex items-center gap-2 min-h-[36px] text-[11px] font-medium text-slate-700 dark:text-slate-300 cursor-pointer select-none">
+                        <input
+                          type="checkbox"
+                          checked={saveBuyerPinToCustomer}
+                          onChange={(e) => setSaveBuyerPinToCustomer(e.target.checked)}
+                          className="w-4 h-4 rounded border-slate-300 text-blue-600 focus:ring-blue-500"
+                        />
+                        <span>Save Buyer KRA PIN to {selectedCustomer.name}'s profile</span>
+                      </label>
+                    )}
+                </div>
+              )}
+            </div>
+
             {/* Disciplined 60-30-10 Tender Switcher Strip */}
             <div className="flex items-center gap-1.5 overflow-x-auto pb-1 [scrollbar-width:thin]">
               <button
                 type="button"
                 onClick={() => handleSelectMethod('mpesa')}
                 title="M-Pesa (F2)"
-                className={`min-h-[40px] px-3 py-1.5 rounded-lg border text-xs font-bold flex items-center gap-1.5 transition-colors cursor-pointer shrink-0 whitespace-nowrap ${
+                className={`min-h-[44px] px-3.5 py-2 rounded-lg border text-xs font-bold flex items-center gap-1.5 transition-colors cursor-pointer shrink-0 whitespace-nowrap ${
                   selectedMethod === 'mpesa'
                     ? 'bg-emerald-600 border-emerald-600 text-white'
                     : 'bg-white dark:bg-slate-900 border-slate-300 dark:border-slate-700 text-slate-800 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800'
@@ -1449,7 +1641,7 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
                 type="button"
                 onClick={() => handleSelectMethod('cash')}
                 title="Cash (F1)"
-                className={`min-h-[40px] px-3 py-1.5 rounded-lg border text-xs font-bold flex items-center gap-1.5 transition-colors cursor-pointer shrink-0 whitespace-nowrap ${
+                className={`min-h-[44px] px-3.5 py-2 rounded-lg border text-xs font-bold flex items-center gap-1.5 transition-colors cursor-pointer shrink-0 whitespace-nowrap ${
                   selectedMethod === 'cash'
                     ? 'bg-slate-900 dark:bg-slate-100 border-slate-900 dark:border-slate-100 text-white dark:text-slate-900'
                     : 'bg-white dark:bg-slate-900 border-slate-300 dark:border-slate-700 text-slate-800 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800'
@@ -1463,7 +1655,7 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
                 type="button"
                 onClick={() => handleSelectMethod('card')}
                 title="Card (F3)"
-                className={`min-h-[40px] px-3 py-1.5 rounded-lg border text-xs font-bold flex items-center gap-1.5 transition-colors cursor-pointer shrink-0 whitespace-nowrap ${
+                className={`min-h-[44px] px-3.5 py-2 rounded-lg border text-xs font-bold flex items-center gap-1.5 transition-colors cursor-pointer shrink-0 whitespace-nowrap ${
                   selectedMethod === 'card'
                     ? 'bg-blue-600 border-blue-600 text-white'
                     : 'bg-white dark:bg-slate-900 border-slate-300 dark:border-slate-700 text-slate-800 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800'
@@ -1477,7 +1669,7 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
                 type="button"
                 onClick={() => handleSelectMethod('split')}
                 title="Split Payment (F5)"
-                className={`min-h-[40px] px-3 py-1.5 rounded-lg border text-xs font-bold flex items-center gap-1.5 transition-colors cursor-pointer shrink-0 whitespace-nowrap ${
+                className={`min-h-[44px] px-3.5 py-2 rounded-lg border text-xs font-bold flex items-center gap-1.5 transition-colors cursor-pointer shrink-0 whitespace-nowrap ${
                   selectedMethod === 'split'
                     ? 'bg-slate-900 dark:bg-slate-100 border-slate-900 dark:border-slate-100 text-white dark:text-slate-900'
                     : 'bg-white dark:bg-slate-900 border-slate-300 dark:border-slate-700 text-slate-800 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800'
@@ -1491,7 +1683,7 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
                 type="button"
                 onClick={() => handleSelectMethod('store_credit')}
                 title="Store Credit / Daftari Tab (F4)"
-                className={`min-h-[40px] px-3 py-1.5 rounded-lg border text-xs font-bold flex items-center gap-1.5 transition-colors cursor-pointer shrink-0 whitespace-nowrap ${
+                className={`min-h-[44px] px-3.5 py-2 rounded-lg border text-xs font-bold flex items-center gap-1.5 transition-colors cursor-pointer shrink-0 whitespace-nowrap ${
                   selectedMethod === 'store_credit'
                     ? 'bg-slate-900 dark:bg-slate-100 border-slate-900 dark:border-slate-100 text-white dark:text-slate-900'
                     : 'bg-white dark:bg-slate-900 border-slate-300 dark:border-slate-700 text-slate-800 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800'
@@ -1506,7 +1698,7 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
                 type="button"
                 onClick={() => handleSelectMethod('loyalty_points')}
                 title="Redeem Loyalty Points (F6)"
-                className={`min-h-[40px] px-3 py-1.5 rounded-lg border text-xs font-bold flex items-center gap-1.5 transition-colors cursor-pointer shrink-0 whitespace-nowrap ${
+                className={`min-h-[44px] px-3.5 py-2 rounded-lg border text-xs font-bold flex items-center gap-1.5 transition-colors cursor-pointer shrink-0 whitespace-nowrap ${
                   selectedMethod === 'loyalty_points'
                     ? 'bg-slate-900 dark:bg-slate-100 border-slate-900 dark:border-slate-100 text-white dark:text-slate-900'
                     : 'bg-white dark:bg-slate-900 border-slate-300 dark:border-slate-700 text-slate-800 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800'
@@ -1532,7 +1724,7 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
                         onClick={() => {
                           if (!stkConfirmedTx) setMpesaSubMode('qr');
                         }}
-                        className={`min-h-[40px] px-3 py-1.5 rounded-md text-xs font-semibold transition flex items-center gap-1.5 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed whitespace-nowrap ${
+                        className={`min-h-[44px] px-3 py-1.5 rounded-md text-xs font-semibold transition flex items-center gap-1.5 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed whitespace-nowrap ${
                           mpesaSubMode === 'qr'
                             ? 'bg-emerald-600 text-white'
                             : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
@@ -1544,7 +1736,7 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
                       <button
                         type="button"
                         onClick={() => setMpesaSubMode('stk')}
-                        className={`min-h-[40px] px-3 py-1.5 rounded-md text-xs font-semibold transition flex items-center gap-1.5 cursor-pointer whitespace-nowrap ${
+                        className={`min-h-[44px] px-3 py-1.5 rounded-md text-xs font-semibold transition flex items-center gap-1.5 cursor-pointer whitespace-nowrap ${
                           mpesaSubMode === 'stk'
                             ? 'bg-emerald-600 text-white'
                             : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
@@ -1558,7 +1750,7 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
                     <button
                       type="button"
                       onClick={() => setIsCustomerQrModalOpen(true)}
-                      className="min-h-[40px] px-3 py-1.5 bg-emerald-50 dark:bg-emerald-950/50 hover:bg-emerald-100 dark:hover:bg-emerald-900/50 text-emerald-800 dark:text-emerald-300 border border-emerald-300 dark:border-emerald-800 rounded-lg text-xs font-semibold transition flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                      className="min-h-[44px] px-3 py-1.5 bg-emerald-50 dark:bg-emerald-950/50 hover:bg-emerald-100 dark:hover:bg-emerald-900/50 text-emerald-800 dark:text-emerald-300 border border-emerald-300 dark:border-emerald-800 rounded-lg text-xs font-semibold transition flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
                       title="Open dedicated customer-facing display"
                     >
                       <Maximize2 className="w-3.5 h-3.5 text-emerald-700 dark:text-emerald-400 shrink-0" />
@@ -1988,7 +2180,7 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
                           onChange={(e) => setManualMpesaCode(e.target.value.toUpperCase())}
                           placeholder="e.g. UA91X04Q2Z"
                           maxLength={16}
-                          className="w-full sm:w-44 min-h-[38px] bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg px-3 py-1.5 font-mono uppercase tabular-nums font-semibold text-slate-900 dark:text-slate-100 text-xs focus:outline-hidden focus:border-emerald-500"
+                          className="w-full sm:w-44 min-h-[44px] bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg px-3 py-2 font-mono uppercase tabular-nums font-semibold text-slate-900 dark:text-slate-100 text-base sm:text-xs focus:outline-hidden focus:border-emerald-500"
                         />
                       </div>
                     </div>
@@ -2407,32 +2599,64 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
                     </label>
                     <input
                       type="number"
+                      inputMode="decimal"
                       step="any"
                       value={cashTendered}
                       onChange={(e) => setCashTendered(e.target.value)}
-                      className="w-full bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 font-mono font-black text-slate-800 dark:text-slate-100 rounded-lg px-3 py-2.5 text-base focus:outline-none focus:border-blue-600"
+                      className="w-full min-h-[48px] bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 font-mono tabular-nums font-black text-slate-800 dark:text-slate-100 rounded-xl px-3.5 py-2.5 text-xl sm:text-lg focus:outline-hidden focus:border-blue-600"
                     />
                   </div>
 
-                  <div>
-                    <span className="text-[11px] font-semibold text-slate-500 dark:text-slate-400 block mb-1.5">
-                      Quick Cash Presets
-                    </span>
-                    <div className="flex flex-wrap gap-2">
-                      {quickCashOptions.map((amt) => (
+                  <div className="space-y-2.5">
+                    <div>
+                      <span className="text-[11px] font-semibold text-slate-500 dark:text-slate-400 block mb-1.5">
+                        Exact &amp; Round-Up Targets
+                      </span>
+                      <div className="flex flex-wrap gap-2">
+                        {quickCashOptions.map((amt) => (
+                          <button
+                            key={amt}
+                            type="button"
+                            onClick={() => setCashTendered(amt.toString())}
+                            className={`min-h-[44px] px-3.5 py-2 rounded-lg font-mono tabular-nums font-bold text-xs transition-all duration-150 active:scale-[0.98] border cursor-pointer whitespace-nowrap ${
+                              tenderedAmount === amt
+                                ? 'bg-blue-600 text-white border-blue-600'
+                                : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800'
+                            }`}
+                          >
+                            {amt === currentGuardrail.payableAmount ? `Exact (${amt})` : `${currentLocation.currency} ${amt}`}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div>
+                      <span className="text-[11px] font-semibold text-slate-500 dark:text-slate-400 block mb-1.5">
+                        Quick {currentLocation.currency} Note Keys (Tap to Add)
+                      </span>
+                      <div className="grid grid-cols-3 sm:grid-cols-6 gap-1.5">
+                        {[50, 100, 200, 500, 1000].map((note) => (
+                          <button
+                            key={note}
+                            type="button"
+                            onClick={() => {
+                              const current = parseFloat(cashTendered) || 0;
+                              const base = current === cashPayable ? 0 : current;
+                              setCashTendered((base + note).toString());
+                            }}
+                            className="min-h-[44px] px-2 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-800 dark:text-slate-100 font-mono tabular-nums font-bold text-xs transition active:scale-[0.97] cursor-pointer whitespace-nowrap"
+                          >
+                            +{note}
+                          </button>
+                        ))}
                         <button
-                          key={amt}
                           type="button"
-                          onClick={() => setCashTendered(amt.toString())}
-                          className={`min-h-[44px] px-3.5 py-2 rounded-lg font-mono tabular-nums font-bold text-xs transition-all duration-150 active:scale-[0.98] border cursor-pointer whitespace-nowrap ${
-                            tenderedAmount === amt
-                              ? 'bg-blue-600 text-white border-blue-600'
-                              : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800'
-                          }`}
+                          onClick={() => setCashTendered(cashPayable.toString())}
+                          className="min-h-[44px] px-2 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 font-semibold text-xs transition cursor-pointer whitespace-nowrap"
                         >
-                          {amt === currentGuardrail.payableAmount ? `Exact (${amt})` : `${currentLocation.currency} ${amt}`}
+                          Reset
                         </button>
-                      ))}
+                      </div>
                     </div>
                   </div>
 
@@ -2477,7 +2701,7 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
                       <select
                         value={cardNetwork}
                         onChange={(e) => setCardNetwork(e.target.value)}
-                        className="w-full min-h-[40px] bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 font-semibold text-slate-800 dark:text-slate-100 rounded-lg px-3 py-2 text-xs focus:outline-hidden focus:border-blue-600"
+                        className="w-full min-h-[44px] bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 font-semibold text-slate-800 dark:text-slate-100 rounded-lg px-3 py-2 text-base sm:text-xs focus:outline-hidden focus:border-blue-600"
                       >
                         <option value="Visa">Visa</option>
                         <option value="Mastercard">Mastercard</option>
@@ -2497,7 +2721,7 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
                         value={cardLast4}
                         onChange={(e) => setCardLast4(e.target.value.replace(/\D/g, '').slice(0, 4))}
                         placeholder="e.g. 4821"
-                        className="w-full min-h-[40px] bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 font-mono tabular-nums font-bold text-slate-800 dark:text-slate-100 rounded-lg px-3 py-2 text-xs focus:outline-hidden focus:border-blue-600"
+                        className="w-full min-h-[44px] bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 font-mono tabular-nums font-bold text-slate-800 dark:text-slate-100 rounded-lg px-3 py-2 text-base sm:text-xs focus:outline-hidden focus:border-blue-600"
                       />
                     </div>
 
@@ -2511,7 +2735,7 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
                         value={cardAuthCode}
                         onChange={(e) => setCardAuthCode(e.target.value.toUpperCase())}
                         placeholder="e.g. APP123456"
-                        className="w-full min-h-[40px] bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 font-mono uppercase tabular-nums font-bold text-slate-800 dark:text-slate-100 rounded-lg px-3 py-2 text-xs focus:outline-hidden focus:border-blue-600"
+                        className="w-full min-h-[44px] bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 font-mono uppercase tabular-nums font-bold text-slate-800 dark:text-slate-100 rounded-lg px-3 py-2 text-base sm:text-xs focus:outline-hidden focus:border-blue-600"
                       />
                     </div>
                   </div>
@@ -3059,6 +3283,7 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
                                 </span>
                                 <input
                                   type="number"
+                                  inputMode="decimal"
                                   step="any"
                                   min="0"
                                   value={row.amount}
@@ -3077,7 +3302,7 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
                                     );
                                   }}
                                   placeholder="0.00"
-                                  className="w-full min-h-[40px] bg-slate-50 border border-slate-300 font-mono tabular-nums font-bold text-slate-900 rounded-lg pl-12 pr-3 py-2 text-sm focus:outline-hidden focus:bg-white focus:border-amber-500"
+                                  className="w-full min-h-[44px] bg-slate-50 border border-slate-300 font-mono tabular-nums font-bold text-slate-900 rounded-lg pl-12 pr-3 py-2 text-base sm:text-sm focus:outline-hidden focus:bg-white focus:border-amber-500"
                                 />
                               </div>
                             </div>
@@ -3099,6 +3324,7 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
                                   </div>
                                   <input
                                     type="number"
+                                    inputMode="decimal"
                                     step="any"
                                     min={rowAmount}
                                     value={row.cashTendered ?? row.amount}
@@ -3109,7 +3335,7 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
                                       );
                                     }}
                                     placeholder={row.amount || '0'}
-                                    className="w-full min-h-[40px] bg-slate-50 border border-slate-300 font-mono tabular-nums font-bold text-slate-800 rounded-lg px-2.5 py-2 text-xs focus:outline-hidden focus:bg-white"
+                                    className="w-full min-h-[44px] bg-slate-50 border border-slate-300 font-mono tabular-nums font-bold text-slate-800 rounded-lg px-2.5 py-2 text-base sm:text-xs focus:outline-hidden focus:bg-white"
                                   />
                                 </div>
                               )}
@@ -3130,7 +3356,7 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
                                         );
                                       }}
                                       placeholder="e.g. QX9102K8"
-                                      className="flex-1 min-h-[40px] bg-slate-50 border border-slate-300 font-mono tabular-nums font-bold text-slate-800 rounded-lg px-2.5 py-2 text-xs focus:outline-hidden focus:bg-white"
+                                      className="flex-1 min-h-[44px] bg-slate-50 border border-slate-300 font-mono tabular-nums font-bold text-slate-800 rounded-lg px-2.5 py-2 text-base sm:text-xs focus:outline-hidden focus:bg-white"
                                     />
                                     <button
                                       type="button"
@@ -3142,7 +3368,7 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
                                           prev.map((r) => (r.id === row.id ? { ...r, mpesaCode: code } : r))
                                         );
                                       }}
-                                      className="min-h-[40px] px-3 py-1.5 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 rounded-lg text-[11px] font-semibold transition cursor-pointer whitespace-nowrap shrink-0"
+                                      className="min-h-[44px] px-3 py-1.5 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 rounded-lg text-[11px] font-semibold transition cursor-pointer whitespace-nowrap shrink-0"
                                       title="Generate reference code"
                                     >
                                       Auto-Gen
@@ -3207,7 +3433,7 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
                                           prev.map((r) => (r.id === row.id ? { ...r, cardNetwork: val } : r))
                                         );
                                       }}
-                                      className="w-full min-h-[40px] bg-slate-50 border border-slate-300 font-semibold text-slate-800 rounded-lg px-2 py-2 text-xs focus:outline-hidden"
+                                      className="w-full min-h-[44px] bg-slate-50 border border-slate-300 font-semibold text-slate-800 rounded-lg px-2 py-2 text-base sm:text-xs focus:outline-hidden"
                                     >
                                       <option value="Visa">Visa</option>
                                       <option value="Mastercard">Mastercard</option>
@@ -3231,7 +3457,7 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
                                         );
                                       }}
                                       placeholder="Optional"
-                                      className="w-full min-h-[40px] bg-slate-50 border border-slate-300 font-mono tabular-nums font-bold text-slate-800 rounded-lg px-2 py-2 text-xs focus:outline-hidden"
+                                      className="w-full min-h-[44px] bg-slate-50 border border-slate-300 font-mono tabular-nums font-bold text-slate-800 rounded-lg px-2 py-2 text-base sm:text-xs focus:outline-hidden"
                                     />
                                   </div>
                                   <div>
@@ -3249,7 +3475,7 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
                                         );
                                       }}
                                       placeholder="Optional"
-                                      className="w-full min-h-[40px] bg-slate-50 border border-slate-300 font-mono uppercase tabular-nums font-bold text-slate-800 rounded-lg px-2 py-2 text-xs focus:outline-hidden"
+                                      className="w-full min-h-[44px] bg-slate-50 border border-slate-300 font-mono uppercase tabular-nums font-bold text-slate-800 rounded-lg px-2 py-2 text-base sm:text-xs focus:outline-hidden"
                                     />
                                   </div>
                                 </div>
@@ -3666,15 +3892,16 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
               </div>
             )}
 
-            {/* Complete Sale Action Button (hidden once STK transaction is confirmed and previewed) */}
+            {/* Complete Sale Action Button - Desktop Right Column */}
             {!stkConfirmedTx && (
-            <div className="pt-2 sm:pt-3 border-t border-slate-200 dark:border-slate-800">
+            <div className="hidden md:block pt-2 sm:pt-3 border-t border-slate-200 dark:border-slate-800">
               <button
                 type="button"
                 onClick={handleCompletePayment}
                 disabled={
                   isProcessing ||
                   hasZeroStock ||
+                  Boolean(b2bPinError) ||
                   !activeShift ||
                   activeShift.status !== 'open' ||
                   (selectedMethod === 'cash' && tenderedAmount < currentGuardrail.payableAmount) ||
@@ -3734,7 +3961,11 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
                 )}
               </button>
 
-              {hasZeroStock ? (
+              {b2bPinError ? (
+                <p className="text-[10px] text-rose-600 font-bold text-center mt-1.5">
+                  {b2bPinError}
+                </p>
+              ) : hasZeroStock ? (
                 <p className="text-[10px] text-red-600 font-bold text-center mt-1.5">
                   Products with 0 stock cannot be sold. Please remove them to proceed.
                 </p>
@@ -3791,6 +4022,81 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
             )}
           </div>
         </div>
+
+        {/* Sticky Bottom Mobile/Tablet Pay CTA */}
+        {!stkConfirmedTx && (
+          <div className="md:hidden shrink-0 border-t border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-4 pt-2.5 pb-[max(0.75rem,env(safe-area-inset-bottom))] space-y-1.5">
+            <div className="flex items-center justify-between text-xs">
+              <span className="text-slate-500 dark:text-slate-400 font-medium">
+                {selectedMethod === 'cash' && cashChange > 0
+                  ? `Change: ${currentLocation.currency} ${cashChange.toFixed(2)}`
+                  : buyerKraPin.trim()
+                  ? `B2B · ${buyerKraPin.trim().toUpperCase()}`
+                  : currentGuardrail.isCash
+                  ? 'Cash Payable'
+                  : 'Total Due'}
+              </span>
+              <span className="font-mono tabular-nums font-bold text-sm text-blue-600 dark:text-blue-400">
+                {currentLocation.currency} {currentGuardrail.payableAmount.toFixed(2)}
+              </span>
+            </div>
+            <button
+              id="mobile-sticky-complete-sale-btn"
+              type="button"
+              onClick={handleCompletePayment}
+              disabled={
+                isProcessing ||
+                hasZeroStock ||
+                Boolean(b2bPinError) ||
+                !activeShift ||
+                activeShift.status !== 'open' ||
+                (selectedMethod === 'cash' && tenderedAmount < currentGuardrail.payableAmount) ||
+                (selectedMethod === 'split' && !isSplitValid) ||
+                (selectedMethod === 'store_credit' &&
+                  (!selectedCustomer ||
+                    !selectedCustomer.isCreditAllowed ||
+                    Math.max(0, -((selectedCustomer.storeCreditBalance || 0) - currentGuardrail.payableAmount)) >
+                      (selectedCustomer.creditLimit || 0))) ||
+                (selectedMethod === 'loyalty_points' &&
+                  (!loyaltySettings.enabled ||
+                    !canRedeemLoyalty ||
+                    !selectedCustomer ||
+                    !hasEnoughLoyaltyPoints))
+              }
+              className="w-full min-h-[48px] bg-emerald-600 hover:bg-emerald-700 active:scale-[0.985] disabled:bg-slate-300 dark:disabled:bg-slate-700 text-white font-bold py-3 px-4 rounded-xl transition-all duration-150 text-sm flex items-center justify-center gap-2 cursor-pointer disabled:cursor-not-allowed whitespace-nowrap"
+            >
+              {isProcessing ? (
+                <>
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                  <span>Completing Sale...</span>
+                </>
+              ) : hasZeroStock ? (
+                <span>Cannot Sell: Zero Stock in Cart</span>
+              ) : !activeShift || activeShift.status !== 'open' ? (
+                <span>Open Shift Required to Pay</span>
+              ) : b2bPinError ? (
+                <span>Fix Buyer KRA PIN Above</span>
+              ) : selectedMethod === 'split' && !isSplitBalanced ? (
+                <span>
+                  {splitRemaining > 0
+                    ? `Allocate ${currentLocation.currency} ${splitRemaining.toFixed(2)}`
+                    : `Over by ${currentLocation.currency} ${Math.abs(splitRemaining).toFixed(2)}`}
+                </span>
+              ) : (
+                <>
+                  <CheckCircle className="w-4 h-4 shrink-0" />
+                  <span>
+                    {selectedMethod === 'split'
+                      ? 'Complete Split Sale'
+                      : selectedMethod === 'loyalty_points'
+                      ? `Redeem ${requiredLoyaltyPoints} Pts`
+                      : `Complete Sale · ${currentLocation.currency} ${currentGuardrail.payableAmount.toFixed(2)}`}
+                  </span>
+                </>
+              )}
+            </button>
+          </div>
+        )}
       </div>
     </ModalOverlay>
 
@@ -3831,6 +4137,7 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
           setStockConflictState(null);
           setIsProcessing(true);
           try {
+            const b2bCheck = validateB2BFields();
             await processPayment('mpesa', {
               mpesaPhone: 'Customer QR Scan',
               mpesaCode: generatedCode,
@@ -3840,6 +4147,7 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
                 mpesaQrType === 'buy_goods'
                   ? `Till ${tillNumber}`
                   : `Paybill ${paybillNumber} / Acc ${accountNumber}`,
+              ...(b2bCheck.ok ? b2bCheck.fields : {}),
             });
 
             safeConfetti({

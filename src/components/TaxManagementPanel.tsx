@@ -25,8 +25,8 @@ import {
 } from '../utils/taxResolver';
 import {
   DEFAULT_KRA_ITEM_CLASS_CODE,
+  getKraItemClassLabel,
   isValidKraItemClassCode,
-  KRA_ITEM_CLASS_CODE_OPTIONS,
   LEGACY_INVALID_KRA_ITEM_CLASS_CODES,
   normalizeKraItemClassCode,
 } from '../utils/etimsFiscalMapper';
@@ -41,6 +41,8 @@ import { SettingsSectionHeader } from './common/SettingsSectionHeader';
 import { TenantDigitaxCredentialsPanel } from './common/TenantDigitaxCredentialsPanel';
 import { validateKraPinStrict } from '../utils/privacyAndKraSecurity';
 import { ModalOverlay } from './common/MotionPrimitives';
+import { KraClassificationSelector } from './common/KraClassificationSelector';
+import { MerchantEtimsRetryQueue } from './etims/MerchantEtimsRetryQueue';
 
 export const TaxManagementPanel: React.FC = () => {
   const {
@@ -1220,6 +1222,9 @@ export const TaxManagementPanel: React.FC = () => {
         )}
       </div>
 
+      {/* Merchant Failed & Pending eTIMS Retry Queue */}
+      <MerchantEtimsRetryQueue />
+
       {/* Dynamic Tax Rules Hierarchy Table */}
       <div className="pt-5 border-t border-slate-200 dark:border-slate-800 space-y-4">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
@@ -1283,11 +1288,14 @@ export const TaxManagementPanel: React.FC = () => {
                           {rule.description}
                         </div>
                       )}
-                      {rule.itemClassCode && (
-                        <div className="text-[10px] font-mono tabular-nums text-slate-400 dark:text-slate-500 mt-0.5">
-                          eTIMS Class: {rule.itemClassCode}
-                        </div>
-                      )}
+                      {rule.itemClassCode && (() => {
+                        const classLabel = getKraItemClassLabel(rule.itemClassCode);
+                        return (
+                          <div className="text-[10px] font-mono tabular-nums text-slate-400 dark:text-slate-500 mt-0.5 truncate">
+                            eTIMS Class: {rule.itemClassCode}{classLabel ? ` · ${classLabel}` : ''}
+                          </div>
+                        );
+                      })()}
                     </td>
 
                     <td className="py-2.5 px-3 text-slate-600 dark:text-slate-300">
@@ -1611,56 +1619,14 @@ export const TaxManagementPanel: React.FC = () => {
                 </div>
               )}
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div>
-                  <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">
-                    eTIMS Item Class Preset
-                  </label>
-                  <select
-                    value={
-                      KRA_ITEM_CLASS_CODE_OPTIONS.some((o) => o.code === ruleItemClassCode)
-                        ? ruleItemClassCode
-                        : ruleItemClassCode
-                        ? 'CUSTOM'
-                        : ''
-                    }
-                    onChange={(e) => {
-                      const val = e.target.value;
-                      if (val === 'CUSTOM') return;
-                      setRuleItemClassCode(val);
-                    }}
-                    className="w-full bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg px-3 py-2 text-xs text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-500 cursor-pointer"
-                  >
-                    <option value="">Default ({DEFAULT_KRA_ITEM_CLASS_CODE})</option>
-                    {KRA_ITEM_CLASS_CODE_OPTIONS.map((opt) => (
-                      <option key={opt.code} value={opt.code}>
-                        {opt.code} · {opt.label}
-                      </option>
-                    ))}
-                    {ruleItemClassCode &&
-                      !KRA_ITEM_CLASS_CODE_OPTIONS.some((o) => o.code === ruleItemClassCode) && (
-                        <option value="CUSTOM">Custom ({ruleItemClassCode})</option>
-                      )}
-                  </select>
-                </div>
-
-                <div>
-                  <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">
-                    Item Class Code (Optional)
-                  </label>
-                  <input
-                    type="text"
-                    inputMode="numeric"
-                    maxLength={10}
-                    value={ruleItemClassCode}
-                    onChange={(e) =>
-                      setRuleItemClassCode(e.target.value.replace(/[^\d]/g, '').slice(0, 10))
-                    }
-                    placeholder={`e.g. ${DEFAULT_KRA_ITEM_CLASS_CODE}`}
-                    className="w-full bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg px-3 py-2 text-xs font-mono tabular-nums font-semibold text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-500"
-                  />
-                </div>
-              </div>
+              <KraClassificationSelector
+                value={ruleItemClassCode}
+                onChange={setRuleItemClassCode}
+                autoLabel={`Default (${DEFAULT_KRA_ITEM_CLASS_CODE})`}
+                searchLabel="eTIMS Item Classification (search all 1,000 KRA codes)"
+                codeLabel="Item Class Code (Optional)"
+                darkSupported
+              />
 
               <div>
                 <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">Legal / Fiscal Description</label>

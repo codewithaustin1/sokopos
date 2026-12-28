@@ -46,6 +46,8 @@ export interface AdminEtimsOutboxItem {
   branchId?: string;
   credentialSource?: 'branch_override' | 'tenant_default' | 'global_fallback' | 'unconfigured';
   maskedApiKey?: string;
+  customerTin?: string;
+  customerName?: string;
   receiptNumber: string;
   refundNumber?: string;
   traderInvoiceNumber: string;
@@ -290,5 +292,117 @@ export async function overrideAdminEtimsItem(
     afterValue: body?.afterValue,
     message: body?.message,
     error: body?.error || (!res.ok ? `Override request failed (${res.status})` : undefined),
+  };
+}
+
+export async function fetchTenantEtimsOutbox(
+  idToken: string,
+  businessId: string
+): Promise<AdminEtimsOutboxResponse> {
+  const res = await fetch(
+    resolveApiUrl(`/api/digitax/tenant/outbox?businessId=${encodeURIComponent(businessId)}`),
+    {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${idToken}`,
+      },
+    }
+  );
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    return {
+      success: false,
+      items: [],
+      tenants: [],
+      error: body?.error || `Failed to load store eTIMS queue (${res.status})`,
+    };
+  }
+  return {
+    success: Boolean(body?.success),
+    items: Array.isArray(body?.items) ? body.items : [],
+    tenants: Array.isArray(body?.tenants) ? body.tenants : [],
+    summary: body?.summary,
+  };
+}
+
+export async function pollTenantEtimsItem(
+  idToken: string,
+  params: { transactionId: string; refundId?: string }
+): Promise<AdminEtimsActionResponse> {
+  const res = await fetch(resolveApiUrl('/api/digitax/tenant/poll'), {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${idToken}`,
+    },
+    body: JSON.stringify(params),
+  });
+  const body = await res.json().catch(() => ({}));
+  return {
+    success: Boolean(res.ok && body?.success),
+    status: body?.status,
+    code: body?.code,
+    beforeValue: body?.beforeValue,
+    afterValue: body?.afterValue,
+    message: body?.message,
+    error: body?.error || (!res.ok ? `Poll request failed (${res.status})` : undefined),
+  };
+}
+
+export async function retryTenantEtimsItem(
+  idToken: string,
+  params: {
+    transactionId: string;
+    refundId?: string;
+    customerTin?: string;
+    customerName?: string;
+  }
+): Promise<AdminEtimsActionResponse> {
+  const res = await fetch(resolveApiUrl('/api/digitax/tenant/retry'), {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${idToken}`,
+    },
+    body: JSON.stringify(params),
+  });
+  const body = await res.json().catch(() => ({}));
+  return {
+    success: Boolean(res.ok && body?.success),
+    status: body?.status,
+    code: body?.code,
+    newlyRegisteredSkus: body?.newlyRegisteredSkus,
+    beforeValue: body?.beforeValue,
+    afterValue: body?.afterValue,
+    message: body?.message,
+    error: body?.error || (!res.ok ? `Retry request failed (${res.status})` : undefined),
+  };
+}
+
+export async function bulkReplayTenantEtims(
+  idToken: string,
+  businessId: string,
+  items: Array<{ transactionId: string; refundId?: string }>
+): Promise<AdminEtimsBulkReplayResponse> {
+  const res = await fetch(resolveApiUrl('/api/digitax/tenant/bulk-replay'), {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${idToken}`,
+    },
+    body: JSON.stringify({ businessId, items }),
+  });
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    return {
+      success: false,
+      results: [],
+      error: body?.error || `Bulk replay failed (${res.status})`,
+    };
+  }
+  return {
+    success: Boolean(body?.success),
+    results: Array.isArray(body?.results) ? body.results : [],
+    summary: body?.summary,
   };
 }

@@ -31,7 +31,6 @@ import {
 } from '../utils/etimsDisplay';
 import {
   maskPhoneNumber,
-  maskKraPin,
   isPlaceholderOrRepeatedKraPin,
 } from '../utils/privacyAndKraSecurity';
 import {
@@ -305,6 +304,10 @@ export const ReceiptModal: React.FC = () => {
         (displayReceipt.totalRefunded && displayReceipt.totalRefunded > 0))
   );
   const etims = displayReceipt?.etimsData;
+  const buyerKraPin = etims?.customerTin?.trim() || '';
+  const buyerLegalName =
+    etims?.customerName?.trim() || displayReceipt?.customerName?.trim() || '';
+  const isB2BTaxInvoice = Boolean(buyerKraPin);
   const isEtimsVerified = Boolean(!isDemoReceipt && isTransactionEtimsVerified(etims));
   const isEtimsFailed = Boolean(!isDemoReceipt && etims?.status === 'FAILED');
   const showEtimsSection = shouldShowSaleEtimsInfo(etims, etimsRelayEnabled, isDemoReceipt);
@@ -563,6 +566,17 @@ export const ReceiptModal: React.FC = () => {
                 {receiptLayout.headerNote}
               </p>
             )}
+
+            {isB2BTaxInvoice && (
+              <div className="pt-2 mt-1 border-t border-dashed border-slate-300 text-center">
+                <div className="font-sans text-xs font-black tracking-widest uppercase text-slate-900">
+                  TAX INVOICE
+                </div>
+                <div className="text-[9px] font-sans font-semibold text-slate-500 tracking-wide">
+                  B2B Input VAT · Buyer KRA PIN Attached
+                </div>
+              </div>
+            )}
           </div>
 
           {/* Meta Details */}
@@ -611,26 +625,32 @@ export const ReceiptModal: React.FC = () => {
               </span>
             </div>
 
-            {/* Customer Account Details & Loyalty Balance if assigned */}
-            {displayReceipt.customerName && (
+            {/* Buyer B2B Tax Invoice Details, Customer Account & Loyalty Balance */}
+            {(displayReceipt.customerName || buyerLegalName || buyerKraPin) && (
               <div className="pt-2 mt-1.5 border-t border-slate-200/80 space-y-1.5">
-                <div className="flex justify-between">
-                  <span className="text-slate-500">Customer:</span>
-                  <span className="font-bold text-slate-900">{displayReceipt.customerName}</span>
-                </div>
+                {(buyerLegalName || displayReceipt.customerName) && (
+                  <div className="flex justify-between gap-2">
+                    <span className="text-slate-500 shrink-0">
+                      {isB2BTaxInvoice ? 'Buyer Name:' : 'Customer:'}
+                    </span>
+                    <span className="font-bold text-slate-900 text-right break-words">
+                      {buyerLegalName || displayReceipt.customerName}
+                    </span>
+                  </div>
+                )}
+                {buyerKraPin && (
+                  <div className="flex justify-between gap-2">
+                    <span className="text-slate-500 shrink-0">Buyer KRA PIN:</span>
+                    <span className="font-mono font-bold text-slate-900 tabular-nums">
+                      {buyerKraPin}
+                    </span>
+                  </div>
+                )}
                 {displayReceipt.customerPhone && (
                   <div className="flex justify-between">
                     <span className="text-slate-500">Phone:</span>
                     <span className="font-mono text-slate-700">
                       {maskPhoneNumber(displayReceipt.customerPhone)}
-                    </span>
-                  </div>
-                )}
-                {displayReceipt.etimsData?.customerTin && (
-                  <div className="flex justify-between">
-                    <span className="text-slate-500">Buyer PIN:</span>
-                    <span className="font-mono text-slate-700">
-                      {maskKraPin(displayReceipt.etimsData.customerTin)}
                     </span>
                   </div>
                 )}

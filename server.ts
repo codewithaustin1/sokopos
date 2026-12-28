@@ -11985,6 +11985,12 @@ Extract:
           branchId: credMeta.branchId,
           credentialSource: credMeta.credentialSource,
           maskedApiKey: credMeta.maskedApiKey,
+          customerTin: saleEtims?.customerTin ? String(saleEtims.customerTin) : undefined,
+          customerName: saleEtims?.customerName
+            ? String(saleEtims.customerName)
+            : tx.customerName
+            ? String(tx.customerName)
+            : undefined,
           receiptNumber: String(tx.receiptNumber || tx.id),
           traderInvoiceNumber: String(
             saleEtims?.traderInvoiceNumber || formatTraderInvoiceNumber(String(tx.receiptNumber || tx.id))
@@ -12076,6 +12082,12 @@ Extract:
           branchId: credMeta.branchId,
           credentialSource: credMeta.credentialSource,
           maskedApiKey: credMeta.maskedApiKey,
+          customerTin: saleEtims?.customerTin ? String(saleEtims.customerTin) : undefined,
+          customerName: saleEtims?.customerName
+            ? String(saleEtims.customerName)
+            : tx.customerName
+            ? String(tx.customerName)
+            : undefined,
           receiptNumber: String(tx.receiptNumber || tx.id),
           refundNumber: String(refund.refundNumber || refund.id),
           traderInvoiceNumber: String(
@@ -13125,7 +13137,8 @@ Extract:
         taxPin: configuredTaxPin || tx.etimsData?.taxPin,
         customerTin:
           finalSale?.customer_pin || finalSale?.customer_tin || tx.etimsData?.customerTin,
-        customerName: finalSale?.customer_name || tx.customerName || undefined,
+        customerName:
+          finalSale?.customer_name || tx.etimsData?.customerName || tx.customerName || undefined,
         verifiedAt: isSigned ? new Date().toISOString() : undefined,
         attemptCount,
         lastAttemptAt: attemptIso,
@@ -13565,6 +13578,354 @@ Extract:
       return res.status(500).json({
         success: false,
         error: err?.message || 'Failed to apply eTIMS override.',
+      });
+    }
+  });
+
+  // -------------------------------------------------------------
+  // Tenant-Scoped Merchant eTIMS Retry Queue API
+  // -------------------------------------------------------------
+  const MERCHANT_ETIMS_QUEUE_ROLES = [
+    'business_owner',
+    'manager',
+    'accountant',
+    'supervisor',
+    'super_admin',
+  ] as const;
+
+  app.get('/api/digitax/tenant/outbox', async (req, res) => {
+    try {
+      const caller = await requireVerifiedCaller(req, res);
+      if (!caller) return;
+
+      const businessId = String(req.query?.businessId || '').trim();
+      if (!/^[a-zA-Z0-9_.\-]{2,128}$/.test(businessId)) {
+        return res.status(400).json({
+          success: false,
+          items: [],
+          tenants: [],
+          error: 'Valid businessId query parameter is required.',
+        });
+      }
+
+      const access = await verifyTenantCallerAccess(
+        caller,
+        businessId,
+        true,
+        MERCHANT_ETIMS_QUEUE_ROLES
+      );
+      if (!access.allowed || !access.bizDoc) {
+        const status = access.reason === 'store_not_synced' ? 404 : 403;
+        return res.status(status).json({
+          success: false,
+          items: [],
+          tenants: [],
+          error:
+            access.reason === 'demo_store'
+              ? 'Demo sandbox stores do not transmit live KRA eTIMS invoices.'
+              : 'Manager or owner privileges for this store are required to view the eTIMS retry queue.',
+        });
+      }
+
+      const [txDocs, locDocs, digitaxVault] = await Promise.all([
+        queryFirestoreDocsWithToken('transactions', 'businessId', businessId, 500, caller.bearerToken).catch(
+          () => []
+        ),
+        queryFirestoreDocsWithToken('locations', 'businessId', businessId, 100, caller.bearerToken).catch(
+          () => []
+        ),
+        hydrateDigitaxCredentialsForBusiness(businessId, caller.bearerToken, true).catch(() =>
+          loadDigitaxCredentialsVault()
+        ),
+      ]);
+
+      const bizMap = new Map<string, Record<string, any>>();
+      bizMap.set(businessId, access.bizDoc);
+      const locMap = new Map<string, Record<string, any>>();
+      for (const loc of locDocs) {
+        if (loc?.id) locMap.set(String(loc.id), loc);
+      }
+
+      const sortedTxDocs = [...txDocs].sort((a, b) => {
+        const ta = new Date(a?.timestamp || 0).getTime() || 0;
+        const tb = new Date(b?.timestamp || 0).getTime() || 0;
+        return tb - ta;
+      });
+
+      const payload = buildEtimsOutboxRecords(sortedTxDocs, bizMap, digitaxVault, locMap);
+      return res.json({ success: true, ...payload });
+    } catch (err: any) {
+      console.error('Error in GET /api/digitax/tenant/outbox:', err);
+      return res.status(500).json({
+        success: false,
+        items: [],
+        tenants: [],
+        error: err?.message || 'Failed to load store eTIMS retry queue.',
+      });
+    }
+  });
+
+  app.post('/api/digitax/tenant/poll', async (req, res) => {
+    try {
+      const caller = await requireVerifiedCaller(req, res);
+      if (!caller) return;
+
+      const transactionId = String(req.body?.transactionId || '').trim();
+      const refundId = req.body?.refundId ? String(req.body.refundId).trim() : undefined;
+      if (!/^[a-zA-Z0-9_.\-]{1,128}$/.test(transactionId)) {
+        return res.status(400).json({ success: false, error: 'Valid transactionId is required.' });
+      }
+      if (refundId && !/^[a-zA-Z0-9_.\-]{1,128}$/.test(refundId)) {
+        return res.status(400).json({ success: false, error: 'Invalid refundId format.' });
+      }
+
+      const tx = await getFirestoreDoc('transactions', transactionId, caller.bearerToken);
+      if (!tx || !tx.businessId) {
+        return res.status(404).json({ success: false, error: 'Transaction not found.' });
+      }
+
+      const access = await verifyTenantCallerAccess(
+        caller,
+        String(tx.businessId),
+        true,
+        MERCHANT_ETIMS_QUEUE_ROLES
+      );
+      if (!access.allowed) {
+        return res.status(403).json({
+          success: false,
+          error: 'Manager or owner privileges for this store are required to poll eTIMS status.',
+        });
+      }
+
+      const result = await pollDigitaxForAdmin({
+        tx,
+        refundId,
+        biz: access.bizDoc,
+        bearerToken: caller.bearerToken,
+      });
+
+      return res.status(result.httpStatus).json({
+        success: result.ok,
+        ...result,
+      });
+    } catch (err: any) {
+      console.error('Error in POST /api/digitax/tenant/poll:', err);
+      return res.status(500).json({
+        success: false,
+        error: err?.message || 'Failed to poll Digitax eTIMS status.',
+      });
+    }
+  });
+
+  app.post('/api/digitax/tenant/retry', async (req, res) => {
+    try {
+      const caller = await requireVerifiedCaller(req, res);
+      if (!caller) return;
+
+      const transactionId = String(req.body?.transactionId || '').trim();
+      const refundId = req.body?.refundId ? String(req.body.refundId).trim() : undefined;
+      if (!/^[a-zA-Z0-9_.\-]{1,128}$/.test(transactionId)) {
+        return res.status(400).json({ success: false, error: 'Valid transactionId is required.' });
+      }
+      if (refundId && !/^[a-zA-Z0-9_.\-]{1,128}$/.test(refundId)) {
+        return res.status(400).json({ success: false, error: 'Invalid refundId format.' });
+      }
+
+      const tx = await getFirestoreDoc('transactions', transactionId, caller.bearerToken);
+      if (!tx || !tx.businessId) {
+        return res.status(404).json({ success: false, error: 'Transaction not found.' });
+      }
+
+      const access = await verifyTenantCallerAccess(
+        caller,
+        String(tx.businessId),
+        true,
+        MERCHANT_ETIMS_QUEUE_ROLES
+      );
+      if (!access.allowed) {
+        return res.status(403).json({
+          success: false,
+          error: 'Manager or owner privileges for this store are required to retry eTIMS invoices.',
+        });
+      }
+
+      const biz = access.bizDoc;
+      const hasBuyerPinEdit = req.body?.customerTin !== undefined;
+      const hasBuyerNameEdit = req.body?.customerName !== undefined;
+
+      if (!refundId && (hasBuyerPinEdit || hasBuyerNameEdit) && tx.etimsData?.status !== 'COMPLETED') {
+        const resolvedCreds = await resolveTenantDigitaxCredentials({
+          businessId: String(tx.businessId),
+          locationId: tx.locationId ? String(tx.locationId) : undefined,
+          bizDoc: biz,
+          preferredBearerToken: caller.bearerToken,
+        });
+        const env = resolvedCreds.environment;
+        let nextPin = tx.etimsData?.customerTin ? String(tx.etimsData.customerTin) : undefined;
+        if (hasBuyerPinEdit) {
+          const rawPin = String(req.body?.customerTin || '').trim();
+          const pinCheck = validateKraPinStrict(rawPin, {
+            required: false,
+            allowPlaceholderInSandbox: env === 'sandbox',
+          });
+          if (!pinCheck.isValid) {
+            return res.status(422).json({
+              success: false,
+              code: 'INVALID_BUYER_KRA_PIN',
+              error:
+                pinCheck.reason ||
+                'Buyer KRA PIN must be 11 characters (letter A/P + 9 digits + letter, e.g. P051234567X).',
+            });
+          }
+          nextPin = pinCheck.normalized || undefined;
+        }
+        const nextName = hasBuyerNameEdit
+          ? String(req.body?.customerName || '').trim().slice(0, 120) || undefined
+          : tx.etimsData?.customerName;
+
+        const patchedBaseEtims: Record<string, any> = {
+          ...(tx.etimsData || {}),
+          traderInvoiceNumber:
+            tx.etimsData?.traderInvoiceNumber ||
+            formatTraderInvoiceNumber(String(tx.receiptNumber || tx.id)),
+          status: tx.etimsData?.status || 'FAILED',
+          attemptCount: Number(tx.etimsData?.attemptCount || 0),
+          isPartnerVerified: Boolean(tx.etimsData?.isPartnerVerified),
+        };
+        if (nextPin) patchedBaseEtims.customerTin = nextPin;
+        else delete patchedBaseEtims.customerTin;
+
+        if (nextName) patchedBaseEtims.customerName = nextName;
+        else delete patchedBaseEtims.customerName;
+
+        tx.etimsData = patchedBaseEtims;
+      }
+
+      const result = await retryDigitaxForAdmin({
+        tx,
+        refundId,
+        biz,
+        bearerToken: caller.bearerToken,
+      });
+
+      return res.status(result.httpStatus).json({
+        success: result.ok,
+        ...result,
+      });
+    } catch (err: any) {
+      console.error('Error in POST /api/digitax/tenant/retry:', err);
+      return res.status(500).json({
+        success: false,
+        error: err?.message || 'Failed to retry Digitax eTIMS submission.',
+      });
+    }
+  });
+
+  app.post('/api/digitax/tenant/bulk-replay', async (req, res) => {
+    try {
+      const caller = await requireVerifiedCaller(req, res);
+      if (!caller) return;
+
+      const businessId = String(req.body?.businessId || '').trim();
+      if (!/^[a-zA-Z0-9_.\-]{2,128}$/.test(businessId)) {
+        return res.status(400).json({ success: false, error: 'Valid businessId is required.' });
+      }
+
+      const access = await verifyTenantCallerAccess(
+        caller,
+        businessId,
+        true,
+        MERCHANT_ETIMS_QUEUE_ROLES
+      );
+      if (!access.allowed) {
+        return res.status(403).json({
+          success: false,
+          error: 'Manager or owner privileges for this store are required for bulk eTIMS replay.',
+        });
+      }
+
+      const rawItems = Array.isArray(req.body?.items) ? req.body.items : [];
+      if (rawItems.length === 0) {
+        return res.status(400).json({ success: false, error: 'At least one outbox item is required.' });
+      }
+      if (rawItems.length > 50) {
+        return res.status(400).json({
+          success: false,
+          error: 'Bulk replay batches are limited to 50 items per request.',
+        });
+      }
+
+      const normalizedRequests: Array<{ transactionId: string; refundId?: string }> = [];
+      for (const entry of rawItems) {
+        const transactionId = String(entry?.transactionId || '').trim();
+        const refundId = entry?.refundId ? String(entry.refundId).trim() : undefined;
+        if (!/^[a-zA-Z0-9_.\-]{1,128}$/.test(transactionId)) continue;
+        if (refundId && !/^[a-zA-Z0-9_.\-]{1,128}$/.test(refundId)) continue;
+        normalizedRequests.push({ transactionId, refundId });
+      }
+
+      const saleQueue = normalizedRequests.filter((r) => !r.refundId);
+      const creditNoteQueue = normalizedRequests.filter((r) => Boolean(r.refundId));
+      const orderedQueue = [...saleQueue, ...creditNoteQueue];
+
+      const results: Array<Record<string, any>> = [];
+      for (const reqItem of orderedQueue) {
+        const tx = await getFirestoreDoc('transactions', reqItem.transactionId, caller.bearerToken);
+        if (!tx || String(tx.businessId || '') !== businessId) {
+          results.push({
+            transactionId: reqItem.transactionId,
+            refundId: reqItem.refundId,
+            kind: reqItem.refundId ? 'credit_note' : 'sale',
+            ok: false,
+            status: 'FAILED',
+            message: !tx
+              ? 'Transaction document not found in Firestore.'
+              : 'Cross-tenant access denied for transaction.',
+          });
+          continue;
+        }
+
+        const outcome = await retryDigitaxForAdmin({
+          tx,
+          refundId: reqItem.refundId,
+          biz: access.bizDoc,
+          bearerToken: caller.bearerToken,
+        });
+
+        results.push({
+          transactionId: reqItem.transactionId,
+          refundId: reqItem.refundId,
+          businessId,
+          businessName: access.bizDoc?.name ? String(access.bizDoc.name) : businessId,
+          receiptNumber: String(tx.receiptNumber || tx.id),
+          kind: reqItem.refundId ? 'credit_note' : 'sale',
+          ok: outcome.ok,
+          status: outcome.status || 'FAILED',
+          message: outcome.message || outcome.error || 'Replay completed',
+          beforeValue: outcome.beforeValue || null,
+          afterValue: outcome.afterValue || null,
+        });
+      }
+
+      const completedCount = results.filter((r) => r.status === 'COMPLETED').length;
+      const pendingCount = results.filter((r) => r.status === 'PENDING').length;
+      const failedCount = results.filter((r) => !r.ok || r.status === 'FAILED').length;
+
+      return res.json({
+        success: true,
+        results,
+        summary: {
+          processed: results.length,
+          completedCount,
+          pendingCount,
+          failedCount,
+        },
+      });
+    } catch (err: any) {
+      console.error('Error in POST /api/digitax/tenant/bulk-replay:', err);
+      return res.status(500).json({
+        success: false,
+        error: err?.message || 'Store bulk eTIMS replay failed.',
       });
     }
   });

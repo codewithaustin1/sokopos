@@ -66,6 +66,9 @@ export type ProcessPaymentDetails = {
   splitBreakdown?: SplitPaymentTender[];
   c2bTransId?: string;
   deferReceiptModal?: boolean;
+  buyerKraPin?: string;
+  buyerLegalName?: string;
+  saveBuyerKraPinToCustomer?: boolean;
 };
 
 export type SettleCartWithC2BOptions = {

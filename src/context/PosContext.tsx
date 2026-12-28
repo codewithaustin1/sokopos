@@ -207,6 +207,7 @@ import {
   roundCurrency2,
   sanitizeKraPinForFirestore,
 } from '../utils/etimsFiscalMapper';
+import { isEtimsRelayEnabled } from '../utils/etimsDisplay';
 import { buildShiftSummarySnapshotFromShift } from '../utils/shiftSummaryFormatter';
 import {
   receiveGrnOnServer,
@@ -652,6 +653,9 @@ interface PosContextType {
   setIsBusinessSettingsOpen: (open: boolean) => void;
   businessSettingsDefaultTab: 'profile' | 'branches' | 'billing' | 'settlement' | 'tax' | 'loyalty' | 'pricing' | 'accounts' | 'credentials' | 'appearance' | 'hardware' | 'reset';
   openBusinessSettings: (initialTab?: 'profile' | 'branches' | 'billing' | 'settlement' | 'tax' | 'loyalty' | 'pricing' | 'accounts' | 'credentials' | 'appearance' | 'hardware' | 'reset') => void;
+  shouldFocusEtimsQueue: boolean;
+  openEtimsRetryQueue: () => void;
+  clearFocusEtimsQueue: () => void;
   updateActiveUserCredentials: (newPin?: string, newUsername?: string) => Promise<boolean>;
 
   // Pricing Architecture, Package Tiers & Entitlement Enforcement
@@ -1156,7 +1160,24 @@ interface PosContextType {
     supervisorOverrideReason?: string;
     transactionOverride?: Transaction;
   }) => Promise<{ success: boolean; refundRecord?: RefundRecord; error?: string }>;
-  retryTransactionEtims: (txId: string) => Promise<boolean>;
+  etimsAttentionStats: {
+    failedCount: number;
+    pendingCount: number;
+    waitingSaleCount: number;
+    totalAttention: number;
+  };
+  patchTransactionEtimsInState: (
+    txId: string,
+    patch: {
+      etimsData?: DigitaxEtimsData;
+      refundId?: string;
+      refundCreditNote?: DigitaxCreditNoteData;
+    }
+  ) => void;
+  retryTransactionEtims: (
+    txId: string,
+    options?: { customerTin?: string; customerName?: string }
+  ) => Promise<boolean>;
   retryRefundCreditNote: (txId: string, refundId: string) => Promise<boolean>;
   isReturnsModalOpen: boolean;
   selectedReturnTx: Transaction | null;
@@ -9504,6 +9525,47 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     return allTransactions.filter((tx) => tx.businessId === activeBusinessId);
   }, [allTransactions, activeBusinessId]);
 
+  const etimsAttentionStats = useMemo(() => {
+    const isDemo = Boolean(currentUser?.isDemoSession || isDemoBusinessId(activeBusinessId));
+    const relayEnabled = isEtimsRelayEnabled(currentBusiness?.taxSettings);
+    if (isDemo || !relayEnabled) {
+      return { failedCount: 0, pendingCount: 0, waitingSaleCount: 0, totalAttention: 0 };
+    }
+    let failedCount = 0;
+    let pendingCount = 0;
+    let waitingSaleCount = 0;
+    for (const tx of transactions) {
+      const saleStatus = tx.etimsData?.status;
+      if (saleStatus === 'FAILED') {
+        failedCount += 1;
+      } else if (saleStatus === 'PENDING') {
+        pendingCount += 1;
+      }
+      const parentSaleReady = Boolean(
+        tx.etimsData?.saleId || tx.etimsData?.cuInvoiceNumber !== undefined || saleStatus === 'COMPLETED'
+      );
+      if (Array.isArray(tx.refunds)) {
+        for (const refund of tx.refunds) {
+          const cnStatus = refund.etimsCreditNote?.status;
+          if (!cnStatus || cnStatus === 'COMPLETED') continue;
+          if (!parentSaleReady) {
+            waitingSaleCount += 1;
+          } else if (cnStatus === 'FAILED') {
+            failedCount += 1;
+          } else if (cnStatus === 'PENDING') {
+            pendingCount += 1;
+          }
+        }
+      }
+    }
+    return {
+      failedCount,
+      pendingCount,
+      waitingSaleCount,
+      totalAttention: failedCount + pendingCount + waitingSaleCount,
+    };
+  }, [transactions, activeBusinessId, currentUser?.isDemoSession, currentBusiness?.taxSettings]);
+
   // 11. Multi-Tenant Sync Logs Store (persisted in IndexedDB)
   const [allSyncLogs, setAllSyncLogs] = useState<SyncLogEvent[]>(INITIAL_SYNC_LOGS);
 
@@ -12521,7 +12583,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
   const transmitSaleToDigitax = useCallback(
     async (
       tx: Transaction,
-      options: { buyerPin?: string; fromOutbox?: boolean } = {}
+      options: { buyerPin?: string; buyerName?: string; fromOutbox?: boolean } = {}
     ): Promise<OutboxDispatchResult> => {
       const latestTx = allTransactionsRef.current.find((t) => t.id === tx.id) || tx;
       if (isDemoBusinessId(latestTx.businessId)) {
@@ -12622,12 +12684,21 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
 
           persistRegisteredDigitaxProducts(registeredProducts);
 
+          const effectiveBuyerPin = options.buyerPin || latestTx.etimsData?.customerTin;
+          const effectiveBuyerName =
+            options.buyerName?.trim() ||
+            latestTx.etimsData?.customerName?.trim() ||
+            latestTx.customerName?.trim() ||
+            undefined;
           const payload = digitaxService.mapTransactionToEtims({
-            tx: latestTx,
+            tx: {
+              ...latestTx,
+              ...(effectiveBuyerName ? { customerName: effectiveBuyerName } : {}),
+            },
             productsCatalog: catalog,
             resolvedItemIdsByProductId,
             taxSettings: biz?.taxSettings,
-            buyerPin: options.buyerPin || latestTx.etimsData?.customerTin,
+            buyerPin: effectiveBuyerPin,
           });
 
           let saleResp;
@@ -12699,7 +12770,12 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
               latestTx.etimsData?.customerTin,
             { clearInvalidWithEmptyString: true }
           ),
-          customerName: finalSale?.customer_name || latestTx.customerName || undefined,
+          customerName:
+            finalSale?.customer_name ||
+            options.buyerName?.trim() ||
+            latestTx.etimsData?.customerName ||
+            latestTx.customerName ||
+            undefined,
           verifiedAt: isSigned ? new Date().toISOString() : undefined,
           attemptCount,
           lastAttemptAt: attemptIso,
@@ -13128,8 +13204,42 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     [transmitSaleToDigitax, transmitCreditNoteToDigitax]
   );
 
+  const patchTransactionEtimsInState = useCallback(
+    (
+      txId: string,
+      patch: {
+        etimsData?: DigitaxEtimsData;
+        refundId?: string;
+        refundCreditNote?: DigitaxCreditNoteData;
+      }
+    ) => {
+      const applyUpdate = (tx: Transaction): Transaction => {
+        if (tx.id !== txId) return tx;
+        let nextTx = { ...tx };
+        if (patch.etimsData) {
+          nextTx.etimsData = patch.etimsData;
+          if (patch.etimsData.customerName && !nextTx.customerName) {
+            nextTx.customerName = patch.etimsData.customerName;
+          }
+        }
+        if (patch.refundId && patch.refundCreditNote && Array.isArray(nextTx.refunds)) {
+          nextTx.refunds = nextTx.refunds.map((r) =>
+            r.id === patch.refundId ? { ...r, etimsCreditNote: patch.refundCreditNote } : r
+          );
+        }
+        return nextTx;
+      };
+      setAllTransactions((prev) => prev.map(applyUpdate));
+      setActiveReceipt((prev) => (prev && prev.id === txId ? applyUpdate(prev) : prev));
+    },
+    []
+  );
+
   const retryTransactionEtims = useCallback(
-    async (txId: string): Promise<boolean> => {
+    async (
+      txId: string,
+      options?: { customerTin?: string; customerName?: string }
+    ): Promise<boolean> => {
       if (!isOnlineRef.current) {
         showToast('Terminal is offline. Sale will fiscalize automatically when back online.', 'error');
         return false;
@@ -13143,7 +13253,44 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         showToast('Demo sandbox receipts do not transmit to live KRA servers.', 'info');
         return false;
       }
-      const res = await transmitSaleToDigitax(tx, { buyerPin: tx.etimsData?.customerTin });
+      let targetTx = tx;
+      let buyerPinOverride = tx.etimsData?.customerTin;
+      let buyerNameOverride = tx.etimsData?.customerName || tx.customerName || undefined;
+
+      if (options?.customerTin !== undefined || options?.customerName !== undefined) {
+        const cleanTin =
+          options.customerTin !== undefined
+            ? sanitizeKraPinForFirestore(options.customerTin, { clearInvalidWithEmptyString: true })
+            : buyerPinOverride;
+        const cleanName =
+          options.customerName !== undefined
+            ? options.customerName.trim() || undefined
+            : buyerNameOverride;
+
+        buyerPinOverride = cleanTin || undefined;
+        buyerNameOverride = cleanName;
+        const patchedEtims: DigitaxEtimsData = {
+          ...(tx.etimsData || {
+            traderInvoiceNumber: formatTraderInvoiceNumber(tx.receiptNumber),
+            status: 'PENDING',
+            attemptCount: 0,
+            isPartnerVerified: false,
+          }),
+          customerTin: cleanTin || undefined,
+          customerName: cleanName,
+        };
+        targetTx = {
+          ...tx,
+          customerName: tx.customerName || cleanName || null,
+          etimsData: patchedEtims,
+        };
+        patchTransactionEtimsInState(tx.id, { etimsData: patchedEtims });
+      }
+
+      const res = await transmitSaleToDigitax(targetTx, {
+        buyerPin: buyerPinOverride,
+        buyerName: buyerNameOverride,
+      });
       if (res.status === 'acked') {
         soundFx.playSuccess();
         showToast(`Receipt ${tx.receiptNumber} verified & signed with KRA eTIMS!`, 'success');
@@ -13157,7 +13304,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       );
       return false;
     },
-    [transmitSaleToDigitax, showToast, soundFx]
+    [transmitSaleToDigitax, patchTransactionEtimsInState, showToast, soundFx]
   );
 
   const retryRefundCreditNote = useCallback(
@@ -13408,19 +13555,47 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     const configuredTaxPin = sanitizeKraPinForFirestore(
       currentBusiness?.taxSettings?.taxNumber || currentBusiness?.taxNumber
     );
-    const sanitizedCustomerTin = sanitizeKraPinForFirestore(customer?.kraPin);
+    const rawBuyerKraPin =
+      details.buyerKraPin !== undefined ? details.buyerKraPin : customer?.kraPin;
+    const sanitizedCustomerTin = sanitizeKraPinForFirestore(rawBuyerKraPin);
+    const resolvedBuyerLegalName =
+      (details.buyerLegalName && details.buyerLegalName.trim()) ||
+      customer?.name ||
+      undefined;
+    const effectiveReceiptCustomerName =
+      customer?.name || (details.buyerLegalName && details.buyerLegalName.trim()) || null;
+
     const initialEtimsData: DigitaxEtimsData | undefined = shouldAutoTransmitEtims
       ? {
           traderInvoiceNumber: traderInvNum,
           taxPin: configuredTaxPin,
           customerTin: sanitizedCustomerTin,
-          customerName: customer?.name || undefined,
+          customerName: resolvedBuyerLegalName,
           status: isSandboxEtims ? 'COMPLETED' : 'PENDING',
           attemptCount: 0,
           ...(isSandboxEtims ? { verifiedAt: new Date().toISOString() } : {}),
           isPartnerVerified: false,
         }
+      : sanitizedCustomerTin
+      ? {
+          traderInvoiceNumber: traderInvNum,
+          taxPin: configuredTaxPin,
+          customerTin: sanitizedCustomerTin,
+          customerName: resolvedBuyerLegalName,
+          status: 'PENDING',
+          attemptCount: 0,
+          isPartnerVerified: false,
+        }
       : undefined;
+
+    if (
+      details.saveBuyerKraPinToCustomer &&
+      customer &&
+      sanitizedCustomerTin &&
+      sanitizedCustomerTin !== customer.kraPin
+    ) {
+      void updateCustomer(customer.id, { kraPin: sanitizedCustomerTin });
+    }
 
     const clientTransactionId = `tx-${Date.now()}-${randSuffix.toLowerCase()}`;
     const paymentDetailsCleaned: Record<string, any> = {
@@ -13429,6 +13604,9 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       roundingDifference: guardrail.roundingDifference,
     };
     delete paymentDetailsCleaned.c2bTransId;
+    delete paymentDetailsCleaned.buyerKraPin;
+    delete paymentDetailsCleaned.buyerLegalName;
+    delete paymentDetailsCleaned.saveBuyerKraPinToCustomer;
 
     const atomicPayload: AtomicSaleCommitRequest = {
       businessId: activeBusinessId,
@@ -13439,7 +13617,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       cashierName: currentCashier.name,
       shiftId: activeShift ? activeShift.id : undefined,
       customerId: customer?.id || null,
-      customerName: customer?.name || null,
+      customerName: effectiveReceiptCustomerName,
       customerPhone: customer?.phone || null,
       paymentMethod,
       paymentDetails: paymentDetailsCleaned,
@@ -13544,7 +13722,10 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
 
         if (!isSandboxEtims && shouldAutoTransmitEtims) {
           if (auth.currentUser) {
-            void transmitSaleToDigitax(committedTx, { buyerPin: customer?.kraPin });
+            void transmitSaleToDigitax(committedTx, {
+              buyerPin: sanitizedCustomerTin,
+              buyerName: resolvedBuyerLegalName,
+            });
           } else {
             void queueMutationToOutbox({
               businessId: activeBusinessId,
@@ -13554,7 +13735,8 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
               payload: {
                 transactionId: committedTx.id,
                 receiptNumber: committedTx.receiptNumber,
-                buyerPin: customer?.kraPin,
+                buyerPin: sanitizedCustomerTin,
+                buyerName: resolvedBuyerLegalName,
                 reason: 'PIN terminal queued KRA fiscalization',
                 tx: committedTx,
               },
@@ -13655,7 +13837,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       cashierId: currentCashier.id,
       cashierName: currentCashier.name,
       customerId: customer?.id || null,
-      customerName: customer?.name || null,
+      customerName: effectiveReceiptCustomerName,
       customerPhone: customer?.phone || null,
       loyaltyPointsEarned: customer ? loyaltyPointsEarned : undefined,
       loyaltyPointsRedeemed: customer && loyaltyPointsRedeemed > 0 ? loyaltyPointsRedeemed : undefined,
@@ -13780,7 +13962,8 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         payload: {
           transactionId: newTx.id,
           receiptNumber: newTx.receiptNumber,
-          buyerPin: customer?.kraPin,
+          buyerPin: sanitizedCustomerTin,
+          buyerName: resolvedBuyerLegalName,
           reason: 'Terminal offline at checkout',
           tx: newTx,
         },
@@ -19776,6 +19959,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
   // Business Profile Settings & Credential Management
   const [isBusinessSettingsOpen, setIsBusinessSettingsOpen] = useState<boolean>(false);
   const [businessSettingsDefaultTab, setBusinessSettingsDefaultTab] = useState<'profile' | 'branches' | 'billing' | 'settlement' | 'tax' | 'loyalty' | 'pricing' | 'accounts' | 'credentials' | 'appearance' | 'hardware' | 'reset'>('profile');
+  const [shouldFocusEtimsQueue, setShouldFocusEtimsQueue] = useState<boolean>(false);
 
   // Hardware & Auto-Print Preferences (Browser Print Dialog on Checkout) - Scoped Strictly per Tenant
   const [autoPrintReceipt, setAutoPrintReceiptState] = useState<boolean>(() => {
@@ -20085,6 +20269,16 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     setBusinessSettingsDefaultTab(initialTab);
     setIsBusinessSettingsOpen(true);
   };
+
+  const openEtimsRetryQueue = useCallback(() => {
+    setShouldFocusEtimsQueue(true);
+    setBusinessSettingsDefaultTab('tax');
+    setIsBusinessSettingsOpen(true);
+  }, []);
+
+  const clearFocusEtimsQueue = useCallback(() => {
+    setShouldFocusEtimsQueue(false);
+  }, []);
 
   const applyBusinessLocalUpdate = (
     businessId: string,
@@ -21980,6 +22174,9 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         setIsBusinessSettingsOpen,
         businessSettingsDefaultTab,
         openBusinessSettings,
+        shouldFocusEtimsQueue,
+        openEtimsRetryQueue,
+        clearFocusEtimsQueue,
         updateActiveUserCredentials,
 
         pricingTiers,
@@ -22245,6 +22442,8 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         attachSaleToC2BReceipt,
         releaseClaimedC2BReceipt,
         processRefund,
+        etimsAttentionStats,
+        patchTransactionEtimsInState,
         retryTransactionEtims,
         retryRefundCreditNote,
         isReturnsModalOpen,

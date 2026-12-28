@@ -2,7 +2,7 @@ import { jsPDF } from 'jspdf';
 import { Transaction, Location, BusinessHardwareSettings } from '../types';
 import { getItemDiscountedUnitPrice } from './discountUtils';
 import { isTransactionEtimsVerified } from './etimsDisplay';
-import { maskPhoneNumber, maskKraPin } from './privacyAndKraSecurity';
+import { maskPhoneNumber } from './privacyAndKraSecurity';
 import {
   getReceiptLogoMmDimensions,
   resolveReceiptCustomization,
@@ -46,7 +46,13 @@ export function generateReceiptPdf({
   const taxId = businessTaxNumber || location.taxId || 'Unconfigured';
   const currency = location.currency || 'KES';
   const receiptNum = transaction?.receiptNumber || 'RCP-' + Date.now().toString().slice(-6);
-  const fileName = `Receipt_${receiptNum}.pdf`;
+  const buyerKraPin = transaction?.etimsData?.customerTin?.trim() || '';
+  const buyerLegalName =
+    transaction?.etimsData?.customerName?.trim() || transaction?.customerName?.trim() || '';
+  const isB2BTaxInvoice = Boolean(buyerKraPin);
+  const fileName = isB2BTaxInvoice
+    ? `TaxInvoice_${receiptNum}.pdf`
+    : `Receipt_${receiptNum}.pdf`;
   const layout = resolveReceiptCustomization(hardwareSettings);
   const logoDims = getReceiptLogoMmDimensions(layout.logoSize);
   const hasVisibleLogo = Boolean(logoImage?.dataUrl && layout.logoPosition !== 'hidden');
@@ -219,6 +225,11 @@ export function generateReceiptPdf({
     printAligned(hLine, 8, true, layout.headerAlignment);
   }
 
+  if (isB2BTaxInvoice) {
+    y += 1;
+    printCenter('TAX INVOICE', 9.5, true);
+  }
+
   y += 1;
   printDashedLine();
 
@@ -249,13 +260,20 @@ export function generateReceiptPdf({
       (cardParts.length > 0 ? ` (${cardParts.join(' · ')})` : '');
     printRow('Payment:', paymentLabel, 7.5, true);
 
-    if (transaction.customerName) {
-      printRow('Customer:', transaction.customerName, 7.5, true);
+    if (transaction.customerName || buyerLegalName || buyerKraPin) {
+      if (buyerLegalName || transaction.customerName) {
+        printRow(
+          isB2BTaxInvoice ? 'Buyer:' : 'Customer:',
+          buyerLegalName || transaction.customerName || '',
+          7.5,
+          true
+        );
+      }
+      if (buyerKraPin) {
+        printRow('Buyer KRA PIN:', buyerKraPin, 7.5, true);
+      }
       if (transaction.customerPhone) {
         printRow('Phone:', maskPhoneNumber(transaction.customerPhone), 7.5, false);
-      }
-      if (transaction.etimsData?.customerTin) {
-        printRow('Buyer PIN:', maskKraPin(transaction.etimsData.customerTin), 7.5, false);
       }
       if (
         transaction.customerPreviousPoints !== undefined ||

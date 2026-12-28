@@ -1,6 +1,6 @@
 import { Transaction, Location } from '../types';
 import { isTransactionEtimsVerified, isCreditNoteEtimsVerified } from './etimsDisplay';
-import { maskPhoneNumber, maskKraPin } from './privacyAndKraSecurity';
+import { maskPhoneNumber } from './privacyAndKraSecurity';
 import { formatTaxBreakdownLabel, resolveDisplayKraTaxCode } from './taxResolver';
 
 export function formatTransactionReceiptText(
@@ -19,12 +19,18 @@ export function formatTransactionReceiptText(
     .map((l) => l.trim())
     .filter(Boolean);
 
+  const buyerKraPin = transaction.etimsData?.customerTin?.trim() || '';
+  const buyerLegalName =
+    transaction.etimsData?.customerName?.trim() || transaction.customerName?.trim() || '';
+  const isB2BTaxInvoice = Boolean(buyerKraPin);
+
   const lines: string[] = [
     `🧾 ${store.toUpperCase()}`,
     `${location.name}`,
     `${location.address}`,
     `Tel: ${location.phone} | PIN: ${taxId}`,
     ...headerLines,
+    ...(isB2BTaxInvoice ? ['TAX INVOICE (B2B)'] : []),
     '----------------------------------------',
     `Receipt: ${transaction.receiptNumber}`,
     `Date: ${dateStr}`,
@@ -49,14 +55,14 @@ export function formatTransactionReceiptText(
       ].filter(Boolean);
       return cardParts.length > 0 ? ` (${cardParts.join(' · ')})` : '';
     })()}`,
-    ...(transaction.customerName
+    ...(transaction.customerName || buyerLegalName || buyerKraPin
       ? [
-          `Customer: ${transaction.customerName}`,
+          ...(buyerLegalName || transaction.customerName
+            ? [`${isB2BTaxInvoice ? 'Buyer' : 'Customer'}: ${buyerLegalName || transaction.customerName}`]
+            : []),
+          ...(buyerKraPin ? [`Buyer KRA PIN: ${buyerKraPin}`] : []),
           ...(transaction.customerPhone
             ? [`Phone: ${maskPhoneNumber(transaction.customerPhone)}`]
-            : []),
-          ...(transaction.etimsData?.customerTin
-            ? [`Buyer PIN: ${maskKraPin(transaction.etimsData.customerTin)}`]
             : []),
           ...(transaction.customerPreviousPoints !== undefined ||
           transaction.customerCurrentPoints !== undefined ||

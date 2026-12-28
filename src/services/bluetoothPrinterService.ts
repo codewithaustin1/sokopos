@@ -157,6 +157,12 @@ class BluetoothPrinterService {
         if (line.trim()) printData += line.trim() + '\n';
       }
     }
+    const buyerKraPin = transaction.etimsData?.customerTin?.trim() || '';
+    const buyerLegalName =
+      transaction.etimsData?.customerName?.trim() || transaction.customerName?.trim() || '';
+    if (buyerKraPin) {
+      printData += COMMANDS.ALIGN_CENTER + COMMANDS.BOLD_ON + 'TAX INVOICE\n' + COMMANDS.BOLD_OFF;
+    }
     printData += COMMANDS.ALIGN_LEFT;
     printData += '-'.repeat(charWidth) + '\n';
 
@@ -167,8 +173,11 @@ class BluetoothPrinterService {
     printData += `Terminal: ${transaction.terminalName}\n`;
     printData += `Payment: ${transaction.paymentMethod.replace(/_/g, ' ').toUpperCase()}\n`;
     
-    if (transaction.customerName) {
-      printData += `Customer: ${transaction.customerName}\n`;
+    if (buyerLegalName || transaction.customerName) {
+      printData += `${buyerKraPin ? 'Buyer' : 'Customer'}: ${buyerLegalName || transaction.customerName}\n`;
+    }
+    if (buyerKraPin) {
+      printData += `Buyer KRA PIN: ${buyerKraPin}\n`;
     }
     
     printData += '-'.repeat(charWidth) + '\n';

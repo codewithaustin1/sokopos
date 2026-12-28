@@ -11,14 +11,30 @@ import type {
 import { getItemDiscountedUnitPrice } from './discountUtils';
 import { resolveDynamicTaxRate } from './taxResolver';
 import { KRA_PIN_REGEX, validateKraPinStrict } from './privacyAndKraSecurity';
+import {
+  KRA_ITEM_CLASSIFICATIONS,
+  KRA_ITEM_CLASSIFICATION_BY_CODE,
+  KRA_QUICK_PRESET_CODES,
+  getKraItemClassification,
+  searchKraItemClassifications,
+  type KraItemClassificationEntry,
+} from '../data/kraItemClassifications';
+
+export {
+  KRA_ITEM_CLASSIFICATIONS,
+  KRA_ITEM_CLASSIFICATION_BY_CODE,
+  getKraItemClassification,
+  searchKraItemClassifications,
+  type KraItemClassificationEntry,
+};
 
 export const VALID_KRA_TAX_CODES: readonly KraTaxTypeCode[] = ['A', 'B', 'C', 'D', 'E'] as const;
 export const VALID_CREDIT_NOTE_REASONS = ['01', '02', '03', '04', '05', '06'] as const;
 export type KraCreditNoteReasonCode = (typeof VALID_CREDIT_NOTE_REASONS)[number];
 
 /**
- * Valid 10-digit KRA/DigiTax Kenya v2 UNSPSC item_class_code fallback
- * (replaces legacy 8-digit header code "50202300" which DigiTax v2 rejects).
+ * Valid KRA/DigiTax Kenya v2 UNSPSC item_class_code fallback
+ * (replaces legacy header code "50202300" which DigiTax v2 rejects).
  */
 export const DEFAULT_KRA_ITEM_CLASS_CODE = '5059690800';
 export const LEGACY_INVALID_KRA_ITEM_CLASS_CODES = new Set(['50202300']);
@@ -26,30 +42,36 @@ export const LEGACY_INVALID_KRA_ITEM_CLASS_CODES = new Set(['50202300']);
 export interface KraItemClassOption {
   code: string;
   label: string;
+  level?: 1 | 2 | 3 | 4;
+  mainCategory?: string;
 }
 
-export const KRA_ITEM_CLASS_CODE_OPTIONS: readonly KraItemClassOption[] = [
-  { code: '5059690800', label: 'General Retail / Finished Goods (Default)' },
-  { code: '9901000000', label: 'Goods (KRA General)' },
-  { code: '9902000000', label: 'Services (KRA General)' },
-  { code: '9901100000', label: 'Exempt Goods' },
-  { code: '9901200000', label: 'Zero-Rated Goods' },
-  { code: '9902200000', label: 'Zero-Rated Services' },
-  { code: '5000000000', label: 'Food, Beverage & Tobacco' },
-  { code: '5013170000', label: 'Dairy & Fresh Milk Products' },
-  { code: '5018190000', label: 'Bread, Flour & Bakery Goods' },
-  { code: '5020220000', label: 'Soft Drinks, Water & Juices' },
-  { code: '5110000000', label: 'Pharmacy, Medicine & Healthcare' },
-  { code: '5310000000', label: 'Clothing & Apparel' },
-  { code: '5313160000', label: 'Personal Care, Soap & Cosmetics' },
-  { code: '3011160000', label: 'Hardware, Cement & Building Materials' },
-  { code: '4321000000', label: 'Electronics, Phones & Computers' },
-  { code: '4412000000', label: 'Stationery & Office Supplies' },
-  { code: '1510150000', label: 'Fuel, Gas & Lubricants' },
-  { code: '1017000000', label: 'Agricultural Inputs & Fertilizers' },
-  { code: '8116000000', label: 'IT & Software Services' },
-  { code: '7210000000', label: 'Repair, Maintenance & Labour Services' },
-] as const;
+/**
+ * Curated high-frequency 8-digit KRA eTIMS classification presets
+ * backed directly by the verified 1,000-code DigiTax Kenya CSV.
+ */
+export const KRA_ITEM_CLASS_CODE_OPTIONS: readonly KraItemClassOption[] = KRA_QUICK_PRESET_CODES.map(
+  (code) => {
+    const entry = KRA_ITEM_CLASSIFICATION_BY_CODE.get(code);
+    return {
+      code,
+      label: entry?.name || code,
+      level: entry?.level,
+      mainCategory: entry?.mainCategory,
+    };
+  }
+);
+
+export function getKraItemClassLabel(code?: string | null): string {
+  const cleaned = normalizeKraItemClassCode(code);
+  if (!cleaned) return '';
+  const exact = KRA_ITEM_CLASSIFICATION_BY_CODE.get(cleaned);
+  if (exact) return exact.name;
+  if (cleaned === DEFAULT_KRA_ITEM_CLASS_CODE) {
+    return 'General Retail / Finished Goods (Default)';
+  }
+  return '';
+}
 
 export interface KraItemTypeOption {
   code: KraItemTypeCode;
@@ -563,6 +585,7 @@ export function buildDigitaxSalePayload(params: {
     paymentMethod: PaymentMethod | string;
     paymentDetails?: { splitBreakdown?: SplitPaymentTender[] };
     customerName?: string | null;
+    etimsData?: { customerTin?: string; customerName?: string };
     items: CartItem[];
   };
   productsCatalog: Product[];
@@ -663,7 +686,7 @@ export function buildDigitaxSalePayload(params: {
     invoice_status_code: '02',
     customer_pin: validBuyerPin,
     customer_tin: validBuyerPin,
-    customer_name: tx.customerName?.trim() || undefined,
+    customer_name: tx.etimsData?.customerName?.trim() || tx.customerName?.trim() || undefined,
     pricing_type: pricingType,
     expected_total: roundCurrency2(tx.total),
     rounding_adjustment: roundCurrency2(tx.roundingAmount || 0),

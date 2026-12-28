@@ -12,7 +12,6 @@ import {
   Loader2,
   AlertCircle,
   RotateCcw,
-  Search,
   ChevronDown,
   ChevronUp,
 } from 'lucide-react';
@@ -21,7 +20,6 @@ import {
   DEFAULT_KRA_ITEM_CLASS_CODE,
   getExpectedTaxRateForCode,
   isValidKraItemClassCode,
-  KRA_ITEM_CLASS_CODE_OPTIONS,
   KRA_ITEM_TYPE_OPTIONS,
   KRA_ORIGIN_COUNTRY_OPTIONS,
   KRA_PACKAGE_UNIT_OPTIONS,
@@ -36,6 +34,7 @@ import { PackageScannerModal } from './PackageScannerModal';
 import { ParsedProductPackage } from '../types/aiVision';
 import { ModalOverlay } from './common/MotionPrimitives';
 import { ProductThumbnail } from './common/ProductThumbnail';
+import { KraClassificationSelector } from './common/KraClassificationSelector';
 import { optimizeProductPhotoToWebp } from '../utils/imageOptimizer';
 import {
   uploadProductPhotoToR2,
@@ -98,8 +97,6 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
   const [taxTypeCode, setTaxTypeCode] = useState<'AUTO' | KraTaxTypeCode>('AUTO');
   const [itemTypeCode, setItemTypeCode] = useState<KraItemTypeCode>('2');
   const [itemClassCode, setItemClassCode] = useState('');
-  const [classSearchQuery, setClassSearchQuery] = useState('');
-  const [isClassPickerOpen, setIsClassPickerOpen] = useState(false);
   const [packageUnitCode, setPackageUnitCode] = useState('CT');
   const [quantityUnitCode, setQuantityUnitCode] = useState('U');
   const [originNationCode, setOriginNationCode] = useState('KE');
@@ -134,19 +131,6 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
     );
     return match?.color || null;
   }, [categoryList, category]);
-
-  const filteredKraClassOptions = useMemo(() => {
-    const q = classSearchQuery.trim().toLowerCase();
-    if (!q) return KRA_ITEM_CLASS_CODE_OPTIONS;
-    return KRA_ITEM_CLASS_CODE_OPTIONS.filter(
-      (opt) => opt.code.includes(q) || opt.label.toLowerCase().includes(q)
-    );
-  }, [classSearchQuery]);
-
-  const selectedKraClassLabel = useMemo(() => {
-    if (!itemClassCode) return '';
-    return KRA_ITEM_CLASS_CODE_OPTIONS.find((o) => o.code === itemClassCode)?.label || '';
-  }, [itemClassCode]);
 
   const isServiceItem = itemTypeCode === '3';
 
@@ -235,8 +219,6 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
           ? normalizeKraItemClassCode(productToEdit.itemClassCode)
           : ''
       );
-      setClassSearchQuery('');
-      setIsClassPickerOpen(false);
       setPackageUnitCode(productToEdit.packageUnitCode || (productToEdit.itemTypeCode === '3' ? 'NT' : 'CT'));
       setQuantityUnitCode(productToEdit.quantityUnitCode || 'U');
       const editOrigin = normalizeOriginNationCode(productToEdit.originNationCode) || 'KE';
@@ -278,8 +260,6 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
           ? normalizeKraItemClassCode(initialDraftProduct.itemClassCode)
           : ''
       );
-      setClassSearchQuery('');
-      setIsClassPickerOpen(false);
       setPackageUnitCode(initialDraftProduct.packageUnitCode || (initialDraftProduct.itemTypeCode === '3' ? 'NT' : 'CT'));
       setQuantityUnitCode(initialDraftProduct.quantityUnitCode || 'U');
       const draftOrigin = normalizeOriginNationCode(initialDraftProduct.originNationCode) || 'KE';
@@ -317,8 +297,6 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
       setTaxTypeCode('AUTO');
       setItemTypeCode('2');
       setItemClassCode('');
-      setClassSearchQuery('');
-      setIsClassPickerOpen(false);
       setPackageUnitCode('CT');
       setQuantityUnitCode('U');
       setOriginNationCode('KE');
@@ -1069,90 +1047,11 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
             </div>
 
             {/* Searchable KRA Classification Picker + Direct Manual Code */}
-            <div className="grid grid-cols-1 sm:grid-cols-[1fr_140px] gap-2.5">
-              <div className="relative">
-                <label className="block text-[11px] font-semibold text-slate-600 mb-1">
-                  Classification (search common KRA codes)
-                </label>
-                <div className="relative">
-                  <Search
-                    className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none"
-                    aria-hidden="true"
-                  />
-                  <input
-                    type="text"
-                    value={classSearchQuery}
-                    onFocus={() => setIsClassPickerOpen(true)}
-                    onBlur={() => window.setTimeout(() => setIsClassPickerOpen(false), 150)}
-                    onChange={(e) => {
-                      setClassSearchQuery(e.target.value);
-                      setIsClassPickerOpen(true);
-                    }}
-                    placeholder={
-                      selectedKraClassLabel
-                        ? `${itemClassCode} · ${selectedKraClassLabel}`
-                        : 'Search e.g. dairy, hardware, pharmacy, service...'
-                    }
-                    className="w-full bg-white border border-slate-300 rounded-lg pl-8 pr-2.5 py-1.5 text-xs text-slate-800 placeholder:text-slate-400"
-                  />
-                </div>
-                {isClassPickerOpen && (
-                  <div className="absolute z-20 left-0 right-0 mt-1 max-h-48 overflow-y-auto bg-white border border-slate-200 rounded-lg shadow-lg divide-y divide-slate-100">
-                    <button
-                      type="button"
-                      onMouseDown={(e) => {
-                        e.preventDefault();
-                        setItemClassCode('');
-                        setClassSearchQuery('');
-                        setIsClassPickerOpen(false);
-                      }}
-                      className="w-full text-left px-3 py-1.5 text-xs text-slate-600 hover:bg-slate-50 cursor-pointer"
-                    >
-                      Auto (Category Rule / {DEFAULT_KRA_ITEM_CLASS_CODE})
-                    </button>
-                    {filteredKraClassOptions.length === 0 ? (
-                      <div className="px-3 py-2 text-xs text-slate-500">
-                        No presets matched. Enter an 8–10 digit code directly.
-                      </div>
-                    ) : (
-                      filteredKraClassOptions.map((opt) => (
-                        <button
-                          key={opt.code}
-                          type="button"
-                          onMouseDown={(e) => {
-                            e.preventDefault();
-                            setItemClassCode(opt.code);
-                            setClassSearchQuery('');
-                            setIsClassPickerOpen(false);
-                          }}
-                          className={`w-full text-left px-3 py-1.5 text-xs hover:bg-blue-50 cursor-pointer flex items-center justify-between gap-2 ${
-                            itemClassCode === opt.code ? 'bg-blue-50/70 font-semibold text-blue-800' : 'text-slate-800'
-                          }`}
-                        >
-                          <span className="truncate">{opt.label}</span>
-                          <span className="font-mono text-[10px] text-slate-500 shrink-0">{opt.code}</span>
-                        </button>
-                      ))
-                    )}
-                  </div>
-                )}
-              </div>
-
-              <div>
-                <label className="block text-[11px] font-semibold text-slate-600 mb-1">
-                  KRA Code (optional)
-                </label>
-                <input
-                  type="text"
-                  inputMode="numeric"
-                  maxLength={10}
-                  value={itemClassCode}
-                  onChange={(e) => setItemClassCode(e.target.value.replace(/[^\d]/g, '').slice(0, 10))}
-                  placeholder={DEFAULT_KRA_ITEM_CLASS_CODE}
-                  className="w-full bg-white border border-slate-300 rounded-lg px-2.5 py-1.5 text-xs font-mono font-semibold text-slate-800 placeholder:text-slate-400"
-                />
-              </div>
-            </div>
+            <KraClassificationSelector
+              value={itemClassCode}
+              onChange={setItemClassCode}
+              autoLabel={`Auto (Category Rule / ${DEFAULT_KRA_ITEM_CLASS_CODE})`}
+            />
 
             {/* Tax Code & Sold As ([Packaging] of [Unit]) */}
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">

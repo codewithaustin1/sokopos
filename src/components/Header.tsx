@@ -19,6 +19,7 @@ import {
   Redo2,
   UserCog,
   RefreshCw,
+  AlertTriangle,
 } from 'lucide-react';
 import { AnimatePresence, motion } from 'framer-motion';
 import { usePos } from '../context/PosContext';
@@ -77,6 +78,8 @@ export const Header: React.FC<HeaderProps> = ({
     isSellingMode,
     isDemoSession,
     enterSellingMode,
+    etimsAttentionStats,
+    openEtimsRetryQueue,
     t,
   } = usePos();
   const {
@@ -303,6 +306,37 @@ export const Header: React.FC<HeaderProps> = ({
             </button>
           );
         })()}
+
+        {/* Clickable eTIMS Alert Badge (Manager/Owner only, hidden in Selling Mode & Demo) */}
+        {!isSellingMode &&
+          !isDemoSession &&
+          etimsAttentionStats.totalAttention > 0 &&
+          (isSuperAdmin ||
+            ['business_owner', 'manager', 'accountant', 'supervisor', 'super_admin'].includes(
+              currentUser?.role || ''
+            )) && (() => {
+            const hasFailed = etimsAttentionStats.failedCount > 0;
+            const alertTitle = `${etimsAttentionStats.failedCount} failed, ${etimsAttentionStats.pendingCount} pending CU, ${etimsAttentionStats.waitingSaleCount} blocked credit notes — click to open eTIMS Retry Queue`;
+            return (
+              <button
+                id="header-etims-alert-btn"
+                type="button"
+                onClick={openEtimsRetryQueue}
+                title={alertTitle}
+                aria-label={alertTitle}
+                className={`inline-flex items-center gap-1.5 px-2.5 min-h-[36px] sm:min-h-[40px] rounded-lg border text-[11px] sm:text-xs font-semibold transition-colors duration-150 whitespace-nowrap shrink-0 tabular-nums cursor-pointer focus-visible:outline-2 focus-visible:outline-blue-600 ${
+                  hasFailed
+                    ? 'bg-rose-50 dark:bg-rose-950/50 border-rose-300 dark:border-rose-800 text-rose-800 dark:text-rose-200 hover:bg-rose-100 dark:hover:bg-rose-900/60'
+                    : 'bg-amber-50 dark:bg-amber-950/50 border-amber-300 dark:border-amber-700/80 text-amber-900 dark:text-amber-200 hover:bg-amber-100 dark:hover:bg-amber-900/60'
+                }`}
+              >
+                <AlertTriangle className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                <span className="font-mono">
+                  eTIMS · {etimsAttentionStats.totalAttention}
+                </span>
+              </button>
+            );
+          })()}
 
         {/* Promoted 1-Tap Barcode Scanner Button (F2) hidden on Register/Selling Mode where inline Scan already lives */}
         {!isSellingMode && currentTab !== 'register' && (() => {
