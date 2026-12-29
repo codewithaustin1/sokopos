@@ -43,6 +43,10 @@ import { validateKraPinStrict } from '../utils/privacyAndKraSecurity';
 import { ModalOverlay } from './common/MotionPrimitives';
 import { KraClassificationSelector } from './common/KraClassificationSelector';
 import { MerchantEtimsRetryQueue } from './etims/MerchantEtimsRetryQueue';
+import { KraVat3FilingPack } from './etims/KraVat3FilingPack';
+import { KraSkuPreflightAudit } from './etims/KraSkuPreflightAudit';
+
+type TaxPanelSubTab = 'setup' | 'queue' | 'vat3' | 'sku_audit';
 
 export const TaxManagementPanel: React.FC = () => {
   const {
@@ -57,7 +61,18 @@ export const TaxManagementPanel: React.FC = () => {
     logAdminActivity,
     soundFx,
     requireCapability,
+    etimsAttentionStats,
+    skuKraAuditStats,
+    taxPanelDefaultTab,
   } = usePos();
+
+  const [activeSubTab, setActiveSubTab] = useState<TaxPanelSubTab>(taxPanelDefaultTab || 'setup');
+
+  React.useEffect(() => {
+    if (taxPanelDefaultTab) {
+      setActiveSubTab(taxPanelDefaultTab);
+    }
+  }, [taxPanelDefaultTab]);
 
   const isOwnerActing = Boolean(
     isSuperAdmin ||
@@ -698,6 +713,75 @@ export const TaxManagementPanel: React.FC = () => {
         }
       />
 
+      {/* Segmented Back-Office Tabs */}
+      <div
+        role="tablist"
+        aria-label="Tax and eTIMS workspace tabs"
+        className="flex flex-wrap items-center gap-1 p-1 rounded-xl bg-slate-100 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700/80"
+      >
+        {(
+          [
+            { id: 'setup', label: 'Setup & Rules', count: 0 },
+            {
+              id: 'queue',
+              label: 'Retry Queue',
+              count: etimsAttentionStats.totalAttention,
+              alertTone: etimsAttentionStats.failedCount > 0 ? 'rose' : 'amber',
+            },
+            { id: 'vat3', label: 'VAT3 Filing Pack', count: 0 },
+            {
+              id: 'sku_audit',
+              label: 'SKU Pre-Flight Audit',
+              count: skuKraAuditStats.needsAttentionCount,
+              alertTone: 'amber',
+            },
+          ] as Array<{
+            id: TaxPanelSubTab;
+            label: string;
+            count: number;
+            alertTone?: 'rose' | 'amber';
+          }>
+        ).map((tab) => {
+          const isActive = activeSubTab === tab.id;
+          return (
+            <button
+              key={tab.id}
+              id={`tax-subtab-${tab.id}`}
+              type="button"
+              role="tab"
+              aria-selected={isActive}
+              onClick={() => setActiveSubTab(tab.id)}
+              className={`min-h-[38px] px-3.5 py-1.5 rounded-lg text-xs font-semibold transition inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap tabular-nums ${
+                isActive
+                  ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
+                  : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-slate-100'
+              }`}
+            >
+              <span>{tab.label}</span>
+              {tab.count > 0 && (
+                <span
+                  className={`font-mono text-[11px] font-bold ${
+                    tab.alertTone === 'rose'
+                      ? 'text-rose-700 dark:text-rose-400'
+                      : 'text-amber-700 dark:text-amber-400'
+                  }`}
+                >
+                  · {tab.count}
+                </span>
+              )}
+            </button>
+          );
+        })}
+      </div>
+
+      {activeSubTab === 'queue' && <MerchantEtimsRetryQueue />}
+      {activeSubTab === 'vat3' && (
+        <KraVat3FilingPack onOpenRetryQueue={() => setActiveSubTab('queue')} />
+      )}
+      {activeSubTab === 'sku_audit' && <KraSkuPreflightAudit />}
+
+      {activeSubTab === 'setup' && (
+        <>
       {/* Global Tax & Registration Settings */}
       <div className="space-y-4">
         <div className="flex items-center gap-2">
@@ -1222,9 +1306,6 @@ export const TaxManagementPanel: React.FC = () => {
         )}
       </div>
 
-      {/* Merchant Failed & Pending eTIMS Retry Queue */}
-      <MerchantEtimsRetryQueue />
-
       {/* Dynamic Tax Rules Hierarchy Table */}
       <div className="pt-5 border-t border-slate-200 dark:border-slate-800 space-y-4">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
@@ -1505,6 +1586,8 @@ export const TaxManagementPanel: React.FC = () => {
           )}
         </button>
       </div>
+        </>
+      )}
 
       {/* Add / Edit Rule Modal */}
       <ModalOverlay

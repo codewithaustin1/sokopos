@@ -2,6 +2,7 @@ import { KraItemTypeCode, KraTaxTypeCode, Location, Product, Supplier } from '..
 import {
   getExpectedTaxRateForCode,
   isValidKraItemClassCode,
+  KRA_ITEM_CLASSIFICATION_BY_CODE,
   LEGACY_INVALID_KRA_ITEM_CLASS_CODES,
   normalizeKraItemClassCode,
   normalizeKraItemTypeCode,
@@ -50,6 +51,7 @@ export function exportProductsToCsv(
     'Description',
     'Item Type',
     'Tax Code',
+    'Tax Rate',
     'Item Class Code',
     'Package Unit',
     'Quantity Unit',
@@ -72,6 +74,7 @@ export function exportProductsToCsv(
     p.description || '',
     p.itemTypeCode || '2',
     p.taxTypeCode || '',
+    Number.isFinite(Number(p.taxRate)) ? `${Math.round(Number(p.taxRate) * 100)}%` : '16%',
     p.itemClassCode || '',
     p.packageUnitCode || '',
     p.quantityUnitCode || '',
@@ -87,26 +90,44 @@ export function exportProductsToCsv(
 }
 
 export function downloadProductCsvTemplate(locations: Location[]): void {
-  const branchCols = locations.length > 0 ? locations.map((loc) => `Stock (${loc.name})`) : ['Stock'];
+  const branchCols =
+    locations.length > 0
+      ? locations.map((loc) => `Stock (${loc.name}) (optional)`)
+      : ['Stock (optional)'];
+  const instructionRows: string[][] = [
+    [
+      '# INSTRUCTIONS: Required columns are marked with * (Name *, Selling Price *). All columns marked (optional) may be left blank. These # note rows are automatically skipped on upload.',
+    ],
+    [
+      '# TAX FORMATS: Tax Code accepts A (Exempt 0%), B (VAT 16%), C (Zero-Rated 0%), D (Non-VAT 0%), or E (Other Rate/Fuel 8%). Tax Rate accepts 16%, 8%, or 0% (or decimals 0.16, 0.08, 0). If both are filled, they must match.',
+    ],
+    [
+      '# KRA CODES: Item Class Code expects a verified 8-digit KRA/DigiTax code (e.g. 99012022 flour, 99011021 milk, 72100000 services; 8-10 digits accepted with warning if unverified). Item Type: 1 = Raw Material, 2 = Finished Product (default), 3 = Service (no stock).',
+    ],
+    [
+      '# OPTIONAL EXTRAS: Origin Country = 2-letter ISO code (e.g. KE). Package/Quantity Unit = e.g. CT, PK, NT, U. Insurable = TRUE or FALSE. Levies = semicolon-separated codes.',
+    ],
+  ];
   const headers = [
-    'Name',
-    'SKU',
-    'Barcode',
-    'Category',
-    'Supplier',
-    'Buying Price',
-    'Selling Price',
-    'Unit',
-    'Reorder Point',
-    'Description',
-    'Item Type',
-    'Tax Code',
-    'Item Class Code',
-    'Package Unit',
-    'Quantity Unit',
-    'Origin Country',
-    'Insurable',
-    'Levies',
+    'Name *',
+    'SKU (optional)',
+    'Barcode (optional)',
+    'Category (optional)',
+    'Supplier (optional)',
+    'Buying Price (optional)',
+    'Selling Price *',
+    'Unit (optional)',
+    'Reorder Point (optional)',
+    'Description (optional)',
+    'Item Type (optional)',
+    'Tax Code (optional)',
+    'Tax Rate (optional)',
+    'Item Class Code (optional)',
+    'Package Unit (optional)',
+    'Quantity Unit (optional)',
+    'Origin Country (optional)',
+    'Insurable (optional)',
+    'Levies (optional)',
     ...branchCols,
   ];
   const sampleRows = [
@@ -123,6 +144,7 @@ export function downloadProductCsvTemplate(locations: Location[]): void {
       'Fortified sifted maize meal',
       '2',
       'C',
+      '0%',
       '99012022',
       'PK',
       'U',
@@ -144,6 +166,7 @@ export function downloadProductCsvTemplate(locations: Location[]): void {
       'Pasteurized whole milk pouch',
       '2',
       'A',
+      '0%',
       '99011021',
       'PK',
       'U',
@@ -165,6 +188,7 @@ export function downloadProductCsvTemplate(locations: Location[]): void {
       'Non-stock workshop service',
       '3',
       'B',
+      '16%',
       '72100000',
       'NT',
       'U',
@@ -174,18 +198,25 @@ export function downloadProductCsvTemplate(locations: Location[]): void {
       ...branchCols.map(() => '0'),
     ],
   ];
-  const csv = [headers, ...sampleRows]
+  const csv = [...instructionRows, headers, ...sampleRows]
     .map((row) => row.map(escapeCsvCell).join(','))
     .join('\r\n');
   triggerCsvDownload(csv, 'sokopos-products-template.csv');
 }
 
-export function parseCsvMatrix(rawText: string): string[][] {
+interface CsvLineRow {
+  lineNumber: number;
+  cells: string[];
+}
+
+function parseCsvRowsWithLineNumbers(rawText: string): CsvLineRow[] {
   const text = rawText.replace(/^\uFEFF/, '');
-  const rows: string[][] = [];
+  const rows: CsvLineRow[] = [];
   let row: string[] = [];
   let field = '';
   let inQuotes = false;
+  let currentLine = 1;
+  let rowStartLine = 1;
 
   for (let i = 0; i < text.length; i++) {
     const ch = text[i];
@@ -198,7 +229,16 @@ export function parseCsvMatrix(rawText: string): string[][] {
           inQuotes = false;
         }
       } else {
-        field += ch;
+        if (ch === '\r') {
+          if (text[i + 1] === '\n') i += 1;
+          currentLine += 1;
+          field += '\n';
+        } else if (ch === '\n') {
+          currentLine += 1;
+          field += ch;
+        } else {
+          field += ch;
+        }
       }
     } else if (ch === '"') {
       inQuotes = true;
@@ -209,10 +249,12 @@ export function parseCsvMatrix(rawText: string): string[][] {
       if (ch === '\r' && text[i + 1] === '\n') i += 1;
       row.push(field.trim());
       if (row.some((cell) => cell.length > 0)) {
-        rows.push(row);
+        rows.push({ lineNumber: rowStartLine, cells: row });
       }
       row = [];
       field = '';
+      currentLine += 1;
+      rowStartLine = currentLine;
     } else {
       field += ch;
     }
@@ -220,40 +262,63 @@ export function parseCsvMatrix(rawText: string): string[][] {
 
   row.push(field.trim());
   if (row.some((cell) => cell.length > 0)) {
-    rows.push(row);
+    rows.push({ lineNumber: rowStartLine, cells: row });
   }
   return rows;
 }
+
+export function parseCsvMatrix(rawText: string): string[][] {
+  return parseCsvRowsWithLineNumbers(rawText).map((r) => r.cells);
+}
+
+export type CsvOptionalFieldKey =
+  | 'taxTypeCode'
+  | 'taxRate'
+  | 'itemTypeCode'
+  | 'itemClassCode'
+  | 'packageUnitCode'
+  | 'quantityUnitCode'
+  | 'originNationCode'
+  | 'insurable'
+  | 'levies';
 
 export interface ParsedCsvProductRow {
   rowNumber: number;
   status: 'new' | 'duplicate' | 'error';
   error?: string;
+  errors: string[];
+  warnings: string[];
+  isDuplicateInFile?: boolean;
+  isUnverifiedKraCode?: boolean;
+  digitaxMetadataChanged?: boolean;
   matchedProductId?: string;
-  providedOptionalFields: Array<
-    | 'taxTypeCode'
-    | 'taxRate'
-    | 'itemTypeCode'
-    | 'itemClassCode'
-    | 'packageUnitCode'
-    | 'quantityUnitCode'
-    | 'originNationCode'
-    | 'insurable'
-    | 'levies'
-  >;
+  providedOptionalFields: CsvOptionalFieldKey[];
   draft: Omit<Product, 'id' | 'businessId'>;
 }
 
 export interface AnalyzedCsvResult {
   headers: string[];
+  unrecognizedHeaders: string[];
   missingRequiredColumns: string[];
   detectedFormat: 'sokopos' | 'digitax' | 'mixed';
+  skippedNoteRows: number;
   newCategories: string[];
   rows: ParsedCsvProductRow[];
 }
 
+function isCommentNoteRow(cells: string[]): boolean {
+  const firstNonEmpty = cells.find((c) => c.trim().length > 0) || '';
+  return firstNonEmpty.trim().startsWith('#');
+}
+
 function normalizeHeader(h: string): string {
-  return h.trim().toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+  return h
+    .trim()
+    .toLowerCase()
+    .replace(/\(\s*(optional|required)\s*\)/g, ' ')
+    .replace(/\*/g, ' ')
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim();
 }
 
 function parseOptionalBoolean(raw: string): boolean | undefined | 'INVALID' {
@@ -264,6 +329,99 @@ function parseOptionalBoolean(raw: string): boolean | undefined | 'INVALID' {
   return 'INVALID';
 }
 
+function parseTaxRateInput(raw: string): number | null | 'INVALID' {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const hadPercent = trimmed.includes('%');
+  const numericStr = trimmed.replace(/[%\s,]/g, '');
+  if (!/^-?\d+(\.\d+)?$/.test(numericStr)) return 'INVALID';
+  const parsed = Number(numericStr);
+  if (!Number.isFinite(parsed) || parsed < 0) return 'INVALID';
+  const ratio = hadPercent || parsed > 1 ? parsed / 100 : parsed;
+  if (Math.abs(ratio - 0.16) < 0.0005) return 0.16;
+  if (Math.abs(ratio - 0.08) < 0.0005) return 0.08;
+  if (Math.abs(ratio) < 0.0005) return 0;
+  return 'INVALID';
+}
+
+function formatPctLabel(rate: number): string {
+  return `${Math.round(rate * 100)}%`;
+}
+
+function mapRateToDefaultKraTaxCode(rate: number, existingCode?: KraTaxTypeCode): KraTaxTypeCode {
+  if (Math.abs(rate - 0.16) < 0.0005) return 'B';
+  if (Math.abs(rate - 0.08) < 0.0005) return 'E';
+  // Preserve Exempt (A) or Non-VAT (D) if already assigned on a 0% product
+  if (existingCode === 'A' || existingCode === 'C' || existingCode === 'D') {
+    return existingCode;
+  }
+  return 'C';
+}
+
+function normalizeUnitCode(val?: string | null): string {
+  return String(val ?? '').trim().toUpperCase();
+}
+
+function normalizeLeviesKey(list?: string[] | null): string {
+  if (!Array.isArray(list) || list.length === 0) return '';
+  return list
+    .map((x) => String(x).trim().toUpperCase())
+    .filter(Boolean)
+    .sort()
+    .join(';');
+}
+
+function hasDigitaxMetadataDiff(
+  existing: Product,
+  draft: Omit<Product, 'id' | 'businessId'>,
+  providedOptionalFields: CsvOptionalFieldKey[]
+): boolean {
+  const provided = new Set(providedOptionalFields);
+  if (provided.has('taxTypeCode') && draft.taxTypeCode !== existing.taxTypeCode) {
+    return true;
+  }
+  if (
+    provided.has('itemClassCode') &&
+    normalizeKraItemClassCode(draft.itemClassCode) !==
+      normalizeKraItemClassCode(existing.itemClassCode)
+  ) {
+    return true;
+  }
+  if (
+    provided.has('itemTypeCode') &&
+    (normalizeKraItemTypeCode(draft.itemTypeCode) || '2') !==
+      (normalizeKraItemTypeCode(existing.itemTypeCode) || '2')
+  ) {
+    return true;
+  }
+  if (
+    provided.has('packageUnitCode') &&
+    normalizeUnitCode(draft.packageUnitCode) !== normalizeUnitCode(existing.packageUnitCode)
+  ) {
+    return true;
+  }
+  if (
+    provided.has('quantityUnitCode') &&
+    normalizeUnitCode(draft.quantityUnitCode) !== normalizeUnitCode(existing.quantityUnitCode)
+  ) {
+    return true;
+  }
+  if (
+    provided.has('originNationCode') &&
+    (normalizeOriginNationCode(draft.originNationCode) || '') !==
+      (normalizeOriginNationCode(existing.originNationCode) || '')
+  ) {
+    return true;
+  }
+  if (provided.has('insurable') && draft.insurable !== existing.insurable) {
+    return true;
+  }
+  if (provided.has('levies') && normalizeLeviesKey(draft.levies) !== normalizeLeviesKey(existing.levies)) {
+    return true;
+  }
+  return false;
+}
+
 export function analyzeImportedProductsCsv(
   csvText: string,
   existingProducts: Product[],
@@ -272,28 +430,48 @@ export function analyzeImportedProductsCsv(
   activeLocationId: string,
   existingCategories: string[] = []
 ): AnalyzedCsvResult {
-  const matrix = parseCsvMatrix(csvText);
-  if (matrix.length === 0) {
+  const allLineRows = parseCsvRowsWithLineNumbers(csvText);
+  let skippedNoteRows = 0;
+  const nonNoteRows: CsvLineRow[] = [];
+  for (const entry of allLineRows) {
+    if (isCommentNoteRow(entry.cells)) {
+      skippedNoteRows += 1;
+    } else {
+      nonNoteRows.push(entry);
+    }
+  }
+
+  if (nonNoteRows.length === 0) {
     return {
       headers: [],
+      unrecognizedHeaders: [],
       missingRequiredColumns: ['Name', 'Selling Price'],
       detectedFormat: 'sokopos',
+      skippedNoteRows,
       newCategories: [],
       rows: [],
     };
   }
 
-  const rawHeaders = matrix[0];
+  const rawHeaders = nonNoteRows[0].cells;
   const normHeaders = rawHeaders.map(normalizeHeader);
+  const recognizedColIndices = new Set<number>();
 
   const findExact = (candidates: string[]) =>
     normHeaders.findIndex((h) => candidates.includes(h));
 
   const findCol = (exactCandidates: string[], fallbackIncludes: string[] = []) => {
     const exactIdx = findExact(exactCandidates);
-    if (exactIdx >= 0) return exactIdx;
+    if (exactIdx >= 0) {
+      recognizedColIndices.add(exactIdx);
+      return exactIdx;
+    }
     if (fallbackIncludes.length === 0) return -1;
-    return normHeaders.findIndex((h) => fallbackIncludes.some((c) => h.includes(c)));
+    const partialIdx = normHeaders.findIndex((h) => fallbackIncludes.some((c) => h.includes(c)));
+    if (partialIdx >= 0) {
+      recognizedColIndices.add(partialIdx);
+    }
+    return partialIdx;
   };
 
   // Detect whether CSV uses DigiTax snake_case headers, SokoPoS headers, or a mix
@@ -306,8 +484,8 @@ export function analyzeImportedProductsCsv(
     'origin nation code',
     'package unit code',
     'quantity unit code',
-    'stock quantity optional',
-    'bar code optional',
+    'stock quantity',
+    'bar code',
   ];
   const sokoposHeaderSignals = ['name', 'selling price', 'buying price', 'reorder point'];
   const hasDigitaxHeaders = normHeaders.some((h) => digitaxHeaderSignals.includes(h));
@@ -325,7 +503,7 @@ export function analyzeImportedProductsCsv(
   );
   const skuIdx = findCol(['sku', 'product code', 'item code']);
   const barcodeIdx = findCol(
-    ['barcode', 'bar code', 'bar code optional', 'ean', 'upc', 'gtin'],
+    ['barcode', 'bar code', 'ean', 'upc', 'gtin'],
     ['barcode', 'bar code']
   );
   const categoryIdx = findCol(['category', 'dept', 'department'], ['category']);
@@ -342,7 +520,7 @@ export function analyzeImportedProductsCsv(
   const reorderIdx = findCol(['reorder point', 'reorder', 'min stock'], ['reorder']);
   const descIdx = findCol(['description', 'notes'], ['description']);
 
-  // KRA / DigiTax optional columns (callback_url is intentionally ignored)
+  // KRA / DigiTax optional columns
   const itemTypeIdx = findCol(
     ['item type', 'item type code', 'kind', 'product kind'],
     ['item type code']
@@ -350,6 +528,10 @@ export function analyzeImportedProductsCsv(
   const taxCodeIdx = findCol(
     ['tax code', 'tax type code', 'kra tax code', 'tax class'],
     ['tax type code', 'kra tax code']
+  );
+  const taxRateIdx = findCol(
+    ['tax rate', 'vat rate', 'vat', 'tax percent', 'tax percentage', 'vat percent', 'vat percentage'],
+    ['tax rate', 'vat rate']
   );
   const itemClassIdx = findCol(
     ['item class code', 'item class', 'kra class code', 'unspsc'],
@@ -367,30 +549,15 @@ export function analyzeImportedProductsCsv(
     ['origin country', 'origin nation code', 'country of origin', 'origin'],
     ['origin nation code']
   );
-  const insurableIdx = findCol(
-    ['insurable', 'insurable optional'],
-    ['insurable']
-  );
-  const leviesIdx = findCol(
-    ['levies', 'levies optional', 'levy'],
-    ['levies']
-  );
+  const insurableIdx = findCol(['insurable'], ['insurable']);
+  const leviesIdx = findCol(['levies', 'levy'], ['levies']);
 
-  const missingRequiredColumns: string[] = [];
-  if (nameIdx < 0) missingRequiredColumns.push('Name (or item_name)');
-  if (sellingIdx < 0) missingRequiredColumns.push('Selling Price (or default_unit_price)');
+  // Explicitly recognize ignored DigiTax export column callback_url so it doesn't trigger a typo warning
+  normHeaders.forEach((h, idx) => {
+    if (h === 'callback url') recognizedColIndices.add(idx);
+  });
 
-  if (matrix.length < 2) {
-    return {
-      headers: rawHeaders,
-      missingRequiredColumns,
-      detectedFormat,
-      newCategories: [],
-      rows: [],
-    };
-  }
-
-  // Map stock columns to locations (supports both "Stock (Branch)" and DigiTax "stock_quantity(optional)")
+  // Map stock columns to locations (supports both "Stock (Branch) (optional)" and DigiTax "stock_quantity(optional)")
   const branchStockCols: Array<{ colIndex: number; locationId: string }> = [];
   rawHeaders.forEach((rawH, idx) => {
     const low = rawH.trim().toLowerCase();
@@ -399,8 +566,7 @@ export function analyzeImportedProductsCsv(
       norm === 'stock' ||
       norm === 'qty' ||
       norm === 'quantity' ||
-      norm === 'stock quantity' ||
-      norm === 'stock quantity optional';
+      norm === 'stock quantity';
     if (!low.startsWith('stock') && !isGenericStockHeader) return;
     if (norm === 'reorder' || norm === 'min stock') return;
 
@@ -411,10 +577,38 @@ export function analyzeImportedProductsCsv(
     });
     if (matchedLoc) {
       branchStockCols.push({ colIndex: idx, locationId: matchedLoc.id });
+      recognizedColIndices.add(idx);
     } else if (isGenericStockHeader) {
       branchStockCols.push({ colIndex: idx, locationId: activeLocationId });
+      recognizedColIndices.add(idx);
     }
   });
+
+  // Any remaining non-empty header not matched above is reported so typos never fail silently
+  const unrecognizedHeaders: string[] = [];
+  rawHeaders.forEach((rawH, idx) => {
+    const trimmed = rawH.trim();
+    if (!trimmed) return;
+    if (!recognizedColIndices.has(idx)) {
+      unrecognizedHeaders.push(trimmed);
+    }
+  });
+
+  const missingRequiredColumns: string[] = [];
+  if (nameIdx < 0) missingRequiredColumns.push('Name (or item_name)');
+  if (sellingIdx < 0) missingRequiredColumns.push('Selling Price (or default_unit_price)');
+
+  if (nonNoteRows.length < 2) {
+    return {
+      headers: rawHeaders,
+      unrecognizedHeaders,
+      missingRequiredColumns,
+      detectedFormat,
+      skippedNoteRows,
+      newCategories: [],
+      rows: [],
+    };
+  }
 
   const skuLookup = new Map<string, Product>();
   const barcodeLookup = new Map<string, Product>();
@@ -422,6 +616,9 @@ export function analyzeImportedProductsCsv(
     if (p.sku) skuLookup.set(p.sku.trim().toLowerCase(), p);
     if (p.barcode) barcodeLookup.set(p.barcode.trim().toLowerCase(), p);
   });
+
+  const seenSkuRowMap = new Map<string, number>();
+  const seenBarcodeRowMap = new Map<string, number>();
 
   const existingCategorySet = new Set(
     existingCategories.map((c) => c.trim().toLowerCase()).filter(Boolean)
@@ -431,71 +628,156 @@ export function analyzeImportedProductsCsv(
 
   const rows: ParsedCsvProductRow[] = [];
 
-  for (let r = 1; r < matrix.length; r++) {
-    const cols = matrix[r];
+  for (let r = 1; r < nonNoteRows.length; r++) {
+    const { lineNumber, cells: cols } = nonNoteRows[r];
+    const errors: string[] = [];
+    const warnings: string[] = [];
+
     const name = nameIdx >= 0 ? (cols[nameIdx] || '').trim() : '';
     const rawSku = skuIdx >= 0 ? (cols[skuIdx] || '').trim() : '';
     const rawBarcode = barcodeIdx >= 0 ? (cols[barcodeIdx] || '').trim() : '';
     const category = categoryIdx >= 0 && cols[categoryIdx]?.trim() ? cols[categoryIdx].trim() : 'All';
     const rawSupplier = supplierIdx >= 0 ? (cols[supplierIdx] || '').trim() : '';
-    const rawBuying = buyingIdx >= 0 ? Number((cols[buyingIdx] || '').replace(/[^0-9.-]/g, '')) : 0;
-    const rawSelling = sellingIdx >= 0 ? Number((cols[sellingIdx] || '').replace(/[^0-9.-]/g, '')) : NaN;
+    const rawBuyingStr = buyingIdx >= 0 ? (cols[buyingIdx] || '').trim() : '';
+    const rawBuyingCleaned = rawBuyingStr.replace(/[^0-9.-]/g, '');
+    const rawBuying = buyingIdx >= 0 && rawBuyingStr ? Number(rawBuyingCleaned) : 0;
+    const rawSellingStr = sellingIdx >= 0 ? (cols[sellingIdx] || '').trim() : '';
+    const rawSellingCleaned = rawSellingStr.replace(/[^0-9.-]/g, '');
+    const rawSelling = sellingIdx >= 0 && rawSellingStr ? Number(rawSellingCleaned) : NaN;
     const unitRaw = unitIdx >= 0 ? (cols[unitIdx] || '').trim() : '';
-    const rawReorder = reorderIdx >= 0 ? parseInt((cols[reorderIdx] || '').replace(/[^0-9]/g, ''), 10) : 10;
+    const rawReorder =
+      reorderIdx >= 0 ? parseInt((cols[reorderIdx] || '').replace(/[^0-9]/g, ''), 10) : 10;
     const description = descIdx >= 0 ? (cols[descIdx] || '').trim() : '';
 
     // Parse optional KRA / DigiTax columns
     const rawItemType = itemTypeIdx >= 0 ? (cols[itemTypeIdx] || '').trim() : '';
     const rawTaxCode = taxCodeIdx >= 0 ? (cols[taxCodeIdx] || '').trim().toUpperCase() : '';
+    const rawTaxRate = taxRateIdx >= 0 ? (cols[taxRateIdx] || '').trim() : '';
     const rawItemClass = itemClassIdx >= 0 ? normalizeKraItemClassCode(cols[itemClassIdx]) : '';
     const rawPackageUnit = packageUnitIdx >= 0 ? (cols[packageUnitIdx] || '').trim().toUpperCase() : '';
-    const rawQuantityUnit = quantityUnitIdx >= 0 ? (cols[quantityUnitIdx] || '').trim().toUpperCase() : '';
+    const rawQuantityUnit =
+      quantityUnitIdx >= 0 ? (cols[quantityUnitIdx] || '').trim().toUpperCase() : '';
     const rawOriginNation = originNationIdx >= 0 ? (cols[originNationIdx] || '').trim() : '';
     const rawInsurable = insurableIdx >= 0 ? (cols[insurableIdx] || '').trim() : '';
     const rawLevies = leviesIdx >= 0 ? (cols[leviesIdx] || '').trim() : '';
 
-    const providedOptionalFields: ParsedCsvProductRow['providedOptionalFields'] = [];
+    const providedOptionalFields: CsvOptionalFieldKey[] = [];
+
+    if (!name) {
+      errors.push('Missing product name');
+    }
+    if (!Number.isFinite(rawSelling) || rawSelling < 0) {
+      errors.push('Invalid or missing selling price');
+    }
+    if (!Number.isFinite(rawBuying) || rawBuying < 0) {
+      errors.push('Invalid buying price');
+    }
+
+    // Intra-file duplicate detection (only for explicitly provided SKU/barcode)
+    let isDuplicateInFile = false;
+    if (rawSku) {
+      const skuKey = rawSku.toLowerCase();
+      const firstRow = seenSkuRowMap.get(skuKey);
+      if (firstRow !== undefined) {
+        errors.push(`Duplicate SKU "${rawSku}" (already appears on row ${firstRow})`);
+        isDuplicateInFile = true;
+      } else {
+        seenSkuRowMap.set(skuKey, lineNumber);
+      }
+    }
+    if (rawBarcode) {
+      const bcKey = rawBarcode.toLowerCase();
+      const firstRow = seenBarcodeRowMap.get(bcKey);
+      if (firstRow !== undefined) {
+        errors.push(`Duplicate barcode "${rawBarcode}" (already appears on row ${firstRow})`);
+        isDuplicateInFile = true;
+      } else {
+        seenBarcodeRowMap.set(bcKey, lineNumber);
+      }
+    }
+
+    const existingMatch =
+      (rawSku && skuLookup.get(rawSku.toLowerCase())) ||
+      (rawBarcode && barcodeLookup.get(rawBarcode.toLowerCase())) ||
+      undefined;
 
     let itemTypeCode: KraItemTypeCode | undefined;
-    let itemTypeError: string | undefined;
     if (rawItemType) {
       const normalized = normalizeKraItemTypeCode(rawItemType);
       if (!normalized) {
-        itemTypeError = `Invalid item type "${rawItemType}" (use 1, 2, or 3)`;
+        errors.push(`Invalid item type "${rawItemType}" (use 1, 2, or 3)`);
       } else {
         itemTypeCode = normalized;
         providedOptionalFields.push('itemTypeCode');
       }
     }
 
-    let taxTypeCode: KraTaxTypeCode | undefined;
-    let taxCodeError: string | undefined;
-    let derivedTaxRate: number | undefined;
+    // Parse Tax Code (A–E) and optional Tax Rate (16%, 8%, 0%) with strict conflict check
+    let parsedTaxCode: KraTaxTypeCode | undefined;
+    let parsedTaxRateFromCode: number | null = null;
     if (rawTaxCode) {
       if ((VALID_KRA_TAX_CODES as readonly string[]).includes(rawTaxCode)) {
-        taxTypeCode = rawTaxCode as KraTaxTypeCode;
-        providedOptionalFields.push('taxTypeCode');
-        const expectedRate = getExpectedTaxRateForCode(taxTypeCode);
-        if (expectedRate !== null) {
-          derivedTaxRate = expectedRate;
-          providedOptionalFields.push('taxRate');
-        }
+        parsedTaxCode = rawTaxCode as KraTaxTypeCode;
+        parsedTaxRateFromCode = getExpectedTaxRateForCode(parsedTaxCode);
       } else {
-        taxCodeError = `Invalid tax code "${rawTaxCode}" (use A, B, C, D, or E)`;
+        errors.push(`Invalid tax code "${rawTaxCode}" (use A, B, C, D, or E)`);
       }
     }
 
+    let parsedTaxRate: number | null = null;
+    if (rawTaxRate) {
+      const rateRes = parseTaxRateInput(rawTaxRate);
+      if (rateRes === 'INVALID') {
+        errors.push(`Invalid tax rate "${rawTaxRate}" (use 16%, 8%, or 0%)`);
+      } else {
+        parsedTaxRate = rateRes;
+      }
+    }
+
+    let taxTypeCode: KraTaxTypeCode | undefined;
+    let derivedTaxRate: number | undefined;
+    if (
+      parsedTaxCode &&
+      parsedTaxRateFromCode !== null &&
+      parsedTaxRate !== null &&
+      Math.abs(parsedTaxRateFromCode - parsedTaxRate) > 0.0005
+    ) {
+      errors.push(
+        `Tax mismatch: Tax Code ${parsedTaxCode} (${formatPctLabel(parsedTaxRateFromCode)}) conflicts with Tax Rate ${formatPctLabel(parsedTaxRate)}`
+      );
+    } else if (parsedTaxCode) {
+      taxTypeCode = parsedTaxCode;
+      providedOptionalFields.push('taxTypeCode');
+      if (parsedTaxRateFromCode !== null) {
+        derivedTaxRate = parsedTaxRateFromCode;
+        providedOptionalFields.push('taxRate');
+      }
+    } else if (parsedTaxRate !== null) {
+      derivedTaxRate = parsedTaxRate;
+      taxTypeCode = mapRateToDefaultKraTaxCode(parsedTaxRate, existingMatch?.taxTypeCode);
+      providedOptionalFields.push('taxRate', 'taxTypeCode');
+    }
+
+    // Validate item_class_code: regex errors are hard failures; valid-format codes outside the verified 8-digit catalog warn
     let itemClassCode: string | undefined;
-    let itemClassError: string | undefined;
+    let isUnverifiedKraCode = false;
     if (rawItemClass) {
       if (LEGACY_INVALID_KRA_ITEM_CLASS_CODES.has(rawItemClass)) {
-        // Ignore legacy DigiTax sample header code gracefully
         itemClassCode = undefined;
-      } else if (isValidKraItemClassCode(rawItemClass)) {
+        warnings.push(
+          `Legacy sample code "${rawItemClass}" was ignored — assign an 8-digit KRA code in SKU Pre-Flight Audit`
+        );
+      } else if (!isValidKraItemClassCode(rawItemClass)) {
+        errors.push(`Invalid item_class_code "${rawItemClass}" (expected 8-10 digits)`);
+      } else {
         itemClassCode = rawItemClass;
         providedOptionalFields.push('itemClassCode');
-      } else {
-        itemClassError = `Invalid item_class_code "${rawItemClass}" (expected 8-10 digits)`;
+        if (!KRA_ITEM_CLASSIFICATION_BY_CODE.has(rawItemClass)) {
+          isUnverifiedKraCode = true;
+          warnings.push(
+            `Unverified KRA class code "${rawItemClass}" (not in verified 8-digit catalog)`
+          );
+        }
       }
     }
 
@@ -506,11 +788,10 @@ export function analyzeImportedProductsCsv(
     if (quantityUnitCode) providedOptionalFields.push('quantityUnitCode');
 
     let originNationCode: string | undefined;
-    let originError: string | undefined;
     if (rawOriginNation) {
       const normalizedOrigin = normalizeOriginNationCode(rawOriginNation);
       if (!normalizedOrigin) {
-        originError = `Invalid origin country "${rawOriginNation}" (use ISO code e.g. KE)`;
+        errors.push(`Invalid origin country "${rawOriginNation}" (use ISO code e.g. KE)`);
       } else {
         originNationCode = normalizedOrigin;
         providedOptionalFields.push('originNationCode');
@@ -518,11 +799,10 @@ export function analyzeImportedProductsCsv(
     }
 
     let insurable: boolean | undefined;
-    let insurableError: string | undefined;
     if (rawInsurable) {
       const parsedBool = parseOptionalBoolean(rawInsurable);
       if (parsedBool === 'INVALID') {
-        insurableError = `Invalid insurable value "${rawInsurable}" (use TRUE or FALSE)`;
+        errors.push(`Invalid insurable value "${rawInsurable}" (use TRUE or FALSE)`);
       } else if (typeof parsedBool === 'boolean') {
         insurable = parsedBool;
         providedOptionalFields.push('insurable');
@@ -549,80 +829,73 @@ export function analyzeImportedProductsCsv(
     }
 
     const sku = rawSku || `SKU-${Math.floor(1000 + Math.random() * 9000)}`;
-    const barcode = rawBarcode || (isService ? '' : `616${Math.floor(100000000 + Math.random() * 900000000)}`);
+    const barcode =
+      rawBarcode || (isService ? '' : `616${Math.floor(100000000 + Math.random() * 900000000)}`);
 
     const matchedSupplier = rawSupplier
       ? suppliers.find((s) => s.name.trim().toLowerCase() === rawSupplier.toLowerCase())
       : undefined;
 
-    const existingMatch =
-      (rawSku && skuLookup.get(rawSku.toLowerCase())) ||
-      (rawBarcode && barcodeLookup.get(rawBarcode.toLowerCase())) ||
-      undefined;
-
-    let error: string | undefined;
-    if (!name) {
-      error = 'Missing product name';
-    } else if (!Number.isFinite(rawSelling) || rawSelling < 0) {
-      error = 'Invalid or missing selling price';
-    } else if (!Number.isFinite(rawBuying) || rawBuying < 0) {
-      error = 'Invalid buying price';
-    } else if (itemTypeError) {
-      error = itemTypeError;
-    } else if (taxCodeError) {
-      error = taxCodeError;
-    } else if (itemClassError) {
-      error = itemClassError;
-    } else if (originError) {
-      error = originError;
-    } else if (insurableError) {
-      error = insurableError;
-    }
-
-    if (!error && category && category.toLowerCase() !== 'all') {
+    if (errors.length === 0 && category && category.toLowerCase() !== 'all') {
       const catKey = category.toLowerCase();
       if (!existingCategorySet.has(catKey) && !discoveredNewCategoryMap.has(catKey)) {
         discoveredNewCategoryMap.set(catKey, category);
       }
     }
 
+    const draft: Omit<Product, 'id' | 'businessId'> = {
+      name: name || 'Unnamed Item',
+      sku,
+      barcode,
+      category,
+      supplierId: matchedSupplier ? matchedSupplier.id : existingMatch?.supplierId ?? null,
+      supplierName: matchedSupplier
+        ? matchedSupplier.name
+        : rawSupplier || existingMatch?.supplierName || null,
+      buyingPrice: Number.isFinite(rawBuying) ? Math.max(0, rawBuying) : 0,
+      sellingPrice: Number.isFinite(rawSelling) ? Math.max(0, rawSelling) : 0,
+      unit,
+      taxRate: derivedTaxRate ?? existingMatch?.taxRate ?? 0.16,
+      ...(taxTypeCode ? { taxTypeCode } : {}),
+      ...(itemTypeCode ? { itemTypeCode } : {}),
+      ...(itemClassCode ? { itemClassCode } : {}),
+      ...(packageUnitCode ? { packageUnitCode } : isService ? { packageUnitCode: 'NT' } : {}),
+      ...(quantityUnitCode ? { quantityUnitCode } : {}),
+      ...(originNationCode ? { originNationCode } : {}),
+      ...(typeof insurable === 'boolean' ? { insurable } : {}),
+      ...(levies.length > 0 ? { levies } : {}),
+      reorderPoint: isService ? 0 : Number.isFinite(rawReorder) ? Math.max(0, rawReorder) : 10,
+      description,
+      stockByLocation,
+    };
+
+    const digitaxMetadataChanged = existingMatch
+      ? hasDigitaxMetadataDiff(existingMatch, draft, providedOptionalFields)
+      : false;
+
     rows.push({
-      rowNumber: r + 1,
-      status: error ? 'error' : existingMatch ? 'duplicate' : 'new',
-      error,
+      rowNumber: lineNumber,
+      status: errors.length > 0 ? 'error' : existingMatch ? 'duplicate' : 'new',
+      error: errors[0],
+      errors,
+      warnings,
+      ...(isDuplicateInFile ? { isDuplicateInFile: true } : {}),
+      ...(isUnverifiedKraCode ? { isUnverifiedKraCode: true } : {}),
+      ...(digitaxMetadataChanged ? { digitaxMetadataChanged: true } : {}),
       matchedProductId: existingMatch?.id,
       providedOptionalFields,
-      draft: {
-        name: name || 'Unnamed Item',
-        sku,
-        barcode,
-        category,
-        supplierId: matchedSupplier ? matchedSupplier.id : existingMatch?.supplierId ?? null,
-        supplierName: matchedSupplier ? matchedSupplier.name : rawSupplier || existingMatch?.supplierName || null,
-        buyingPrice: Number.isFinite(rawBuying) ? Math.max(0, rawBuying) : 0,
-        sellingPrice: Number.isFinite(rawSelling) ? Math.max(0, rawSelling) : 0,
-        unit,
-        taxRate: derivedTaxRate ?? existingMatch?.taxRate ?? 0.16,
-        ...(taxTypeCode ? { taxTypeCode } : {}),
-        ...(itemTypeCode ? { itemTypeCode } : {}),
-        ...(itemClassCode ? { itemClassCode } : {}),
-        ...(packageUnitCode ? { packageUnitCode } : isService ? { packageUnitCode: 'NT' } : {}),
-        ...(quantityUnitCode ? { quantityUnitCode } : {}),
-        ...(originNationCode ? { originNationCode } : {}),
-        ...(typeof insurable === 'boolean' ? { insurable } : {}),
-        ...(levies.length > 0 ? { levies } : {}),
-        reorderPoint: isService ? 0 : Number.isFinite(rawReorder) ? Math.max(0, rawReorder) : 10,
-        description,
-        stockByLocation,
-      },
+      draft,
     });
   }
 
   return {
     headers: rawHeaders,
+    unrecognizedHeaders,
     missingRequiredColumns,
     detectedFormat,
+    skippedNoteRows,
     newCategories: Array.from(discoveredNewCategoryMap.values()),
     rows,
   };
 }
+

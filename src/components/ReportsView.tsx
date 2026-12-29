@@ -24,6 +24,8 @@ export const ReportsView: React.FC = () => {
     refreshTenantStaff,
     isDemoSession,
     requireCapability,
+    openTaxAndEtimsTab,
+    skuKraAuditStats,
   } = usePos();
 
   const [selectedLocationId, setSelectedLocationId] = useState<string>('all');
@@ -126,6 +128,31 @@ export const ReportsView: React.FC = () => {
             onChange={setDateRange}
             align="right"
           />
+
+          {!isDemoSession &&
+            ['business_owner', 'manager', 'accountant', 'super_admin'].includes(
+              currentUser?.role || ''
+            ) && (
+              <button
+                type="button"
+                id="reports-open-kra-vat3-pack-btn"
+                onClick={() => openTaxAndEtimsTab('vat3')}
+                className="min-h-[40px] inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-blue-200 bg-blue-50 hover:bg-blue-100 text-blue-800 text-xs font-semibold transition cursor-pointer whitespace-nowrap"
+                title={
+                  skuKraAuditStats.needsAttentionCount > 0
+                    ? `Open KRA iTax VAT3 Pack (${skuKraAuditStats.needsAttentionCount} SKUs need 8-digit codes)`
+                    : 'Open KRA iTax VAT3 Filing Pack & SKU Pre-Flight Audit'
+                }
+              >
+                <FileSpreadsheet className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                <span>
+                  VAT3 Pack
+                  {skuKraAuditStats.needsAttentionCount > 0
+                    ? ` · ${skuKraAuditStats.needsAttentionCount} SKU`
+                    : ''}
+                </span>
+              </button>
+            )}
         </div>
       </header>
 

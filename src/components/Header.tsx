@@ -79,6 +79,8 @@ export const Header: React.FC<HeaderProps> = ({
     isDemoSession,
     enterSellingMode,
     etimsAttentionStats,
+    skuKraAuditStats,
+    openTaxAndEtimsTab,
     openEtimsRetryQueue,
     t,
   } = usePos();
@@ -337,6 +339,29 @@ export const Header: React.FC<HeaderProps> = ({
               </button>
             );
           })()}
+
+        {/* Clickable 8-Digit KRA SKU Audit Alert (Owner/Manager/Accountant only, hidden in Selling Mode & Demo) */}
+        {!isSellingMode &&
+          !isDemoSession &&
+          skuKraAuditStats.needsAttentionCount > 0 &&
+          (isSuperAdmin ||
+            ['business_owner', 'manager', 'accountant', 'supervisor', 'super_admin'].includes(
+              currentUser?.role || ''
+            )) && (
+            <button
+              id="header-kra-sku-alert-btn"
+              type="button"
+              onClick={() => openTaxAndEtimsTab('sku_audit')}
+              title={`${skuKraAuditStats.needsAttentionCount} product(s) missing or using non-8-digit KRA classification codes — click to open SKU Pre-Flight Audit`}
+              aria-label={`${skuKraAuditStats.needsAttentionCount} SKUs need 8-digit KRA classification codes`}
+              className="hidden sm:inline-flex items-center gap-1.5 px-2.5 min-h-[36px] sm:min-h-[40px] rounded-lg border border-amber-300 dark:border-amber-700/80 bg-amber-50 dark:bg-amber-950/50 hover:bg-amber-100 dark:hover:bg-amber-900/60 text-amber-900 dark:text-amber-200 text-[11px] sm:text-xs font-semibold transition-colors duration-150 whitespace-nowrap shrink-0 tabular-nums cursor-pointer focus-visible:outline-2 focus-visible:outline-blue-600"
+            >
+              <AlertTriangle className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+              <span className="font-mono">
+                SKU Codes · {skuKraAuditStats.needsAttentionCount}
+              </span>
+            </button>
+          )}
 
         {/* Promoted 1-Tap Barcode Scanner Button (F2) hidden on Register/Selling Mode where inline Scan already lives */}
         {!isSellingMode && currentTab !== 'register' && (() => {

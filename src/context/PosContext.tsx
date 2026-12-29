@@ -203,6 +203,9 @@ import {
 import {
   formatTraderInvoiceNumber,
   deriveKraCreditNoteReasonCode,
+  normalizeKraItemClassCode,
+  normalizeKraItemTypeCode,
+  normalizeOriginNationCode,
   resolveKraTaxTypeCode,
   roundCurrency2,
   sanitizeKraPinForFirestore,
@@ -436,6 +439,7 @@ import {
   resetOutboxEntriesForImmediateRetry,
   isEtimsOutboxCollection,
 } from '../lib/syncOutboxWorker';
+import { auditCatalogKraCodes } from '../utils/kraVat3Engine';
 import {
   AtomicSaleCommitRequest,
   BufferedRollupDelta,
@@ -654,6 +658,8 @@ interface PosContextType {
   businessSettingsDefaultTab: 'profile' | 'branches' | 'billing' | 'settlement' | 'tax' | 'loyalty' | 'pricing' | 'accounts' | 'credentials' | 'appearance' | 'hardware' | 'reset';
   openBusinessSettings: (initialTab?: 'profile' | 'branches' | 'billing' | 'settlement' | 'tax' | 'loyalty' | 'pricing' | 'accounts' | 'credentials' | 'appearance' | 'hardware' | 'reset') => void;
   shouldFocusEtimsQueue: boolean;
+  taxPanelDefaultTab: 'setup' | 'queue' | 'vat3' | 'sku_audit';
+  openTaxAndEtimsTab: (tab: 'setup' | 'queue' | 'vat3' | 'sku_audit') => void;
   openEtimsRetryQueue: () => void;
   clearFocusEtimsQueue: () => void;
   updateActiveUserCredentials: (newPin?: string, newUsername?: string) => Promise<boolean>;
@@ -907,7 +913,10 @@ interface PosContextType {
   addProduct: (product: Omit<Product, 'id' | 'businessId'> & { id?: string }) => Product | null;
   updateProduct: (id: string, updates: Partial<Product>) => void;
   deleteProduct: (id: string) => void;
-  bulkAddProducts: (items: Array<Omit<Product, 'id' | 'businessId'> & { id?: string }>) => number;
+  bulkAddProducts: (
+    items: Array<Omit<Product, 'id' | 'businessId'> & { id?: string }>,
+    options?: { onCreated?: (created: Product[]) => void; onRejected?: () => void }
+  ) => number;
   bulkUpdateProducts: (
     items: Array<{ id: string; updates: Partial<Product> }>,
     summaryLabel?: string,
@@ -1165,6 +1174,15 @@ interface PosContextType {
     pendingCount: number;
     waitingSaleCount: number;
     totalAttention: number;
+  };
+  skuKraAuditStats: {
+    totalSkus: number;
+    validCount: number;
+    missingCount: number;
+    invalidCount: number;
+    legacyCount: number;
+    needsAttentionCount: number;
+    readinessPct: number;
   };
   patchTransactionEtimsInState: (
     txId: string,
@@ -7482,11 +7500,39 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     });
 
     const taxClassificationChanged = prevTaxCode !== nextTaxCode;
+    const prevLevySig = Array.isArray(oldProduct.levies)
+      ? oldProduct.levies.map((l) => String(l).trim().toUpperCase()).filter(Boolean).sort().join(';')
+      : '';
+    const nextLevySig =
+      updates.levies !== undefined
+        ? Array.isArray(updates.levies)
+          ? updates.levies.map((l) => String(l).trim().toUpperCase()).filter(Boolean).sort().join(';')
+          : ''
+        : prevLevySig;
+    const digitaxMetadataChanged =
+      taxClassificationChanged ||
+      (updates.itemClassCode !== undefined &&
+        normalizeKraItemClassCode(updates.itemClassCode) !==
+          normalizeKraItemClassCode(oldProduct.itemClassCode)) ||
+      (updates.itemTypeCode !== undefined &&
+        (normalizeKraItemTypeCode(updates.itemTypeCode) || '2') !==
+          (normalizeKraItemTypeCode(oldProduct.itemTypeCode) || '2')) ||
+      (updates.packageUnitCode !== undefined &&
+        String(updates.packageUnitCode ?? '').trim().toUpperCase() !==
+          String(oldProduct.packageUnitCode ?? '').trim().toUpperCase()) ||
+      (updates.quantityUnitCode !== undefined &&
+        String(updates.quantityUnitCode ?? '').trim().toUpperCase() !==
+          String(oldProduct.quantityUnitCode ?? '').trim().toUpperCase()) ||
+      (updates.originNationCode !== undefined &&
+        (normalizeOriginNationCode(updates.originNationCode) || '') !==
+          (normalizeOriginNationCode(oldProduct.originNationCode) || '')) ||
+      (updates.insurable !== undefined && updates.insurable !== oldProduct.insurable) ||
+      nextLevySig !== prevLevySig;
     const updated: Product = {
       ...oldProduct,
       ...updates,
       category: finalCategory,
-      ...(taxClassificationChanged && updates.digitaxItemId === undefined
+      ...(digitaxMetadataChanged && updates.digitaxItemId === undefined
         ? {
             digitaxItemId: undefined,
             digitaxSyncedAt: undefined,
@@ -7700,7 +7746,8 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
   };
 
   const bulkAddProducts = (
-    items: Array<Omit<Product, 'id' | 'businessId'> & { id?: string }>
+    items: Array<Omit<Product, 'id' | 'businessId'> & { id?: string }>,
+    options?: { onCreated?: (created: Product[]) => void; onRejected?: () => void }
   ): number => {
     if (!Array.isArray(items) || items.length === 0) return 0;
     if (
@@ -7777,6 +7824,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         `Imported ${createdProducts.length} product${createdProducts.length === 1 ? '' : 's'}`,
         'success'
       );
+      options?.onCreated?.(createdProducts);
     };
 
     if (isOnline && auth.currentUser && !isFirestoreQuotaCooldownActive() && !isDemoBusinessId(activeBusinessId)) {
@@ -7815,6 +7863,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
                     : undefined,
               });
             }
+            options?.onRejected?.();
             return;
           }
         }
@@ -7890,8 +7939,36 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       });
 
       const taxClassificationChanged = prevTaxCode !== nextTaxCode;
+      const prevLevySig = Array.isArray(p.levies)
+        ? p.levies.map((l) => String(l).trim().toUpperCase()).filter(Boolean).sort().join(';')
+        : '';
+      const nextLevySig = Object.prototype.hasOwnProperty.call(up, 'levies')
+        ? Array.isArray(up.levies)
+          ? up.levies.map((l) => String(l).trim().toUpperCase()).filter(Boolean).sort().join(';')
+          : ''
+        : prevLevySig;
+      const digitaxMetadataChanged =
+        taxClassificationChanged ||
+        (Object.prototype.hasOwnProperty.call(up, 'itemClassCode') &&
+          normalizeKraItemClassCode(up.itemClassCode) !==
+            normalizeKraItemClassCode(p.itemClassCode)) ||
+        (Object.prototype.hasOwnProperty.call(up, 'itemTypeCode') &&
+          (normalizeKraItemTypeCode(up.itemTypeCode) || '2') !==
+            (normalizeKraItemTypeCode(p.itemTypeCode) || '2')) ||
+        (Object.prototype.hasOwnProperty.call(up, 'packageUnitCode') &&
+          String(up.packageUnitCode ?? '').trim().toUpperCase() !==
+            String(p.packageUnitCode ?? '').trim().toUpperCase()) ||
+        (Object.prototype.hasOwnProperty.call(up, 'quantityUnitCode') &&
+          String(up.quantityUnitCode ?? '').trim().toUpperCase() !==
+            String(p.quantityUnitCode ?? '').trim().toUpperCase()) ||
+        (Object.prototype.hasOwnProperty.call(up, 'originNationCode') &&
+          (normalizeOriginNationCode(up.originNationCode) || '') !==
+            (normalizeOriginNationCode(p.originNationCode) || '')) ||
+        (Object.prototype.hasOwnProperty.call(up, 'insurable') && up.insurable !== p.insurable) ||
+        nextLevySig !== prevLevySig;
+
       const clearedTaxCode = hasExplicitTaxCodeProp && up.taxTypeCode === undefined;
-      const clearedDigitax = taxClassificationChanged && up.digitaxItemId === undefined;
+      const clearedDigitax = digitaxMetadataChanged && up.digitaxItemId === undefined;
 
       const nextProduct: Product = {
         ...p,
@@ -7899,7 +7976,14 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         category: finalCategory,
         ...(mergedStockByLocation ? { stockByLocation: mergedStockByLocation } : {}),
         ...(clearedTaxCode ? { taxTypeCode: undefined } : {}),
-        ...(clearedDigitax ? { digitaxItemId: undefined, digitaxSyncedAt: undefined } : {}),
+        ...(clearedDigitax
+          ? {
+              digitaxItemId: undefined,
+              digitaxSyncedAt: undefined,
+              digitaxSyncedEnv: undefined,
+              digitaxSyncedBranchId: undefined,
+            }
+          : {}),
         updatedAt: nowIso,
         isPendingCloudSync: !isOnline,
       };
@@ -7915,6 +7999,8 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       if (clearedDigitax) {
         firestoreUpdates.digitaxItemId = null;
         firestoreUpdates.digitaxSyncedAt = null;
+        firestoreUpdates.digitaxSyncedEnv = null;
+        firestoreUpdates.digitaxSyncedBranchId = null;
       }
 
       const scopedFields: Record<string, any> = {
@@ -7940,6 +8026,8 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       if (clearedDigitax) {
         scopedFields.digitaxItemId = null;
         scopedFields.digitaxSyncedAt = null;
+        scopedFields.digitaxSyncedEnv = null;
+        scopedFields.digitaxSyncedBranchId = null;
       }
 
       return { nextProduct, firestoreUpdates, scopedFields };
@@ -9565,6 +9653,32 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       totalAttention: failedCount + pendingCount + waitingSaleCount,
     };
   }, [transactions, activeBusinessId, currentUser?.isDemoSession, currentBusiness?.taxSettings]);
+
+  const skuKraAuditStats = useMemo(() => {
+    const isDemo = Boolean(currentUser?.isDemoSession || isDemoBusinessId(activeBusinessId));
+    const relayEnabled = isEtimsRelayEnabled(currentBusiness?.taxSettings);
+    if (isDemo || !relayEnabled) {
+      return {
+        totalSkus: 0,
+        validCount: 0,
+        missingCount: 0,
+        invalidCount: 0,
+        legacyCount: 0,
+        needsAttentionCount: 0,
+        readinessPct: 100,
+      };
+    }
+    const r = auditCatalogKraCodes(products, currentBusiness?.taxSettings, currentLocation?.id);
+    return {
+      totalSkus: r.totalSkus,
+      validCount: r.validCount,
+      missingCount: r.missingCount,
+      invalidCount: r.invalidCount,
+      legacyCount: r.legacyCount,
+      needsAttentionCount: r.needsAttentionCount,
+      readinessPct: r.readinessPct,
+    };
+  }, [products, activeBusinessId, currentUser?.isDemoSession, currentBusiness?.taxSettings, currentLocation?.id]);
 
   // 11. Multi-Tenant Sync Logs Store (persisted in IndexedDB)
   const [allSyncLogs, setAllSyncLogs] = useState<SyncLogEvent[]>(INITIAL_SYNC_LOGS);
@@ -19980,6 +20094,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
   const [isBusinessSettingsOpen, setIsBusinessSettingsOpen] = useState<boolean>(false);
   const [businessSettingsDefaultTab, setBusinessSettingsDefaultTab] = useState<'profile' | 'branches' | 'billing' | 'settlement' | 'tax' | 'loyalty' | 'pricing' | 'accounts' | 'credentials' | 'appearance' | 'hardware' | 'reset'>('profile');
   const [shouldFocusEtimsQueue, setShouldFocusEtimsQueue] = useState<boolean>(false);
+  const [taxPanelDefaultTab, setTaxPanelDefaultTab] = useState<'setup' | 'queue' | 'vat3' | 'sku_audit'>('setup');
 
   // Hardware & Auto-Print Preferences (Browser Print Dialog on Checkout) - Scoped Strictly per Tenant
   const [autoPrintReceipt, setAutoPrintReceiptState] = useState<boolean>(() => {
@@ -20290,11 +20405,16 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     setIsBusinessSettingsOpen(true);
   };
 
-  const openEtimsRetryQueue = useCallback(() => {
-    setShouldFocusEtimsQueue(true);
+  const openTaxAndEtimsTab = useCallback((tab: 'setup' | 'queue' | 'vat3' | 'sku_audit') => {
+    setTaxPanelDefaultTab(tab);
+    setShouldFocusEtimsQueue(tab === 'queue');
     setBusinessSettingsDefaultTab('tax');
     setIsBusinessSettingsOpen(true);
   }, []);
+
+  const openEtimsRetryQueue = useCallback(() => {
+    openTaxAndEtimsTab('queue');
+  }, [openTaxAndEtimsTab]);
 
   const clearFocusEtimsQueue = useCallback(() => {
     setShouldFocusEtimsQueue(false);
@@ -22195,6 +22315,8 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         businessSettingsDefaultTab,
         openBusinessSettings,
         shouldFocusEtimsQueue,
+        taxPanelDefaultTab,
+        openTaxAndEtimsTab,
         openEtimsRetryQueue,
         clearFocusEtimsQueue,
         updateActiveUserCredentials,
@@ -22463,6 +22585,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         releaseClaimedC2BReceipt,
         processRefund,
         etimsAttentionStats,
+        skuKraAuditStats,
         patchTransactionEtimsInState,
         retryTransactionEtims,
         retryRefundCreditNote,
