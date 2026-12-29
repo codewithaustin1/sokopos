@@ -207,6 +207,7 @@ import {
   normalizeKraItemTypeCode,
   normalizeOriginNationCode,
   resolveKraTaxTypeCode,
+  resolvePreservedProductItemClassCode,
   roundCurrency2,
   sanitizeKraPinForFirestore,
 } from '../utils/etimsFiscalMapper';
@@ -7371,14 +7372,42 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
               digitaxItemId: reg.digitaxItemId,
               etimsItemCode: reg.etimsItemCode ?? newProduct.etimsItemCode,
               taxTypeCode: reg.taxTypeCode,
-              itemClassCode: reg.itemClassCode ?? newProduct.itemClassCode,
+              itemClassCode: resolvePreservedProductItemClassCode(
+                newProduct.itemClassCode,
+                reg.itemClassCode
+              ),
               packageUnitCode: reg.packageUnitCode ?? newProduct.packageUnitCode,
               quantityUnitCode: reg.quantityUnitCode ?? newProduct.quantityUnitCode,
               digitaxSyncedAt: reg.digitaxSyncedAt,
               digitaxSyncedEnv: reg.digitaxSyncedEnv,
               digitaxSyncedBranchId: reg.digitaxSyncedBranchId,
+              updatedAt: new Date().toISOString(),
             };
-            setAllProducts((prev) => prev.map((p) => (p.id === syncedProd.id ? syncedProd : p)));
+            setAllProducts((prev) =>
+              prev.map((p) =>
+                p.id === syncedProd.id
+                  ? {
+                      ...p,
+                      digitaxItemId: reg.digitaxItemId,
+                      etimsItemCode: reg.etimsItemCode ?? p.etimsItemCode,
+                      taxTypeCode: reg.taxTypeCode ?? p.taxTypeCode,
+                      itemClassCode: resolvePreservedProductItemClassCode(
+                        p.itemClassCode,
+                        reg.itemClassCode
+                      ),
+                      packageUnitCode: reg.packageUnitCode ?? p.packageUnitCode,
+                      quantityUnitCode: reg.quantityUnitCode ?? p.quantityUnitCode,
+                      digitaxSyncedAt: reg.digitaxSyncedAt,
+                      digitaxSyncedEnv: reg.digitaxSyncedEnv,
+                      digitaxSyncedBranchId: reg.digitaxSyncedBranchId,
+                    }
+                  : p
+              )
+            );
+            void scheduleR2MirrorPatch(activeBusinessId, {
+              upserts: [syncedProd],
+              source: 'catalog_mutation',
+            });
             void queueMutationToOutbox({
               businessId: activeBusinessId,
               collectionName: 'products',
@@ -7540,6 +7569,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
             digitaxSyncedBranchId: undefined,
           }
         : {}),
+      updatedAt: new Date().toISOString(),
       isPendingCloudSync: !isOnline,
     };
     setAllProducts((prev) => prev.map((p) => (p.id === id ? updated : p)));
@@ -7592,19 +7622,44 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         .then(({ registeredProducts }) => {
           const reg = registeredProducts[0];
           if (!reg) return;
+          const preservedCode = resolvePreservedProductItemClassCode(
+            updated.itemClassCode,
+            reg.itemClassCode
+          );
           const syncedProd: Product = {
             ...updated,
             digitaxItemId: reg.digitaxItemId,
             etimsItemCode: reg.etimsItemCode ?? updated.etimsItemCode,
             taxTypeCode: reg.taxTypeCode,
-            itemClassCode: reg.itemClassCode ?? updated.itemClassCode,
+            itemClassCode: preservedCode,
             packageUnitCode: reg.packageUnitCode ?? updated.packageUnitCode,
             quantityUnitCode: reg.quantityUnitCode ?? updated.quantityUnitCode,
             digitaxSyncedAt: reg.digitaxSyncedAt,
             digitaxSyncedEnv: reg.digitaxSyncedEnv,
             digitaxSyncedBranchId: reg.digitaxSyncedBranchId,
+            updatedAt: new Date().toISOString(),
           };
-          setAllProducts((prev) => prev.map((p) => (p.id === syncedProd.id ? syncedProd : p)));
+          setAllProducts((prev) =>
+            prev.map((p) =>
+              p.id === syncedProd.id
+                ? {
+                    ...p,
+                    digitaxItemId: reg.digitaxItemId,
+                    etimsItemCode: reg.etimsItemCode ?? p.etimsItemCode,
+                    taxTypeCode: reg.taxTypeCode ?? p.taxTypeCode,
+                    itemClassCode: resolvePreservedProductItemClassCode(
+                      p.itemClassCode,
+                      reg.itemClassCode
+                    ),
+                    packageUnitCode: reg.packageUnitCode ?? p.packageUnitCode,
+                    quantityUnitCode: reg.quantityUnitCode ?? p.quantityUnitCode,
+                    digitaxSyncedAt: reg.digitaxSyncedAt,
+                    digitaxSyncedEnv: reg.digitaxSyncedEnv,
+                    digitaxSyncedBranchId: reg.digitaxSyncedBranchId,
+                  }
+                : p
+            )
+          );
           void queueMutationToOutbox({
             businessId: oldProduct.businessId || activeBusinessId,
             collectionName: 'products',
@@ -7612,6 +7667,10 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
             operation: 'upsert',
             payload: syncedProd,
             label: `Digitax SKU ${syncedProd.name}`,
+          });
+          void scheduleR2MirrorPatch(oldProduct.businessId || activeBusinessId, {
+            upserts: [syncedProd],
+            source: 'catalog_mutation',
           });
         })
         .catch(() => {});
@@ -12666,17 +12725,27 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
             digitaxItemId: reg.digitaxItemId,
             etimsItemCode: reg.etimsItemCode ?? prod.etimsItemCode,
             taxTypeCode: reg.taxTypeCode ?? prod.taxTypeCode,
-            itemClassCode: reg.itemClassCode ?? prod.itemClassCode,
+            itemClassCode: resolvePreservedProductItemClassCode(
+              prod.itemClassCode,
+              reg.itemClassCode
+            ),
             packageUnitCode: reg.packageUnitCode ?? prod.packageUnitCode,
             quantityUnitCode: reg.quantityUnitCode ?? prod.quantityUnitCode,
             digitaxSyncedAt: reg.digitaxSyncedAt,
             digitaxSyncedEnv: reg.digitaxSyncedEnv ?? prod.digitaxSyncedEnv,
             digitaxSyncedBranchId: reg.digitaxSyncedBranchId ?? prod.digitaxSyncedBranchId,
+            updatedAt: new Date().toISOString(),
           };
           updatedForOutbox.push(nextProd);
           return nextProd;
         })
       );
+      if (updatedForOutbox.length > 0 && updatedForOutbox[0]?.businessId && !isDemoBusinessId(updatedForOutbox[0].businessId)) {
+        void scheduleR2MirrorPatch(updatedForOutbox[0].businessId, {
+          upserts: updatedForOutbox,
+          source: 'catalog_mutation',
+        });
+      }
 
       updatedForOutbox.forEach((p) => {
         if (!isDemoBusinessId(p.businessId)) {
@@ -17028,7 +17097,34 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
               if (remoteProd.isDeleted) {
                 map.delete(remoteProd.id);
               } else {
-                map.set(remoteProd.id, { ...remoteProd, isPendingCloudSync: false });
+                const remoteHasItemClassKey = Object.prototype.hasOwnProperty.call(
+                  remoteProd,
+                  'itemClassCode'
+                );
+                const mergedProd: Product =
+                  !remoteHasItemClassKey && existing?.itemClassCode
+                    ? {
+                        ...remoteProd,
+                        itemClassCode: existing.itemClassCode,
+                        ...(remoteProd.itemTypeCode === undefined && existing.itemTypeCode
+                          ? { itemTypeCode: existing.itemTypeCode }
+                          : {}),
+                        ...(remoteProd.etimsItemCode === undefined && existing.etimsItemCode
+                          ? { etimsItemCode: existing.etimsItemCode }
+                          : {}),
+                        ...(remoteProd.packageUnitCode === undefined && existing.packageUnitCode
+                          ? { packageUnitCode: existing.packageUnitCode }
+                          : {}),
+                        ...(remoteProd.quantityUnitCode === undefined && existing.quantityUnitCode
+                          ? { quantityUnitCode: existing.quantityUnitCode }
+                          : {}),
+                        ...(remoteProd.originNationCode === undefined && existing.originNationCode
+                          ? { originNationCode: existing.originNationCode }
+                          : {}),
+                        isPendingCloudSync: false,
+                      }
+                    : { ...remoteProd, isPendingCloudSync: false };
+                map.set(remoteProd.id, mergedProd);
               }
             });
             return [...Array.from(map.values()), ...otherTenants];
@@ -19593,9 +19689,40 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
                 }
 
                 const scopedCachedProducts = preResetProducts.filter((p) => p.businessId === targetBizId);
+                const cachedById = new Map(scopedCachedProducts.map((p) => [p.id, p]));
                 setAllProducts(
                   bootstrapRes.products && bootstrapRes.products.length > 0
-                    ? bootstrapRes.products.filter((p) => p.businessId === targetBizId)
+                    ? bootstrapRes.products
+                        .filter((p) => p.businessId === targetBizId)
+                        .map((remoteProd) => {
+                          const cached = cachedById.get(remoteProd.id);
+                          const hasItemClassKey = Object.prototype.hasOwnProperty.call(
+                            remoteProd,
+                            'itemClassCode'
+                          );
+                          if (!hasItemClassKey && cached?.itemClassCode) {
+                            return {
+                              ...remoteProd,
+                              itemClassCode: cached.itemClassCode,
+                              ...(remoteProd.itemTypeCode === undefined && cached.itemTypeCode
+                                ? { itemTypeCode: cached.itemTypeCode }
+                                : {}),
+                              ...(remoteProd.etimsItemCode === undefined && cached.etimsItemCode
+                                ? { etimsItemCode: cached.etimsItemCode }
+                                : {}),
+                              ...(remoteProd.packageUnitCode === undefined && cached.packageUnitCode
+                                ? { packageUnitCode: cached.packageUnitCode }
+                                : {}),
+                              ...(remoteProd.quantityUnitCode === undefined && cached.quantityUnitCode
+                                ? { quantityUnitCode: cached.quantityUnitCode }
+                                : {}),
+                              ...(remoteProd.originNationCode === undefined && cached.originNationCode
+                                ? { originNationCode: cached.originNationCode }
+                                : {}),
+                            };
+                          }
+                          return remoteProd;
+                        })
                     : scopedCachedProducts
                 );
                 const scopedCachedCats = preResetCategories.filter((c) => c.businessId === targetBizId);

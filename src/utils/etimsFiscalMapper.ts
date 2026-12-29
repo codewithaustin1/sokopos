@@ -271,6 +271,22 @@ export function resolveEffectiveKraItemClassCode(params: {
   return DEFAULT_KRA_ITEM_CLASS_CODE;
 }
 
+/**
+ * Preserves any manually assigned non-empty itemClassCode on a product when
+ * persisting a Digitax registration response. Only adopts a valid remote code
+ * when the local product has no code assigned yet.
+ */
+export function resolvePreservedProductItemClassCode(
+  localCode?: string | null,
+  remoteCode?: string | null
+): string | undefined {
+  const local = normalizeKraItemClassCode(localCode);
+  if (local) return local;
+  const remote = normalizeKraItemClassCode(remoteCode);
+  if (isValidKraItemClassCode(remote)) return remote;
+  return undefined;
+}
+
 export interface DigitaxSaleItemPayload {
   id: string;
   sku?: string;

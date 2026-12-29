@@ -17,6 +17,7 @@ import {
 } from '../../utils/inventoryCsv';
 import { getRequiredTierForProductCount } from '../../utils/subscriptionEntitlements';
 import { digitaxService } from '../../services/digitaxService';
+import { resolvePreservedProductItemClassCode } from '../../utils/etimsFiscalMapper';
 import { isDemoBusinessId } from '../../lib/firestoreService';
 import { isEtimsRelayEnabled } from '../../utils/etimsDisplay';
 import { auth } from '../../lib/firebase';
@@ -458,7 +459,14 @@ export const InventoryCsvModal: React.FC<InventoryCsvModalProps> = ({ isOpen, on
               digitaxItemId: reg.digitaxItemId,
               ...(reg.etimsItemCode ? { etimsItemCode: reg.etimsItemCode } : {}),
               taxTypeCode: reg.taxTypeCode,
-              ...(reg.itemClassCode ? { itemClassCode: reg.itemClassCode } : {}),
+              ...(resolvePreservedProductItemClassCode(prod.itemClassCode, reg.itemClassCode)
+                ? {
+                    itemClassCode: resolvePreservedProductItemClassCode(
+                      prod.itemClassCode,
+                      reg.itemClassCode
+                    ),
+                  }
+                : {}),
               ...(reg.packageUnitCode ? { packageUnitCode: reg.packageUnitCode } : {}),
               ...(reg.quantityUnitCode ? { quantityUnitCode: reg.quantityUnitCode } : {}),
               digitaxSyncedAt: reg.digitaxSyncedAt,

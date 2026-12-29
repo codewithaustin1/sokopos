@@ -12444,7 +12444,10 @@ Extract:
             etimsItemCode: chosenItem.etims_item_code || entry.prodDoc.etimsItemCode || '',
             taxTypeCode: entry.taxTypeCode,
             itemClassCode:
-              chosenItem.item_class_code ||
+              normalizeKraItemClassCode(entry.prodDoc.itemClassCode) ||
+              (isValidKraItemClassCode(chosenItem.item_class_code)
+                ? normalizeKraItemClassCode(chosenItem.item_class_code)
+                : '') ||
               resolveEffectiveKraItemClassCode({ productItemClassCode: entry.itemClassCode }) ||
               DEFAULT_KRA_ITEM_CLASS_CODE,
             packageUnitCode: chosenItem.package_unit_code || entry.packageUnitCode || 'CT',

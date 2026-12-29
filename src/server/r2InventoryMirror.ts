@@ -104,7 +104,24 @@ function sanitizeMirrorProduct(
       ? { taxRate: raw.taxRate }
       : {}),
     ...(raw.taxTypeCode ? { taxTypeCode: String(raw.taxTypeCode).slice(0, 12) } : {}),
+    ...(raw.itemClassCode !== undefined && raw.itemClassCode !== null
+      ? { itemClassCode: String(raw.itemClassCode).trim().slice(0, 32) }
+      : {}),
+    ...(raw.itemTypeCode ? { itemTypeCode: String(raw.itemTypeCode).trim().slice(0, 8) } : {}),
+    ...(raw.etimsItemCode ? { etimsItemCode: String(raw.etimsItemCode).trim().slice(0, 64) } : {}),
+    ...(raw.packageUnitCode ? { packageUnitCode: String(raw.packageUnitCode).trim().slice(0, 16) } : {}),
+    ...(raw.quantityUnitCode ? { quantityUnitCode: String(raw.quantityUnitCode).trim().slice(0, 16) } : {}),
+    ...(raw.originNationCode ? { originNationCode: String(raw.originNationCode).trim().slice(0, 8) } : {}),
+    ...(typeof raw.insurable === 'boolean' ? { insurable: raw.insurable } : {}),
+    ...(Array.isArray(raw.levies) && raw.levies.length > 0
+      ? { levies: raw.levies.map((l) => String(l).trim().slice(0, 32)).filter(Boolean).slice(0, 10) }
+      : {}),
     ...(raw.digitaxItemId ? { digitaxItemId: String(raw.digitaxItemId).slice(0, 120) } : {}),
+    ...(raw.digitaxSyncedAt ? { digitaxSyncedAt: String(raw.digitaxSyncedAt).slice(0, 64) } : {}),
+    ...(raw.digitaxSyncedEnv ? { digitaxSyncedEnv: String(raw.digitaxSyncedEnv).slice(0, 24) } : {}),
+    ...(raw.digitaxSyncedBranchId
+      ? { digitaxSyncedBranchId: String(raw.digitaxSyncedBranchId).slice(0, 120) }
+      : {}),
     ...(raw.description ? { description: String(raw.description).slice(0, 1000) } : {}),
     ...(raw.imageUrl ? { imageUrl: String(raw.imageUrl).slice(0, 1024) } : {}),
     ...(raw.r2ObjectKey ? { r2ObjectKey: String(raw.r2ObjectKey).slice(0, 512) } : {}),
