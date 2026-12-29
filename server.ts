@@ -11514,7 +11514,22 @@ Extract:
         },
         body: JSON.stringify(cleanSalePayload),
       });
-      const data = await response.json().catch(() => ({}));
+      const data: any = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        const errText = String(
+          data?.error ||
+            data?.message ||
+            (Array.isArray(data?.errors) ? data.errors.join('; ') : '')
+        );
+        if (isDigitaxDuplicateInvoiceError(errText)) {
+          const existingSale = await findRemoteDigitaxRecordByTraderInvoice(apiKey, 'sales', [
+            cleanSalePayload.trader_invoice_number,
+          ]);
+          if (existingSale) {
+            return res.status(200).json(existingSale);
+          }
+        }
+      }
       return res.status(response.status).json(data);
     } catch (err: any) {
       console.error('Error proxying Digitax create sale:', redactPiiInText(String(err?.message || err)));
@@ -11668,7 +11683,22 @@ Extract:
         },
         body: JSON.stringify(cleanCreditPayload),
       });
-      const data = await response.json().catch(() => ({}));
+      const data: any = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        const errText = String(
+          data?.error ||
+            data?.message ||
+            (Array.isArray(data?.errors) ? data.errors.join('; ') : '')
+        );
+        if (isDigitaxDuplicateInvoiceError(errText)) {
+          const existingCn = await findRemoteDigitaxRecordByTraderInvoice(apiKey, 'credit-notes', [
+            cleanCreditPayload.trader_invoice_number,
+          ]);
+          if (existingCn) {
+            return res.status(200).json(existingCn);
+          }
+        }
+      }
       return res.status(response.status).json(data);
     } catch (err: any) {
       console.error('Error proxying Digitax credit note:', redactPiiInText(String(err?.message || err)));
@@ -12442,6 +12472,114 @@ Extract:
     return { resolvedItemIdsByProductId, catalogProducts, newlyRegisteredCount };
   }
 
+  function isDigitaxSignedRecord(rec: any): boolean {
+    if (!rec || typeof rec !== 'object') return false;
+    return Boolean(
+      rec.receipt_signature ||
+        String(rec.status || '').toUpperCase() === 'COMPLETED' ||
+        (rec.invoice_number !== undefined &&
+          rec.invoice_number !== null &&
+          Boolean(rec.etims_url))
+    );
+  }
+
+  function isDigitaxDuplicateInvoiceError(errText: string): boolean {
+    return /trader_invoice_number.*already\s*(been\s*)?used|already\s*(been\s*)?used.*trader_invoice_number|invoice\s*number.*already\s*(exists|used)/i.test(
+      String(errText || '')
+    );
+  }
+
+  function extractDigitaxListRows(body: any): any[] {
+    if (Array.isArray(body)) return body;
+    if (Array.isArray(body?.data)) return body.data;
+    if (Array.isArray(body?.items)) return body.items;
+    if (Array.isArray(body?.results)) return body.results;
+    return [];
+  }
+
+  async function findRemoteDigitaxRecordByTraderInvoice(
+    apiKey: string,
+    resource: 'sales' | 'credit-notes',
+    candidates: Array<string | undefined | null>
+  ): Promise<any | null> {
+    const normalizedCandidates = Array.from(
+      new Set(
+        candidates
+          .map((c) => String(c || '').trim())
+          .filter((c) => c.length > 0)
+          .map((c) => c.toUpperCase())
+      )
+    );
+    if (normalizedCandidates.length === 0) return null;
+
+    const headers = { 'Content-Type': 'application/json', 'X-Api-Key': apiKey };
+
+    const fetchDetailIfNeeded = async (match: any) => {
+      if (!match || typeof match !== 'object') return null;
+      if (match.id) {
+        const detailResp = await fetch(
+          `${DIGITAX_BASE_URL}/${resource}/${encodeURIComponent(String(match.id))}`,
+          { headers }
+        ).catch(() => null);
+        if (detailResp?.ok) {
+          const detail = await detailResp.json().catch(() => null);
+          if (detail && typeof detail === 'object') return detail;
+        }
+      }
+      return match;
+    };
+
+    const matchRow = (row: any) => {
+      const remoteInv = String(row?.trader_invoice_number || '').trim().toUpperCase();
+      return remoteInv.length > 0 && normalizedCandidates.includes(remoteInv);
+    };
+
+    // 1. Try direct query filter first
+    for (const cand of normalizedCandidates) {
+      const qResp = await fetch(
+        `${DIGITAX_BASE_URL}/${resource}?trader_invoice_number=${encodeURIComponent(cand)}`,
+        { headers }
+      ).catch(() => null);
+      if (qResp?.ok) {
+        const qBody = await qResp.json().catch(() => null);
+        const rows = extractDigitaxListRows(qBody);
+        const found = rows.find(matchRow);
+        if (found) return fetchDetailIfNeeded(found);
+      }
+    }
+
+    // 2. Fall back to scanning recent paginated pages on DigiTax
+    let firstPageSignature = '';
+    for (let page = 1; page <= 5; page++) {
+      const url =
+        page === 1
+          ? `${DIGITAX_BASE_URL}/${resource}`
+          : `${DIGITAX_BASE_URL}/${resource}?page=${page}&per_page=100`;
+      const listResp = await fetch(url, { headers }).catch(() => null);
+      if (!listResp?.ok) break;
+      const listBody = await listResp.json().catch(() => null);
+      const rows = extractDigitaxListRows(listBody);
+      if (rows.length === 0) break;
+
+      const sig = rows
+        .slice(0, 5)
+        .map((r: any) => String(r?.id || r?.trader_invoice_number || ''))
+        .join('|');
+      if (page === 1) {
+        firstPageSignature = sig;
+      } else if (sig && sig === firstPageSignature) {
+        // Endpoint ignored `page` query parameter and repeated page 1
+        break;
+      }
+
+      const found = rows.find(matchRow);
+      if (found) return fetchDetailIfNeeded(found);
+      if (rows.length < 20 && page > 1) break;
+    }
+
+    return null;
+  }
+
   async function pollDigitaxForAdmin(params: {
     tx: Record<string, any>;
     refundId?: string;
@@ -12477,27 +12615,46 @@ Extract:
       const refund = refunds[rIdx];
       const beforeValue = refund.etimsCreditNote ? { ...refund.etimsCreditNote } : null;
       const cnId = refund.etimsCreditNote?.creditNoteId;
-      if (!cnId) {
-        return {
-          ok: false,
-          httpStatus: 400,
-          code: 'NO_CREDIT_NOTE_ID',
-          error: 'No Digitax creditNoteId exists yet on this refund. Use Retry Submit instead.',
-        };
+
+      let data: any = null;
+      if (cnId) {
+        const resp = await fetch(`${DIGITAX_BASE_URL}/credit-notes/${encodeURIComponent(String(cnId))}`, {
+          headers: { 'Content-Type': 'application/json', 'X-Api-Key': apiKey },
+        });
+        data = await resp.json().catch(() => ({}));
+        if (!resp.ok) {
+          // If lookup by stale ID failed, attempt reconciliation by trader_invoice_number
+          data = await findRemoteDigitaxRecordByTraderInvoice(apiKey, 'credit-notes', [
+            refund.etimsCreditNote?.traderInvoiceNumber,
+            formatTraderInvoiceNumber(String(refund.refundNumber || refund.id)),
+          ]);
+          if (!data) {
+            const errMsg = `Digitax poll failed (${resp.status})`;
+            return { ok: false, httpStatus: resp.status, code: 'DIGITAX_POLL_ERROR', error: errMsg };
+          }
+        }
+      } else {
+        data = await findRemoteDigitaxRecordByTraderInvoice(apiKey, 'credit-notes', [
+          refund.etimsCreditNote?.traderInvoiceNumber,
+          formatTraderInvoiceNumber(String(refund.refundNumber || refund.id)),
+        ]);
+        if (!data) {
+          return {
+            ok: false,
+            httpStatus: 400,
+            code: 'NO_CREDIT_NOTE_ID',
+            error: 'No Digitax creditNoteId exists yet on this refund. Use Retry Submit instead.',
+          };
+        }
       }
 
-      const resp = await fetch(`${DIGITAX_BASE_URL}/credit-notes/${encodeURIComponent(String(cnId))}`, {
-        headers: { 'Content-Type': 'application/json', 'X-Api-Key': apiKey },
-      });
-      const data: any = await resp.json().catch(() => ({}));
-      if (!resp.ok) {
-        const errMsg = data?.error || data?.message || `Digitax poll failed (${resp.status})`;
-        return { ok: false, httpStatus: resp.status, code: 'DIGITAX_POLL_ERROR', error: errMsg };
-      }
-
-      const isSigned = Boolean(data?.receipt_signature || data?.status === 'COMPLETED');
-      const resolvedStatus: 'PENDING' | 'COMPLETED' | 'FAILED' =
-        data?.status === 'FAILED' ? 'FAILED' : isSigned ? 'COMPLETED' : 'PENDING';
+      const isSigned = isDigitaxSignedRecord(data);
+      const remoteStatusRaw = String(data?.status || '').toUpperCase();
+      const resolvedStatus: 'PENDING' | 'COMPLETED' | 'FAILED' = isSigned
+        ? 'COMPLETED'
+        : remoteStatusRaw === 'FAILED'
+        ? 'FAILED'
+        : 'PENDING';
 
       const updatedCn = {
         ...(refund.etimsCreditNote || {}),
@@ -12526,7 +12683,7 @@ Extract:
             ? undefined
             : resolvedStatus === 'FAILED'
             ? data?.error || data?.message || 'KRA Control Unit rejected credit note'
-            : refund.etimsCreditNote?.lastError,
+            : undefined,
       };
 
       refunds[rIdx] = { ...refund, etimsCreditNote: updatedCn };
@@ -12547,27 +12704,46 @@ Extract:
 
     const beforeValue = tx.etimsData ? { ...tx.etimsData } : null;
     const saleId = tx.etimsData?.saleId;
-    if (!saleId) {
-      return {
-        ok: false,
-        httpStatus: 400,
-        code: 'NO_SALE_ID',
-        error: 'No Digitax saleId exists yet on this transaction. Use Retry Submit instead.',
-      };
+    const traderCandidates = [
+      tx.etimsData?.traderInvoiceNumber,
+      formatTraderInvoiceNumber(String(tx.receiptNumber || tx.id)),
+      String(tx.receiptNumber || ''),
+    ];
+
+    let data: any = null;
+    if (saleId) {
+      const resp = await fetch(`${DIGITAX_BASE_URL}/sales/${encodeURIComponent(String(saleId))}`, {
+        headers: { 'Content-Type': 'application/json', 'X-Api-Key': apiKey },
+      });
+      const respBody = await resp.json().catch(() => ({}));
+      if (resp.ok) {
+        data = respBody;
+      } else {
+        data = await findRemoteDigitaxRecordByTraderInvoice(apiKey, 'sales', traderCandidates);
+        if (!data) {
+          const errMsg = respBody?.error || respBody?.message || `Digitax poll failed (${resp.status})`;
+          return { ok: false, httpStatus: resp.status, code: 'DIGITAX_POLL_ERROR', error: errMsg };
+        }
+      }
+    } else {
+      data = await findRemoteDigitaxRecordByTraderInvoice(apiKey, 'sales', traderCandidates);
+      if (!data) {
+        return {
+          ok: false,
+          httpStatus: 400,
+          code: 'NO_SALE_ID',
+          error: 'No Digitax saleId exists yet on this transaction. Use Retry Submit instead.',
+        };
+      }
     }
 
-    const resp = await fetch(`${DIGITAX_BASE_URL}/sales/${encodeURIComponent(String(saleId))}`, {
-      headers: { 'Content-Type': 'application/json', 'X-Api-Key': apiKey },
-    });
-    const data: any = await resp.json().catch(() => ({}));
-    if (!resp.ok) {
-      const errMsg = data?.error || data?.message || `Digitax poll failed (${resp.status})`;
-      return { ok: false, httpStatus: resp.status, code: 'DIGITAX_POLL_ERROR', error: errMsg };
-    }
-
-    const isSigned = Boolean(data?.receipt_signature || data?.status === 'COMPLETED');
-    const resolvedStatus: 'PENDING' | 'COMPLETED' | 'FAILED' =
-      data?.status === 'FAILED' ? 'FAILED' : isSigned ? 'COMPLETED' : 'PENDING';
+    const isSigned = isDigitaxSignedRecord(data);
+    const remoteStatusRaw = String(data?.status || '').toUpperCase();
+    const resolvedStatus: 'PENDING' | 'COMPLETED' | 'FAILED' = isSigned
+      ? 'COMPLETED'
+      : remoteStatusRaw === 'FAILED'
+      ? 'FAILED'
+      : 'PENDING';
 
     const updatedEtims = {
       ...(tx.etimsData || {}),
@@ -12583,6 +12759,12 @@ Extract:
       receiptSignature: data?.receipt_signature || tx.etimsData?.receiptSignature,
       etimsUrl: data?.etims_url || tx.etimsData?.etimsUrl,
       offlineUrl: data?.offline_url || tx.etimsData?.offlineUrl,
+      customerTin:
+        resolvedStatus === 'COMPLETED'
+          ? data?.customer_pin || data?.customer_tin || undefined
+          : data?.customer_pin || data?.customer_tin || tx.etimsData?.customerTin,
+      customerName:
+        data?.customer_name || tx.etimsData?.customerName || tx.customerName || undefined,
       status: resolvedStatus,
       verifiedAt: isSigned ? nowIso : tx.etimsData?.verifiedAt,
       lastAttemptAt: nowIso,
@@ -12592,7 +12774,7 @@ Extract:
           ? undefined
           : resolvedStatus === 'FAILED'
           ? data?.error || data?.message || 'KRA Control Unit rejected invoice during signing'
-          : tx.etimsData?.lastError,
+          : undefined,
     };
 
     await patchFirestoreDoc(
@@ -12772,13 +12954,14 @@ Extract:
         };
       }
 
-      // If existing PENDING creditNoteId exists, poll DigiTax first to avoid duplicate creation
+      // Reconcile existing remote DigiTax credit note (even if local status was marked FAILED) before creating a duplicate
       if (
-        refund.etimsCreditNote?.creditNoteId &&
-        refund.etimsCreditNote?.status === 'PENDING'
+        refund.etimsCreditNote?.creditNoteId ||
+        isDigitaxDuplicateInvoiceError(String(refund.etimsCreditNote?.lastError || '')) ||
+        Boolean(refund.etimsCreditNote?.cuInvoiceNumber !== undefined && refund.etimsCreditNote?.etimsUrl)
       ) {
         const pollRes = await pollDigitaxForAdmin({ tx, refundId, biz, bearerToken });
-        if (pollRes.ok && pollRes.status === 'COMPLETED') {
+        if (pollRes.ok && (pollRes.status === 'COMPLETED' || pollRes.status === 'PENDING')) {
           return pollRes;
         }
       }
@@ -12846,12 +13029,22 @@ Extract:
         });
         let finalCn: any = await cnResp.json().catch(() => ({}));
         if (!cnResp.ok) {
-          throw new Error(
+          const cnErrText = String(
             finalCn?.error ||
               finalCn?.message ||
               (Array.isArray(finalCn?.errors) ? finalCn.errors.join('; ') : '') ||
               `Digitax Credit Note failed (${cnResp.status})`
           );
+          if (isDigitaxDuplicateInvoiceError(cnErrText)) {
+            const recon = await pollDigitaxForAdmin({ tx, refundId, biz, bearerToken });
+            if (recon.ok && (recon.status === 'COMPLETED' || recon.status === 'PENDING')) {
+              return recon;
+            }
+            if (recon.ok && recon.status === 'FAILED') {
+              return recon;
+            }
+          }
+          throw new Error(cnErrText);
         }
 
         if (finalCn?.id && finalCn?.status !== 'COMPLETED' && finalCn?.status !== 'FAILED') {
@@ -12871,11 +13064,12 @@ Extract:
           }
         }
 
-        const isSigned = Boolean(
-          finalCn && (finalCn.receipt_signature || finalCn.status === 'COMPLETED')
-        );
-        const resolvedStatus: 'PENDING' | 'COMPLETED' | 'FAILED' =
-          finalCn?.status === 'FAILED' ? 'FAILED' : isSigned ? 'COMPLETED' : 'PENDING';
+        const isSigned = isDigitaxSignedRecord(finalCn);
+        const resolvedStatus: 'PENDING' | 'COMPLETED' | 'FAILED' = isSigned
+          ? 'COMPLETED'
+          : finalCn?.status === 'FAILED'
+          ? 'FAILED'
+          : 'PENDING';
 
         const updatedCn = {
           ...(refund.etimsCreditNote || {}),
@@ -12969,9 +13163,13 @@ Extract:
       };
     }
 
-    if (tx.etimsData?.saleId && tx.etimsData?.status === 'PENDING') {
+    if (
+      tx.etimsData?.saleId ||
+      isDigitaxDuplicateInvoiceError(String(tx.etimsData?.lastError || '')) ||
+      Boolean(tx.etimsData?.cuInvoiceNumber !== undefined && tx.etimsData?.etimsUrl)
+    ) {
       const pollRes = await pollDigitaxForAdmin({ tx, biz, bearerToken });
-      if (pollRes.ok && pollRes.status === 'COMPLETED') {
+      if (pollRes.ok && (pollRes.status === 'COMPLETED' || pollRes.status === 'PENDING')) {
         return pollRes;
       }
     }
@@ -13088,12 +13286,22 @@ Extract:
       }
 
       if (!saleResp.ok) {
-        throw new Error(
+        const latestSaleErrText = String(
           finalSale?.error ||
             finalSale?.message ||
             (Array.isArray(finalSale?.errors) ? finalSale.errors.join('; ') : '') ||
             `Digitax Sale submission failed (${saleResp.status})`
         );
+        if (isDigitaxDuplicateInvoiceError(latestSaleErrText)) {
+          const recon = await pollDigitaxForAdmin({ tx, biz, bearerToken });
+          if (recon.ok && (recon.status === 'COMPLETED' || recon.status === 'PENDING')) {
+            return recon;
+          }
+          if (recon.ok && recon.status === 'FAILED') {
+            return recon;
+          }
+        }
+        throw new Error(latestSaleErrText);
       }
 
       if (finalSale?.id && finalSale?.status !== 'COMPLETED' && finalSale?.status !== 'FAILED') {
@@ -13113,11 +13321,12 @@ Extract:
         }
       }
 
-      const isSigned = Boolean(
-        finalSale && (finalSale.receipt_signature || finalSale.status === 'COMPLETED')
-      );
-      const resolvedStatus: 'PENDING' | 'COMPLETED' | 'FAILED' =
-        finalSale?.status === 'FAILED' ? 'FAILED' : isSigned ? 'COMPLETED' : 'PENDING';
+      const isSigned = isDigitaxSignedRecord(finalSale);
+      const resolvedStatus: 'PENDING' | 'COMPLETED' | 'FAILED' = isSigned
+        ? 'COMPLETED'
+        : finalSale?.status === 'FAILED'
+        ? 'FAILED'
+        : 'PENDING';
 
       const updatedEtims = {
         ...(tx.etimsData || {}),
@@ -13752,6 +13961,30 @@ Extract:
       const biz = access.bizDoc;
       const hasBuyerPinEdit = req.body?.customerTin !== undefined;
       const hasBuyerNameEdit = req.body?.customerName !== undefined;
+
+      // Guard: If user is editing Buyer PIN/Name on an invoice that already exists/completed on KRA,
+      // reconcile first so we don't mutate customerTin on an already-fiscalized invoice.
+      if (
+        !refundId &&
+        (hasBuyerPinEdit || hasBuyerNameEdit) &&
+        tx.etimsData?.status !== 'COMPLETED' &&
+        (tx.etimsData?.saleId ||
+          isDigitaxDuplicateInvoiceError(String(tx.etimsData?.lastError || '')) ||
+          Boolean(tx.etimsData?.cuInvoiceNumber !== undefined && tx.etimsData?.etimsUrl))
+      ) {
+        const prePoll = await pollDigitaxForAdmin({
+          tx,
+          biz,
+          bearerToken: caller.bearerToken,
+        });
+        if (prePoll.ok && prePoll.status === 'COMPLETED') {
+          return res.status(200).json({
+            success: true,
+            ...prePoll,
+            message: `Invoice ${tx.receiptNumber} was already verified on KRA and synced to Verified. To change Buyer KRA PIN on a completed invoice, issue a Credit Note and ring a new Tax Invoice.`,
+          });
+        }
+      }
 
       if (!refundId && (hasBuyerPinEdit || hasBuyerNameEdit) && tx.etimsData?.status !== 'COMPLETED') {
         const resolvedCreds = await resolveTenantDigitaxCredentials({

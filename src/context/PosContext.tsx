@@ -12735,14 +12735,18 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         }
 
         const isSigned = Boolean(
-          finalSale && (finalSale.receipt_signature || finalSale.status === 'COMPLETED')
+          finalSale &&
+            (finalSale.receipt_signature ||
+              finalSale.status === 'COMPLETED' ||
+              (finalSale.invoice_number !== undefined &&
+                finalSale.invoice_number !== null &&
+                finalSale.etims_url))
         );
-        const resolvedStatus: DigitaxEtimsData['status'] =
-          finalSale?.status === 'FAILED'
-            ? 'FAILED'
-            : isSigned
-            ? 'COMPLETED'
-            : 'PENDING';
+        const resolvedStatus: DigitaxEtimsData['status'] = isSigned
+          ? 'COMPLETED'
+          : finalSale?.status === 'FAILED'
+          ? 'FAILED'
+          : 'PENDING';
 
         const updatedEtims: DigitaxEtimsData = {
           ...latestTx.etimsData,
@@ -13045,14 +13049,18 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         }
 
         const isSigned = Boolean(
-          finalCn && (finalCn.receipt_signature || finalCn.status === 'COMPLETED')
+          finalCn &&
+            (finalCn.receipt_signature ||
+              finalCn.status === 'COMPLETED' ||
+              (finalCn.invoice_number !== undefined &&
+                finalCn.invoice_number !== null &&
+                finalCn.etims_url))
         );
-        const resolvedStatus: DigitaxCreditNoteData['status'] =
-          finalCn?.status === 'FAILED'
-            ? 'FAILED'
-            : isSigned
-            ? 'COMPLETED'
-            : 'PENDING';
+        const resolvedStatus: DigitaxCreditNoteData['status'] = isSigned
+          ? 'COMPLETED'
+          : finalCn?.status === 'FAILED'
+          ? 'FAILED'
+          : 'PENDING';
 
         const updatedCn: DigitaxCreditNoteData = {
           ...latestRefund.etimsCreditNote,
@@ -13215,7 +13223,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     ) => {
       const applyUpdate = (tx: Transaction): Transaction => {
         if (tx.id !== txId) return tx;
-        let nextTx = { ...tx };
+        const nextTx = { ...tx };
         if (patch.etimsData) {
           nextTx.etimsData = patch.etimsData;
           if (patch.etimsData.customerName && !nextTx.customerName) {
@@ -13231,6 +13239,18 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       };
       setAllTransactions((prev) => prev.map(applyUpdate));
       setActiveReceipt((prev) => (prev && prev.id === txId ? applyUpdate(prev) : prev));
+
+      const outboxKeysToRemove: string[] = [];
+      if (patch.etimsData?.status === 'COMPLETED') {
+        outboxKeysToRemove.push(`etims_sales:${txId}`);
+      }
+      if (patch.refundId && patch.refundCreditNote?.status === 'COMPLETED') {
+        outboxKeysToRemove.push(`etims_credit_notes:${txId}::${patch.refundId}`);
+      }
+      if (outboxKeysToRemove.length > 0) {
+        void removeOutboxEntries(outboxKeysToRemove).catch(() => {});
+        setOutboxItems((prev) => prev.filter((o) => !outboxKeysToRemove.includes(o.id)));
+      }
     },
     []
   );

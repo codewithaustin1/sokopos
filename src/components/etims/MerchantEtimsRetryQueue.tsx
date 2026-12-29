@@ -931,15 +931,22 @@ export const MerchantEtimsRetryQueue: React.FC = () => {
                     </div>
 
                     {item.status !== 'COMPLETED' && (
-                      <div className="text-xs text-slate-700 dark:text-slate-300 bg-slate-50 dark:bg-slate-950/70 border border-slate-200/80 dark:border-slate-800 rounded-lg px-2.5 py-1.5">
-                        <span className="font-semibold text-slate-900 dark:text-slate-100">
-                          {getErrorCategoryLabel(item.errorCategory)}
-                        </span>
-                        {item.lastError && (
-                          <span className="text-slate-600 dark:text-slate-400">
-                            {' '}
-                            — {item.lastError}
+                      <div className="text-xs text-slate-700 dark:text-slate-300 bg-slate-50 dark:bg-slate-950/70 border border-slate-200/80 dark:border-slate-800 rounded-lg px-2.5 py-1.5 space-y-1">
+                        <div>
+                          <span className="font-semibold text-slate-900 dark:text-slate-100">
+                            {getErrorCategoryLabel(item.errorCategory)}
                           </span>
+                          {item.lastError && (
+                            <span className="text-slate-600 dark:text-slate-400">
+                              {' '}
+                              — {item.lastError}
+                            </span>
+                          )}
+                        </div>
+                        {/already\s*(been\s*)?used|already\s*exists/i.test(item.lastError || '') && (
+                          <div className="text-[11px] font-medium text-blue-700 dark:text-blue-400">
+                            This receipt number was already sent to DigiTax/KRA. Click Sync Status or Retry to fetch and verify the signed KRA receipt without re-billing.
+                          </div>
                         )}
                       </div>
                     )}
@@ -947,17 +954,21 @@ export const MerchantEtimsRetryQueue: React.FC = () => {
 
                   {/* Right Actions */}
                   <div className="flex flex-wrap items-center gap-1.5 shrink-0">
-                    {item.status === 'PENDING' && item.digitaxId && (
-                      <button
-                        type="button"
-                        onClick={() => void handlePollItem(item)}
-                        disabled={isBusy}
-                        className="min-h-[36px] px-2.5 py-1 rounded-lg border border-blue-200 dark:border-blue-800 bg-blue-50 dark:bg-blue-950/50 hover:bg-blue-100 dark:hover:bg-blue-900/50 text-blue-800 dark:text-blue-300 text-xs font-semibold inline-flex items-center gap-1.5 transition cursor-pointer disabled:opacity-50 whitespace-nowrap"
-                      >
-                        <RefreshCw className={`w-3.5 h-3.5 ${isBusy ? 'animate-spin' : ''}`} />
-                        <span>Poll CU</span>
-                      </button>
-                    )}
+                    {item.status !== 'COMPLETED' &&
+                      item.status !== 'WAITING_SALE' &&
+                      (item.digitaxId ||
+                        item.cuInvoiceNumber !== undefined ||
+                        /already\s*(been\s*)?used|already\s*exists/i.test(item.lastError || '')) && (
+                        <button
+                          type="button"
+                          onClick={() => void handlePollItem(item)}
+                          disabled={isBusy}
+                          className="min-h-[36px] px-2.5 py-1 rounded-lg border border-blue-200 dark:border-blue-800 bg-blue-50 dark:bg-blue-950/50 hover:bg-blue-100 dark:hover:bg-blue-900/50 text-blue-800 dark:text-blue-300 text-xs font-semibold inline-flex items-center gap-1.5 transition cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                        >
+                          <RefreshCw className={`w-3.5 h-3.5 ${isBusy ? 'animate-spin' : ''}`} />
+                          <span>{item.status === 'PENDING' ? 'Poll CU' : 'Sync Status'}</span>
+                        </button>
+                      )}
 
                     {item.status !== 'COMPLETED' && (
                       <button
