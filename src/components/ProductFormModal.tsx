@@ -19,6 +19,7 @@ import { KraItemTypeCode, KraTaxTypeCode, Product } from '../types';
 import {
   DEFAULT_KRA_ITEM_CLASS_CODE,
   getExpectedTaxRateForCode,
+  isLegacyInvalidPackageUnitCode,
   isValidKraItemClassCode,
   KRA_ITEM_TYPE_OPTIONS,
   KRA_ORIGIN_COUNTRY_OPTIONS,
@@ -556,6 +557,14 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
     if (cleanedItemClassCode && !isValidKraItemClassCode(cleanedItemClassCode)) {
       showToast(
         `Item Class Code must be an 8 to 10 digit KRA/DigiTax code (e.g. ${DEFAULT_KRA_ITEM_CLASS_CODE}).`,
+        'error'
+      );
+      return;
+    }
+
+    if (isLegacyInvalidPackageUnitCode(packageUnitCode)) {
+      showToast(
+        `Packaging unit "${packageUnitCode.trim().toUpperCase()}" is rejected by KRA/eTIMS. Pick BQ, BV, BC, or NT before saving.`,
         'error'
       );
       return;
@@ -1104,7 +1113,11 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
                       </option>
                     ))}
                     {!KRA_PACKAGE_UNIT_OPTIONS.some((o) => o.code === packageUnitCode) && (
-                      <option value={packageUnitCode}>{packageUnitCode}</option>
+                      <option value={packageUnitCode}>
+                        {isLegacyInvalidPackageUnitCode(packageUnitCode)
+                          ? `${packageUnitCode} · Legacy (replace)`
+                          : packageUnitCode}
+                      </option>
                     )}
                   </select>
                   <span className="text-[11px] italic text-slate-500 shrink-0">of</span>
@@ -1124,6 +1137,37 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
                     )}
                   </select>
                 </div>
+                {isLegacyInvalidPackageUnitCode(packageUnitCode) && (
+                  <div
+                    role="alert"
+                    className="mt-2 rounded-lg border border-amber-300 bg-amber-50 p-2 text-[11px] text-amber-900 space-y-1.5"
+                  >
+                    <div className="flex items-start gap-1.5">
+                      <AlertCircle className="w-3.5 h-3.5 text-amber-600 shrink-0 mt-0.5" aria-hidden="true" />
+                      <span>
+                        Legacy code <span className="font-mono font-bold">{packageUnitCode}</span> is
+                        rejected by eTIMS control units. Switch to a valid code:
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {[
+                        { code: 'BQ', label: 'BQ · Bottle (cyl.)' },
+                        { code: 'BV', label: 'BV · Bottle (bulb.)' },
+                        { code: 'BC', label: 'BC · Bottlecrate' },
+                        { code: 'NT', label: 'NT · None' },
+                      ].map((choice) => (
+                        <button
+                          key={choice.code}
+                          type="button"
+                          onClick={() => setPackageUnitCode(choice.code)}
+                          className="px-2 py-1 rounded-md border border-amber-300 bg-white hover:bg-amber-100 text-[10px] font-mono font-semibold text-amber-900 cursor-pointer transition"
+                        >
+                          {choice.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
               </div>
             </div>
 

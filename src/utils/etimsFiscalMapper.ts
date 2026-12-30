@@ -96,8 +96,20 @@ export const KRA_PACKAGE_UNIT_OPTIONS: readonly KraCodeLabelOption[] = [
   { code: 'PK', label: 'PK · Packet / Pouch' },
   { code: 'BG', label: 'BG · Bag / Sack' },
   { code: 'BX', label: 'BX · Box / Case' },
-  { code: 'BO', label: 'BO · Bottle' },
+  { code: 'BQ', label: 'BQ · Bottle, protected cylindrical' },
+  { code: 'BV', label: 'BV · Bottle, bulbous' },
+  { code: 'BC', label: 'BC · Bottlecrate' },
 ] as const;
+
+/**
+ * Legacy packaging unit codes rejected by DigiTax/KRA eTIMS control units.
+ * "BO" was previously offered as "Bottle" before aligning with BQ / BV / BC.
+ */
+export const LEGACY_INVALID_KRA_PACKAGE_UNIT_CODES = new Set(['BO']);
+
+export const VALID_KRA_PACKAGE_UNIT_CODES = new Set(
+  KRA_PACKAGE_UNIT_OPTIONS.map((opt) => opt.code)
+);
 
 export const KRA_QUANTITY_UNIT_OPTIONS: readonly KraCodeLabelOption[] = [
   { code: 'U', label: 'U · Unit / Each' },
@@ -107,6 +119,45 @@ export const KRA_QUANTITY_UNIT_OPTIONS: readonly KraCodeLabelOption[] = [
   { code: 'ML', label: 'ML · Millilitre' },
   { code: 'M', label: 'M · Metre' },
 ] as const;
+
+export const VALID_KRA_QUANTITY_UNIT_CODES = new Set(
+  KRA_QUANTITY_UNIT_OPTIONS.map((opt) => opt.code)
+);
+
+export function isLegacyInvalidPackageUnitCode(code?: string | null): boolean {
+  const cleaned = String(code ?? '').trim().toUpperCase();
+  return Boolean(cleaned) && LEGACY_INVALID_KRA_PACKAGE_UNIT_CODES.has(cleaned);
+}
+
+export function normalizeKraPackageUnitCodeWithFallback(raw?: string | null): {
+  code: string;
+  original: string;
+  isFallback: boolean;
+  isLegacyInvalid: boolean;
+} {
+  const original = String(raw ?? '').trim().toUpperCase();
+  if (VALID_KRA_PACKAGE_UNIT_CODES.has(original)) {
+    return { code: original, original, isFallback: false, isLegacyInvalid: false };
+  }
+  return {
+    code: 'NT',
+    original,
+    isFallback: true,
+    isLegacyInvalid: LEGACY_INVALID_KRA_PACKAGE_UNIT_CODES.has(original),
+  };
+}
+
+export function normalizeKraQuantityUnitCodeWithFallback(raw?: string | null): {
+  code: string;
+  original: string;
+  isFallback: boolean;
+} {
+  const original = String(raw ?? '').trim().toUpperCase();
+  if (VALID_KRA_QUANTITY_UNIT_CODES.has(original)) {
+    return { code: original, original, isFallback: false };
+  }
+  return { code: 'U', original, isFallback: true };
+}
 
 export const KRA_ORIGIN_COUNTRY_OPTIONS: readonly KraCodeLabelOption[] = [
   { code: 'KE', label: 'Kenya (KE)' },

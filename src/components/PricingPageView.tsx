@@ -14,6 +14,7 @@ import {
 } from '../types/pricing';
 import { scrollToTop } from '../utils/scrollUtils';
 import { trackPlatformEvent } from '../lib/telemetryService';
+import { copyUrlToClipboard, openSafeExternalUrl } from '../utils/safeExternalLink';
 
 interface PricingPageViewProps {
   onBackToLogin: () => void;
@@ -147,7 +148,18 @@ export const PricingPageView: React.FC<PricingPageViewProps> = ({
       const text = encodeURIComponent(
         `Hello SokoPoS! I would like to register for the Free Account and schedule the 1-on-1 Store Setup & Advisory Consultation (Ksh ${setupKes}).`
       );
-      window.open(`https://wa.me/254740463021?text=${text}`, '_blank', 'noopener,noreferrer');
+      const whatsappUrl = `https://wa.me/254740463021?text=${text}`;
+      const opened = openSafeExternalUrl(whatsappUrl);
+      if (!opened) {
+        void copyUrlToClipboard(whatsappUrl).then((copied) => {
+          showToast(
+            copied
+              ? 'WhatsApp link copied! Paste it in your browser or WhatsApp app to book setup.'
+              : 'Could not open WhatsApp automatically. Please contact +254 740 463 021.',
+            'info'
+          );
+        });
+      }
       if (onSelectPlan) {
         onSelectPlan('free');
       }

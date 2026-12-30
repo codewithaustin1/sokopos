@@ -6,10 +6,65 @@ import {
   LEGACY_INVALID_KRA_ITEM_CLASS_CODES,
   normalizeKraItemClassCode,
   normalizeKraItemTypeCode,
+  normalizeKraPackageUnitCodeWithFallback,
+  normalizeKraQuantityUnitCodeWithFallback,
   normalizeOriginNationCode,
   parseKraLeviesInput,
   VALID_KRA_TAX_CODES,
 } from './etimsFiscalMapper';
+
+/** Hard upload limits enforced before reading or fully parsing CSV input. */
+export const MAX_CSV_FILE_BYTES = 5 * 1024 * 1024; // 5 MB
+export const MAX_CSV_ROWS = 5_000;
+
+/**
+ * Counts non-empty data rows (excluding comment/note lines and the header row)
+ * without building full parsed row arrays or preview objects.
+ */
+export function countCsvDataRows(rawText: string): number {
+  const text = rawText.replace(/^\uFEFF/, '');
+  let inQuotes = false;
+  let lineStart = 0;
+  let nonNoteRows = 0;
+
+  const inspectLine = (start: number, end: number) => {
+    let i = start;
+    while (i < end && (text[i] === ' ' || text[i] === '\t')) i += 1;
+    if (i >= end) return;
+    const ch = text[i];
+    if (ch === '#') return;
+    if (ch === '"') {
+      let j = i + 1;
+      while (j < end && (text[j] === ' ' || text[j] === '\t')) j += 1;
+      if (j < end && text[j] === '#') return;
+    }
+    nonNoteRows += 1;
+  };
+
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (inQuotes) {
+      if (ch === '"') {
+        if (text[i + 1] === '"') {
+          i += 1;
+        } else {
+          inQuotes = false;
+        }
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inQuotes = true;
+    } else if (ch === '\r' || ch === '\n') {
+      inspectLine(lineStart, i);
+      if (ch === '\r' && text[i + 1] === '\n') i += 1;
+      lineStart = i + 1;
+    }
+  }
+  inspectLine(lineStart, text.length);
+
+  return Math.max(0, nonNoteRows - 1);
+}
 
 function escapeCsvCell(val: unknown): string {
   const str = val === null || val === undefined ? '' : String(val);
@@ -105,7 +160,7 @@ export function downloadProductCsvTemplate(locations: Location[]): void {
       '# KRA CODES: Item Class Code expects a verified 8-digit KRA/DigiTax code (e.g. 99012022 flour, 99011021 milk, 72100000 services; 8-10 digits accepted with warning if unverified). Item Type: 1 = Raw Material, 2 = Finished Product (default), 3 = Service (no stock).',
     ],
     [
-      '# OPTIONAL EXTRAS: Origin Country = 2-letter ISO code (e.g. KE). Package/Quantity Unit = e.g. CT, PK, NT, U. Insurable = TRUE or FALSE. Levies = semicolon-separated codes.',
+      '# OPTIONAL EXTRAS: Origin Country = 2-letter ISO code (e.g. KE). Package Unit = NT, CT, PK, BG, BX, BQ, BV, BC. Quantity Unit = U, KG, G, L, ML, M. Unrecognized units warn and fall back to NT / U. Insurable = TRUE or FALSE. Levies = semicolon-separated codes.',
     ],
   ];
   const headers = [
@@ -781,11 +836,33 @@ export function analyzeImportedProductsCsv(
       }
     }
 
-    const packageUnitCode = rawPackageUnit ? rawPackageUnit.slice(0, 8) : undefined;
-    if (packageUnitCode) providedOptionalFields.push('packageUnitCode');
+    let packageUnitCode: string | undefined;
+    if (rawPackageUnit) {
+      const normalizedPkg = normalizeKraPackageUnitCodeWithFallback(rawPackageUnit);
+      packageUnitCode = normalizedPkg.code;
+      providedOptionalFields.push('packageUnitCode');
+      if (normalizedPkg.isLegacyInvalid) {
+        warnings.push(
+          `Legacy package unit "${normalizedPkg.original}" is rejected by eTIMS — automatically fell back to "NT" (None). Update to BQ, BV, BC, or NT if needed.`
+        );
+      } else if (normalizedPkg.isFallback) {
+        warnings.push(
+          `Unrecognized package unit "${normalizedPkg.original}" — automatically fell back to "NT" (None).`
+        );
+      }
+    }
 
-    const quantityUnitCode = rawQuantityUnit ? rawQuantityUnit.slice(0, 8) : undefined;
-    if (quantityUnitCode) providedOptionalFields.push('quantityUnitCode');
+    let quantityUnitCode: string | undefined;
+    if (rawQuantityUnit) {
+      const normalizedQty = normalizeKraQuantityUnitCodeWithFallback(rawQuantityUnit);
+      quantityUnitCode = normalizedQty.code;
+      providedOptionalFields.push('quantityUnitCode');
+      if (normalizedQty.isFallback) {
+        warnings.push(
+          `Unrecognized quantity unit "${normalizedQty.original}" — automatically fell back to "U" (Unit).`
+        );
+      }
+    }
 
     let originNationCode: string | undefined;
     if (rawOriginNation) {

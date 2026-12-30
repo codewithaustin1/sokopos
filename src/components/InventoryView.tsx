@@ -41,6 +41,7 @@ import {
 } from '../utils/subscriptionEntitlements';
 import { Product } from '../types';
 import { matchesProductSearchTokens, tokenizeSearchQuery } from '../utils/productSearchIndex';
+import { isLegacyInvalidPackageUnitCode } from '../utils/etimsFiscalMapper';
 import { usePos } from '../context/PosContext';
 import { ProductFormModal } from './ProductFormModal';
 import { StockTransferModal } from './StockTransferModal';
@@ -155,6 +156,7 @@ export const InventoryView: React.FC = () => {
   const [sortField, setSortField] = useState<SortField>('name');
   const [sortDirection, setSortDirection] = useState<SortDirection>('asc');
   const [currentPage, setCurrentPage] = useState<number>(1);
+  const [showLegacyUnitOnly, setShowLegacyUnitOnly] = useState(false);
 
   // Menus & Drawers
   const [isToolsMenuOpen, setIsToolsMenuOpen] = useState(false);
@@ -300,11 +302,19 @@ export const InventoryView: React.FC = () => {
     };
   }, [restockPlans]);
 
+  const legacyPackageUnitCount = useMemo(
+    () => (products || []).filter((p) => isLegacyInvalidPackageUnitCode(p.packageUnitCode)).length,
+    [products]
+  );
+
   // Filtered & sorted products
   const filteredProducts = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     const queryTokens = q ? tokenizeSearchQuery(searchQuery) : [];
     const filtered = (products || []).filter((p) => {
+      if (showLegacyUnitOnly && !isLegacyInvalidPackageUnitCode(p.packageUnitCode)) {
+        return false;
+      }
       const matchCategory =
         selectedCategory === 'All Categories' || p.category === selectedCategory;
 
@@ -365,6 +375,7 @@ export const InventoryView: React.FC = () => {
     currentLocation,
     sortField,
     sortDirection,
+    showLegacyUnitOnly,
   ]);
 
   // Reset to page 1 when filters, sorting, or branch change
@@ -378,6 +389,7 @@ export const InventoryView: React.FC = () => {
     sortField,
     sortDirection,
     currentLocation.id,
+    showLegacyUnitOnly,
   ]);
 
   const isScopedServerQuery =
@@ -1035,6 +1047,36 @@ export const InventoryView: React.FC = () => {
           </SubTabTransitionPanel>
         ) : (
           <>
+        {/* Legacy BO Packaging Unit Warning Banner */}
+        {legacyPackageUnitCount > 0 && (
+          <div
+            role="alert"
+            className="bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-800/70 rounded-xl px-3.5 sm:px-4 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 shrink-0"
+          >
+            <div className="flex items-start sm:items-center gap-2.5 min-w-0">
+              <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5 sm:mt-0" />
+              <div className="text-xs text-amber-950 dark:text-amber-100 min-w-0">
+                <span className="font-semibold tabular-nums">
+                  {legacyPackageUnitCount} {legacyPackageUnitCount === 1 ? 'item uses' : 'items use'} legacy packaging code BO
+                </span>
+                <span className="text-amber-800 dark:text-amber-300 ml-1.5">
+                  Replace with BQ, BV, BC, or NT to avoid eTIMS receipt rejections.
+                </span>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                setShowLegacyUnitOnly((prev) => !prev);
+                setCurrentPage(1);
+              }}
+              className="min-h-[34px] px-3 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-xs font-semibold transition cursor-pointer whitespace-nowrap shrink-0"
+            >
+              {showLegacyUnitOnly ? 'Show All Items' : `Filter Flagged (${legacyPackageUnitCount})`}
+            </button>
+          </div>
+        )}
+
         {/* Needs Restock Decision Summary Banner */}
         {restockSummary.totalCount > 0 && (
           <div className="bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-900/70 rounded-xl px-3.5 sm:px-4 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 shrink-0">
@@ -1364,6 +1406,14 @@ export const InventoryView: React.FC = () => {
                           </h4>
                           <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-slate-500 mt-0.5">
                             <span className="font-mono tabular-nums">{p.sku}</span>
+                            {isLegacyInvalidPackageUnitCode(p.packageUnitCode) && (
+                              <span
+                                title="Legacy BO packaging code is rejected by eTIMS — edit item to switch to BQ, BV, BC, or NT"
+                                className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-900 border border-amber-300 font-mono text-[10px] font-semibold"
+                              >
+                                Legacy {String(p.packageUnitCode).toUpperCase()}
+                              </span>
+                            )}
                             <span>·</span>
                             <span>{p.category}</span>
                             {p.supplierName && (
@@ -1828,7 +1878,17 @@ export const InventoryView: React.FC = () => {
 
                         {/* SKU */}
                         <td className="py-2 px-2.5 font-mono tabular-nums text-slate-500 whitespace-nowrap">
-                          {p.sku}
+                          <div className="inline-flex items-center gap-1.5">
+                            <span>{p.sku}</span>
+                            {isLegacyInvalidPackageUnitCode(p.packageUnitCode) && (
+                              <span
+                                title="Legacy BO packaging code is rejected by eTIMS — edit item to switch to BQ, BV, BC, or NT"
+                                className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-900 border border-amber-300 text-[10px] font-semibold"
+                              >
+                                Legacy {String(p.packageUnitCode).toUpperCase()}
+                              </span>
+                            )}
+                          </div>
                         </td>
 
                         {/* Category */}

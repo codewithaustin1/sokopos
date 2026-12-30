@@ -34,8 +34,6 @@ import {
   Lock,
   Award,
   Inbox,
-  Zap,
-  Pin,
   SlidersHorizontal,
 } from 'lucide-react';
 import { usePos } from '../context/PosContext';
@@ -84,7 +82,6 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
 }) => {
   const {
     products,
-    categories,
     categoryList,
     currentLocation,
     currentBusiness,
@@ -150,7 +147,6 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
   const canRedeemLoyalty = can('manageLoyalty');
 
   const REGISTER_PAGE_SIZE = 24;
-  const [selectedCategory, setSelectedCategory] = useState<string>('All Items');
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [registerPage, setRegisterPage] = useState<number>(1);
   const [mobileActiveView, setMobileActiveView] = useState<'catalog' | 'cart'>('catalog');
@@ -165,95 +161,6 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
   const [isPaceBannerDismissed, setIsPaceBannerDismissed] = useState<boolean>(false);
   const [qtyEditorProductId, setQtyEditorProductId] = useState<string | null>(null);
   const [selectedCartProductId, setSelectedCartProductId] = useState<string | null>(null);
-  const [isEditingQuickKeys, setIsEditingQuickKeys] = useState<boolean>(false);
-
-  const quickKeysStorageScope = `${currentBusiness?.id || 'default'}_${currentLocation.id}`;
-  const quickKeysOpenStorageKey = `sokopos_quick_keys_open_${quickKeysStorageScope}`;
-  const quickKeysPinsStorageKey = `sokopos_quick_keys_pins_${quickKeysStorageScope}`;
-
-  const [isQuickKeysOpen, setIsQuickKeysOpen] = useState<boolean>(() => {
-    try {
-      return localStorage.getItem(quickKeysOpenStorageKey) === 'true';
-    } catch {
-      return false;
-    }
-  });
-
-  const [pinnedQuickKeyIds, setPinnedQuickKeyIds] = useState<string[]>(() => {
-    try {
-      const raw = localStorage.getItem(quickKeysPinsStorageKey);
-      if (!raw) return [];
-      const parsed = JSON.parse(raw);
-      return Array.isArray(parsed)
-        ? parsed.filter((id): id is string => typeof id === 'string')
-        : [];
-    } catch {
-      return [];
-    }
-  });
-
-  useEffect(() => {
-    try {
-      setIsQuickKeysOpen(localStorage.getItem(quickKeysOpenStorageKey) === 'true');
-      const raw = localStorage.getItem(quickKeysPinsStorageKey);
-      const parsed = raw ? JSON.parse(raw) : [];
-      setPinnedQuickKeyIds(
-        Array.isArray(parsed)
-          ? parsed.filter((id): id is string => typeof id === 'string')
-          : []
-      );
-    } catch {
-      setIsQuickKeysOpen(false);
-      setPinnedQuickKeyIds([]);
-    }
-    setIsEditingQuickKeys(false);
-  }, [quickKeysOpenStorageKey, quickKeysPinsStorageKey]);
-
-  const toggleQuickKeysOpen = () => {
-    setIsQuickKeysOpen((prev) => {
-      const next = !prev;
-      if (!next) setIsEditingQuickKeys(false);
-      try {
-        localStorage.setItem(quickKeysOpenStorageKey, String(next));
-      } catch {
-        // Ignore storage errors
-      }
-      return next;
-    });
-  };
-
-  const togglePinQuickKey = (product: Product) => {
-    Haptics.light();
-    setPinnedQuickKeyIds((prev) => {
-      const exists = prev.includes(product.id);
-      const next = exists
-        ? prev.filter((id) => id !== product.id)
-        : [...prev, product.id].slice(0, 12);
-      try {
-        localStorage.setItem(quickKeysPinsStorageKey, JSON.stringify(next));
-      } catch {
-        // Ignore storage errors
-      }
-      showToast(
-        exists
-          ? `Removed "${product.name}" from Quick Keys`
-          : `Pinned "${product.name}" to Quick Keys`,
-        'info'
-      );
-      return next;
-    });
-  };
-
-  const resetQuickKeyPins = () => {
-    Haptics.light();
-    setPinnedQuickKeyIds([]);
-    try {
-      localStorage.removeItem(quickKeysPinsStorageKey);
-    } catch {
-      // Ignore storage errors
-    }
-    showToast('Quick Keys reset to top-selling staples', 'info');
-  };
 
   const workspaceRef = useRef<HTMLDivElement>(null);
   const [catalogWidthPct, setCatalogWidthPct, resetCatalogWidthPct] = useResizablePaneSize({
@@ -669,29 +576,6 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
     qtyEditorProductId,
   ]);
 
-  // Auto-seed top-selling in-stock staples for Quick Keys when no manual pins are saved
-  const quickKeyProducts = useMemo(() => {
-    const productList = products || [];
-    if (pinnedQuickKeyIds.length > 0) {
-      const byId = new Map(productList.map((p) => [p.id, p]));
-      return pinnedQuickKeyIds
-        .map((id) => byId.get(id))
-        .filter((p): p is Product => Boolean(p));
-    }
-
-    const salesCount = new Map<string, number>();
-    (transactions || []).forEach((tx) => {
-      if (tx.locationId !== currentLocation.id || tx.status === 'refunded') return;
-      (tx.items || []).forEach((it) => {
-        salesCount.set(it.productId, (salesCount.get(it.productId) || 0) + it.quantity);
-      });
-    });
-
-    const inStock = productList.filter((p) => (p.stockByLocation?.[currentLocation.id] ?? 0) > 0);
-    inStock.sort((a, b) => (salesCount.get(b.id) || 0) - (salesCount.get(a.id) || 0));
-    return inStock.slice(0, 6);
-  }, [products, pinnedQuickKeyIds, transactions, currentLocation.id]);
-
   // Support bulk multiplier search syntax: e.g. "12*5449000000996" or "12*bread"
   const parsedSearchInput = useMemo(() => {
     const raw = searchQuery.trim();
@@ -707,8 +591,8 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
   // - Browse Preview (empty search): strictly limit to in-stock items (stock > 0) at active branch.
   // - Active Search: surface all matching items including 0-stock so cashiers see an explicit Out of stock badge.
   const isSearchingCatalog = parsedSearchInput.term.length > 0;
-  const isScopedServerQuery = parsedSearchInput.term.length >= 2 || selectedCategory !== 'All Items';
-  const activeServerSearchKey = `${currentLocation.id}::${selectedCategory}::${parsedSearchInput.term.toLowerCase()}`;
+  const isScopedServerQuery = parsedSearchInput.term.length >= 2;
+  const activeServerSearchKey = `${currentLocation.id}::${parsedSearchInput.term.toLowerCase()}`;
   const [serverSearchCursorByKey, setServerSearchCursorByKey] = useState<{
     key: string;
     cursor: string | null;
@@ -721,10 +605,6 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
     const lowered = trimmed.toLowerCase();
     const queryTokens = trimmed ? tokenizeSearchQuery(trimmed) : [];
     return (products || []).filter((p) => {
-      const matchCategory =
-        selectedCategory === 'All Items' || p.category === selectedCategory;
-      if (!matchCategory) return false;
-
       if (!trimmed) {
         const stock = p.stockByLocation?.[currentLocation.id] ?? 0;
         return stock > 0;
@@ -737,12 +617,12 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
         matchesProductSearchTokens(p, queryTokens, trimmed)
       );
     });
-  }, [products, selectedCategory, parsedSearchInput.term, currentLocation.id]);
+  }, [products, parsedSearchInput.term, currentLocation.id]);
 
-  // Reset register page when category, search, view mode, or branch change
+  // Reset register page when search, view mode, or branch change
   useEffect(() => {
     setRegisterPage(1);
-  }, [selectedCategory, searchQuery, catalogViewMode, currentLocation.id]);
+  }, [searchQuery, catalogViewMode, currentLocation.id]);
 
   // Debounced server-side indexed & paginated lookup for both owners and PIN-only staff terminals
   useEffect(() => {
@@ -751,13 +631,11 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
       return;
     }
     const trimmed = parsedSearchInput.term;
-    const categoryParam = selectedCategory !== 'All Items' ? selectedCategory : undefined;
     const controller = new AbortController();
     const delayMs = trimmed.length >= 2 ? 250 : 60;
     const timer = window.setTimeout(() => {
       void searchCatalogPageOnServer({
         query: trimmed || undefined,
-        category: categoryParam,
         locationId: currentLocation.id,
         inStockOnly: trimmed.length === 0,
         pageSize: REGISTER_PAGE_SIZE,
@@ -779,7 +657,6 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
   }, [
     isScopedServerQuery,
     parsedSearchInput.term,
-    selectedCategory,
     currentLocation.id,
     activeServerSearchKey,
     searchCatalogPageOnServer,
@@ -837,7 +714,6 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
         const trimmed = searchQuery.trim();
         const res = await searchCatalogPageOnServer({
           query: trimmed || undefined,
-          category: selectedCategory !== 'All Items' ? selectedCategory : undefined,
           locationId: currentLocation.id,
           inStockOnly: trimmed.length === 0,
           pageSize: REGISTER_PAGE_SIZE,
@@ -897,10 +773,6 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
   };
 
   const handleCatalogItemPress = (prod: Product) => {
-    if (isEditingQuickKeys) {
-      togglePinQuickKey(prod);
-      return;
-    }
     const qtyToAdd = parsedSearchInput.bulkQty ?? 1;
     if (parsedSearchInput.term) {
       saveRecentSearch(parsedSearchInput.term);
@@ -1192,46 +1064,49 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
         <div className="flex items-center gap-2 shrink-0">
           {/* Quick Search with Barcode Enter support & Ctrl+F shortcut */}
           <div ref={searchContainerRef} className="relative flex-1 min-w-0">
-            <Search className="w-4 h-4 text-slate-500 dark:text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-            <input
-              id="register-search-input"
-              ref={searchInputRef}
-              type="text"
-              aria-label={t('reg_search_placeholder', 'Search by product name, SKU, or barcode')}
-              value={searchQuery}
-              onFocus={() => setIsSearchFocused(true)}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              onKeyDown={handleSearchKeyDown}
-              className="w-full min-h-[44px] bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-xl py-2 pl-9 pr-28 sm:pr-32 text-base sm:text-xs font-semibold text-slate-900 dark:text-slate-100 focus:outline-none focus:border-[#1d4ed8] focus:ring-2 focus:ring-blue-100 dark:focus:ring-blue-900/40 transition"
-            />
-            <div className="absolute right-1.5 top-1/2 -translate-y-1/2 flex items-center gap-1">
-              {parsedSearchInput.bulkQty && (
-                <span className="px-1.5 text-[11px] font-mono font-bold text-[#1d4ed8] dark:text-blue-400 tabular-nums select-none">
-                  {parsedSearchInput.bulkQty}×
-                </span>
-              )}
-              {searchQuery && (
+            <div className="w-full min-h-[44px] bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-xl pl-3 pr-1 flex items-center gap-1.5 focus-within:border-[#1d4ed8] focus-within:ring-2 focus-within:ring-blue-100 dark:focus-within:ring-blue-900/40 transition">
+              <Search className="w-4 h-4 text-slate-500 dark:text-slate-400 shrink-0 pointer-events-none" aria-hidden="true" />
+              <input
+                id="register-search-input"
+                ref={searchInputRef}
+                type="text"
+                aria-label={t('reg_search_placeholder', 'Search by product name, SKU, or barcode')}
+                value={searchQuery}
+                onFocus={() => setIsSearchFocused(true)}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                onKeyDown={handleSearchKeyDown}
+                className="flex-1 min-w-0 min-h-[40px] bg-transparent py-1.5 text-base sm:text-xs font-semibold text-slate-900 dark:text-slate-100 focus:outline-none"
+              />
+              <div className="flex items-center gap-1 shrink-0">
+                {parsedSearchInput.bulkQty && (
+                  <span className="px-1.5 text-[11px] font-mono font-bold text-[#1d4ed8] dark:text-blue-400 tabular-nums select-none whitespace-nowrap">
+                    {parsedSearchInput.bulkQty}×
+                  </span>
+                )}
+                {searchQuery && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSearchQuery('');
+                      searchInputRef.current?.focus();
+                    }}
+                    title="Clear search"
+                    aria-label="Clear search"
+                    className="min-w-[40px] min-h-[40px] flex items-center justify-center hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 rounded-lg transition cursor-pointer focus-visible:outline-2 focus-visible:outline-[#1d4ed8]"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                )}
                 <button
                   type="button"
-                  onClick={() => {
-                    setSearchQuery('');
-                    searchInputRef.current?.focus();
-                  }}
-                  title="Clear search"
-                  className="min-w-[34px] min-h-[34px] flex items-center justify-center hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 rounded-lg transition cursor-pointer"
+                  onClick={openBarcodeScanner}
+                  className="min-h-[40px] px-3 py-1.5 bg-slate-50 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-slate-100 rounded-lg text-xs font-bold flex items-center gap-1.5 transition-colors duration-150 cursor-pointer whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-[#1d4ed8]"
+                  title="Open Camera Scanner (F2)"
                 >
-                  <X className="w-4 h-4" />
+                  <Scan className="w-3.5 h-3.5 text-slate-700 dark:text-slate-300 shrink-0" />
+                  <span>{t('action_scan', 'Scan')}</span>
                 </button>
-              )}
-              <button
-                type="button"
-                onClick={openBarcodeScanner}
-                className="min-h-[34px] px-2.5 py-1 bg-slate-50 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-slate-100 rounded-lg text-xs font-bold flex items-center gap-1.5 transition-colors duration-150 cursor-pointer whitespace-nowrap shrink-0"
-                title="Open Camera Scanner (F2)"
-              >
-                <Scan className="w-3.5 h-3.5 text-slate-700 dark:text-slate-300 shrink-0" />
-                <span>{t('action_scan', 'Scan')}</span>
-              </button>
+              </div>
             </div>
 
             {/* Recent Searches Dropdown Popover */}
@@ -1248,7 +1123,7 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
                     <button
                       type="button"
                       onClick={clearAllRecentSearches}
-                      className="min-h-[32px] px-2 text-[11px] font-bold text-slate-600 dark:text-slate-400 hover:text-[#b91c1c] dark:hover:text-red-400 rounded transition cursor-pointer"
+                      className="min-h-[40px] px-2.5 text-[11px] font-bold text-slate-600 dark:text-slate-400 hover:text-[#b91c1c] dark:hover:text-red-400 rounded-lg transition cursor-pointer whitespace-nowrap focus-visible:outline-2 focus-visible:outline-[#1d4ed8]"
                     >
                       Clear All
                     </button>
@@ -1308,7 +1183,7 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
           <div
             role="group"
             aria-label="Catalog display mode"
-            className="inline-flex items-center bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-xl p-0.5 shrink-0"
+            className="inline-flex items-center min-h-[44px] bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-xl p-0.5 shrink-0"
           >
             <button
               id="register-cards-view-toggle"
@@ -1317,7 +1192,7 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
               aria-pressed={catalogViewMode === 'cards'}
               aria-label="Visual Product Cards"
               title="Visual Product Cards (Best for loose & un-barcoded goods)"
-              className={`min-w-[40px] min-h-[40px] px-2.5 rounded-lg text-xs font-bold flex items-center justify-center transition-colors duration-150 cursor-pointer shrink-0 ${
+              className={`min-w-[40px] min-h-[38px] px-2.5 rounded-[10px] text-xs font-bold flex items-center justify-center transition-colors duration-150 cursor-pointer shrink-0 focus-visible:outline-2 focus-visible:outline-[#1d4ed8] ${
                 catalogViewMode === 'cards'
                   ? 'bg-[#1d4ed8] text-white'
                   : 'text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
@@ -1332,7 +1207,7 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
               aria-pressed={catalogViewMode === 'table'}
               aria-label="Express Table"
               title="Express Table (High-density barcode & tabular entry)"
-              className={`min-w-[40px] min-h-[40px] px-2.5 rounded-lg text-xs font-bold flex items-center justify-center transition-colors duration-150 cursor-pointer shrink-0 ${
+              className={`min-w-[40px] min-h-[38px] px-2.5 rounded-[10px] text-xs font-bold flex items-center justify-center transition-colors duration-150 cursor-pointer shrink-0 focus-visible:outline-2 focus-visible:outline-[#1d4ed8] ${
                 catalogViewMode === 'table'
                   ? 'bg-[#1d4ed8] text-white'
                   : 'text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
@@ -1349,8 +1224,9 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
               type="button"
               aria-expanded={isQuickActionsOpen}
               onClick={() => setIsQuickActionsOpen((prev) => !prev)}
-              className="min-h-[44px] px-3 py-2 bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-slate-100 rounded-xl text-xs font-bold flex items-center gap-1.5 transition-colors duration-150 cursor-pointer whitespace-nowrap"
+              className="min-h-[44px] min-w-[44px] px-3 py-2 bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-slate-100 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 transition-colors duration-150 cursor-pointer whitespace-nowrap focus-visible:outline-2 focus-visible:outline-[#1d4ed8]"
               title="More Register Actions"
+              aria-label="More Register Actions"
             >
               <MoreHorizontal className="w-4 h-4 text-slate-700 dark:text-slate-300 shrink-0" />
               <span className="hidden xl:inline">More</span>
@@ -1487,136 +1363,6 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
           </div>
         )}
 
-        {/* Subtle Toggleable Quick-Sell Bar */}
-        {quickKeyProducts.length > 0 && (
-          <div className="shrink-0 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl px-2.5 py-1.5">
-            <div className="flex items-center justify-between gap-2">
-              <button
-                id="register-quick-keys-toggle"
-                type="button"
-                aria-expanded={isQuickKeysOpen}
-                onClick={toggleQuickKeysOpen}
-                className="min-h-[34px] flex items-center gap-1.5 text-xs font-bold text-slate-800 dark:text-slate-200 hover:text-[#1d4ed8] dark:hover:text-blue-400 transition cursor-pointer whitespace-nowrap"
-              >
-                <Zap className="w-3.5 h-3.5 text-[#1d4ed8] dark:text-blue-400 shrink-0" />
-                <span>Quick Keys</span>
-                <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400 tabular-nums">
-                  · {pinnedQuickKeyIds.length > 0 ? `${quickKeyProducts.length} pinned` : `${quickKeyProducts.length} staples`}
-                </span>
-                <ChevronDown
-                  className={`w-3.5 h-3.5 text-slate-500 dark:text-slate-400 transition-transform duration-150 ${
-                    isQuickKeysOpen ? 'rotate-180' : ''
-                  }`}
-                />
-              </button>
-
-              {isQuickKeysOpen && (
-                <div className="flex items-center gap-1.5 shrink-0">
-                  {isEditingQuickKeys && pinnedQuickKeyIds.length > 0 && (
-                    <button
-                      type="button"
-                      onClick={resetQuickKeyPins}
-                      className="min-h-[32px] px-2 rounded-lg text-[11px] font-semibold text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 transition cursor-pointer whitespace-nowrap"
-                    >
-                      Auto
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    onClick={() => setIsEditingQuickKeys((prev) => !prev)}
-                    className={`min-h-[32px] px-2.5 rounded-lg text-[11px] font-bold inline-flex items-center gap-1 transition cursor-pointer whitespace-nowrap ${
-                      isEditingQuickKeys
-                        ? 'bg-[#1d4ed8] text-white'
-                        : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
-                    }`}
-                  >
-                    <Pin className="w-3 h-3 shrink-0" />
-                    <span>{isEditingQuickKeys ? 'Done' : 'Edit Pins'}</span>
-                  </button>
-                </div>
-              )}
-            </div>
-
-            {isQuickKeysOpen && (
-              <div className="mt-1.5 pt-1.5 border-t border-slate-200 dark:border-slate-800 space-y-1.5">
-                {isEditingQuickKeys && (
-                  <p className="text-[11px] text-[#1d4ed8] dark:text-blue-400 font-semibold">
-                    Tap any product card or row below to pin or unpin it from Quick Keys.
-                  </p>
-                )}
-                <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5 scrollbar-none touch-pan-x">
-                  {quickKeyProducts.map((prod) => {
-                    const stock = prod.stockByLocation?.[currentLocation.id] ?? 0;
-                    const isOut = stock <= 0;
-                    const inCart = cart.find((ci) => ci.productId === prod.id);
-
-                    return (
-                      <button
-                        key={prod.id}
-                        type="button"
-                        disabled={!isEditingQuickKeys && isOut}
-                        onClick={() => {
-                          if (isEditingQuickKeys) {
-                            togglePinQuickKey(prod);
-                          } else {
-                            addToCart(prod, parsedSearchInput.bulkQty ?? 1);
-                            if (parsedSearchInput.bulkQty) setSearchQuery('');
-                          }
-                        }}
-                        className={`min-h-[40px] px-2.5 py-1.5 rounded-lg border text-xs font-bold inline-flex items-center gap-1.5 shrink-0 whitespace-nowrap transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed touch-manipulation ${
-                          isEditingQuickKeys
-                            ? 'bg-blue-50/70 dark:bg-blue-950/35 border-[#1d4ed8]/40 dark:border-blue-500/40 text-slate-900 dark:text-slate-100'
-                            : inCart
-                            ? 'bg-blue-50/70 dark:bg-blue-950/40 border-[#1d4ed8] dark:border-blue-500 text-[#1d4ed8] dark:text-blue-300'
-                            : 'bg-slate-50 dark:bg-slate-800 border-slate-300 dark:border-slate-700 text-slate-900 dark:text-slate-100 hover:border-[#1d4ed8] dark:hover:border-blue-500'
-                        }`}
-                        title={
-                          isEditingQuickKeys
-                            ? `Toggle pin for ${prod.name}`
-                            : isOut
-                            ? `${prod.name} is out of stock`
-                            : `Quick add ${prod.name}`
-                        }
-                      >
-                        <span className="max-w-[130px] truncate">{prod.name}</span>
-                        <span className="font-mono text-[11px] font-semibold text-slate-500 dark:text-slate-400 tabular-nums">
-                          {prod.sellingPrice.toFixed(0)}
-                        </span>
-                        {inCart && !isEditingQuickKeys && (
-                          <span className="font-mono text-[11px] font-bold text-[#1d4ed8] dark:text-blue-400 tabular-nums">
-                            · {inCart.quantity}
-                          </span>
-                        )}
-                        {isEditingQuickKeys && (
-                          <X className="w-3 h-3 text-slate-500 dark:text-slate-400 shrink-0" />
-                        )}
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-            )}
-          </div>
-        )}
-
-        {/* Category Filter Tabs */}
-        <div className="flex gap-2 overflow-x-auto pb-0.5 shrink-0 scrollbar-none touch-pan-x">
-          {categories.map((cat) => (
-            <button
-              key={cat}
-              type="button"
-              onClick={() => setSelectedCategory(cat)}
-              className={`min-h-[44px] px-3.5 py-2 rounded-xl text-xs font-bold transition-all duration-150 active:scale-[0.98] whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-[#1d4ed8] ${
-                selectedCategory === cat
-                  ? 'bg-[#1d4ed8] text-white border border-[#1d4ed8]'
-                  : 'bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800'
-              }`}
-            >
-              {cat}
-            </button>
-          ))}
-        </div>
-
         {/* Catalog Viewport: Product Cards Grid OR High-Density Express Table */}
         <div
           ref={catalogScrollRef}
@@ -1630,8 +1376,6 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
                   ? isSearchingCloudProducts
                     ? `Searching catalog for "${searchQuery.trim()}"...`
                     : `No items match "${searchQuery.trim()}"`
-                  : selectedCategory !== 'All Items'
-                  ? `No in-stock items in "${selectedCategory}"`
                   : 'No in-stock items available in preview'}
               </p>
               <p className="text-xs text-slate-600 dark:text-slate-400 mt-1 max-w-sm">
@@ -1639,8 +1383,8 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
                   ? !isSellingMode && canManageInventory
                     ? 'You can add this barcode or SKU directly to your catalog, or clear the search.'
                     : isSellingMode
-                    ? 'Try another category or clear the search query.'
-                    : 'Try another category, clear the search query, or ask a manager to add missing stock.'
+                    ? 'Try clearing the search query.'
+                    : 'Try clearing the search query, or ask a manager to add missing stock.'
                   : 'Zero-stock products are hidden from browse preview. Search by name, SKU, or barcode to check out-of-stock items.'}
               </p>
               <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
@@ -1669,15 +1413,6 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
                   </>
                 ) : (
                   <>
-                    {selectedCategory !== 'All Items' && (
-                      <button
-                        type="button"
-                        onClick={() => setSelectedCategory('All Items')}
-                        className="min-h-[44px] px-4 py-2 rounded-xl bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-900 dark:text-slate-100 text-xs font-bold transition cursor-pointer whitespace-nowrap"
-                      >
-                        Show All Categories
-                      </button>
-                    )}
                     {effectiveHasMoreProducts && (
                       <button
                         type="button"
@@ -1694,7 +1429,7 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
               </div>
             </div>
           ) : catalogViewMode === 'cards' ? (
-            <FlipList className="grid grid-cols-2 sm:grid-cols-3 gap-2.5 sm:gap-3">
+            <FlipList className="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-4 gap-2.5 sm:gap-3 items-stretch">
               {paginatedRegisterProducts.map((prod) => {
                 const stock = prod.stockByLocation[currentLocation.id] ?? 0;
                 const isOutOfStock = stock <= 0;
@@ -1708,41 +1443,25 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
                   <FlipItem key={prod.id} className="h-full">
                     <button
                       type="button"
-                      disabled={!isEditingQuickKeys && isOutOfStock}
+                      disabled={isOutOfStock}
                       onClick={() => handleCatalogItemPress(prod)}
                       title={
-                        isEditingQuickKeys
-                          ? `Pin or unpin ${prod.name}`
-                          : isOutOfStock
+                        isOutOfStock
                           ? `Cannot sell ${prod.name}: 0 stock available`
                           : `Add ${prod.name} to cart`
                       }
-                      className={`w-full h-full rounded-xl p-2.5 sm:p-3 flex flex-col justify-between text-left transition-all duration-150 select-none relative touch-manipulation ${
-                        !isEditingQuickKeys && isOutOfStock
+                      className={`w-full h-full rounded-xl p-2.5 sm:p-3 flex flex-col justify-between text-left transition-all duration-150 select-none relative touch-manipulation focus-visible:outline-2 focus-visible:outline-[#1d4ed8] ${
+                        isOutOfStock
                           ? 'bg-slate-100 dark:bg-slate-900/60 border border-slate-300 dark:border-slate-800 opacity-65 cursor-not-allowed'
-                          : isEditingQuickKeys && pinnedQuickKeyIds.includes(prod.id)
-                          ? 'bg-blue-50/70 dark:bg-blue-950/40 border-2 border-[#1d4ed8] dark:border-blue-500 cursor-pointer'
                           : inCart
-                          ? 'bg-blue-50/70 dark:bg-blue-950/40 border-2 border-[#1d4ed8] dark:border-blue-500 cursor-pointer hover:bg-blue-50 dark:hover:bg-blue-950/60 active:scale-[0.98]'
-                          : 'bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-800 cursor-pointer hover:border-[#1d4ed8] dark:hover:border-blue-500 active:scale-[0.98] group'
+                          ? 'bg-blue-50/70 dark:bg-blue-950/40 border border-[#1d4ed8] dark:border-blue-500 ring-1 ring-[#1d4ed8] dark:ring-blue-500 cursor-pointer hover:bg-blue-50 dark:hover:bg-blue-950/60 active:scale-[0.98]'
+                          : 'bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 cursor-pointer hover:border-[#1d4ed8] dark:hover:border-blue-500 active:scale-[0.98] group'
                       }`}
                     >
-                      {isEditingQuickKeys ? (
-                        <div
-                          className={`absolute top-3.5 right-3.5 z-10 w-6 h-6 rounded-md flex items-center justify-center ${
-                            pinnedQuickKeyIds.includes(prod.id)
-                              ? 'bg-[#1d4ed8] text-white'
-                              : 'bg-white/90 dark:bg-slate-800/90 border border-slate-300 dark:border-slate-600 text-slate-600 dark:text-slate-300'
-                          }`}
-                        >
-                          <Pin className="w-3.5 h-3.5" />
+                      {inCart && (
+                        <div className="absolute top-2.5 right-2.5 sm:top-3 sm:right-3 z-10 bg-[#1d4ed8] text-white text-[11px] font-mono font-bold tabular-nums min-w-[24px] h-[24px] px-1.5 rounded-md flex items-center justify-center shadow-xs">
+                          {inCart.quantity}
                         </div>
-                      ) : (
-                        inCart && (
-                          <div className="absolute top-3.5 right-3.5 z-10 bg-[#1d4ed8] text-white text-[11px] font-mono font-bold tabular-nums min-w-[24px] h-[24px] px-1.5 rounded-md flex items-center justify-center shadow-xs">
-                            {inCart.quantity}
-                          </div>
-                        )
                       )}
 
                       <div className="w-full space-y-2">
@@ -1755,7 +1474,7 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
                         />
 
                         <h4
-                          className={`text-xs sm:text-[13px] font-bold leading-snug line-clamp-2 ${
+                          className={`text-xs sm:text-[13px] font-semibold leading-snug line-clamp-2 break-words min-h-[2.75em] ${
                             isOutOfStock
                               ? 'text-slate-600 dark:text-slate-400'
                               : 'text-slate-900 dark:text-slate-100 group-hover:text-[#1d4ed8] dark:group-hover:text-blue-400 transition-colors'
@@ -1765,19 +1484,19 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
                         </h4>
                       </div>
 
-                      <div className="mt-2.5 flex items-baseline justify-between gap-2 w-full">
+                      <div className="mt-2 pt-2 border-t border-slate-200/80 dark:border-slate-800 flex items-baseline justify-between gap-2 w-full">
                         <div className="min-w-0">
                           {isOutOfStock ? (
-                            <span className="text-[11px] text-[#b91c1c] dark:text-red-400 font-bold inline-flex items-center gap-1">
-                              <AlertTriangle className="w-3 h-3 shrink-0" />
+                            <span className="text-[11px] text-[#b91c1c] dark:text-red-400 font-semibold inline-flex items-center gap-1 whitespace-nowrap">
+                              <AlertTriangle className="w-3 h-3 shrink-0" aria-hidden="true" />
                               <span>Out</span>
                             </span>
                           ) : isLowStock ? (
-                            <span className="text-[11px] text-amber-700 dark:text-amber-400 font-bold tabular-nums">
+                            <span className="text-[11px] text-amber-700 dark:text-amber-400 font-semibold tabular-nums whitespace-nowrap">
                               {stock} left
                             </span>
                           ) : (
-                            <span className="text-[11px] text-slate-600 dark:text-slate-400 font-medium tabular-nums">
+                            <span className="text-[11px] text-slate-600 dark:text-slate-400 font-medium tabular-nums whitespace-nowrap">
                               {stock} stock
                             </span>
                           )}
@@ -1785,7 +1504,7 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
 
                         <div className="text-right shrink-0">
                           <div
-                            className={`text-xs sm:text-sm font-bold font-mono tabular-nums tracking-tight ${
+                            className={`text-xs sm:text-sm font-bold font-mono tabular-nums tracking-tight whitespace-nowrap ${
                               isOutOfStock
                                 ? 'text-slate-500 dark:text-slate-500 line-through'
                                 : 'text-[#1d4ed8] dark:text-blue-400'
@@ -1802,13 +1521,13 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
             </FlipList>
           ) : (
             /* Express Table Mode: High-Density Supermarket Tabular Scan & Touch Entry */
-            <div className="bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-800 rounded-xl overflow-hidden">
+            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
               <div className="overflow-x-auto">
                 <table className="w-full text-left border-collapse">
-                  <thead className="bg-slate-100 dark:bg-slate-950 border-b border-slate-300 dark:border-slate-800 text-[11px] font-bold uppercase tracking-wide text-slate-800 dark:text-slate-300 sticky top-0 z-10">
+                  <thead className="bg-slate-50 dark:bg-slate-950 border-b border-slate-200 dark:border-slate-800 text-[12px] font-semibold text-slate-700 dark:text-slate-300 sticky top-0 z-10">
                     <tr>
                       <th className="py-2.5 px-3">Product</th>
-                      <th className="py-2.5 px-2 text-center">Qty</th>
+                      <th className="py-2.5 px-2 text-center whitespace-nowrap">Qty</th>
                       <th className="py-2.5 px-3 text-right whitespace-nowrap">
                         Unit ({currentLocation.currency})
                       </th>
@@ -1842,7 +1561,7 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
                           <td className="py-2 px-3 align-middle">
                             <button
                               type="button"
-                              disabled={!isEditingQuickKeys && isOutOfStock}
+                              disabled={isOutOfStock}
                               onClick={() => handleCatalogItemPress(prod)}
                               className="w-full text-left min-h-[44px] flex items-center gap-2.5 cursor-pointer disabled:cursor-not-allowed"
                             >
@@ -1872,7 +1591,7 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
                             </button>
                           </td>
 
-                          <td className="py-2 px-2 align-middle text-center">
+                          <td className="py-2 px-2 align-middle text-center whitespace-nowrap">
                             {isOutOfStock ? (
                               <span className="text-[11px] font-bold text-[#b91c1c] dark:text-red-400">—</span>
                             ) : inCart ? (
@@ -1923,19 +1642,10 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
                                 type="button"
                                 onClick={() => handleCatalogItemPress(prod)}
                                 className="min-h-[44px] px-3 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 hover:border-[#1d4ed8] dark:hover:border-blue-500 hover:text-[#1d4ed8] dark:hover:text-blue-400 text-slate-900 dark:text-slate-100 text-xs font-bold inline-flex items-center justify-center gap-1 transition cursor-pointer touch-manipulation whitespace-nowrap"
-                                aria-label={isEditingQuickKeys ? `Pin ${prod.name}` : `Add ${prod.name} to order`}
+                                aria-label={`Add ${prod.name} to order`}
                               >
-                                {isEditingQuickKeys ? (
-                                  <>
-                                    <Pin className="w-3.5 h-3.5" />
-                                    <span>{pinnedQuickKeyIds.includes(prod.id) ? 'Pinned' : 'Pin'}</span>
-                                  </>
-                                ) : (
-                                  <>
-                                    <Plus className="w-3.5 h-3.5" />
-                                    <span>{parsedSearchInput.bulkQty ? `Add ${parsedSearchInput.bulkQty}` : 'Add'}</span>
-                                  </>
-                                )}
+                                <Plus className="w-3.5 h-3.5" />
+                                <span>{parsedSearchInput.bulkQty ? `Add ${parsedSearchInput.bulkQty}` : 'Add'}</span>
                               </button>
                             )}
                           </td>
@@ -2102,7 +1812,7 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
               type="button"
               disabled={cart.length === 0}
               onClick={() => holdActiveCart()}
-              className="min-h-[40px] px-2.5 py-1.5 bg-amber-600 hover:bg-amber-700 disabled:opacity-45 disabled:bg-slate-200 dark:disabled:bg-slate-800 disabled:text-slate-500 border border-amber-600 disabled:border-slate-300 dark:disabled:border-slate-700 text-xs font-bold text-white rounded-lg transition-colors duration-150 flex items-center gap-1.5 cursor-pointer disabled:cursor-not-allowed whitespace-nowrap"
+              className="min-h-[40px] px-3 py-2 bg-white dark:bg-slate-900 hover:bg-amber-50 dark:hover:bg-amber-950/35 disabled:opacity-45 disabled:bg-slate-100 dark:disabled:bg-slate-800 disabled:text-slate-500 border border-amber-300 dark:border-amber-800 disabled:border-slate-300 dark:disabled:border-slate-700 text-xs font-semibold text-amber-800 dark:text-amber-300 rounded-lg transition-colors duration-150 flex items-center gap-1.5 cursor-pointer disabled:cursor-not-allowed whitespace-nowrap focus-visible:outline-2 focus-visible:outline-[#1d4ed8]"
               title="Place current basket on hold to serve next customer"
             >
               <PauseCircle className="w-3.5 h-3.5 shrink-0" />
@@ -2190,7 +1900,7 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
               <button
                 type="button"
                 onClick={() => openReturnsModal(null)}
-                className="min-h-[40px] px-2.5 py-1.5 bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 border border-slate-300 dark:border-slate-700 text-xs font-bold text-slate-900 dark:text-slate-100 rounded-lg transition-colors duration-150 flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                className="min-h-[40px] px-3 py-2 bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 border border-slate-300 dark:border-slate-700 text-xs font-semibold text-slate-900 dark:text-slate-100 rounded-lg transition-colors duration-150 flex items-center gap-1.5 cursor-pointer whitespace-nowrap focus-visible:outline-2 focus-visible:outline-[#1d4ed8]"
                 title="Process returns or refunds"
               >
                 <RotateCcw className="w-3.5 h-3.5 text-slate-700 dark:text-slate-300 shrink-0" />
@@ -2199,31 +1909,26 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
             )}
 
             {!isDemoSession && (isDarajaVerified || c2bReceipts.length > 0) && (
-              <motion.div
-                animate={availableC2BCount > 0 ? { scale: [1, 1.03, 1] } : { scale: 1 }}
-                transition={availableC2BCount > 0 ? { repeat: Infinity, duration: 2.5, ease: 'easeInOut' } : undefined}
+              <button
+                id="register-c2b-inbox-btn"
+                type="button"
+                onClick={() => setIsC2BInboxOpen(true)}
+                className={`min-h-[40px] px-3 py-2 border text-xs font-semibold rounded-lg transition-colors duration-150 flex items-center gap-1.5 cursor-pointer whitespace-nowrap focus-visible:outline-2 focus-visible:outline-[#1d4ed8] ${
+                  availableC2BCount > 0
+                    ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-300 dark:border-emerald-700 text-emerald-800 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-900/50'
+                    : 'bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 border-slate-300 dark:border-slate-700 text-slate-900 dark:text-slate-100'
+                }`}
+                title="Shared Branch Live M-Pesa C2B Inbox"
               >
-                <button
-                  id="register-c2b-inbox-btn"
-                  type="button"
-                  onClick={() => setIsC2BInboxOpen(true)}
-                  className={`min-h-[40px] px-2.5 py-1.5 border text-xs font-bold rounded-lg transition-colors duration-150 flex items-center gap-1.5 cursor-pointer whitespace-nowrap ${
-                    availableC2BCount > 0
-                      ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-300 dark:border-emerald-700 text-emerald-800 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-900/50'
-                      : 'bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 border-slate-300 dark:border-slate-700 text-slate-900 dark:text-slate-100'
-                  }`}
-                  title="Shared Branch Live M-Pesa C2B Inbox"
-                >
-                  {c2bStreamStatus === 'connected' ? (
-                    <span className="w-2 h-2 rounded-full bg-emerald-500 shrink-0" />
-                  ) : (
-                    <Inbox className="w-3.5 h-3.5 text-slate-600 dark:text-slate-300 shrink-0" />
-                  )}
-                  <span className="font-mono tabular-nums">
-                    {availableC2BCount > 0 ? `M-Pesa (${availableC2BCount})` : 'M-Pesa Inbox'}
-                  </span>
-                </button>
-              </motion.div>
+                {c2bStreamStatus === 'connected' ? (
+                  <span className="w-2 h-2 rounded-full bg-emerald-500 shrink-0" aria-hidden="true" />
+                ) : (
+                  <Inbox className="w-3.5 h-3.5 text-slate-600 dark:text-slate-300 shrink-0" aria-hidden="true" />
+                )}
+                <span className="font-mono tabular-nums">
+                  {availableC2BCount > 0 ? `M-Pesa (${availableC2BCount})` : 'M-Pesa Inbox'}
+                </span>
+              </button>
             )}
           </div>
 
@@ -2231,7 +1936,7 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
             type="button"
             disabled={cart.length === 0}
             onClick={handleOpenCartVoid}
-            className="min-h-[40px] px-2.5 py-1.5 bg-red-600 hover:bg-red-700 border border-red-600 disabled:opacity-45 disabled:bg-slate-200 dark:disabled:bg-slate-800 disabled:border-slate-300 dark:disabled:border-slate-700 disabled:text-slate-500 text-xs font-bold text-white rounded-lg transition-colors duration-150 flex items-center gap-1 cursor-pointer disabled:cursor-not-allowed whitespace-nowrap shrink-0"
+            className="min-h-[40px] px-3 py-2 bg-white dark:bg-slate-900 hover:bg-red-50 dark:hover:bg-red-950/40 border border-red-300 dark:border-red-800/80 disabled:opacity-45 disabled:bg-slate-100 dark:disabled:bg-slate-800 disabled:border-slate-300 dark:disabled:border-slate-700 disabled:text-slate-500 text-xs font-semibold text-[#b91c1c] dark:text-red-400 rounded-lg transition-colors duration-150 flex items-center gap-1.5 cursor-pointer disabled:cursor-not-allowed whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-red-600"
             title="Cancel sale and record audited cart void"
           >
             <Trash2 className="w-3.5 h-3.5 shrink-0" />
@@ -2291,7 +1996,7 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
                 const nextIdx = (currentIdx + 1) % cart.length;
                 setSelectedCartProductId(cart[nextIdx].productId);
               }}
-              className={`min-w-0 flex-1 min-h-[40px] flex items-center gap-1.5 text-left ${
+              className={`min-w-0 flex-1 min-h-[44px] flex items-center gap-1.5 text-left rounded-lg focus-visible:outline-2 focus-visible:outline-[#1d4ed8] ${
                 cart.length > 1 ? 'cursor-pointer hover:text-[#1d4ed8] dark:hover:text-blue-400' : 'cursor-default'
               }`}
               title={cart.length > 1 ? 'Tap to cycle selected order line' : activeOrderLineItem.productName}
@@ -2300,7 +2005,7 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
                 {activeOrderLineItem.productName}
               </span>
               {cart.length > 1 && (
-                <span className="text-[11px] font-mono text-slate-500 dark:text-slate-400 tabular-nums shrink-0">
+                <span className="text-[11px] font-mono text-slate-500 dark:text-slate-400 tabular-nums shrink-0 whitespace-nowrap">
                   · {cart.findIndex((i) => i.productId === activeOrderLineItem.productId) + 1}/{cart.length}
                 </span>
               )}
@@ -2313,7 +2018,7 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
                   Haptics.light();
                   setQtyEditorProductId(activeOrderLineItem.productId);
                 }}
-                className="min-h-[44px] px-3 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 hover:border-[#1d4ed8] dark:hover:border-blue-500 text-xs font-bold text-[#1d4ed8] dark:text-blue-400 inline-flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap touch-manipulation"
+                className="min-h-[44px] px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 hover:border-[#1d4ed8] dark:hover:border-blue-500 text-xs font-semibold text-[#1d4ed8] dark:text-blue-400 inline-flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap touch-manipulation focus-visible:outline-2 focus-visible:outline-[#1d4ed8]"
                 title="Edit exact quantity or bulk pack"
               >
                 <SlidersHorizontal className="w-3.5 h-3.5 shrink-0" />
@@ -2327,7 +2032,7 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
                   setSelectedDiscountItem(activeOrderLineItem);
                   setIsDiscountModalOpen(true);
                 }}
-                className="min-h-[44px] px-3 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 text-xs font-bold text-slate-800 dark:text-slate-200 inline-flex items-center gap-1 transition cursor-pointer whitespace-nowrap touch-manipulation"
+                className="min-h-[44px] px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 text-xs font-semibold text-slate-800 dark:text-slate-200 inline-flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap touch-manipulation focus-visible:outline-2 focus-visible:outline-[#1d4ed8]"
                 title="Apply or edit line item discount"
               >
                 <Tag className="w-3.5 h-3.5 shrink-0" />
@@ -2340,7 +2045,7 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
                   Haptics.warning();
                   handleOpenLineItemVoid(activeOrderLineItem);
                 }}
-                className="min-h-[44px] px-3 rounded-lg border border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/35 hover:bg-red-100 dark:hover:bg-red-900/50 text-xs font-bold text-[#b91c1c] dark:text-red-400 inline-flex items-center gap-1 transition cursor-pointer whitespace-nowrap touch-manipulation"
+                className="min-h-[44px] px-3 py-2 rounded-lg border border-red-200 dark:border-red-900/60 bg-white dark:bg-slate-900 hover:bg-red-50 dark:hover:bg-red-950/40 text-xs font-semibold text-[#b91c1c] dark:text-red-400 inline-flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap touch-manipulation focus-visible:outline-2 focus-visible:outline-red-600"
                 title="Void selected line item"
               >
                 <Trash2 className="w-3.5 h-3.5 shrink-0" />
@@ -2470,7 +2175,7 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
 
           {/* Glare-Resistant High-Contrast Amount Due Hero Banner */}
           <div className="bg-slate-950 dark:bg-slate-800 border border-slate-950 dark:border-slate-700 text-white rounded-xl px-3.5 py-2.5 flex items-center justify-between gap-2">
-            <span className="font-display text-xs sm:text-sm font-bold uppercase tracking-wide text-slate-200">
+            <span className="font-display text-sm font-semibold text-slate-200">
               Amount Due
             </span>
             <SpringBounceBadge
@@ -2493,7 +2198,7 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
                 type="button"
                 disabled={cart.length === 0}
                 onClick={() => void settleExactCash()}
-                className="bg-white dark:bg-slate-900 hover:bg-emerald-50 dark:hover:bg-emerald-950/40 active:scale-[0.98] border-2 border-[#059E39] dark:border-emerald-500 disabled:opacity-45 disabled:bg-slate-100 dark:disabled:bg-slate-800 disabled:border-slate-300 dark:disabled:border-slate-700 disabled:text-slate-500 text-[#059E39] dark:text-emerald-400 font-bold min-h-[44px] px-2.5 py-2 rounded-xl transition-all duration-150 text-xs flex items-center justify-between gap-1.5 cursor-pointer disabled:cursor-not-allowed focus-visible:outline-2 focus-visible:outline-[#059E39]"
+                className="bg-white dark:bg-slate-900 hover:bg-emerald-50 dark:hover:bg-emerald-950/40 active:scale-[0.98] border border-[#059E39] dark:border-emerald-500 ring-1 ring-[#059E39] dark:ring-emerald-500 disabled:ring-0 disabled:opacity-45 disabled:bg-slate-100 dark:disabled:bg-slate-800 disabled:border-slate-300 dark:disabled:border-slate-700 disabled:text-slate-500 text-[#059E39] dark:text-emerald-400 font-bold min-h-[44px] px-3.5 py-2 rounded-xl transition-all duration-150 text-xs flex items-center justify-between gap-1.5 cursor-pointer disabled:cursor-not-allowed whitespace-nowrap focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#059E39]"
                 title="Instant single-tap exact cash checkout (Shortcut: F1)"
               >
                 <span className="flex items-center gap-1.5 min-w-0">
@@ -2568,7 +2273,7 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
                 type="button"
                 disabled={cart.length === 0}
                 onClick={() => onProceedToPayment('split')}
-                className="bg-slate-50 dark:bg-slate-800/80 hover:bg-slate-100 dark:hover:bg-slate-800 active:scale-[0.98] border border-slate-300 dark:border-slate-700 disabled:opacity-45 disabled:text-slate-500 text-slate-800 dark:text-slate-200 font-semibold min-h-[40px] px-2 py-1.5 rounded-lg transition-all duration-150 text-[11px] flex items-center justify-center gap-1 cursor-pointer disabled:cursor-not-allowed whitespace-nowrap"
+                className="bg-slate-50 dark:bg-slate-800/80 hover:bg-slate-100 dark:hover:bg-slate-800 active:scale-[0.98] border border-slate-300 dark:border-slate-700 disabled:opacity-45 disabled:text-slate-500 text-slate-800 dark:text-slate-200 font-semibold min-h-[40px] px-3 py-2 rounded-lg transition-all duration-150 text-xs flex items-center justify-center gap-1.5 cursor-pointer disabled:cursor-not-allowed whitespace-nowrap focus-visible:outline-2 focus-visible:outline-[#1d4ed8]"
                 title="Split payment across Cash, M-Pesa, Card or Credit (F5)"
               >
                 <GitFork className="w-3.5 h-3.5 rotate-90 text-slate-600 dark:text-slate-400 shrink-0" />
@@ -2584,7 +2289,7 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
                   if (!requireCapability('loyaltyAndStoreCredit')) return;
                   onProceedToPayment('store_credit');
                 }}
-                className="bg-slate-50 dark:bg-slate-800/80 hover:bg-slate-100 dark:hover:bg-slate-800 active:scale-[0.98] border border-slate-300 dark:border-slate-700 disabled:opacity-45 disabled:text-slate-500 text-slate-800 dark:text-slate-200 font-semibold min-h-[40px] px-2 py-1.5 rounded-lg transition-all duration-150 text-[11px] flex items-center justify-center gap-1 cursor-pointer disabled:cursor-not-allowed whitespace-nowrap"
+                className="bg-slate-50 dark:bg-slate-800/80 hover:bg-slate-100 dark:hover:bg-slate-800 active:scale-[0.98] border border-slate-300 dark:border-slate-700 disabled:opacity-45 disabled:text-slate-500 text-slate-800 dark:text-slate-200 font-semibold min-h-[40px] px-3 py-2 rounded-lg transition-all duration-150 text-xs flex items-center justify-center gap-1.5 cursor-pointer disabled:cursor-not-allowed whitespace-nowrap focus-visible:outline-2 focus-visible:outline-[#1d4ed8]"
                 title="Charge to customer Store Credit / Daftari tab (F4)"
               >
                 <Wallet className="w-3.5 h-3.5 text-slate-600 dark:text-slate-400 shrink-0" />
@@ -2605,7 +2310,7 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
                   }
                   onProceedToPayment('loyalty_points');
                 }}
-                className="bg-slate-50 dark:bg-slate-800/80 hover:bg-slate-100 dark:hover:bg-slate-800 active:scale-[0.98] border border-slate-300 dark:border-slate-700 disabled:opacity-45 disabled:text-slate-500 text-slate-800 dark:text-slate-200 font-semibold min-h-[40px] px-2 py-1.5 rounded-lg transition-all duration-150 text-[11px] flex items-center justify-center gap-1 cursor-pointer disabled:cursor-not-allowed whitespace-nowrap"
+                className="bg-slate-50 dark:bg-slate-800/80 hover:bg-slate-100 dark:hover:bg-slate-800 active:scale-[0.98] border border-slate-300 dark:border-slate-700 disabled:opacity-45 disabled:text-slate-500 text-slate-800 dark:text-slate-200 font-semibold min-h-[40px] px-3 py-2 rounded-lg transition-all duration-150 text-xs flex items-center justify-center gap-1.5 cursor-pointer disabled:cursor-not-allowed whitespace-nowrap focus-visible:outline-2 focus-visible:outline-[#1d4ed8]"
                 title={
                   !loyaltySettings.enabled
                     ? 'Loyalty points program is disabled in Store Settings'
@@ -2751,7 +2456,7 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
                   Haptics.light();
                   void settleExactCash();
                 }}
-                className="bg-white dark:bg-slate-900 hover:bg-emerald-50 dark:hover:bg-emerald-950/40 border-2 border-[#059E39] dark:border-emerald-500 text-[#059E39] dark:text-emerald-400 font-bold text-xs min-h-[44px] px-3 rounded-xl flex items-center gap-1 transition-colors duration-150 cursor-pointer shrink-0 whitespace-nowrap"
+                className="bg-white dark:bg-slate-900 hover:bg-emerald-50 dark:hover:bg-emerald-950/40 border border-[#059E39] dark:border-emerald-500 ring-1 ring-[#059E39] dark:ring-emerald-500 text-[#059E39] dark:text-emerald-400 font-bold text-xs min-h-[44px] px-3.5 py-2 rounded-xl flex items-center gap-1.5 transition-colors duration-150 cursor-pointer shrink-0 whitespace-nowrap focus-visible:outline-2 focus-visible:outline-[#059E39]"
                 title="1-Tap Exact Cash Checkout"
               >
                 <Banknote className="w-3.5 h-3.5 shrink-0" />

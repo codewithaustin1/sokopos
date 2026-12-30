@@ -17,6 +17,11 @@ import { formatTransactionReceiptText, normalizePhoneNumber } from '../utils/rec
 import { resolveReceiptCustomization } from '../utils/receiptLayout';
 import { WhatsAppLogo, TelegramLogo, EmailOpenLogo, SmsBubbleLogo, InstagramLogo } from './ChannelLogos';
 import { generateReceiptPdfAsync, ReceiptPaperFormat } from '../utils/receiptPdfGenerator';
+import {
+  copyUrlToClipboard,
+  isLikelyStandaloneOrIos,
+  openSafeExternalUrl,
+} from '../utils/safeExternalLink';
 import { ModalOverlay } from './common/MotionPrimitives';
 
 interface ReceiptShareModalProps {
@@ -238,8 +243,18 @@ export const ReceiptShareModal: React.FC<ReceiptShareModalProps> = ({
         ? `https://wa.me/${cleanPhone}?text=${encodedMsg}`
         : `https://wa.me/?text=${encodedMsg}`;
 
-      window.open(targetUrl, '_blank', 'noopener,noreferrer');
-      showToast(`PDF receipt downloaded (${fileName}). Opened WhatsApp ready to attach document.`, 'success');
+      const opened = openSafeExternalUrl(targetUrl);
+      if (!opened || isLikelyStandaloneOrIos()) {
+        const copiedLink = await copyUrlToClipboard(targetUrl);
+        showToast(
+          copiedLink
+            ? `PDF downloaded (${fileName}). WhatsApp link copied in case your browser blocked opening the app.`
+            : `PDF downloaded (${fileName}). Open WhatsApp to attach the receipt.`,
+          'info'
+        );
+      } else {
+        showToast(`PDF receipt downloaded (${fileName}). Opened WhatsApp ready to attach document.`, 'success');
+      }
     } catch (err: unknown) {
       if (err instanceof Error && err.name === 'AbortError') return;
       console.error('WhatsApp PDF share error:', err);
@@ -270,7 +285,12 @@ export const ReceiptShareModal: React.FC<ReceiptShareModalProps> = ({
       }
     }
 
-    window.open('https://www.instagram.com/direct/inbox/', '_blank', 'noopener,noreferrer');
+    const instagramInboxUrl = 'https://www.instagram.com/direct/inbox/';
+    const opened = openSafeExternalUrl(instagramInboxUrl);
+    if (!opened) {
+      showToast('Receipt text copied! Open Instagram Direct to paste it.', 'info');
+      return;
+    }
     showToast('Receipt text copied! Opening Instagram Direct', 'success');
   };
 
@@ -296,12 +316,11 @@ export const ReceiptShareModal: React.FC<ReceiptShareModalProps> = ({
     showToast('Opened default email client', 'info');
   };
 
-  // 6. Telegram (Direct Telegram Share)
-  const handleTelegramShare = () => {
-    const telegramUrl = `https://t.me/share/url?text=${encodeURIComponent(receiptText)}`;
-    window.open(telegramUrl, '_blank', 'noopener,noreferrer');
-    showToast('Dispatched to Telegram', 'success');
-  };
+  // 6. Telegram URL (rendered as a safe declarative external anchor)
+  const telegramShareUrl = useMemo(
+    () => `https://t.me/share/url?text=${encodeURIComponent(receiptText)}`,
+    [receiptText]
+  );
 
   // 7. Copy to Clipboard (Direct Text Format)
   const handleCopyClipboard = async () => {
@@ -556,9 +575,11 @@ export const ReceiptShareModal: React.FC<ReceiptShareModalProps> = ({
                   </button>
 
                   {/* Telegram */}
-                  <button
-                    type="button"
-                    onClick={handleTelegramShare}
+                  <a
+                    href={telegramShareUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    onClick={() => showToast('Opening Telegram share…', 'success')}
                     className="p-3 bg-cyan-50/70 dark:bg-cyan-950/35 hover:bg-cyan-100/80 dark:hover:bg-cyan-900/45 border border-cyan-300 dark:border-cyan-800/70 rounded-xl text-left transition flex items-center justify-between group cursor-pointer shadow-xs"
                     title="Send receipt to Telegram"
                   >
@@ -574,7 +595,7 @@ export const ReceiptShareModal: React.FC<ReceiptShareModalProps> = ({
                       </div>
                     </div>
                     <ExternalLink className="w-4 h-4 text-cyan-600 dark:text-cyan-400 shrink-0" />
-                  </button>
+                  </a>
 
                   {/* Download PDF Receipt */}
                   <button

@@ -98,13 +98,11 @@ export const WhatsAppFloatingButton: React.FC<WhatsAppFloatingButtonProps> = ({
     },
   ];
 
-  const handleOpenWhatsApp = (customMessage?: string) => {
+  const buildWhatsAppUrl = (customMessage?: string): string => {
     const message =
       customMessage ||
       'Hello SokoPoS team! I want to see how SokoPoS works for my shop in Kenya.';
-    const encoded = encodeURIComponent(message);
-    const url = `https://wa.me/${cleanPhone}?text=${encoded}`;
-    window.open(url, '_blank', 'noopener,noreferrer');
+    return `https://wa.me/${cleanPhone}?text=${encodeURIComponent(message)}`;
   };
 
   const getKnowledgeResponse = (userQuery: string): { responseText: string; waPrompt: string } => {
@@ -257,14 +255,15 @@ export const WhatsAppFloatingButton: React.FC<WhatsAppFloatingButtonProps> = ({
                   <WhatsAppLogo className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
                   <span>Prefer human chat on WhatsApp?</span>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => handleOpenWhatsApp()}
+                <a
+                  href={buildWhatsAppUrl()}
+                  target="_blank"
+                  rel="noopener noreferrer"
                   className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 active:bg-emerald-800 text-white font-extrabold text-[10px] transition flex items-center gap-1 cursor-pointer shrink-0 shadow-xs"
                 >
                   <span>WhatsApp</span>
                   <ExternalLink className="w-3 h-3" />
-                </button>
+                </a>
               </div>
 
               {/* Chat Messages Stream */}
@@ -306,14 +305,15 @@ export const WhatsAppFloatingButton: React.FC<WhatsAppFloatingButtonProps> = ({
 
                       {msg.sender === 'bot' && msg.whatsappPrompt && (
                         <div className="mt-2.5 pt-2 border-t border-slate-100 flex justify-end">
-                          <button
-                            type="button"
-                            onClick={() => handleOpenWhatsApp(msg.whatsappPrompt)}
+                          <a
+                            href={buildWhatsAppUrl(msg.whatsappPrompt)}
+                            target="_blank"
+                            rel="noopener noreferrer"
                             className="text-[10px] font-bold text-emerald-600 hover:text-emerald-700 transition flex items-center gap-1 cursor-pointer"
                           >
                             <span>Discuss on WhatsApp</span>
                             <ArrowRight className="w-3 h-3" />
-                          </button>
+                          </a>
                         </div>
                       )}
                     </div>

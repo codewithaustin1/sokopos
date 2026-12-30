@@ -2697,8 +2697,14 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     }
     if (currentUser && currentUser.businessId && currentUser.businessId !== 'biz-upfront') {
       const emailPrefix = (currentUser.email || '').split('@')[0] || 'My Store';
+      const platformBizName = (
+        list.find((b) => b.id === 'biz-upfront') || INITIAL_BUSINESSES[0]
+      )?.name;
+      const isStalePlatformLabel =
+        Boolean(platformBizName) &&
+        currentUser.businessName?.trim().toLowerCase() === platformBizName.trim().toLowerCase();
       const fallbackName =
-        currentUser.businessName && currentUser.businessName !== 'Upfront Retail Solutions'
+        currentUser.businessName && !isStalePlatformLabel
           ? currentUser.businessName
           : `${currentUser.name || emailPrefix}'s Store`;
       return {

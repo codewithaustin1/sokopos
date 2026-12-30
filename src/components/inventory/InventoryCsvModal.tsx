@@ -12,7 +12,10 @@ import {
 import { usePos } from '../../context/PosContext';
 import {
   analyzeImportedProductsCsv,
+  countCsvDataRows,
   downloadProductCsvTemplate,
+  MAX_CSV_FILE_BYTES,
+  MAX_CSV_ROWS,
   ParsedCsvProductRow,
 } from '../../utils/inventoryCsv';
 import { getRequiredTierForProductCount } from '../../utils/subscriptionEntitlements';
@@ -81,6 +84,7 @@ export const InventoryCsvModal: React.FC<InventoryCsvModalProps> = ({ isOpen, on
   const [previewFilter, setPreviewFilter] = useState<PreviewFilter>('all');
   const [showAllRows, setShowAllRows] = useState(false);
   const [postImport, setPostImport] = useState<PostImportSyncState | null>(null);
+  const [uploadError, setUploadError] = useState<string | null>(null);
 
   const titleId = useId();
   const pasteAreaId = useId();
@@ -99,7 +103,7 @@ export const InventoryCsvModal: React.FC<InventoryCsvModalProps> = ({ isOpen, on
   }, [isOpen, postImport?.syncStatus]);
 
   const parsed = useMemo(() => {
-    if (!csvText.trim()) {
+    if (!csvText.trim() || uploadError) {
       return {
         headers: [] as string[],
         unrecognizedHeaders: [] as string[],
@@ -118,7 +122,7 @@ export const InventoryCsvModal: React.FC<InventoryCsvModalProps> = ({ isOpen, on
       currentLocation.id,
       categories
     );
-  }, [csvText, products, suppliers, locations, currentLocation.id, categories]);
+  }, [csvText, uploadError, products, suppliers, locations, currentLocation.id, categories]);
 
   const counts = useMemo(() => {
     let validNew = 0;
@@ -197,22 +201,87 @@ export const InventoryCsvModal: React.FC<InventoryCsvModalProps> = ({ isOpen, on
     !isDemoBusinessId(currentBusiness?.id) &&
     isEtimsRelayEnabled(currentBusiness?.taxSettings);
 
-  const handleFileChange = (file: File | undefined) => {
+  const validateCsvContentLimits = (text: string): string | null => {
+    const byteSize = new Blob([text]).size;
+    if (byteSize > MAX_CSV_FILE_BYTES) {
+      const sizeMb = (byteSize / (1024 * 1024)).toFixed(1);
+      return `CSV content is ${sizeMb} MB, which exceeds the 5 MB limit per upload. Split the file into smaller batches and try again.`;
+    }
+    const rowCount = countCsvDataRows(text);
+    if (rowCount > MAX_CSV_ROWS) {
+      return `CSV contains ${rowCount.toLocaleString()} data rows, which exceeds the 5,000-row limit per upload. Split the spreadsheet into batches of 5,000 rows or fewer.`;
+    }
+    return null;
+  };
+
+  const handleFileChange = (file: File | undefined, inputEl?: HTMLInputElement | null) => {
     if (!file) return;
-    setFileName(file.name);
     setPreviewFilter('all');
     setShowAllRows(false);
     setPostImport(null);
+
+    if (file.size > MAX_CSV_FILE_BYTES) {
+      const sizeMb = (file.size / (1024 * 1024)).toFixed(1);
+      const msg = `"${file.name}" is ${sizeMb} MB, which exceeds the 5 MB upload limit. Split the CSV into smaller files (max 5 MB / 5,000 rows) and try again.`;
+      setFileName(null);
+      setCsvText('');
+      setUploadError(msg);
+      if (inputEl) inputEl.value = '';
+      showToast(msg, 'error');
+      return;
+    }
+
     const reader = new FileReader();
     reader.onload = () => {
-      setCsvText(String(reader.result || ''));
+      const content = String(reader.result || '');
+      const limitErr = validateCsvContentLimits(content);
+      if (limitErr) {
+        setFileName(null);
+        setCsvText('');
+        setUploadError(limitErr);
+        if (inputEl) inputEl.value = '';
+        showToast(limitErr, 'error');
+        return;
+      }
+      setUploadError(null);
+      setFileName(file.name);
+      setCsvText(content);
+    };
+    reader.onerror = () => {
+      const msg = `Could not read "${file.name}". Please verify it is a valid UTF-8 CSV file.`;
+      setFileName(null);
+      setCsvText('');
+      setUploadError(msg);
+      if (inputEl) inputEl.value = '';
+      showToast(msg, 'error');
     };
     reader.readAsText(file);
+  };
+
+  const handlePastedCsvChange = (raw: string) => {
+    setPreviewFilter('all');
+    setShowAllRows(false);
+    setFileName(null);
+    if (!raw.trim()) {
+      setUploadError(null);
+      setCsvText(raw);
+      return;
+    }
+    const limitErr = validateCsvContentLimits(raw);
+    if (limitErr) {
+      setUploadError(limitErr);
+      setCsvText('');
+      showToast(limitErr, 'error');
+      return;
+    }
+    setUploadError(null);
+    setCsvText(raw);
   };
 
   const handleClose = () => {
     setCsvText('');
     setFileName(null);
+    setUploadError(null);
     setPasteMode(false);
     setPreviewFilter('all');
     setShowAllRows(false);
@@ -738,32 +807,43 @@ export const InventoryCsvModal: React.FC<InventoryCsvModalProps> = ({ isOpen, on
                   {fileName ? `Loaded: ${fileName}` : 'Choose a CSV file from your computer'}
                 </span>
                 <span className="text-xs text-slate-600 mt-0.5">
-                  Supports annotated SokoPoS templates and DigiTax KRA item CSV exports
+                  Supports annotated SokoPoS templates and DigiTax KRA item CSV exports (max 5 MB / 5,000 rows)
                 </span>
                 <input
                   type="file"
                   accept=".csv,text/csv"
-                  onChange={(e) => handleFileChange(e.target.files?.[0])}
+                  onChange={(e) => handleFileChange(e.target.files?.[0], e.target)}
                   className="sr-only"
                 />
               </label>
             ) : (
               <div className="space-y-1.5">
                 <label htmlFor={pasteAreaId} className="block text-xs font-semibold text-slate-700">
-                  Paste product CSV content (including header row)
+                  Paste product CSV content (including header row · max 5 MB / 5,000 rows)
                 </label>
                 <textarea
                   id={pasteAreaId}
                   rows={6}
                   value={csvText}
-                  onChange={(e) => {
-                    setCsvText(e.target.value);
-                    setPreviewFilter('all');
-                    setShowAllRows(false);
-                  }}
+                  onChange={(e) => handlePastedCsvChange(e.target.value)}
                   placeholder={`Name *,Selling Price *,Tax Code (optional),Tax Rate (optional),Item Class Code (optional),${branchStockColumnExample}\nJogoo Maize Meal 2kg,180.00,C,0%,99012022,25`}
                   className="w-full rounded-xl border border-slate-300 bg-slate-50 p-3 text-xs font-mono text-slate-900 focus:outline-none focus:border-blue-600 focus:bg-white"
                 />
+              </div>
+            )}
+
+            {/* Upload Limit / Read Error Banner */}
+            {uploadError && (
+              <div
+                id="csv-upload-limit-error"
+                role="alert"
+                className="bg-red-50 border border-red-200 rounded-xl p-3 flex items-start gap-2.5 text-xs text-red-900"
+              >
+                <AlertCircle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" aria-hidden="true" />
+                <div className="space-y-0.5">
+                  <p className="font-bold">Upload rejected</p>
+                  <p className="text-red-800">{uploadError}</p>
+                </div>
               </div>
             )}
 
