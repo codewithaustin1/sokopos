@@ -66,6 +66,7 @@ import { SectionResizer, useResizablePaneSize } from './common/SectionResizer';
 import { StaffAndRolesTab } from './settings/StaffAndRolesTab';
 import { ThermalReceiptCustomizer } from './settings/ThermalReceiptCustomizer';
 import { ShiftSummarySettingsForm } from './shifts/ShiftSummarySettingsModal';
+import { LowStockDigestSettingsForm } from './settings/LowStockDigestSettingsForm';
 import {
   generateTotpSecret,
   generateOtpAuthUrl,
@@ -1473,6 +1474,22 @@ export const BusinessProfileSettingsModal: React.FC<BusinessProfileSettingsViewP
                   }
                 />
                 <ShiftSummarySettingsForm />
+              </div>
+
+              {/* Automated Daily Low-Stock Digest Card */}
+              <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 p-6 space-y-4">
+                <SettingsSectionHeader
+                  title="Automated Daily Low-Stock Digest"
+                  description="Receive a single Resend email each morning summarizing out-of-stock and low-stock items across every active branch."
+                  meta={
+                    <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                      {currentBusiness?.lowStockDigestSettings?.enabled
+                        ? `Daily · ${String(currentBusiness.lowStockDigestSettings.dailyEmailHour ?? 7).padStart(2, '0')}:00`
+                        : 'Disabled'}
+                    </span>
+                  }
+                />
+                <LowStockDigestSettingsForm />
               </div>
             </div>
           )}

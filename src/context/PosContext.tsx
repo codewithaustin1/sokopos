@@ -174,6 +174,9 @@ import {
   SectionMediaEntry,
   DarajaC2BReceipt,
   BusinessShiftSummarySettings,
+  BusinessLowStockDigestSettings,
+  InventoryBatch,
+  InventoryBatchStatus,
   PurchaseOrder,
   PurchaseOrderLineItem,
   PurchaseOrderStatus,
@@ -218,7 +221,19 @@ import {
   reviewStocktakeAuditOnServer,
   sendShiftSummaryEmailOnServer,
   fetchShiftSummaryHistoryFromServer,
+  notifyLowStockDigestSettingsUpdated,
 } from '../lib/retailOpsService';
+import {
+  fetchInventoryBatchesFromFirestore,
+  upsertInventoryBatchInFirestore,
+  updateInventoryBatchInFirestore,
+  commitBatchQuantityUpdatesInFirestore,
+  deleteInventoryBatchFromFirestore,
+} from '../lib/inventoryBatchService';
+import {
+  computeFefoDeductions,
+  getTodayDateKey,
+} from '../utils/batchExpiryEngine';
 import {
   ANONYMIZED_CUSTOMER_NAME,
   buildAnonymizedPhoneToken,
@@ -1002,6 +1017,36 @@ interface PosContextType {
     error?: string;
   }>;
   updateShiftSummarySettings: (settings: BusinessShiftSummarySettings) => Promise<boolean>;
+  updateLowStockDigestSettings: (settings: BusinessLowStockDigestSettings) => Promise<boolean>;
+
+  // Optional Per-Product FEFO Batch & Expiry Tracking
+  inventoryBatches: InventoryBatch[];
+  isBatchesLoading: boolean;
+  refreshInventoryBatches: (force?: boolean) => Promise<void>;
+  addInventoryBatch: (params: {
+    locationId: string;
+    productId: string;
+    batchNumber: string;
+    expiryDate: string;
+    quantity: number;
+    unitCost?: number;
+    supplierId?: string;
+    supplierName?: string;
+    sourceType?: 'manual' | 'grn' | 'opening';
+    referenceCode?: string;
+    notes?: string;
+  }) => Promise<InventoryBatch | null>;
+  updateInventoryBatchStatus: (
+    batchId: string,
+    status: InventoryBatchStatus,
+    notes?: string
+  ) => Promise<boolean>;
+  writeOffInventoryBatch: (params: {
+    batchId: string;
+    deductFromProductStock: boolean;
+    reason?: string;
+  }) => Promise<boolean>;
+  deleteInventoryBatch: (batchId: string) => Promise<boolean>;
 
   // Paginated Inventory & Bounded Cloud Lookup
   fetchFreshInventoryFromServer: (businessIdOverride?: string, showFeedback?: boolean) => Promise<Product[]>;
@@ -9609,7 +9654,31 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
   const [allShiftSummaryDispatches, setAllShiftSummaryDispatches] = useState<ShiftSummaryDispatch[]>(
     () => (Array.isArray(initialDemoOps?.shiftSummaryDispatches) ? initialDemoOps!.shiftSummaryDispatches : [])
   );
+  const DEMO_BATCHES_KEY = 'sokopos_demo_inventory_batches_v1';
+  const [allInventoryBatches, setAllInventoryBatches] = useState<InventoryBatch[]>(() => {
+    try {
+      const raw = localStorage.getItem(DEMO_BATCHES_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) return parsed as InventoryBatch[];
+      }
+    } catch {
+      // ignore
+    }
+    return [];
+  });
+  const [isBatchesLoading, setIsBatchesLoading] = useState(false);
+  const lastBatchesFetchRef = useRef<Record<string, number>>({});
   const [isRetailOpsLoading, setIsRetailOpsLoading] = useState(false);
+
+  useEffect(() => {
+    try {
+      const demoBatches = allInventoryBatches.filter((x) => isDemoBusinessId(x.businessId));
+      localStorage.setItem(DEMO_BATCHES_KEY, JSON.stringify(demoBatches));
+    } catch {
+      // ignore
+    }
+  }, [allInventoryBatches]);
 
   useEffect(() => {
     try {
@@ -9652,6 +9721,13 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         .filter((d) => d.businessId === activeBusinessId)
         .sort((a, b) => String(b.dispatchedAt || '').localeCompare(String(a.dispatchedAt || ''))),
     [allShiftSummaryDispatches, activeBusinessId]
+  );
+  const inventoryBatches = useMemo(
+    () =>
+      allInventoryBatches
+        .filter((b) => b.businessId === activeBusinessId)
+        .sort((a, b) => String(a.expiryDate || '').localeCompare(String(b.expiryDate || ''))),
+    [allInventoryBatches, activeBusinessId]
   );
 
   // 11. Multi-Tenant Transactions Store (persisted in IndexedDB)
@@ -12222,6 +12298,234 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     [currentBusiness, activeBusinessId, isOnline, showToast]
   );
 
+  const updateLowStockDigestSettings = useCallback(
+    async (settings: BusinessLowStockDigestSettings): Promise<boolean> => {
+      if (!currentBusiness) return false;
+      const cleanEmails = Array.from(
+        new Set(
+          (settings.recipientEmails || [])
+            .map((e) => String(e || '').trim().toLowerCase())
+            .filter((e) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(e))
+        )
+      ).slice(0, 10);
+      const hourNum = Number(settings.dailyEmailHour);
+      const thresholdNum = Number(settings.defaultThreshold);
+      const maxItemsNum = Number(settings.maxItemsPerBranch);
+
+      const cleanSettings: BusinessLowStockDigestSettings = {
+        enabled: Boolean(settings.enabled),
+        dailyEmailHour: Number.isFinite(hourNum)
+          ? Math.max(0, Math.min(23, Math.floor(hourNum)))
+          : 7,
+        timezone: (settings.timezone || 'Africa/Nairobi').trim().slice(0, 64),
+        recipientEmails: cleanEmails,
+        useOverrideThreshold: Boolean(settings.useOverrideThreshold),
+        defaultThreshold:
+          Number.isFinite(thresholdNum) && thresholdNum >= 0
+            ? Math.min(100000, Math.floor(thresholdNum))
+            : 5,
+        includeOutOfStockOnly: Boolean(settings.includeOutOfStockOnly),
+        sendOnlyWhenAlertsExist: settings.sendOnlyWhenAlertsExist !== false,
+        maxItemsPerBranch: Number.isFinite(maxItemsNum)
+          ? Math.max(5, Math.min(100, Math.floor(maxItemsNum)))
+          : 25,
+        updatedAt: new Date().toISOString(),
+        ...(currentUser?.name ? { updatedBy: currentUser.name.slice(0, 160) } : {}),
+      };
+
+      setBusinesses((prev) =>
+        prev.map((b) =>
+          b.id === activeBusinessId ? { ...b, lowStockDigestSettings: cleanSettings } : b
+        )
+      );
+      if (isOnline && !isDemoBusinessId(activeBusinessId)) {
+        await updateBusinessInFirestore(activeBusinessId, {
+          lowStockDigestSettings: cleanSettings,
+        }).catch((err) => console.warn('Low-stock digest settings Firestore sync:', err));
+        void notifyLowStockDigestSettingsUpdated(activeBusinessId);
+      }
+      showToast('Daily low-stock digest settings saved', 'success');
+      return true;
+    },
+    [currentBusiness, activeBusinessId, isOnline, currentUser?.name, showToast]
+  );
+
+  const refreshInventoryBatches = useCallback(
+    async (force = false) => {
+      if (!activeBusinessId || isDemoBusinessId(activeBusinessId) || !isOnline || !auth.currentUser) {
+        return;
+      }
+      const last = lastBatchesFetchRef.current[activeBusinessId] || 0;
+      if (!force && Date.now() - last < 5 * 60_000) return;
+
+      setIsBatchesLoading(true);
+      try {
+        const remote = await fetchInventoryBatchesFromFirestore(activeBusinessId, 1000);
+        lastBatchesFetchRef.current[activeBusinessId] = Date.now();
+        setAllInventoryBatches((prev) => [
+          ...prev.filter((b) => b.businessId !== activeBusinessId),
+          ...remote,
+        ]);
+      } finally {
+        setIsBatchesLoading(false);
+      }
+    },
+    [activeBusinessId, isOnline]
+  );
+
+  const addInventoryBatch = useCallback(
+    async (params: {
+      locationId: string;
+      productId: string;
+      batchNumber: string;
+      expiryDate: string;
+      quantity: number;
+      unitCost?: number;
+      supplierId?: string;
+      supplierName?: string;
+      sourceType?: 'manual' | 'grn' | 'opening';
+      referenceCode?: string;
+      notes?: string;
+    }): Promise<InventoryBatch | null> => {
+      const prod = allProducts.find((p) => p.id === params.productId);
+      if (!prod) {
+        showToast('Select a valid product for this batch.', 'warning');
+        return null;
+      }
+      const cleanBatchNum = String(params.batchNumber || '').trim().slice(0, 64);
+      const cleanExpiry = String(params.expiryDate || '').trim().slice(0, 10);
+      const qty = Math.max(0, Number(params.quantity) || 0);
+      if (!cleanBatchNum || !/^\d{4}-\d{2}-\d{2}$/.test(cleanExpiry) || qty <= 0) {
+        showToast('Batch number, valid expiry date (YYYY-MM-DD), and quantity > 0 are required.', 'warning');
+        return null;
+      }
+
+      const nowIso = new Date().toISOString();
+      const batchId = `bat_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+      const unitCost =
+        params.unitCost !== undefined && Number.isFinite(Number(params.unitCost))
+          ? Math.max(0, Number(params.unitCost))
+          : Math.max(0, Number(prod.buyingPrice || 0));
+
+      const record: InventoryBatch = {
+        id: batchId,
+        businessId: activeBusinessId,
+        locationId: params.locationId || currentLocation.id,
+        productId: prod.id,
+        productName: prod.name.slice(0, 240),
+        sku: String(prod.sku || '').slice(0, 120),
+        batchNumber: cleanBatchNum,
+        expiryDate: cleanExpiry,
+        quantity: qty,
+        initialQuantity: qty,
+        unitCost,
+        ...(params.supplierId ? { supplierId: params.supplierId } : prod.supplierId ? { supplierId: prod.supplierId } : {}),
+        ...(params.supplierName ? { supplierName: params.supplierName.slice(0, 180) } : prod.supplierName ? { supplierName: prod.supplierName.slice(0, 180) } : {}),
+        sourceType: params.sourceType || 'manual',
+        ...(params.referenceCode ? { referenceCode: params.referenceCode.slice(0, 120) } : {}),
+        ...(params.notes ? { notes: params.notes.slice(0, 500) } : {}),
+        status: 'active',
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+
+      setAllInventoryBatches((prev) => [record, ...prev]);
+
+      // Auto-enable expiry tracking on the product when its first batch is logged
+      if (!prod.trackExpiry) {
+        updateProduct(prod.id, { trackExpiry: true });
+      }
+
+      if (isOnline && !isDemoBusinessId(activeBusinessId)) {
+        await upsertInventoryBatchInFirestore(record);
+      }
+      showToast(`Batch ${cleanBatchNum} logged (Exp ${cleanExpiry}).`, 'success');
+      return record;
+    },
+    [allProducts, activeBusinessId, currentLocation.id, isOnline, updateProduct, showToast]
+  );
+
+  const updateInventoryBatchStatus = useCallback(
+    async (batchId: string, status: InventoryBatchStatus, notes?: string): Promise<boolean> => {
+      const target = allInventoryBatches.find((b) => b.id === batchId && b.businessId === activeBusinessId);
+      if (!target) return false;
+      const nowIso = new Date().toISOString();
+      const patch: Partial<InventoryBatch> = {
+        status,
+        updatedAt: nowIso,
+        ...(notes !== undefined ? { notes: notes.slice(0, 500) } : {}),
+      };
+      setAllInventoryBatches((prev) =>
+        prev.map((b) => (b.id === batchId ? { ...b, ...patch } : b))
+      );
+      if (isOnline && !isDemoBusinessId(activeBusinessId)) {
+        await updateInventoryBatchInFirestore(batchId, patch);
+      }
+      showToast(`Batch ${target.batchNumber} marked as ${status.replace('_', ' ')}.`, 'info');
+      return true;
+    },
+    [allInventoryBatches, activeBusinessId, isOnline, showToast]
+  );
+
+  const writeOffInventoryBatch = useCallback(
+    async (params: {
+      batchId: string;
+      deductFromProductStock: boolean;
+      reason?: string;
+    }): Promise<boolean> => {
+      const target = allInventoryBatches.find(
+        (b) => b.id === params.batchId && b.businessId === activeBusinessId
+      );
+      if (!target) return false;
+
+      const qtyToWriteOff = Math.max(0, Number(target.quantity) || 0);
+      const nowIso = new Date().toISOString();
+      const patch: Partial<InventoryBatch> = {
+        status: 'written_off',
+        quantity: 0,
+        updatedAt: nowIso,
+        notes: (params.reason || target.notes || 'Expired/damaged batch write-off').slice(0, 500),
+      };
+
+      setAllInventoryBatches((prev) =>
+        prev.map((b) => (b.id === params.batchId ? { ...b, ...patch } : b))
+      );
+
+      if (params.deductFromProductStock && qtyToWriteOff > 0) {
+        adjustStock(
+          target.productId,
+          target.locationId,
+          -qtyToWriteOff,
+          `Batch ${target.batchNumber} write-off${params.reason ? `: ${params.reason}` : ''}`
+        );
+      }
+
+      if (isOnline && !isDemoBusinessId(activeBusinessId)) {
+        await updateInventoryBatchInFirestore(params.batchId, patch);
+      }
+      showToast(
+        `Batch ${target.batchNumber} written off (${qtyToWriteOff} units).`,
+        'success'
+      );
+      return true;
+    },
+    [allInventoryBatches, activeBusinessId, adjustStock, isOnline, showToast]
+  );
+
+  const deleteInventoryBatch = useCallback(
+    async (batchId: string): Promise<boolean> => {
+      const target = allInventoryBatches.find((b) => b.id === batchId && b.businessId === activeBusinessId);
+      if (!target) return false;
+      setAllInventoryBatches((prev) => prev.filter((b) => b.id !== batchId));
+      if (isOnline && !isDemoBusinessId(activeBusinessId)) {
+        await deleteInventoryBatchFromFirestore(batchId);
+      }
+      showToast(`Batch ${target.batchNumber} removed.`, 'info');
+      return true;
+    },
+    [allInventoryBatches, activeBusinessId, isOnline, showToast]
+  );
+
   const sendShiftSummaryEmail = useCallback(
     async (params: {
       shift?: ShiftSession;
@@ -14122,6 +14426,60 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     );
     if (saleMovements.length > 0) {
       void enqueueStockMovements(saleMovements);
+    }
+
+    // FEFO (First-Expired-First-Out) auto-deduction for expiry-tracked batches at this branch
+    const todayKeyForFefo = getTodayDateKey(currentBusiness?.lowStockDigestSettings?.timezone || 'Africa/Nairobi');
+    const fefoUpdatesMap = new Map<string, { id: string; quantity: number; status: InventoryBatchStatus; updatedAt: string }>();
+    const expiredBatchWarnings: string[] = [];
+    cartDeductions.forEach((qtyToDeduct, productId) => {
+      if (qtyToDeduct <= 0) return;
+      const hasBatchesHere = allInventoryBatches.some(
+        (b) =>
+          b.businessId === activeBusinessId &&
+          b.locationId === currentLocation.id &&
+          b.productId === productId &&
+          b.status === 'active' &&
+          Number(b.quantity) > 0
+      );
+      if (!hasBatchesHere) return;
+      const res = computeFefoDeductions({
+        batches: allInventoryBatches.filter((b) => b.businessId === activeBusinessId),
+        productId,
+        locationId: currentLocation.id,
+        qtyToDeduct,
+        todayKey: todayKeyForFefo,
+      });
+      res.allocations.forEach((alloc) => {
+        const nextStatus: InventoryBatchStatus = alloc.remainingQty <= 0 ? 'depleted' : 'active';
+        fefoUpdatesMap.set(alloc.batchId, {
+          id: alloc.batchId,
+          quantity: alloc.remainingQty,
+          status: nextStatus,
+          updatedAt: nowIso,
+        });
+        if (alloc.isExpired) {
+          const pName = allProducts.find((p) => p.id === productId)?.name || 'Item';
+          expiredBatchWarnings.push(`${pName} (Batch ${alloc.batchNumber})`);
+        }
+      });
+    });
+    if (fefoUpdatesMap.size > 0) {
+      setAllInventoryBatches((prev) =>
+        prev.map((b) => {
+          const upd = fefoUpdatesMap.get(b.id);
+          return upd ? { ...b, quantity: upd.quantity, status: upd.status, updatedAt: upd.updatedAt } : b;
+        })
+      );
+      if (isOnline && !isDemoBusinessId(activeBusinessId)) {
+        void commitBatchQuantityUpdatesInFirestore(Array.from(fefoUpdatesMap.values()));
+      }
+      if (expiredBatchWarnings.length > 0) {
+        showToast(
+          `Warning: Sold from expired batch — ${expiredBatchWarnings.slice(0, 2).join(', ')}. Review Inventory → Batches & Expiry.`,
+          'warning'
+        );
+      }
     }
 
     const nextTxsAfterSale = [newTx, ...allTransactions];
@@ -22626,6 +22984,14 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         reviewStocktakeAudit,
         sendShiftSummaryEmail,
         updateShiftSummarySettings,
+        updateLowStockDigestSettings,
+        inventoryBatches,
+        isBatchesLoading,
+        refreshInventoryBatches,
+        addInventoryBatch,
+        updateInventoryBatchStatus,
+        writeOffInventoryBatch,
+        deleteInventoryBatch,
 
         fetchFreshInventoryFromServer,
         isInventoryLoading,
@@ -22786,6 +23152,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         currentLocation={currentLocation}
         currentCashier={currentCashier}
         allProducts={allProducts}
+        inventoryBatches={inventoryBatches}
         customers={customers}
         activeShift={activeShift}
         setIsShiftModalOpen={setIsShiftModalOpen}

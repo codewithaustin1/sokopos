@@ -52,7 +52,9 @@ import { ProductInspectorDrawer } from './inventory/ProductInspectorDrawer';
 import { BulkInventoryActionModal, BulkActionMode } from './inventory/BulkInventoryActionModal';
 import { InventoryCsvModal } from './inventory/InventoryCsvModal';
 import { StocktakeAuditsConsole } from './inventory/StocktakeAuditsConsole';
+import { BatchesExpiryConsole } from './inventory/BatchesExpiryConsole';
 import { RestockListDrawer } from './inventory/RestockListDrawer';
+import { buildExpirySummaryKpis, getTodayDateKey } from '../utils/batchExpiryEngine';
 import {
   buildRestockPlanForProduct,
   computeBranchSalesVelocity,
@@ -99,6 +101,8 @@ export const InventoryView: React.FC = () => {
     can,
     refreshTenantSuppliers,
     stocktakeAudits,
+    inventoryBatches,
+    refreshInventoryBatches,
     refreshRetailOpsData,
     entitlements,
     isSuperAdmin,
@@ -113,7 +117,7 @@ export const InventoryView: React.FC = () => {
   const maxProducts = isSuperAdmin ? -1 : entitlements.limits.maxProducts;
   const isAtProductLimit = isQuotaAtOrAboveLimit(products.length, maxProducts);
   const canUseTransfers = isSuperAdmin || entitlements.capabilities.stockTransfers;
-  const [activeInventoryTab, setActiveInventoryTab] = useState<'catalog' | 'stocktakes'>('catalog');
+  const [activeInventoryTab, setActiveInventoryTab] = useState<'catalog' | 'stocktakes' | 'batches'>('catalog');
   const pendingAuditCount = useMemo(
     () =>
       stocktakeAudits.filter(
@@ -121,11 +125,24 @@ export const InventoryView: React.FC = () => {
       ).length,
     [stocktakeAudits]
   );
+  const urgentExpiryCount = useMemo(() => {
+    const todayKey = getTodayDateKey(
+      currentBusiness?.lowStockDigestSettings?.timezone || 'Africa/Nairobi'
+    );
+    const kpis = buildExpirySummaryKpis(
+      inventoryBatches,
+      todayKey,
+      currentBusiness?.lowStockDigestSettings?.expiryWarningDays ?? 30,
+      currentBusiness?.lowStockDigestSettings?.expiryUrgentDays ?? 7
+    );
+    return kpis.expiredCount + kpis.urgentCount;
+  }, [inventoryBatches, currentBusiness?.lowStockDigestSettings]);
 
   useEffect(() => {
     refreshTenantSuppliers(false).catch(() => {});
     refreshRetailOpsData(false).catch(() => {});
-  }, [refreshTenantSuppliers, refreshRetailOpsData]);
+    refreshInventoryBatches(false).catch(() => {});
+  }, [refreshTenantSuppliers, refreshRetailOpsData, refreshInventoryBatches]);
 
   // Search, Filter, Sort & Pagination State
   const INVENTORY_PAGE_SIZE = 25;
@@ -791,6 +808,24 @@ export const InventoryView: React.FC = () => {
                 </span>
               )}
             </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeInventoryTab === 'batches'}
+              onClick={() => setActiveInventoryTab('batches')}
+              className={`min-h-[32px] px-2.5 sm:px-3 py-1 rounded-md text-xs font-semibold transition cursor-pointer inline-flex items-center gap-1.5 ${
+                activeInventoryTab === 'batches'
+                  ? 'bg-white text-slate-900 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <span>Batches & Expiry</span>
+              {urgentExpiryCount > 0 && (
+                <span className="font-mono tabular-nums text-[11px] font-bold text-rose-600">
+                  ({urgentExpiryCount})
+                </span>
+              )}
+            </button>
           </div>
 
           <button
@@ -799,6 +834,7 @@ export const InventoryView: React.FC = () => {
             onClick={() => {
               void fetchFreshInventoryFromServer(undefined, true);
               void refreshRetailOpsData(true);
+              void refreshInventoryBatches(true);
             }}
             disabled={isInventoryLoading}
             className="p-2 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-600 transition cursor-pointer disabled:opacity-50 shrink-0"
@@ -972,6 +1008,8 @@ export const InventoryView: React.FC = () => {
       <div className="flex-1 flex flex-col gap-3 p-3 sm:p-5 pb-24 md:pb-8">
         {activeInventoryTab === 'stocktakes' ? (
           <StocktakeAuditsConsole />
+        ) : activeInventoryTab === 'batches' ? (
+          <BatchesExpiryConsole />
         ) : (
           <>
         {/* Needs Restock Decision Summary Banner */}

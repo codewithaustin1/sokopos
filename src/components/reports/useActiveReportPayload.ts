@@ -11,6 +11,7 @@ import {
   AdminActivityEntry,
   SupervisorOverrideAuditEntry,
   Customer,
+  InventoryBatch,
 } from '../../types';
 import {
   AnalyticsDailyRollup,
@@ -51,6 +52,12 @@ import {
   type StructuredAuditRecord,
 } from './AuditLogReportSection';
 import type { TenantAuditLogEntry } from '../../types/activity';
+import {
+  buildExpirySummaryKpis,
+  classifyBatchExpiry,
+  getTodayDateKey,
+  sortBatchesFefo,
+} from '../../utils/batchExpiryEngine';
 
 interface UseActiveReportPayloadParams {
   activeReportId: ReportType;
@@ -79,6 +86,7 @@ interface UseActiveReportPayloadParams {
   pendingTenantAuditLogs?: TenantAuditLogEntry[];
   auditStructuredFilters?: AuditReportFilters;
   isDemoSession?: boolean;
+  inventoryBatches?: InventoryBatch[];
 }
 
 export interface ActiveReportResult extends ReportPrintData {
@@ -128,6 +136,7 @@ export function useActiveReportPayload({
   activeMeta,
   transactions,
   products,
+  locations,
   cashiers,
   customers = [],
   rollups = [],
@@ -149,6 +158,7 @@ export function useActiveReportPayload({
   pendingTenantAuditLogs = [],
   auditStructuredFilters,
   isDemoSession = false,
+  inventoryBatches = [],
 }: UseActiveReportPayloadParams): ActiveReportResult {
   const fullReportPayload = useMemo<InternalReportPayload>(() => {
     const generatedBy =
@@ -2245,6 +2255,180 @@ export function useActiveReportPayload({
         };
       }
 
+      case 'expiry_batches': {
+        const tz = activeBusinessObj.lowStockDigestSettings?.timezone || 'Africa/Nairobi';
+        const warnDays = activeBusinessObj.lowStockDigestSettings?.expiryWarningDays ?? 30;
+        const urgentDays = activeBusinessObj.lowStockDigestSettings?.expiryUrgentDays ?? 7;
+        const todayKey = getTodayDateKey(tz);
+        const locMap = new Map(locations.map((l) => [l.id, l.name]));
+
+        const scopedBatches = sortBatchesFefo(
+          inventoryBatches.filter(
+            (b) =>
+              b &&
+              b.status === 'active' &&
+              Number(b.quantity) > 0 &&
+              (selectedLocationId === 'all' || b.locationId === selectedLocationId)
+          )
+        );
+        const kpis = buildExpirySummaryKpis(scopedBatches, todayKey, warnDays, urgentDays);
+
+        const headers = [
+          'Location',
+          'Product',
+          'SKU',
+          'Batch #',
+          'Expiry Date',
+          'Days Left',
+          'Status',
+          'Qty',
+          ...(canViewCost ? [`Unit Cost (${currency})`, `At-Risk Value (${currency})`] : []),
+          'Supplier',
+        ];
+
+        const severityBuckets: Record<string, { label: string; value: number; count: number; color: string }> = {
+          expired: { label: 'Expired', value: 0, count: 0, color: '#e11d48' },
+          urgent: { label: `Urgent (≤${urgentDays}d)`, value: 0, count: 0, color: '#ea580c' },
+          warning: { label: `Expiring (≤${warnDays}d)`, value: 0, count: 0, color: '#d97706' },
+          healthy: { label: 'Healthy', value: 0, count: 0, color: '#059669' },
+        };
+        const branchAtRisk = new Map<string, { label: string; value: number; count: number }>();
+        const rowTags: RowTagMap[] = [];
+
+        const rows = scopedBatches.map((b) => {
+          const { severity, daysUntilExpiry } = classifyBatchExpiry(
+            b.expiryDate,
+            todayKey,
+            warnDays,
+            urgentDays
+          );
+          const qty = Number(b.quantity) || 0;
+          const unitCost = Number(b.unitCost) || 0;
+          const value = Number((qty * unitCost).toFixed(2));
+          const locName = locMap.get(b.locationId) || b.locationId;
+
+          severityBuckets[severity].value += canViewCost ? value : qty;
+          severityBuckets[severity].count += 1;
+
+          if (severity !== 'healthy') {
+            const cur = branchAtRisk.get(b.locationId) || { label: locName, value: 0, count: 0 };
+            cur.value += canViewCost ? value : qty;
+            cur.count += 1;
+            branchAtRisk.set(b.locationId, cur);
+          }
+
+          rowTags.push({ severity, location: b.locationId });
+
+          const statusLabel =
+            severity === 'expired'
+              ? 'EXPIRED'
+              : severity === 'urgent'
+              ? 'URGENT'
+              : severity === 'warning'
+              ? 'EXPIRING SOON'
+              : 'HEALTHY';
+
+          return [
+            locName,
+            b.productName,
+            b.sku || '—',
+            b.batchNumber,
+            b.expiryDate,
+            daysUntilExpiry,
+            statusLabel,
+            qty,
+            ...(canViewCost ? [unitCost.toFixed(2), value.toFixed(2)] : []),
+            b.supplierName || '—',
+          ];
+        });
+
+        const severityChartData = Object.entries(severityBuckets)
+          .filter(([, s]) => s.count > 0)
+          .map(([key, s]) => ({
+            id: key,
+            label: s.label,
+            fullLabel: `${s.label} (${s.count} batch${s.count === 1 ? '' : 'es'})`,
+            primary: Math.round(s.value * 100) / 100,
+            secondary: s.count,
+            color: s.color,
+            filterValue: key,
+            filterLabel: s.label,
+          }));
+
+        const branchChartData = Array.from(branchAtRisk.entries())
+          .sort((a, b) => b[1].value - a[1].value)
+          .map(([locId, b]) => ({
+            id: locId,
+            label: truncLabel(b.label, 14),
+            fullLabel: `${b.label} (${b.count} flagged batch${b.count === 1 ? '' : 'es'})`,
+            primary: Math.round(b.value * 100) / 100,
+            secondary: b.count,
+            filterValue: locId,
+            filterLabel: b.label,
+          }));
+
+        return {
+          meta: activeMeta,
+          dateRange,
+          business: activeBusinessObj,
+          location: activeLocationObj,
+          generatedBy,
+          summaryCards: [
+            {
+              label: 'Expired Batches',
+              value: kpis.expiredCount,
+              sub: `${kpis.expiredUnits} active units past expiry`,
+            },
+            {
+              label: `Urgent (≤ ${urgentDays}d)`,
+              value: kpis.urgentCount,
+              sub: `${kpis.urgentUnits} units needing markdown`,
+            },
+            {
+              label: `Expiring Soon (≤ ${warnDays}d)`,
+              value: kpis.warningCount,
+              sub: `${kpis.warningUnits} units inside window`,
+            },
+            {
+              label: canViewCost ? 'At-Risk Cost Value' : 'Healthy Batches',
+              value: canViewCost
+                ? `${currency} ${kpis.atRiskValue.toLocaleString(undefined, { maximumFractionDigits: 2 })}`
+                : kpis.healthyCount,
+              sub: canViewCost
+                ? `Expired value: ${currency} ${kpis.expiredValue.toLocaleString(undefined, { maximumFractionDigits: 2 })}`
+                : `Beyond ${warnDays}-day alert window`,
+            },
+          ],
+          tableHeaders: headers,
+          tableRows: rows,
+          rowTags,
+          charts: [
+            {
+              id: 'expiry-severity-breakdown',
+              title: canViewCost ? 'Batch Value by Expiry Severity' : 'Batch Units by Expiry Severity',
+              subtitle: 'Click a slice to filter batches by urgency',
+              type: 'donut',
+              valueKind: canViewCost ? 'currency' : 'count',
+              primaryLabel: canViewCost ? 'Cost Value' : 'Units',
+              filterKey: 'severity',
+              emptyMessage: 'No active batches logged yet.',
+              data: severityChartData,
+            },
+            {
+              id: 'expiry-branch-exposure',
+              title: canViewCost ? 'At-Risk Cost by Branch' : 'Flagged Units by Branch',
+              subtitle: 'Click a bar to isolate a branch',
+              type: 'horizontal_bar',
+              valueKind: canViewCost ? 'currency' : 'count',
+              primaryLabel: canViewCost ? 'At-Risk Value' : 'Flagged Units',
+              filterKey: 'location',
+              emptyMessage: 'Zero expired or near-expiry batches across selected branches.',
+              data: branchChartData,
+            },
+          ],
+        };
+      }
+
       default:
         return {
           meta: activeMeta,
@@ -2264,6 +2448,7 @@ export function useActiveReportPayload({
     activeMeta,
     transactions,
     products,
+    locations,
     cashiers,
     customers,
     rollups,
@@ -2283,6 +2468,7 @@ export function useActiveReportPayload({
     pendingTenantAuditLogs,
     auditStructuredFilters,
     isDemoSession,
+    inventoryBatches,
   ]);
 
   // Step 2: Apply active chart cross-filter + deferred text search without recomputing report metrics/charts

@@ -10,14 +10,19 @@ import {
   AlertTriangle,
   RefreshCw,
   ExternalLink,
+  Download,
 } from 'lucide-react';
 import { usePos } from '../context/PosContext';
 import { isDemoBusinessId } from '../lib/firestoreService';
 import { ReceiptShareModal } from './ReceiptShareModal';
 import { formatRefundVoucherText } from '../utils/receiptFormatter';
+import { generateReceiptPdfAsync } from '../utils/receiptPdfGenerator';
+import { printPdfBlob } from '../utils/pdfPrintHelper';
+import { BarcodeRenderer } from './BarcodeRenderer';
 import { bluetoothPrinterService } from '../services/bluetoothPrinterService';
 import {
   isEtimsRelayEnabled,
+  isKraQrEnabled,
   isCreditNoteEtimsVerified,
   shouldShowCreditNoteEtimsInfo,
 } from '../utils/etimsDisplay';
@@ -55,6 +60,8 @@ export const RefundReceiptModal: React.FC = () => {
   const logoImgRef = useRef<HTMLImageElement | null>(null);
   const [isShareModalOpen, setIsShareModalOpen] = useState(false);
   const [isBluetoothPrinting, setIsBluetoothPrinting] = useState(false);
+  const [isPreparingPdfPrint, setIsPreparingPdfPrint] = useState(false);
+  const [isDownloadingPdf, setIsDownloadingPdf] = useState(false);
   const [isRetryingCreditNote, setIsRetryingCreditNote] = useState(false);
 
   const lastRefundRef = useRef(activeRefundReceipt);
@@ -80,6 +87,7 @@ export const RefundReceiptModal: React.FC = () => {
     null;
   const resolvedReceiptLogo = useCachedBrandingAsset(receiptLogoSource, BUNDLED_STATIC_LOGO_PATH);
   const etimsRelayEnabled = isEtimsRelayEnabled(currentBusiness?.taxSettings);
+  const kraQrEnabled = isKraQrEnabled(currentBusiness?.taxSettings);
   const etimsCn = refund?.etimsCreditNote;
   const isCnVerified = Boolean(!isDemoRefund && isCreditNoteEtimsVerified(etimsCn));
   const isCnFailed = Boolean(!isDemoRefund && etimsCn?.status === 'FAILED');
@@ -100,22 +108,37 @@ export const RefundReceiptModal: React.FC = () => {
     }
   };
 
+  const buildUnifiedCreditNotePdf = async () => {
+    if (!originalTx || !refund) return null;
+    return generateReceiptPdfAsync({
+      refund,
+      originalTx,
+      location: currentLocation,
+      businessName: currentBusiness?.name,
+      businessTaxNumber: currentBusiness?.taxNumber,
+      etimsRelayEnabled,
+      kraQrEnabled,
+      isDemoReceipt: isDemoRefund,
+      taxPinVerificationStatus: currentBusiness?.taxSettings?.taxPinVerificationStatus,
+      taxLabel: currentBusiness?.taxSettings?.taxLabel,
+      hardwareSettings: currentBusiness?.hardwareSettings,
+      receiptFormat: receiptFormat || '80mm',
+      logoImage: extractLogoDataUrlFromElement(logoImgRef.current),
+    });
+  };
+
   const handlePrint = async () => {
     if (!originalTx || !refund) return;
     if (printerType === 'bluetooth') {
       setIsBluetoothPrinting(true);
       try {
-        // Map RefundRecord to a transaction-like structure for the printer service
-        // or add a dedicated method to the service. For now, we'll use printReceipt with custom logic.
-        // Actually, let's just use the system print for now or implement printRefund later if needed.
-        // But to be consistent, I'll use a simplified transaction object.
         const mockTx: any = {
           ...originalTx,
           receiptNumber: refund.refundNumber,
           timestamp: refund.timestamp,
           items: refund.items.map(ri => ({
             ...ri,
-            unitPrice: -ri.refundUnitAmount, // Show as refund
+            unitPrice: -ri.refundUnitAmount,
           })),
           total: -refund.totalRefund,
           subtotal: -refund.subtotalRefund,
@@ -156,18 +179,50 @@ export const RefundReceiptModal: React.FC = () => {
       return;
     }
 
-    document.body.classList.add('printing-thermal-receipt');
+    setIsPreparingPdfPrint(true);
     try {
-      window.print();
+      const pdf = await buildUnifiedCreditNotePdf();
+      if (!pdf) return;
+      const result = await printPdfBlob({
+        blob: pdf.blob,
+        url: pdf.url,
+        fileName: pdf.fileName,
+      });
+      if (result.status === 'fallback_download') {
+        showToast(
+          `Direct PDF print was blocked by the browser. Downloaded ${pdf.fileName} so you can print it identically.`,
+          'info'
+        );
+      }
+      setTimeout(() => URL.revokeObjectURL(pdf.url), 65_000);
     } catch (err) {
-      console.warn('Thermal print invocation error:', err);
+      console.warn('Unified credit note PDF print error:', err);
+      showToast('Could not prepare credit note PDF for printing.', 'error');
+    } finally {
+      setIsPreparingPdfPrint(false);
     }
-    const cleanup = () => {
-      document.body.classList.remove('printing-thermal-receipt');
-      window.removeEventListener('afterprint', cleanup);
-    };
-    window.addEventListener('afterprint', cleanup);
-    setTimeout(cleanup, 2500);
+  };
+
+  const handleDownloadPdf = async () => {
+    if (!originalTx || !refund || isDownloadingPdf) return;
+    setIsDownloadingPdf(true);
+    try {
+      const pdf = await buildUnifiedCreditNotePdf();
+      if (!pdf) return;
+      const link = document.createElement('a');
+      link.href = pdf.url;
+      link.download = pdf.fileName;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      setTimeout(() => URL.revokeObjectURL(pdf.url), 10000);
+      showToast(`Credit note PDF (${pdf.fileName}) downloaded`, 'success');
+    } catch (err) {
+      console.warn('Credit note PDF download error:', err);
+      showToast('Failed to generate credit note PDF.', 'error');
+    } finally {
+      setIsDownloadingPdf(false);
+    }
   };
 
   const handleOpenShare = () => {
@@ -215,7 +270,7 @@ export const RefundReceiptModal: React.FC = () => {
         <div
           ref={receiptRef}
           id="receipt-printable-canvas"
-          className={`receipt-printable-canvas receipt-format-${receiptFormat || 'standard'} bg-white print:bg-white w-full max-w-[380px] rounded-xl shadow-xl border border-slate-300 dark:border-slate-700 print:border-0 p-4 sm:p-6 flex flex-col justify-between text-slate-800 print:text-black font-mono text-xs select-text`}
+          className={`receipt-printable-canvas receipt-format-${receiptFormat || 'standard'} bg-white print:bg-white w-full max-w-[380px] rounded-xl shadow-xl border border-slate-300 dark:border-slate-700 print:border-0 p-4 sm:p-6 flex flex-col justify-between text-black font-mono text-xs select-text`}
         >
           {/* Header */}
           <div className="space-y-1.5 pb-3 border-b border-dashed border-slate-300">
@@ -471,14 +526,19 @@ export const RefundReceiptModal: React.FC = () => {
           {/* Barcode Graphic & Footer */}
           <div className="pt-3 flex flex-col items-center text-center">
             {receiptLayout.showBarcode && (
-              <>
-                <div className="receipt-barcode-box w-56 h-8 bg-slate-900 rounded-sm flex items-center justify-center text-white text-[9px] tracking-widest font-mono select-none">
-                  |||| ||| ||||| || |||||| |||| ||
-                </div>
-                <span className="text-[10px] font-mono text-slate-400 mt-1">
+              <div className="flex flex-col items-center">
+                <BarcodeRenderer
+                  value={refund.refundNumber}
+                  format="CODE128"
+                  width={receiptFormat === '58mm' ? 1.2 : 1.5}
+                  height={36}
+                  displayValue={false}
+                  margin={2}
+                />
+                <span className="text-[10px] font-mono text-black mt-0.5">
                   *{refund.refundNumber}*
                 </span>
-              </>
+              </div>
             )}
 
             <p className="text-[10px] text-slate-400 mt-2">
@@ -624,53 +684,74 @@ export const RefundReceiptModal: React.FC = () => {
         </div>
 
         {/* Action Buttons Below Receipt */}
-        <div className="w-full max-w-[380px] mt-3 sm:mt-4 flex gap-2">
+        <div className="w-full max-w-[380px] mt-3 sm:mt-4 space-y-2">
           <button
-            onClick={handlePrint}
-            disabled={isBluetoothPrinting}
-            className={`flex-1 ${
-              isBluetoothPrinting ? 'bg-blue-800' : 'bg-blue-600 hover:bg-blue-700'
+            onClick={() => void handlePrint()}
+            disabled={isBluetoothPrinting || isPreparingPdfPrint}
+            className={`w-full ${
+              isBluetoothPrinting || isPreparingPdfPrint
+                ? 'bg-blue-800'
+                : 'bg-blue-600 hover:bg-blue-700'
             } text-white py-2.5 rounded-xl font-bold text-xs shadow-md transition flex items-center justify-center gap-1.5 cursor-pointer`}
           >
-            {isBluetoothPrinting ? (
+            {isBluetoothPrinting || isPreparingPdfPrint ? (
               <>
                 <div className="w-3.5 h-3.5 border-2 border-blue-200 border-t-white rounded-full animate-spin" />
-                <span>Printing...</span>
+                <span>{isBluetoothPrinting ? 'Printing...' : 'Preparing PDF Print...'}</span>
               </>
             ) : (
               <>
-                {printerType === 'bluetooth' ? <Bluetooth className="w-4 h-4" /> : <Printer className="w-4 h-4" />}
-                <span>{printerType === 'bluetooth' ? 'Print via Bluetooth' : 'Print Credit Note'}</span>
+                {printerType === 'bluetooth' ? (
+                  <Bluetooth className="w-4 h-4" />
+                ) : (
+                  <Printer className="w-4 h-4" />
+                )}
+                <span>
+                  {printerType === 'bluetooth' ? 'Print via Bluetooth' : 'Print Credit Note'}
+                </span>
               </>
             )}
           </button>
-          <button
-            id="refund-share-voucher-btn"
-            onClick={handleOpenShare}
-            className="flex-1 bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-100 border border-slate-300 dark:border-slate-700 py-2.5 rounded-xl font-bold text-xs shadow-xs transition flex items-center justify-center gap-1.5 cursor-pointer"
-            title="Share credit note via WhatsApp, SMS, Email, or System Share"
-          >
-            <MessageSquare className="w-4 h-4 text-blue-600 dark:text-blue-400" />
-            <span>SMS / Share</span>
-          </button>
-          <button
-            onClick={handleClose}
-            className="bg-slate-900 dark:bg-slate-700 hover:bg-slate-800 dark:hover:bg-slate-600 text-white px-4 py-2.5 rounded-xl font-bold text-xs shadow-md transition flex items-center gap-1 cursor-pointer"
-            title="Close and return to POS"
-          >
-            <X className="w-4 h-4" />
-            <span>Done</span>
-          </button>
+          <div className="grid grid-cols-3 gap-2">
+            <button
+              onClick={() => void handleDownloadPdf()}
+              disabled={isDownloadingPdf}
+              className="bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 disabled:opacity-60 text-slate-700 dark:text-slate-100 border border-slate-300 dark:border-slate-700 py-2.5 rounded-xl font-bold text-xs shadow-xs transition flex items-center justify-center gap-1.5 cursor-pointer"
+              title={`Download official ${receiptFormat || '80mm'} credit note PDF`}
+            >
+              <Download className="w-4 h-4 text-slate-500 dark:text-slate-400" />
+              <span>{isDownloadingPdf ? 'Saving...' : 'PDF'}</span>
+            </button>
+            <button
+              id="refund-share-voucher-btn"
+              onClick={handleOpenShare}
+              className="bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-100 border border-slate-300 dark:border-slate-700 py-2.5 rounded-xl font-bold text-xs shadow-xs transition flex items-center justify-center gap-1.5 cursor-pointer"
+              title="Share credit note via WhatsApp, SMS, Email, or System Share"
+            >
+              <MessageSquare className="w-4 h-4 text-blue-600 dark:text-blue-400" />
+              <span>Share</span>
+            </button>
+            <button
+              onClick={handleClose}
+              className="bg-slate-900 dark:bg-slate-700 hover:bg-slate-800 dark:hover:bg-slate-600 text-white px-3 py-2.5 rounded-xl font-bold text-xs shadow-md transition flex items-center justify-center gap-1 cursor-pointer"
+              title="Close and return to POS"
+            >
+              <X className="w-4 h-4" />
+              <span>Done</span>
+            </button>
+          </div>
         </div>
       </div>
       )}
     </ModalOverlay>
 
       {/* Share Modal Dialog for Credit Note */}
-      {refund && (
+      {refund && originalTx && (
         <ReceiptShareModal
           isOpen={isShareModalOpen}
           onClose={() => setIsShareModalOpen(false)}
+          refund={refund}
+          originalTx={originalTx}
           customText={voucherText}
           customTitle={`Credit Note #${refund.refundNumber}`}
           customSubtitle={`-${currentLocation.currency} ${refund.totalRefund.toFixed(2)}`}
@@ -683,6 +764,11 @@ export const RefundReceiptModal: React.FC = () => {
           businessName={currentBusiness?.name}
           businessTaxNumber={currentBusiness?.taxNumber}
           etimsRelayEnabled={etimsRelayEnabled}
+          kraQrEnabled={kraQrEnabled}
+          isDemoReceipt={isDemoRefund}
+          taxPinVerificationStatus={currentBusiness?.taxSettings?.taxPinVerificationStatus}
+          taxLabel={currentBusiness?.taxSettings?.taxLabel}
+          receiptFormat={receiptFormat || '80mm'}
           hardwareSettings={currentBusiness?.hardwareSettings}
           logoImage={extractLogoDataUrlFromElement(logoImgRef.current)}
           showToast={showToast}

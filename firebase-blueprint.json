@@ -189,6 +189,25 @@
             "updatedBy": { "type": "string", "maxLength": 160 }
           }
         },
+        "lowStockDigestSettings": {
+          "type": "object",
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "dailyEmailHour": { "type": "number" },
+            "timezone": { "type": "string", "maxLength": 64 },
+            "recipientEmails": { "type": "array" },
+            "useOverrideThreshold": { "type": "boolean" },
+            "defaultThreshold": { "type": "number" },
+            "includeOutOfStockOnly": { "type": "boolean" },
+            "sendOnlyWhenAlertsExist": { "type": "boolean" },
+            "maxItemsPerBranch": { "type": "number" },
+            "includeExpiringBatches": { "type": "boolean" },
+            "expiryWarningDays": { "type": "number" },
+            "expiryUrgentDays": { "type": "number" },
+            "updatedAt": { "type": "string", "maxLength": 64 },
+            "updatedBy": { "type": "string", "maxLength": 160 }
+          }
+        },
         "manualMpesaSettings": {
           "type": "object",
           "properties": {
@@ -1342,6 +1361,14 @@
     "/shift_summary_dispatches/{dispatchId}": {
       "schema": "ShiftSummaryDispatch",
       "description": "Automated shift and end-of-day email/WhatsApp dispatch ledger scoped by businessId"
+    },
+    "/low_stock_digest_dispatches/{dispatchId}": {
+      "schema": "LowStockDigestDispatch",
+      "description": "Automated daily and on-demand multi-branch low-stock digest email dispatch ledger scoped by businessId"
+    },
+    "/inventory_batches/{batchId}": {
+      "schema": "InventoryBatch",
+      "description": "Optional per-product FEFO batch and expiry tracking records scoped by businessId"
     },
     "/shifts/{shiftId}": {
       "schema": "ShiftSession",

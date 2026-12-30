@@ -34,6 +34,7 @@ export type ReportType =
   | 'staff_performance'
   | 'discount_promo'
   | 'low_stock_reorder'
+  | 'expiry_batches'
   | 'product_performance'
   // Phase 3 - Advanced
   | 'supplier_po'
@@ -126,6 +127,13 @@ export const REPORT_REGISTRY: ReportMeta[] = [
     title: 'Low-Stock & Reorder Report',
     category: 'phase2',
     description: 'Items below reorder thresholds, estimated depletion velocity, and suggested PO quantities',
+    phaseLabel: 'Phase 2 • Operational',
+  },
+  {
+    id: 'expiry_batches',
+    title: 'Expiry & FEFO Batches Report',
+    category: 'phase2',
+    description: 'Expired, urgent (≤7d), and near-expiry product batches sorted First-Expired-First-Out across branches',
     phaseLabel: 'Phase 2 • Operational',
   },
   {

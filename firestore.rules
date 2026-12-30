@@ -2204,6 +2204,119 @@ service cloud.firestore {
       allow update, delete: if isSuperAdmin() && isValidId(dispatchId);
     }
 
+    // Low-Stock Digest Dispatches Collection (Daily automated & manual Resend email dispatch log)
+    function isValidLowStockDigestDispatch(data, dispatchId) {
+      return data.keys().hasAll([
+               'id', 'businessId', 'dateKey', 'triggerType', 'channel',
+               'recipients', 'status', 'totalActiveBranches', 'branchesWithAlerts',
+               'totalOutOfStockCount', 'totalLowStockCount', 'totalFlaggedCount',
+               'totalEstimatedRestockCost', 'dispatchedAt'
+             ]) &&
+             data.keys().hasOnly([
+               'id', 'businessId', 'dateKey', 'triggerType', 'channel',
+               'recipients', 'status', 'subject', 'totalActiveBranches',
+               'branchesWithAlerts', 'totalOutOfStockCount', 'totalLowStockCount',
+               'totalFlaggedCount', 'totalEstimatedRestockCost',
+               'totalExpiredBatchCount', 'totalExpiringBatchCount', 'totalExpiryAtRiskValue',
+               'providerMessageId', 'errorMessage', 'dispatchedAt', 'dispatchedByName'
+             ]) &&
+             isValidId(data.id) &&
+             data.id == dispatchId &&
+             isValidId(data.businessId) &&
+             isValidDateKey(data.dateKey) &&
+             data.triggerType in ['scheduled', 'manual'] &&
+             data.channel == 'email' &&
+             data.recipients is list && data.recipients.size() <= 10 &&
+             data.status in ['sent', 'failed', 'skipped'] &&
+             (!('subject' in data) || data.subject == null || (data.subject is string && data.subject.size() <= 240)) &&
+             data.totalActiveBranches is number && data.totalActiveBranches >= 0 &&
+             data.branchesWithAlerts is number && data.branchesWithAlerts >= 0 &&
+             data.totalOutOfStockCount is number && data.totalOutOfStockCount >= 0 &&
+             data.totalLowStockCount is number && data.totalLowStockCount >= 0 &&
+             data.totalFlaggedCount is number && data.totalFlaggedCount >= 0 &&
+             data.totalEstimatedRestockCost is number && data.totalEstimatedRestockCost >= 0 &&
+             (!('totalExpiredBatchCount' in data) || data.totalExpiredBatchCount == null || (data.totalExpiredBatchCount is number && data.totalExpiredBatchCount >= 0)) &&
+             (!('totalExpiringBatchCount' in data) || data.totalExpiringBatchCount == null || (data.totalExpiringBatchCount is number && data.totalExpiringBatchCount >= 0)) &&
+             (!('totalExpiryAtRiskValue' in data) || data.totalExpiryAtRiskValue == null || (data.totalExpiryAtRiskValue is number && data.totalExpiryAtRiskValue >= 0)) &&
+             (!('providerMessageId' in data) || data.providerMessageId == null || (data.providerMessageId is string && data.providerMessageId.size() <= 160)) &&
+             (!('errorMessage' in data) || data.errorMessage == null || (data.errorMessage is string && data.errorMessage.size() <= 500)) &&
+             data.dispatchedAt is string && data.dispatchedAt.size() <= 64 &&
+             (!('dispatchedByName' in data) || data.dispatchedByName == null || (data.dispatchedByName is string && data.dispatchedByName.size() <= 160));
+    }
+
+    match /low_stock_digest_dispatches/{dispatchId} {
+      allow get: if isSignedIn() && isValidId(dispatchId) && (
+        isSuperAdmin() ||
+        (resource != null && resource.data.businessId is string && hasTenantAccess(resource.data.businessId))
+      );
+      allow list: if hasTenantListAccess(resource.data.businessId);
+      allow create: if isValidId(dispatchId) &&
+        isValidLowStockDigestDispatch(request.resource.data, dispatchId) && (
+          isSuperAdmin() ||
+          (request.resource.data.businessId != 'biz-demo' && hasTenantAccess(request.resource.data.businessId))
+        );
+      allow update, delete: if isSuperAdmin() && isValidId(dispatchId);
+    }
+
+    // Inventory Batches Collection (Optional per-product FEFO batch & expiry tracking)
+    function isValidInventoryBatch(data, batchId) {
+      return data.keys().hasAll([
+               'id', 'businessId', 'locationId', 'productId', 'productName',
+               'sku', 'batchNumber', 'expiryDate', 'quantity', 'initialQuantity',
+               'unitCost', 'sourceType', 'status', 'createdAt', 'updatedAt'
+             ]) &&
+             data.keys().hasOnly([
+               'id', 'businessId', 'locationId', 'productId', 'productName',
+               'sku', 'batchNumber', 'expiryDate', 'quantity', 'initialQuantity',
+               'unitCost', 'supplierId', 'supplierName', 'sourceType',
+               'referenceCode', 'notes', 'status', 'createdAt', 'updatedAt'
+             ]) &&
+             isValidId(data.id) &&
+             data.id == batchId &&
+             isValidId(data.businessId) &&
+             isValidId(data.locationId) &&
+             isValidId(data.productId) &&
+             data.productName is string && data.productName.size() > 0 && data.productName.size() <= 240 &&
+             data.sku is string && data.sku.size() <= 120 &&
+             data.batchNumber is string && data.batchNumber.size() > 0 && data.batchNumber.size() <= 64 &&
+             isValidDateKey(data.expiryDate) &&
+             data.quantity is number && data.quantity >= 0 && data.quantity <= 10000000 &&
+             data.initialQuantity is number && data.initialQuantity >= 0 && data.initialQuantity <= 10000000 &&
+             data.unitCost is number && data.unitCost >= 0 && data.unitCost <= 100000000 &&
+             (!('supplierId' in data) || data.supplierId == null || (data.supplierId is string && data.supplierId.size() <= 128)) &&
+             (!('supplierName' in data) || data.supplierName == null || (data.supplierName is string && data.supplierName.size() <= 180)) &&
+             data.sourceType in ['manual', 'grn', 'opening'] &&
+             (!('referenceCode' in data) || data.referenceCode == null || (data.referenceCode is string && data.referenceCode.size() <= 120)) &&
+             (!('notes' in data) || data.notes == null || (data.notes is string && data.notes.size() <= 500)) &&
+             data.status in ['active', 'depleted', 'quarantined', 'written_off'] &&
+             data.createdAt is string && data.createdAt.size() <= 64 &&
+             data.updatedAt is string && data.updatedAt.size() <= 64;
+    }
+
+    match /inventory_batches/{batchId} {
+      allow get: if isSignedIn() && isValidId(batchId) && (
+        isSuperAdmin() ||
+        (resource != null && resource.data.businessId is string && hasTenantAccess(resource.data.businessId))
+      );
+      allow list: if hasTenantListAccess(resource.data.businessId);
+      allow create: if isValidId(batchId) &&
+        isValidInventoryBatch(request.resource.data, batchId) && (
+          isSuperAdmin() ||
+          (request.resource.data.businessId != 'biz-demo' && hasTenantAccess(request.resource.data.businessId))
+        );
+      allow update: if isValidId(batchId) &&
+        isValidInventoryBatch(request.resource.data, batchId) &&
+        request.resource.data.businessId == resource.data.businessId &&
+        request.resource.data.id == resource.data.id && (
+          isSuperAdmin() ||
+          (resource.data.businessId != 'biz-demo' && hasTenantAccess(resource.data.businessId))
+        );
+      allow delete: if isValidId(batchId) && (
+        isSuperAdmin() ||
+        (resource != null && resource.data.businessId != 'biz-demo' && isTenantManagerOrOwner(resource.data.businessId))
+      );
+    }
+
     // Shift Sessions Collection (Live, interrupted & closed POS register shifts synced across devices)
     function isValidShiftSession(data, shiftId) {
       return data.keys().hasAll([

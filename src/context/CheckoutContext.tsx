@@ -14,6 +14,7 @@ import {
   Customer,
   DarajaC2BReceipt,
   HeldOrder,
+  InventoryBatch,
   Location,
   PaymentMethod,
   Product,
@@ -28,6 +29,7 @@ import {
   TaxBreakdownEntry,
 } from '../utils/taxResolver';
 import { getItemDiscountedUnitPrice } from '../utils/discountUtils';
+import { getEarliestBatchAlertForProduct, getTodayDateKey } from '../utils/batchExpiryEngine';
 import { soundFx } from '../utils/audio';
 import { Haptics } from '../utils/haptics';
 import { ToastItem } from '../components/common/ToastContainer';
@@ -130,6 +132,7 @@ interface CheckoutProviderProps {
   currentLocation: Location;
   currentCashier: Cashier;
   allProducts: Product[];
+  inventoryBatches?: InventoryBatch[];
   customers: Customer[];
   activeShift: ShiftSession | null;
   setIsShiftModalOpen: React.Dispatch<React.SetStateAction<boolean>>;
@@ -154,6 +157,7 @@ export const CheckoutProvider: React.FC<CheckoutProviderProps> = ({
   currentLocation,
   currentCashier,
   allProducts,
+  inventoryBatches = [],
   customers,
   activeShift,
   setIsShiftModalOpen,
@@ -454,6 +458,29 @@ export const CheckoutProvider: React.FC<CheckoutProviderProps> = ({
       soundFx.playBeep(650, 0.08);
       Haptics.light();
 
+      // Non-blocking cashier warning if earliest active FEFO batch is expired or urgent
+      if (product.trackExpiry || inventoryBatches.length > 0) {
+        const todayKey = getTodayDateKey(
+          currentBusiness?.lowStockDigestSettings?.timezone || 'Africa/Nairobi'
+        );
+        const warnDays = currentBusiness?.lowStockDigestSettings?.expiryWarningDays ?? 30;
+        const urgentDays = currentBusiness?.lowStockDigestSettings?.expiryUrgentDays ?? 7;
+        const earliestAlert = getEarliestBatchAlertForProduct({
+          batches: inventoryBatches,
+          productId: product.id,
+          locationId: currentLocation.id,
+          todayKey,
+          warningDays: warnDays,
+          urgentDays,
+        });
+        if (earliestAlert?.severity === 'expired') {
+          showToast(
+            `Expired Batch Warning: "${product.name}" Batch ${earliestAlert.batch.batchNumber} expired on ${earliestAlert.batch.expiryDate}. Check shelf before handing to customer.`,
+            'warning'
+          );
+        }
+      }
+
       const resolvedTax = resolveDynamicTaxRate(
         product,
         currentLocation.id,
@@ -488,9 +515,11 @@ export const CheckoutProvider: React.FC<CheckoutProviderProps> = ({
       activeShift,
       cart,
       commitCart,
+      currentBusiness?.lowStockDigestSettings,
       currentBusiness?.taxSettings,
       currentLocation.id,
       currentLocation.name,
+      inventoryBatches,
       setIsShiftModalOpen,
       showToast,
     ]

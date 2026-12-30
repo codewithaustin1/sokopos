@@ -1,7 +1,10 @@
 import { resolveApiUrl } from './apiConfig';
 import { resolvePosCallerBearerToken } from './posServerApi';
 import type {
+  BusinessLowStockDigestSettings,
   GoodsReceivedNote,
+  LowStockDigestDispatch,
+  LowStockDigestSnapshot,
   Product,
   PurchaseOrder,
   ShiftSummaryDispatch,
@@ -239,4 +242,100 @@ export async function fetchShiftSummaryHistoryFromServer(
   } catch {
     return [];
   }
+}
+
+export interface LowStockDigestApiPayload {
+  businessId: string;
+  dryRun?: boolean;
+  recipients?: string[];
+  dispatchedByName?: string;
+  settingsOverride?: Partial<BusinessLowStockDigestSettings>;
+}
+
+export interface LowStockDigestApiResult {
+  ok: boolean;
+  status: number;
+  dryRun?: boolean;
+  dataSource?: 'r2_mirror' | 'firestore';
+  snapshot?: LowStockDigestSnapshot;
+  dispatch?: LowStockDigestDispatch;
+  error?: string;
+}
+
+export async function sendLowStockDigestOnServer(
+  payload: LowStockDigestApiPayload
+): Promise<LowStockDigestApiResult> {
+  const token = await resolvePosCallerBearerToken();
+  if (!token) {
+    return {
+      ok: false,
+      status: 401,
+      error: 'Authentication session required to run low-stock digest.',
+    };
+  }
+
+  try {
+    const resp = await fetch(resolveApiUrl('/api/ops/low-stock-digest/send'), {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify(payload),
+    });
+    const data: any = await resp.json().catch(() => ({}));
+    return {
+      ok: Boolean(resp.ok && data?.success),
+      status: resp.status,
+      dryRun: Boolean(data?.dryRun),
+      dataSource: data?.dataSource,
+      snapshot: data?.snapshot as LowStockDigestSnapshot | undefined,
+      dispatch: data?.dispatch as LowStockDigestDispatch | undefined,
+      ...(data?.error ? { error: String(data.error) } : {}),
+    };
+  } catch (err: any) {
+    return {
+      ok: false,
+      status: 0,
+      error: err?.message || 'Unable to reach low-stock digest email server.',
+    };
+  }
+}
+
+export async function fetchLowStockDigestHistoryFromServer(
+  businessId: string
+): Promise<LowStockDigestDispatch[]> {
+  const token = await resolvePosCallerBearerToken();
+  if (!token || !businessId || businessId === 'biz-demo') return [];
+  try {
+    const resp = await fetch(
+      resolveApiUrl(`/api/ops/low-stock-digest/history?businessId=${encodeURIComponent(businessId)}`),
+      {
+        headers: {
+          Authorization: `Bearer ${token}`,
+        },
+      }
+    );
+    const data: any = await resp.json().catch(() => ({}));
+    if (resp.ok && data?.success && Array.isArray(data.dispatches)) {
+      return data.dispatches as LowStockDigestDispatch[];
+    }
+    return [];
+  } catch {
+    return [];
+  }
+}
+
+export async function notifyLowStockDigestSettingsUpdated(businessId: string): Promise<void> {
+  if (!businessId || businessId === 'biz-demo') return;
+  const token = await resolvePosCallerBearerToken();
+  if (!token) return;
+  await fetch(resolveApiUrl('/api/ops/low-stock-digest/invalidate-cache'), {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify({ businessId }),
+  }).catch(() => {});
 }

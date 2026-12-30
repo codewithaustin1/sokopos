@@ -209,6 +209,16 @@ import {
   invalidateDailyShiftSummaryScheduleCache,
 } from './src/server/shiftSummaryService';
 import {
+  DailyLowStockDigestScheduler,
+  dispatchLowStockDigestEmailServer,
+  evaluateLowStockAcrossBranches,
+  getLowStockLocalHourAndDateKey,
+  invalidateDailyLowStockDigestScheduleCache,
+  loadBusinessInventoryForLowStockDigest,
+  normalizeLowStockDigestSettings,
+  sanitizeRecipientEmails,
+} from './src/server/lowStockDigestService';
+import {
   SubscriptionExpiryEmailScheduler,
   buildPublicExpiryAlertConfig,
   loadSubscriptionExpiryAlertConfig,
@@ -5176,6 +5186,214 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
         success: false,
         error: 'Failed to load shift summary dispatch history.',
       });
+    }
+  });
+
+  // Automated & On-Demand Daily Low-Stock Digest Email (Resend) across all active branches
+  app.post('/api/ops/low-stock-digest/send', async (req, res) => {
+    try {
+      const body = req.body && typeof req.body === 'object' ? req.body : {};
+      const targetBizId = String(body.businessId || '').trim();
+      const caller = await resolveTenantSearchOrPosCaller(req, res, targetBizId);
+      if (!caller) return;
+
+      const isManagerOrOwner =
+        caller.authType === 'firebase' ||
+        caller.staffRole === 'manager' ||
+        caller.staffRole === 'supervisor';
+      if (!isManagerOrOwner) {
+        return res.status(403).json({
+          success: false,
+          error: 'Only store owners, managers, or supervisors can preview or dispatch low-stock digests.',
+        });
+      }
+
+      const bizMeta = await getCloudDocWithMeta(
+        'businesses',
+        caller.businessId,
+        caller.fallbackBearerToken
+      );
+      const bizDoc = bizMeta?.data || {};
+      const savedSettings = normalizeLowStockDigestSettings(bizDoc?.lowStockDigestSettings);
+
+      const overrideRaw = body.settingsOverride && typeof body.settingsOverride === 'object'
+        ? body.settingsOverride
+        : null;
+      const effectiveSettings = overrideRaw
+        ? normalizeLowStockDigestSettings({
+            ...savedSettings,
+            ...(typeof overrideRaw.useOverrideThreshold === 'boolean'
+              ? { useOverrideThreshold: overrideRaw.useOverrideThreshold }
+              : {}),
+            ...(overrideRaw.defaultThreshold !== undefined
+              ? { defaultThreshold: Number(overrideRaw.defaultThreshold) }
+              : {}),
+            ...(typeof overrideRaw.includeOutOfStockOnly === 'boolean'
+              ? { includeOutOfStockOnly: overrideRaw.includeOutOfStockOnly }
+              : {}),
+            ...(overrideRaw.maxItemsPerBranch !== undefined
+              ? { maxItemsPerBranch: Number(overrideRaw.maxItemsPerBranch) }
+              : {}),
+            ...(typeof overrideRaw.timezone === 'string'
+              ? { timezone: overrideRaw.timezone }
+              : {}),
+            ...(typeof overrideRaw.includeExpiringBatches === 'boolean'
+              ? { includeExpiringBatches: overrideRaw.includeExpiringBatches }
+              : {}),
+            ...(overrideRaw.expiryWarningDays !== undefined
+              ? { expiryWarningDays: Number(overrideRaw.expiryWarningDays) }
+              : {}),
+            ...(overrideRaw.expiryUrgentDays !== undefined
+              ? { expiryUrgentDays: Number(overrideRaw.expiryUrgentDays) }
+              : {}),
+          })
+        : savedSettings;
+
+      const { dateKey } = getLowStockLocalHourAndDateKey(new Date(), effectiveSettings.timezone);
+      const currency = String(bizDoc?.currency || 'KES');
+      const { products, batches, branches, source } = await loadBusinessInventoryForLowStockDigest({
+        businessId: caller.businessId,
+        currency,
+        includeBatches: effectiveSettings.includeExpiringBatches,
+        preferredBearerToken: caller.fallbackBearerToken,
+        bypassCaches: true,
+      });
+
+      const snapshot = evaluateLowStockAcrossBranches({
+        businessName: String(bizDoc?.name || 'SokoPoS Store'),
+        currency,
+        dateKey,
+        products,
+        batches,
+        branches,
+        settings: effectiveSettings,
+      });
+
+      if (body.dryRun === true) {
+        return res.json({
+          success: true,
+          dryRun: true,
+          dataSource: source,
+          snapshot,
+        });
+      }
+
+      const requestedRecipients = sanitizeRecipientEmails(body.recipients);
+      const defaultRecipients =
+        savedSettings.recipientEmails.length > 0
+          ? savedSettings.recipientEmails
+          : bizDoc?.ownerEmail
+          ? sanitizeRecipientEmails([bizDoc.ownerEmail])
+          : [];
+      const effectiveRecipients =
+        requestedRecipients.length > 0 ? requestedRecipients : defaultRecipients;
+
+      const dispatchId = `lowstock_manual__${caller.businessId}__${Date.now()}`
+        .replace(/[^a-zA-Z0-9_.-]/g, '_')
+        .slice(0, 120);
+
+      const result = await dispatchLowStockDigestEmailServer({
+        businessId: caller.businessId,
+        dispatchId,
+        triggerType: 'manual',
+        dateKey,
+        recipients: effectiveRecipients,
+        snapshot,
+        dispatchedByName:
+          typeof body.dispatchedByName === 'string' && body.dispatchedByName.trim()
+            ? body.dispatchedByName.trim().slice(0, 120)
+            : 'Store Owner / Manager',
+        fallbackBearerToken: caller.fallbackBearerToken,
+      });
+
+      if (result.ok) {
+        invalidateDailyLowStockDigestScheduleCache(caller.businessId);
+      }
+
+      return res.status(result.ok ? 200 : result.status).json({
+        success: result.ok,
+        dataSource: source,
+        dispatch: result.dispatch,
+        snapshot,
+        ...(result.error ? { error: result.error } : {}),
+      });
+    } catch (err: any) {
+      console.error('Error in /api/ops/low-stock-digest/send:', err);
+      return res.status(500).json({
+        success: false,
+        error: 'Unexpected error while preparing low-stock digest.',
+      });
+    }
+  });
+
+  app.get('/api/ops/low-stock-digest/history', async (req, res) => {
+    try {
+      const targetBizId = String(req.query.businessId || '').trim();
+      const caller = await resolveTenantSearchOrPosCaller(req, res, targetBizId);
+      if (!caller) return;
+
+      const orderedRes = await runCloudStructuredQuery({
+        from: [{ collectionId: 'low_stock_digest_dispatches' }],
+        where: {
+          fieldFilter: {
+            field: { fieldPath: 'businessId' },
+            op: 'EQUAL',
+            value: toCloudFirestoreValue(caller.businessId),
+          },
+        },
+        orderBy: [{ field: { fieldPath: 'dispatchedAt' }, direction: 'DESCENDING' }],
+        limit: 30,
+      }).catch(() => ({ ok: false, docs: [] as Array<{ data: Record<string, any> }>, quotaExhausted: false }));
+
+      const records = orderedRes.ok
+        ? orderedRes.docs.map((d) => d.data)
+        : orderedRes.quotaExhausted
+          ? []
+          : await queryCloudDocs(
+              'low_stock_digest_dispatches',
+              'businessId',
+              caller.businessId,
+              30
+            ).catch(() => []);
+
+      const sorted = (Array.isArray(records) ? records : [])
+        .filter((r) => r && r.businessId === caller.businessId)
+        .sort((a: any, b: any) =>
+          String(b?.dispatchedAt || '').localeCompare(String(a?.dispatchedAt || ''))
+        );
+
+      return res.json({
+        success: true,
+        dispatches: sorted,
+      });
+    } catch (err: any) {
+      console.error('Error in /api/ops/low-stock-digest/history:', err);
+      return res.status(500).json({
+        success: false,
+        error: 'Failed to load low-stock digest dispatch history.',
+      });
+    }
+  });
+
+  app.post('/api/ops/low-stock-digest/invalidate-cache', async (req, res) => {
+    try {
+      const body = req.body && typeof req.body === 'object' ? req.body : {};
+      const targetBizId = String(body.businessId || '').trim();
+      const caller = await resolveTenantSearchOrPosCaller(req, res, targetBizId);
+      if (!caller) return;
+
+      const isManagerOrOwner =
+        caller.authType === 'firebase' ||
+        caller.staffRole === 'manager' ||
+        caller.staffRole === 'supervisor';
+      if (!isManagerOrOwner) {
+        return res.status(403).json({ success: false, error: 'Forbidden' });
+      }
+
+      invalidateDailyLowStockDigestScheduleCache(caller.businessId);
+      return res.json({ success: true });
+    } catch {
+      return res.status(500).json({ success: false });
     }
   });
 
@@ -14932,6 +15150,9 @@ Extract:
 
   const dailyShiftSummaryScheduler = new DailyShiftSummaryScheduler();
   dailyShiftSummaryScheduler.start();
+
+  const dailyLowStockDigestScheduler = new DailyLowStockDigestScheduler();
+  dailyLowStockDigestScheduler.start();
 
   const lookupFirebaseEmailVerified = async (email: string): Promise<EmailVerificationResult> => {
     const cleanEmail = String(email || '').trim().toLowerCase();

@@ -12,17 +12,19 @@ import {
   AlertCircle,
   Download,
 } from 'lucide-react';
-import { Transaction, Location, BusinessHardwareSettings } from '../types';
+import { Transaction, Location, BusinessHardwareSettings, RefundRecord } from '../types';
 import { formatTransactionReceiptText, normalizePhoneNumber } from '../utils/receiptFormatter';
 import { resolveReceiptCustomization } from '../utils/receiptLayout';
 import { WhatsAppLogo, TelegramLogo, EmailOpenLogo, SmsBubbleLogo, InstagramLogo } from './ChannelLogos';
-import { generateReceiptPdf } from '../utils/receiptPdfGenerator';
+import { generateReceiptPdfAsync, ReceiptPaperFormat } from '../utils/receiptPdfGenerator';
 import { ModalOverlay } from './common/MotionPrimitives';
 
 interface ReceiptShareModalProps {
   isOpen: boolean;
   onClose: () => void;
   transaction?: Transaction;
+  refund?: RefundRecord;
+  originalTx?: Transaction;
   customText?: string;
   customTitle?: string;
   customSubtitle?: string;
@@ -31,8 +33,14 @@ interface ReceiptShareModalProps {
   businessName?: string;
   businessTaxNumber?: string;
   etimsRelayEnabled?: boolean;
+  kraQrEnabled?: boolean;
+  isDemoReceipt?: boolean;
+  taxPinVerificationStatus?: string;
+  taxLabel?: string;
+  receiptFormat?: ReceiptPaperFormat;
   hardwareSettings?: BusinessHardwareSettings | null;
   logoImage?: { dataUrl: string; width: number; height: number } | null;
+  qrCodeDataUrl?: string;
   showToast: (message: string, type: 'success' | 'error' | 'info') => void;
 }
 
@@ -40,6 +48,8 @@ export const ReceiptShareModal: React.FC<ReceiptShareModalProps> = ({
   isOpen,
   onClose,
   transaction,
+  refund,
+  originalTx,
   customText,
   customTitle,
   customSubtitle,
@@ -48,8 +58,14 @@ export const ReceiptShareModal: React.FC<ReceiptShareModalProps> = ({
   businessName,
   businessTaxNumber,
   etimsRelayEnabled = true,
+  kraQrEnabled = true,
+  isDemoReceipt = false,
+  taxPinVerificationStatus,
+  taxLabel,
+  receiptFormat,
   hardwareSettings,
   logoImage,
+  qrCodeDataUrl,
   showToast,
 }) => {
   // Pre-fill phone if available on payment details or defaultPhone
@@ -105,10 +121,12 @@ export const ReceiptShareModal: React.FC<ReceiptShareModalProps> = ({
     return normalizePhoneNumber(phoneNumber);
   }, [phoneNumber]);
 
-  // Helper to generate the official 80mm POS PDF receipt
-  const createPdfReceipt = () => {
-    return generateReceiptPdf({
+  // Helper to generate the unified thermal PDF receipt / credit note
+  const createPdfReceipt = async () => {
+    return generateReceiptPdfAsync({
       transaction,
+      refund,
+      originalTx,
       location,
       businessName,
       businessTaxNumber,
@@ -116,15 +134,21 @@ export const ReceiptShareModal: React.FC<ReceiptShareModalProps> = ({
       customSubtitle: receiptSubtitle,
       customText: customText || receiptText,
       etimsRelayEnabled,
+      kraQrEnabled,
+      isDemoReceipt,
+      taxPinVerificationStatus,
+      taxLabel,
+      receiptFormat,
       hardwareSettings,
       logoImage,
+      qrCodeDataUrl,
     });
   };
 
-  // Helper to directly download the official 80mm POS PDF receipt
-  const handleDirectPdfDownload = () => {
+  // Helper to directly download the unified PDF receipt
+  const handleDirectPdfDownload = async () => {
     try {
-      const { fileName, url } = createPdfReceipt();
+      const { fileName, url } = await createPdfReceipt();
 
       const link = document.createElement('a');
       link.href = url;
@@ -132,7 +156,7 @@ export const ReceiptShareModal: React.FC<ReceiptShareModalProps> = ({
       document.body.appendChild(link);
       link.click();
       document.body.removeChild(link);
-      setTimeout(() => URL.revokeObjectURL(url), 5000);
+      setTimeout(() => URL.revokeObjectURL(url), 10000);
 
       setPdfDownloaded(true);
       setTimeout(() => setPdfDownloaded(false), 3000);
@@ -153,14 +177,14 @@ export const ReceiptShareModal: React.FC<ReceiptShareModalProps> = ({
     }
 
     try {
-      const { blob, fileName } = createPdfReceipt();
+      const { blob, fileName } = await createPdfReceipt();
       const pdfFile = new File([blob], fileName, { type: 'application/pdf' });
 
       if (navigator.canShare && navigator.canShare({ files: [pdfFile] })) {
         await navigator.share({
           files: [pdfFile],
           title: `${receiptTitle} - ${businessName || location.name}`,
-          text: `Official sales receipt ${transaction?.receiptNumber || ''} from ${businessName || location.name}`,
+          text: `Official sales receipt ${transaction?.receiptNumber || refund?.refundNumber || ''} from ${businessName || location.name}`,
         });
       } else {
         await navigator.share({
@@ -182,7 +206,7 @@ export const ReceiptShareModal: React.FC<ReceiptShareModalProps> = ({
   const handleWhatsAppShare = async () => {
     setIsSharingPdf(true);
     try {
-      const { blob, fileName, url } = createPdfReceipt();
+      const { blob, fileName, url } = await createPdfReceipt();
       const pdfFile = new File([blob], fileName, { type: 'application/pdf' });
 
       // If mobile browser supports Web Share API with files (Android Chrome, iOS Safari)

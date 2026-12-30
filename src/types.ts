@@ -371,6 +371,7 @@ export interface Business {
   loyaltySettings?: BusinessLoyaltySettings;
   securitySettings?: BusinessSecuritySettings;
   shiftSummarySettings?: BusinessShiftSummarySettings;
+  lowStockDigestSettings?: BusinessLowStockDigestSettings;
   legalConsent?: BusinessLegalConsent;
   rolePermissions?: import('./types/permissions').RolePermissionsMap;
   appointedDemoCashierId?: string; // Appointed cashier profile for public try-demo routing
@@ -421,6 +422,155 @@ export interface BusinessShiftSummarySettings {
   includeTopItems?: boolean;
   updatedAt?: string;
   updatedBy?: string;
+}
+
+export interface BusinessLowStockDigestSettings {
+  enabled?: boolean;
+  dailyEmailHour?: number; // 0-23 local store hour (default 7 for 7:00 AM)
+  timezone?: string; // IANA timezone e.g. 'Africa/Nairobi'
+  recipientEmails?: string[];
+  useOverrideThreshold?: boolean; // false = use each product's reorderPoint
+  defaultThreshold?: number; // Fallback or uniform threshold across all SKUs
+  includeOutOfStockOnly?: boolean; // true = only <= 0, false = all <= threshold
+  sendOnlyWhenAlertsExist?: boolean; // default true
+  maxItemsPerBranch?: number; // 5-100, default 25
+  includeExpiringBatches?: boolean; // default true
+  expiryWarningDays?: number; // 7-180 days, default 30
+  expiryUrgentDays?: number; // 1-90 days, default 7
+  updatedAt?: string;
+  updatedBy?: string;
+}
+
+export type InventoryBatchStatus = 'active' | 'depleted' | 'quarantined' | 'written_off';
+export type BatchExpirySeverity = 'expired' | 'urgent' | 'warning' | 'healthy';
+
+export interface InventoryBatch {
+  id: string;
+  businessId: string;
+  locationId: string;
+  productId: string;
+  productName: string;
+  sku: string;
+  batchNumber: string;
+  expiryDate: string; // YYYY-MM-DD
+  quantity: number;
+  initialQuantity: number;
+  unitCost: number;
+  supplierId?: string;
+  supplierName?: string;
+  sourceType: 'manual' | 'grn' | 'opening';
+  referenceCode?: string;
+  notes?: string;
+  status: InventoryBatchStatus;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ExpiryDigestBatchItem {
+  batchId: string;
+  productId: string;
+  productName: string;
+  sku: string;
+  batchNumber: string;
+  expiryDate: string;
+  daysUntilExpiry: number;
+  severity: BatchExpirySeverity;
+  quantity: number;
+  unitCost: number;
+  atRiskValue: number;
+  supplierName?: string;
+}
+
+export interface ExpiryDigestBranchSummary {
+  locationId: string;
+  locationName: string;
+  locationCode?: string;
+  expiredCount: number;
+  urgentCount: number;
+  warningCount: number;
+  totalFlaggedCount: number;
+  atRiskValue: number;
+  truncatedCount: number;
+  batches: ExpiryDigestBatchItem[];
+}
+
+export interface ExpiryDigestSummary {
+  warningDays: number;
+  urgentDays: number;
+  totalExpiredCount: number;
+  totalUrgentCount: number;
+  totalWarningCount: number;
+  totalFlaggedCount: number;
+  totalAtRiskValue: number;
+  branches: ExpiryDigestBranchSummary[];
+}
+
+export interface LowStockDigestItem {
+  productId: string;
+  name: string;
+  sku: string;
+  category: string;
+  unit: string;
+  currentStock: number;
+  threshold: number;
+  severity: 'out_of_stock' | 'low_stock';
+  suggestedReorderQty: number;
+  buyingPrice: number;
+  estimatedRestockCost: number;
+  supplierName?: string;
+}
+
+export interface LowStockDigestBranchSummary {
+  locationId: string;
+  locationName: string;
+  locationCode?: string;
+  outOfStockCount: number;
+  lowStockCount: number;
+  totalFlaggedCount: number;
+  estimatedRestockCost: number;
+  truncatedCount: number;
+  items: LowStockDigestItem[];
+}
+
+export interface LowStockDigestSnapshot {
+  businessName: string;
+  dateKey: string;
+  currency: string;
+  totalActiveBranches: number;
+  branchesWithAlerts: number;
+  totalOutOfStockCount: number;
+  totalLowStockCount: number;
+  totalFlaggedCount: number;
+  totalEstimatedRestockCost: number;
+  thresholdMode: 'per_product' | 'uniform_override';
+  defaultThreshold: number;
+  includeOutOfStockOnly: boolean;
+  branches: LowStockDigestBranchSummary[];
+  expirySummary?: ExpiryDigestSummary;
+}
+
+export interface LowStockDigestDispatch {
+  id: string;
+  businessId: string;
+  dateKey: string;
+  triggerType: 'scheduled' | 'manual';
+  channel: 'email';
+  recipients: string[];
+  status: 'sent' | 'failed' | 'skipped';
+  subject?: string;
+  totalActiveBranches: number;
+  branchesWithAlerts: number;
+  totalOutOfStockCount: number;
+  totalLowStockCount: number;
+  totalFlaggedCount: number;
+  totalEstimatedRestockCost: number;
+  totalExpiredBatchCount?: number;
+  totalExpiringBatchCount?: number;
+  totalExpiryAtRiskValue?: number;
+  providerMessageId?: string;
+  errorMessage?: string;
+  dispatchedAt: string;
+  dispatchedByName?: string;
 }
 
 export * from './types/pricing';
@@ -547,6 +697,8 @@ export interface Product {
   taxRate: number; // e.g. 0.16 for 16%
   stockByLocation: Record<string, number>; // locationId -> count
   reorderPoint: number;
+  trackExpiry?: boolean; // Optional per-product FEFO batch expiry tracking
+  defaultShelfLifeDays?: number;
   description?: string;
   supplierId?: string | null; // Linked supplier reference
   supplierName?: string | null; // Denormalized supplier company name

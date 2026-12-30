@@ -19,7 +19,9 @@ import { usePos } from '../context/PosContext';
 import { isDemoBusinessId } from '../lib/firestoreService';
 import { getItemDiscountedUnitPrice, formatDiscountBadge } from '../utils/discountUtils';
 import { ReceiptShareModal } from './ReceiptShareModal';
-import { generateReceiptPdf } from '../utils/receiptPdfGenerator';
+import { generateReceiptPdfAsync } from '../utils/receiptPdfGenerator';
+import { printPdfBlob } from '../utils/pdfPrintHelper';
+import { BarcodeRenderer } from './BarcodeRenderer';
 import { formatTaxBreakdownLabel, resolveDisplayKraTaxCode } from '../utils/taxResolver';
 import { bluetoothPrinterService } from '../services/bluetoothPrinterService';
 import { safeExternalHttpUrl } from '../utils/urlSafety';
@@ -70,6 +72,8 @@ export const ReceiptModal: React.FC = () => {
   const hasAutoPrintedRef = useRef<string | null>(null);
   const [isAutoPrinting, setIsAutoPrinting] = useState<boolean>(false);
   const [isBluetoothPrinting, setIsBluetoothPrinting] = useState<boolean>(false);
+  const [isPreparingPdfPrint, setIsPreparingPdfPrint] = useState<boolean>(false);
+  const [isDownloadingPdf, setIsDownloadingPdf] = useState<boolean>(false);
   const [isShareModalOpen, setIsShareModalOpen] = useState<boolean>(false);
   const [qrCodeDataUrl, setQrCodeDataUrl] = useState<string>('');
   const [isRetryingEtims, setIsRetryingEtims] = useState<boolean>(false);
@@ -136,8 +140,28 @@ export const ReceiptModal: React.FC = () => {
       .catch((err) => console.warn('KRA QR Code generation error:', err));
   }, [activeReceipt, isDemoReceipt, etimsRelayEnabled, kraQrEnabled]);
 
-  // Dedicated Thermal Receipt Print Handler:
-  // Adds print-isolation CSS class, invokes native window.print() or dispatches to Bluetooth, and cleans up
+  const buildUnifiedPdf = async (targetTx = activeReceipt ?? displayReceipt) => {
+    if (!targetTx) return null;
+    return generateReceiptPdfAsync({
+      transaction: targetTx,
+      location: currentLocation,
+      businessName: currentBusiness?.name,
+      businessTaxNumber: currentBusiness?.taxNumber,
+      etimsRelayEnabled,
+      kraQrEnabled,
+      isDemoReceipt: isDemoReceipt,
+      taxPinVerificationStatus: currentBusiness?.taxSettings?.taxPinVerificationStatus,
+      taxLabel: currentBusiness?.taxSettings?.taxLabel,
+      hardwareSettings: currentBusiness?.hardwareSettings,
+      receiptFormat: receiptFormat || '80mm',
+      logoImage: extractLogoDataUrlFromElement(logoImgRef.current),
+      qrCodeDataUrl: qrCodeDataUrl || undefined,
+    });
+  };
+
+  // Dedicated Unified Receipt Print Handler:
+  // Generates the canonical pure-black monospace PDF and prints that exact blob via hidden iframe,
+  // or dispatches raw ESC/POS when Bluetooth hardware printing is selected.
   const handlePrintReceipt = async () => {
     if (!activeReceipt) return;
 
@@ -166,24 +190,32 @@ export const ReceiptModal: React.FC = () => {
       return;
     }
 
-    document.body.classList.add('printing-thermal-receipt');
-
+    setIsPreparingPdfPrint(true);
     try {
-      window.print();
+      const pdf = await buildUnifiedPdf(activeReceipt);
+      if (!pdf) return;
+      const result = await printPdfBlob({
+        blob: pdf.blob,
+        url: pdf.url,
+        fileName: pdf.fileName,
+      });
+      if (result.status === 'fallback_download') {
+        showToast(
+          `Direct PDF print was blocked by the browser. Downloaded ${pdf.fileName} so you can print it with identical formatting.`,
+          'info'
+        );
+      }
+      // Revoke the generated URL after print spool completes
+      setTimeout(() => URL.revokeObjectURL(pdf.url), 65_000);
     } catch (err) {
-      console.warn('Thermal receipt print invocation error:', err);
+      console.warn('Unified PDF receipt print error:', err);
+      showToast('Could not prepare receipt PDF for printing.', 'error');
+    } finally {
+      setIsPreparingPdfPrint(false);
     }
-
-    const cleanup = () => {
-      document.body.classList.remove('printing-thermal-receipt');
-      window.removeEventListener('afterprint', cleanup);
-    };
-
-    window.addEventListener('afterprint', cleanup);
-    setTimeout(cleanup, 2500);
   };
 
-  // Browser print lifecycle listener: Guarantees isolation even if user triggers Ctrl+P or browser print menu
+  // Browser print lifecycle listener: keep modal styling isolated if user invokes browser menu print
   useEffect(() => {
     if (!activeReceipt) return;
 
@@ -218,13 +250,9 @@ export const ReceiptModal: React.FC = () => {
         }
 
         const timer = setTimeout(() => {
-          try {
-            handlePrintReceipt();
-          } catch (err) {
-            console.warn('Auto-print invocation error:', err);
-          } finally {
+          void handlePrintReceipt().finally(() => {
             setIsAutoPrinting(false);
-          }
+          });
         }, 280);
 
         return () => clearTimeout(timer);
@@ -238,7 +266,7 @@ export const ReceiptModal: React.FC = () => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && (e.key === 'p' || e.key === 'P')) {
         e.preventDefault();
-        handlePrintReceipt();
+        void handlePrintReceipt();
         return;
       }
       if (e.key === 'Escape' || e.key === 'Enter') {
@@ -250,25 +278,26 @@ export const ReceiptModal: React.FC = () => {
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [activeReceipt, setActiveReceipt]);
 
-  const handleDownloadPdf = () => {
-    if (!displayReceipt) return;
-    const { fileName, url } = generateReceiptPdf({
-      transaction: displayReceipt,
-      location: currentLocation,
-      businessName: currentBusiness?.name,
-      businessTaxNumber: currentBusiness?.taxNumber,
-      etimsRelayEnabled,
-      hardwareSettings: currentBusiness?.hardwareSettings,
-      logoImage: extractLogoDataUrlFromElement(logoImgRef.current),
-    });
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = fileName;
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
-    setTimeout(() => URL.revokeObjectURL(url), 5000);
-    showToast(`PDF receipt (${fileName}) downloaded`, 'success');
+  const handleDownloadPdf = async () => {
+    if (!displayReceipt || isDownloadingPdf) return;
+    setIsDownloadingPdf(true);
+    try {
+      const pdf = await buildUnifiedPdf(displayReceipt);
+      if (!pdf) return;
+      const link = document.createElement('a');
+      link.href = pdf.url;
+      link.download = pdf.fileName;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      setTimeout(() => URL.revokeObjectURL(pdf.url), 10000);
+      showToast(`PDF receipt (${pdf.fileName}) downloaded`, 'success');
+    } catch (err) {
+      console.warn('Receipt PDF download error:', err);
+      showToast('Failed to generate PDF receipt.', 'error');
+    } finally {
+      setIsDownloadingPdf(false);
+    }
   };
 
   const handleOpenShare = () => {
@@ -420,7 +449,7 @@ export const ReceiptModal: React.FC = () => {
         <div
           ref={receiptRef}
           id="receipt-printable-canvas"
-          className={`receipt-printable-canvas receipt-format-${receiptFormat || 'standard'} bg-white print:bg-white w-full ${receiptMaxWidthClass} rounded-xl border border-slate-200 dark:border-slate-700 print:border-0 p-4 sm:p-6 flex flex-col justify-between text-slate-800 print:text-black font-mono text-xs select-text`}
+          className={`receipt-printable-canvas receipt-format-${receiptFormat || 'standard'} bg-white print:bg-white w-full ${receiptMaxWidthClass} rounded-xl border border-slate-300 dark:border-slate-700 print:border-0 p-4 sm:p-6 flex flex-col justify-between text-black font-mono text-xs select-text`}
         >
           {/* Header */}
           <div className="space-y-1.5 pb-3 border-b border-dashed border-slate-300">
@@ -955,15 +984,19 @@ export const ReceiptModal: React.FC = () => {
           {/* Barcode Graphic & Footer */}
           <div className="pt-4 flex flex-col items-center text-center">
             {receiptLayout.showBarcode && (
-              <>
-                {/* Styled Simulated Thermal Barcode */}
-                <div className="receipt-barcode-box w-56 h-9 bg-slate-900 rounded-sm flex items-center justify-center text-white text-[9px] tracking-widest font-mono select-none">
-                  ||||| | |||||| ||| ||||| ||||| ||||
-                </div>
-                <span className="text-[10px] font-mono text-slate-400 mt-1">
+              <div className="flex flex-col items-center">
+                <BarcodeRenderer
+                  value={displayReceipt.receiptNumber}
+                  format="CODE128"
+                  width={receiptFormat === '58mm' ? 1.2 : 1.5}
+                  height={38}
+                  displayValue={false}
+                  margin={2}
+                />
+                <span className="text-[10px] font-mono text-black mt-0.5">
                   *{displayReceipt.receiptNumber}*
                 </span>
-              </>
+              </div>
             )}
 
             {/* Scannable KRA eTIMS Dynamic QR Code (Only rendered when genuinely KRA-verified) */}
@@ -1129,21 +1162,33 @@ export const ReceiptModal: React.FC = () => {
           <button
             id="print-receipt-btn"
             type="button"
-            onClick={handlePrintReceipt}
-            disabled={isBluetoothPrinting}
+            onClick={() => void handlePrintReceipt()}
+            disabled={isBluetoothPrinting || isPreparingPdfPrint}
             className={`w-full min-h-[44px] py-3 px-4 rounded-xl font-bold text-sm transition flex items-center justify-center gap-2 cursor-pointer group ${
-              isBluetoothPrinting ? 'bg-blue-800' : 'bg-blue-600 hover:bg-blue-700 active:bg-blue-800'
+              isBluetoothPrinting || isPreparingPdfPrint
+                ? 'bg-blue-800'
+                : 'bg-blue-600 hover:bg-blue-700 active:bg-blue-800'
             } text-white`}
-            title={printerType === 'bluetooth' ? 'Print via Bluetooth thermal printer' : 'Print thermal receipt (System dialog)'}
+            title={
+              printerType === 'bluetooth'
+                ? 'Print via Bluetooth thermal printer'
+                : 'Print unified thermal PDF receipt'
+            }
           >
-            {isBluetoothPrinting ? (
+            {isBluetoothPrinting || isPreparingPdfPrint ? (
               <>
                 <div className="w-4 h-4 border-2 border-blue-200 border-t-white rounded-full animate-spin" />
-                <span>Printing via Bluetooth...</span>
+                <span>
+                  {isBluetoothPrinting ? 'Printing via Bluetooth...' : 'Preparing PDF Print...'}
+                </span>
               </>
             ) : (
               <>
-                {printerType === 'bluetooth' ? <Bluetooth className="w-4 h-4" /> : <Printer className="w-4 h-4 text-blue-100" />}
+                {printerType === 'bluetooth' ? (
+                  <Bluetooth className="w-4 h-4" />
+                ) : (
+                  <Printer className="w-4 h-4 text-blue-100" />
+                )}
                 <span>{printerType === 'bluetooth' ? 'Print via Bluetooth' : 'Print Receipt'}</span>
               </>
             )}
@@ -1161,12 +1206,13 @@ export const ReceiptModal: React.FC = () => {
 
           <div className="grid grid-cols-3 gap-1.5 sm:gap-2">
             <button
-              onClick={handleDownloadPdf}
-              className="min-h-[44px] bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-100 border border-slate-300 dark:border-slate-700 py-2 rounded-xl font-semibold text-xs transition flex items-center justify-center gap-1 cursor-pointer"
-              title="Download official 80mm PDF receipt"
+              onClick={() => void handleDownloadPdf()}
+              disabled={isDownloadingPdf}
+              className="min-h-[44px] bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 disabled:opacity-60 text-slate-700 dark:text-slate-100 border border-slate-300 dark:border-slate-700 py-2 rounded-xl font-semibold text-xs transition flex items-center justify-center gap-1 cursor-pointer"
+              title={`Download official ${receiptFormat || '80mm'} PDF receipt`}
             >
               <Download className="w-3.5 h-3.5 text-slate-500 dark:text-slate-400 shrink-0" />
-              <span>PDF</span>
+              <span>{isDownloadingPdf ? 'Saving...' : 'PDF'}</span>
             </button>
             <button
               id="receipt-sms-share-btn"
@@ -1201,8 +1247,14 @@ export const ReceiptModal: React.FC = () => {
           businessName={currentBusiness?.name}
           businessTaxNumber={currentBusiness?.taxNumber}
           etimsRelayEnabled={etimsRelayEnabled}
+          kraQrEnabled={kraQrEnabled}
+          isDemoReceipt={isDemoReceipt}
+          taxPinVerificationStatus={currentBusiness?.taxSettings?.taxPinVerificationStatus}
+          taxLabel={currentBusiness?.taxSettings?.taxLabel}
+          receiptFormat={receiptFormat || '80mm'}
           hardwareSettings={currentBusiness?.hardwareSettings}
           logoImage={extractLogoDataUrlFromElement(logoImgRef.current)}
+          qrCodeDataUrl={qrCodeDataUrl || undefined}
           showToast={showToast}
         />
       )}

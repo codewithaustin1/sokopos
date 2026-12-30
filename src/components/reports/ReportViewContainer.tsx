@@ -104,6 +104,8 @@ export const ReportViewContainer: React.FC<ReportViewContainerProps> = ({
     adminActivityLogs,
     supervisorOverrideLogs,
     suppliers,
+    inventoryBatches,
+    refreshInventoryBatches,
     soundFx,
     showToast,
     setActiveReceipt,
@@ -162,6 +164,12 @@ export const ReportViewContainer: React.FC<ReportViewContainerProps> = ({
   useEffect(() => {
     setCurrentPage(1);
   }, [deferredSearchQuery, activeChartFilter, pageSize]);
+
+  useEffect(() => {
+    if (activeReportId === 'expiry_batches') {
+      void refreshInventoryBatches(false);
+    }
+  }, [activeReportId, refreshInventoryBatches]);
 
   const handleToggleChartFilter = useCallback((next: ReportChartFilter) => {
     setActiveChartFilter((prev) => {
@@ -418,6 +426,7 @@ export const ReportViewContainer: React.FC<ReportViewContainerProps> = ({
     pendingTenantAuditLogs: pendingAuditLogs,
     auditStructuredFilters: auditFilters,
     isDemoSession,
+    inventoryBatches,
   });
 
   const handleSelectReport = useCallback(

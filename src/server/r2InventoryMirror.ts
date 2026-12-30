@@ -100,6 +100,10 @@ function sanitizeMirrorProduct(
     stockByLocation: cleanStockByLocation,
     unit: raw.unit ? String(raw.unit).slice(0, 40) : 'piece',
     reorderPoint: Number.isFinite(Number(raw.reorderPoint)) ? Number(raw.reorderPoint) : 5,
+    ...(typeof raw.trackExpiry === 'boolean' ? { trackExpiry: raw.trackExpiry } : {}),
+    ...(Number.isFinite(Number(raw.defaultShelfLifeDays)) && Number(raw.defaultShelfLifeDays) > 0
+      ? { defaultShelfLifeDays: Math.floor(Number(raw.defaultShelfLifeDays)) }
+      : {}),
     ...(typeof raw.taxRate === 'number' && Number.isFinite(raw.taxRate)
       ? { taxRate: raw.taxRate }
       : {}),

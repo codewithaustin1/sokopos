@@ -104,6 +104,8 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
   const [leviesInput, setLeviesInput] = useState('');
   const [showAdvancedKraOptions, setShowAdvancedKraOptions] = useState(false);
   const [reorderPoint, setReorderPoint] = useState('15');
+  const [trackExpiry, setTrackExpiry] = useState(false);
+  const [defaultShelfLifeDays, setDefaultShelfLifeDays] = useState('');
   const [description, setDescription] = useState('');
   const [initialStocks, setInitialStocks] = useState<Record<string, number>>({});
   const [isAiScannerOpen, setIsAiScannerOpen] = useState(false);
@@ -234,6 +236,10 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
       setInsurableSetting(editInsurable);
       setShowAdvancedKraOptions(editOrigin !== 'KE' || Boolean(editLevies) || editInsurable !== 'UNSET');
       setReorderPoint(productToEdit.reorderPoint.toString());
+      setTrackExpiry(Boolean(productToEdit.trackExpiry));
+      setDefaultShelfLifeDays(
+        productToEdit.defaultShelfLifeDays ? String(productToEdit.defaultShelfLifeDays) : ''
+      );
       setDescription(productToEdit.description || '');
       setInitialStocks(productToEdit.stockByLocation);
       setAiPopulatedNotice(null);
@@ -583,6 +589,10 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
         ...(resolvedInsurable !== undefined ? { insurable: resolvedInsurable } : { insurable: undefined }),
         levies: parsedLevies,
         reorderPoint: effectiveReorder,
+        trackExpiry,
+        ...(trackExpiry && parseInt(defaultShelfLifeDays, 10) > 0
+          ? { defaultShelfLifeDays: parseInt(defaultShelfLifeDays, 10) }
+          : { defaultShelfLifeDays: undefined }),
         description: description || '',
         supplierId: supplierId || null,
         supplierName: suppName,
@@ -609,6 +619,10 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
         ...(resolvedInsurable !== undefined ? { insurable: resolvedInsurable } : {}),
         ...(parsedLevies.length > 0 ? { levies: parsedLevies } : {}),
         reorderPoint: effectiveReorder,
+        ...(trackExpiry ? { trackExpiry: true } : {}),
+        ...(trackExpiry && parseInt(defaultShelfLifeDays, 10) > 0
+          ? { defaultShelfLifeDays: parseInt(defaultShelfLifeDays, 10) }
+          : {}),
         description: description || '',
         supplierId: supplierId || null,
         supplierName: suppName,
@@ -1282,6 +1296,45 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
               </div>
             )}
           </div>
+
+          {/* Optional Per-Product Batch Expiry (FEFO) Toggle */}
+          {!isServiceItem && (
+            <div className="p-3 bg-slate-50 border border-slate-200 rounded-xl space-y-2.5">
+              <label className="flex items-start gap-2.5 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={trackExpiry}
+                  onChange={(e) => setTrackExpiry(e.target.checked)}
+                  className="mt-0.5 rounded border-slate-300 text-amber-600 focus:ring-amber-500"
+                />
+                <div>
+                  <span className="text-xs font-bold text-slate-800 block">
+                    Track Batch Expiry Dates (FEFO — optional)
+                  </span>
+                  <span className="text-[11px] text-slate-500 block">
+                    Leave off for non-perishables. Enable for dairy, medicine, snacks, or agro-vet goods to auto-deduct earliest-expiring batches at checkout and alert buyers.
+                  </span>
+                </div>
+              </label>
+
+              {trackExpiry && (
+                <div className="flex items-center gap-3 pl-6">
+                  <label className="text-[11px] font-semibold text-slate-600 whitespace-nowrap">
+                    Default Shelf Life (days):
+                  </label>
+                  <input
+                    type="number"
+                    min="1"
+                    max="3650"
+                    placeholder="e.g. 90"
+                    value={defaultShelfLifeDays}
+                    onChange={(e) => setDefaultShelfLifeDays(e.target.value)}
+                    className="w-28 bg-white border border-slate-300 rounded-lg px-2.5 py-1.5 text-xs font-mono text-slate-900"
+                  />
+                </div>
+              )}
+            </div>
+          )}
 
           {/* Footer Submit */}
           <div className="pt-2 flex justify-between items-center gap-2">
