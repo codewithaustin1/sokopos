@@ -66,6 +66,7 @@ import {
   FlipTableRow,
   SPRING_ENTER_TRANSITION,
   QUICK_EXIT_TRANSITION,
+  SpringBounceBadge,
 } from './common/MotionPrimitives';
 import { ProductThumbnail } from './common/ProductThumbnail';
 import { warmCatalogProductPhotoBatch } from '../lib/r2StorageService';
@@ -1054,11 +1055,23 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
           }`}
         >
           <ShoppingCart className="w-3.5 h-3.5 shrink-0" />
-          <span className="tabular-nums">Order ({totalCartCount})</span>
+          <SpringBounceBadge
+            bounceKey={totalCartCount}
+            peakScale={1.18}
+            hopY={-1.5}
+            className="inline-block tabular-nums"
+          >
+            Order ({totalCartCount})
+          </SpringBounceBadge>
           {totalCartCount > 0 && (
-            <span className={`text-[11px] font-mono tabular-nums ${mobileActiveView === 'cart' ? 'text-blue-100' : 'text-slate-600 dark:text-slate-300'}`}>
+            <SpringBounceBadge
+              bounceKey={`${totalCartCount}-${cartTotal.toFixed(0)}`}
+              peakScale={1.12}
+              hopY={-1}
+              className={`inline-block text-[11px] font-mono tabular-nums ${mobileActiveView === 'cart' ? 'text-blue-100' : 'text-slate-600 dark:text-slate-300'}`}
+            >
               · {currentLocation.currency} {cartTotal.toFixed(0)}
-            </span>
+            </SpringBounceBadge>
           )}
         </button>
       </div>
@@ -2034,12 +2047,17 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
         <div className="px-3.5 py-2.5 sm:px-4 border-b border-slate-300 dark:border-slate-800 flex justify-between items-center bg-white dark:bg-slate-900 shrink-0 gap-2">
           <div className="min-w-0 flex items-center gap-2">
             <ShoppingCart className="w-4 h-4 text-[#1d4ed8] dark:text-blue-400 shrink-0" />
-            <h2 className="font-display font-bold text-slate-900 dark:text-slate-100 text-sm sm:text-base truncate">
+            <h2 className="font-display font-bold text-slate-900 dark:text-slate-100 text-sm sm:text-base truncate py-0.5">
               Order Summary
               <span className="text-slate-300 dark:text-slate-600 font-normal"> · </span>
-              <span className="text-[#1d4ed8] dark:text-blue-400 font-mono font-bold tabular-nums">
+              <SpringBounceBadge
+                bounceKey={totalCartCount}
+                peakScale={1.16}
+                hopY={-1}
+                className="inline-block text-[#1d4ed8] dark:text-blue-400 font-mono font-bold tabular-nums"
+              >
                 {totalCartCount} {totalCartCount === 1 ? t('reg_item', 'item') : t('reg_items', 'items')}
-              </span>
+              </SpringBounceBadge>
             </h2>
           </div>
 
@@ -2338,9 +2356,14 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
           <div className="space-y-1 text-xs">
             <div className="flex justify-between items-center text-slate-700 dark:text-slate-300">
               <span className="font-semibold">Total Quantity</span>
-              <span className="font-mono font-bold tabular-nums text-slate-900 dark:text-slate-100">
+              <SpringBounceBadge
+                bounceKey={totalCartCount}
+                peakScale={1.24}
+                hopY={-1.5}
+                className="inline-block font-mono font-bold tabular-nums text-slate-900 dark:text-slate-100"
+              >
                 {totalCartCount}
-              </span>
+              </SpringBounceBadge>
             </div>
 
             <div className="flex justify-between items-center text-slate-700 dark:text-slate-300">
@@ -2450,9 +2473,14 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
             <span className="font-display text-xs sm:text-sm font-bold uppercase tracking-wide text-slate-200">
               Amount Due
             </span>
-            <span className="font-mono font-bold tabular-nums text-xl sm:text-2xl text-white tracking-tight">
+            <SpringBounceBadge
+              bounceKey={cartTotal.toFixed(2)}
+              peakScale={1.075}
+              hopY={-1.5}
+              className="inline-block font-mono font-bold tabular-nums text-xl sm:text-2xl text-white tracking-tight"
+            >
               {currentLocation.currency} {cartTotal.toFixed(2)}
-            </span>
+            </SpringBounceBadge>
           </div>
 
           {/* 2-Tier Checkout Tender Bar (Zero inner scroll, 60-30-10 restraint) */}
@@ -2691,11 +2719,23 @@ export const RegisterView: React.FC<RegisterViewProps> = ({
                 <ShoppingCart className="w-4 h-4" />
               </div>
               <div className="min-w-0">
-                <div className="text-xs font-bold text-slate-900 dark:text-slate-100 flex items-center gap-1 truncate tabular-nums">
-                  <span>{totalCartCount}×</span>
-                  <span className="text-[#1d4ed8] dark:text-blue-400 font-mono">
+                <div className="text-xs font-bold text-slate-900 dark:text-slate-100 flex items-center gap-1 py-0.5 tabular-nums whitespace-nowrap">
+                  <SpringBounceBadge
+                    bounceKey={totalCartCount}
+                    peakScale={1.26}
+                    hopY={-1.5}
+                    className="inline-block"
+                  >
+                    {totalCartCount}×
+                  </SpringBounceBadge>
+                  <SpringBounceBadge
+                    bounceKey={cartTotal.toFixed(0)}
+                    peakScale={1.1}
+                    hopY={-1}
+                    className="inline-block text-[#1d4ed8] dark:text-blue-400 font-mono"
+                  >
                     {currentLocation.currency} {cartTotal.toFixed(0)}
-                  </span>
+                  </SpringBounceBadge>
                 </div>
                 <div className="text-[11px] text-slate-600 dark:text-slate-400 truncate flex items-center gap-0.5">
                   <span>Order</span>

@@ -26,6 +26,7 @@ import {
   GlidingIndicator,
   INDICATOR_GLIDE_SPRING,
   ELASTIC_SUBTAB_SPRING,
+  SpringBounceBadge,
 } from './common/MotionPrimitives';
 import { prefetchTabChunk } from '../utils/chunkPrefetch';
 
@@ -281,13 +282,28 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({
                   />
                 )}
                 {!isCollapsed && item.badge && (
-                  <span
-                    className={`relative z-10 text-[11px] font-mono tabular-nums font-bold leading-none shrink-0 ${
-                      isActive ? 'text-blue-100' : 'text-slate-500'
-                    }`}
-                  >
-                    {item.badge}
-                  </span>
+                  item.id === 'register' ? (
+                    <SpringBounceBadge
+                      bounceKey={item.badge}
+                      peakScale={1.34}
+                      hopY={-2.5}
+                      className={`relative z-10 inline-flex items-center justify-center min-w-[20px] h-5 px-1.5 rounded-full text-[11px] font-mono tabular-nums font-bold leading-none shrink-0 ${
+                        isActive
+                          ? 'bg-white/20 text-white'
+                          : 'bg-blue-50 text-blue-700'
+                      }`}
+                    >
+                      {item.badge}
+                    </SpringBounceBadge>
+                  ) : (
+                    <span
+                      className={`relative z-10 text-[11px] font-mono tabular-nums font-bold leading-none shrink-0 ${
+                        isActive ? 'text-blue-100' : 'text-slate-500'
+                      }`}
+                    >
+                      {item.badge}
+                    </span>
+                  )
                 )}
               </motion.button>
             );

@@ -174,6 +174,67 @@ export const GlidingIndicator: React.FC<GlidingIndicatorProps> = ({
   );
 };
 
+/** Calibrated underdamped spring for crisp cart counter pops without sluggish wobble. */
+export const BADGE_BOUNCE_SPRING: Transition = {
+  type: 'spring',
+  stiffness: 520,
+  damping: 16,
+  mass: 0.58,
+  restDelta: 0.001,
+};
+
+interface SpringBounceBadgeProps {
+  /** Changing this key triggers a fresh spring scale-and-bounce impulse. */
+  bounceKey: string | number;
+  /** Starting scale peak on change (use ~1.06–1.09 for large totals, ~1.25–1.35 for compact badges). */
+  peakScale?: number;
+  /** Optional vertical hop in pixels on change (negative moves upward). */
+  hopY?: number;
+  className?: string;
+  children: React.ReactNode;
+}
+
+/**
+ * Triggers a compositor-only spring scale and subtle bounce whenever a numeric badge
+ * or cart total changes. Skips the initial mount animation to keep first paint calm.
+ */
+export const SpringBounceBadge: React.FC<SpringBounceBadgeProps> = ({
+  bounceKey,
+  peakScale = 1.28,
+  hopY = -2,
+  className = 'inline-block',
+  children,
+}) => {
+  const hasMountedRef = React.useRef(false);
+  const [pulseCount, setPulseCount] = React.useState(0);
+  const prevKeyRef = React.useRef(bounceKey);
+
+  React.useEffect(() => {
+    if (!hasMountedRef.current) {
+      hasMountedRef.current = true;
+      prevKeyRef.current = bounceKey;
+      return;
+    }
+    if (prevKeyRef.current !== bounceKey) {
+      prevKeyRef.current = bounceKey;
+      setPulseCount((c) => c + 1);
+    }
+  }, [bounceKey]);
+
+  return (
+    <motion.span
+      key={pulseCount}
+      initial={pulseCount > 0 ? { scale: peakScale, y: hopY } : false}
+      animate={{ scale: 1, y: 0 }}
+      transition={BADGE_BOUNCE_SPRING}
+      style={{ transformOrigin: 'center center', willChange: 'transform' }}
+      className={className}
+    >
+      {children}
+    </motion.span>
+  );
+};
+
 interface ModalOverlayProps {
   isOpen: boolean;
   onBackdropClick?: () => void;

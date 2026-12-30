@@ -10,7 +10,11 @@ import {
 } from 'lucide-react';
 import { usePos } from '../context/PosContext';
 import { useCheckout } from '../context/CheckoutContext';
-import { GlidingIndicator, ELASTIC_SUBTAB_SPRING } from './common/MotionPrimitives';
+import {
+  GlidingIndicator,
+  ELASTIC_SUBTAB_SPRING,
+  SpringBounceBadge,
+} from './common/MotionPrimitives';
 import { prefetchTabChunk } from '../utils/chunkPrefetch';
 
 interface MobileBottomNavProps {
@@ -85,9 +89,14 @@ export const MobileBottomNav: React.FC<MobileBottomNavProps> = ({
         <div className="relative">
           <ShoppingCart className={`w-5 h-5 ${currentTab === 'register' ? 'stroke-[2.25]' : 'stroke-[1.75]'}`} aria-hidden="true" />
           {totalCartItems > 0 && (
-            <span className="absolute -top-1.5 -right-2.5 bg-blue-600 text-white text-[10px] font-mono font-bold tabular-nums rounded-full h-4 min-w-[16px] px-1 flex items-center justify-center">
+            <SpringBounceBadge
+              bounceKey={totalCartItems}
+              peakScale={1.36}
+              hopY={-3}
+              className="absolute -top-1.5 -right-2.5 bg-blue-600 text-white text-[10px] font-mono font-bold tabular-nums rounded-full h-4 min-w-[16px] px-1 flex items-center justify-center shadow-xs"
+            >
               {totalCartItems}
-            </span>
+            </SpringBounceBadge>
           )}
         </div>
         <span className="text-[10px] font-semibold leading-tight tracking-tight truncate max-w-full">
