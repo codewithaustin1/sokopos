@@ -32,6 +32,7 @@ import {
   Building2,
 } from 'lucide-react';
 import { usePos } from '../../context/PosContext';
+import { GlidingIndicator } from '../common/MotionPrimitives';
 import { BrandingSlotId, IndustrySolutionId, SectionMediaSlotId } from '../../types';
 import {
   BUILTIN_LANDING_SECTION_SLOTS,
@@ -1277,16 +1278,22 @@ export const SuperAdminBrandingTab: React.FC = () => {
                 aria-selected={isSelected}
                 type="button"
                 onClick={() => setSubTab(item.id)}
-                className={`px-3.5 py-2 rounded-lg text-xs font-medium transition inline-flex items-center gap-2 cursor-pointer whitespace-nowrap shrink-0 ${
+                className={`relative px-3.5 py-2 rounded-lg text-xs font-medium transition-colors inline-flex items-center gap-2 cursor-pointer whitespace-nowrap shrink-0 ${
                   isSelected
-                    ? 'bg-white dark:bg-slate-800 text-blue-600 dark:text-blue-400 shadow-2xs font-semibold'
+                    ? 'text-blue-600 dark:text-blue-400 font-semibold'
                     : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
                 }`}
               >
-                <Icon className="w-3.5 h-3.5 shrink-0" />
-                <span>{item.label}</span>
+                {isSelected && (
+                  <GlidingIndicator
+                    layoutId="superadmin-branding-subtab-pill"
+                    className="absolute inset-0 rounded-lg bg-white dark:bg-slate-800 shadow-2xs"
+                  />
+                )}
+                <Icon className="relative z-10 w-3.5 h-3.5 shrink-0" />
+                <span className="relative z-10">{item.label}</span>
                 {item.active && (
-                  <span className="text-[10px] font-medium text-emerald-600 dark:text-emerald-400 tabular-nums">
+                  <span className="relative z-10 text-[10px] font-medium text-emerald-600 dark:text-emerald-400 tabular-nums">
                     {item.countLabel || 'Custom'}
                   </span>
                 )}

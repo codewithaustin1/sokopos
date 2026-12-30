@@ -15,6 +15,7 @@ import {
   X,
 } from 'lucide-react';
 import { usePos } from '../context/PosContext';
+import { GlidingIndicator } from './common/MotionPrimitives';
 import {
   type ActivityStreamCursors,
   type ActivityStreamHasMore,
@@ -630,13 +631,19 @@ export const ActivityHistoryView: React.FC = () => {
                   role="tab"
                   aria-selected={isActive}
                   onClick={() => setNature(tab.id)}
-                  className={`min-h-[34px] px-3 rounded-lg text-xs font-semibold whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
+                  className={`relative min-h-[34px] px-3 rounded-lg text-xs font-semibold whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
                     isActive
-                      ? 'bg-blue-600 text-white'
+                      ? 'text-white'
                       : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
                   }`}
                 >
-                  {tab.label}
+                  {isActive && (
+                    <GlidingIndicator
+                      layoutId="activity-nature-pill"
+                      className="absolute inset-0 rounded-lg bg-blue-600"
+                    />
+                  )}
+                  <span className="relative z-10">{tab.label}</span>
                 </button>
               );
             })}

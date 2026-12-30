@@ -53,6 +53,7 @@ import { BulkInventoryActionModal, BulkActionMode } from './inventory/BulkInvent
 import { InventoryCsvModal } from './inventory/InventoryCsvModal';
 import { StocktakeAuditsConsole } from './inventory/StocktakeAuditsConsole';
 import { BatchesExpiryConsole } from './inventory/BatchesExpiryConsole';
+import { GlidingIndicator, SubTabTransitionPanel } from './common/MotionPrimitives';
 import { RestockListDrawer } from './inventory/RestockListDrawer';
 import { buildExpirySummaryKpis, getTodayDateKey } from '../utils/batchExpiryEngine';
 import {
@@ -782,28 +783,40 @@ export const InventoryView: React.FC = () => {
               role="tab"
               aria-selected={activeInventoryTab === 'catalog'}
               onClick={() => setActiveInventoryTab('catalog')}
-              className={`min-h-[32px] px-2.5 sm:px-3 py-1 rounded-md text-xs font-semibold transition cursor-pointer ${
+              className={`relative min-h-[32px] px-2.5 sm:px-3 py-1 rounded-md text-xs font-semibold transition-colors cursor-pointer ${
                 activeInventoryTab === 'catalog'
-                  ? 'bg-white text-slate-900 shadow-xs'
+                  ? 'text-slate-900'
                   : 'text-slate-600 hover:text-slate-900'
               }`}
             >
-              Product Catalog
+              {activeInventoryTab === 'catalog' && (
+                <GlidingIndicator
+                  layoutId="inventory-subtab-pill"
+                  className="absolute inset-0 rounded-md bg-white shadow-xs"
+                />
+              )}
+              <span className="relative z-10">Product Catalog</span>
             </button>
             <button
               type="button"
               role="tab"
               aria-selected={activeInventoryTab === 'stocktakes'}
               onClick={() => setActiveInventoryTab('stocktakes')}
-              className={`min-h-[32px] px-2.5 sm:px-3 py-1 rounded-md text-xs font-semibold transition cursor-pointer inline-flex items-center gap-1.5 ${
+              className={`relative min-h-[32px] px-2.5 sm:px-3 py-1 rounded-md text-xs font-semibold transition-colors cursor-pointer inline-flex items-center gap-1.5 ${
                 activeInventoryTab === 'stocktakes'
-                  ? 'bg-white text-slate-900 shadow-xs'
+                  ? 'text-slate-900'
                   : 'text-slate-600 hover:text-slate-900'
               }`}
             >
-              <span>Stocktake Audits</span>
+              {activeInventoryTab === 'stocktakes' && (
+                <GlidingIndicator
+                  layoutId="inventory-subtab-pill"
+                  className="absolute inset-0 rounded-md bg-white shadow-xs"
+                />
+              )}
+              <span className="relative z-10">Stocktake Audits</span>
               {pendingAuditCount > 0 && (
-                <span className="font-mono tabular-nums text-[11px] font-bold text-blue-700">
+                <span className="relative z-10 font-mono tabular-nums text-[11px] font-bold text-blue-700">
                   ({pendingAuditCount})
                 </span>
               )}
@@ -813,15 +826,21 @@ export const InventoryView: React.FC = () => {
               role="tab"
               aria-selected={activeInventoryTab === 'batches'}
               onClick={() => setActiveInventoryTab('batches')}
-              className={`min-h-[32px] px-2.5 sm:px-3 py-1 rounded-md text-xs font-semibold transition cursor-pointer inline-flex items-center gap-1.5 ${
+              className={`relative min-h-[32px] px-2.5 sm:px-3 py-1 rounded-md text-xs font-semibold transition-colors cursor-pointer inline-flex items-center gap-1.5 ${
                 activeInventoryTab === 'batches'
-                  ? 'bg-white text-slate-900 shadow-xs'
+                  ? 'text-slate-900'
                   : 'text-slate-600 hover:text-slate-900'
               }`}
             >
-              <span>Batches & Expiry</span>
+              {activeInventoryTab === 'batches' && (
+                <GlidingIndicator
+                  layoutId="inventory-subtab-pill"
+                  className="absolute inset-0 rounded-md bg-white shadow-xs"
+                />
+              )}
+              <span className="relative z-10">Batches & Expiry</span>
               {urgentExpiryCount > 0 && (
-                <span className="font-mono tabular-nums text-[11px] font-bold text-rose-600">
+                <span className="relative z-10 font-mono tabular-nums text-[11px] font-bold text-rose-600">
                   ({urgentExpiryCount})
                 </span>
               )}
@@ -1007,9 +1026,13 @@ export const InventoryView: React.FC = () => {
       {/* Main Content */}
       <div className="flex-1 flex flex-col gap-3 p-3 sm:p-5 pb-24 md:pb-8">
         {activeInventoryTab === 'stocktakes' ? (
-          <StocktakeAuditsConsole />
+          <SubTabTransitionPanel transitionKey="inventory-stocktakes">
+            <StocktakeAuditsConsole />
+          </SubTabTransitionPanel>
         ) : activeInventoryTab === 'batches' ? (
-          <BatchesExpiryConsole />
+          <SubTabTransitionPanel transitionKey="inventory-batches">
+            <BatchesExpiryConsole />
+          </SubTabTransitionPanel>
         ) : (
           <>
         {/* Needs Restock Decision Summary Banner */}

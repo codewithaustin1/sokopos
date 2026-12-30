@@ -35,7 +35,7 @@ import { MerchantDarajaSettingsPanel } from './common/MerchantDarajaSettingsPane
 import { TenantDigitaxCredentialsPanel } from './common/TenantDigitaxCredentialsPanel';
 import { SettingsSectionHeader } from './common/SettingsSectionHeader';
 import { SectionResizer, useResizablePaneSize } from './common/SectionResizer';
-import { FlipList, FlipItem, ModalOverlay } from './common/MotionPrimitives';
+import { FlipList, FlipItem, ModalOverlay, GlidingIndicator, SubTabTransitionPanel } from './common/MotionPrimitives';
 import { isSuperAdminEmail } from '../data/initialData';
 import { PricingSlider } from './pricing/PricingSlider';
 import { SuperAdminAffiliatesTab } from './SuperAdminAffiliatesTab';
@@ -721,13 +721,19 @@ export const SuperAdminDashboardModal: React.FC<SuperAdminDashboardModalProps> =
                       id={item.domId}
                       type="button"
                       onClick={() => setActiveTab(item.id)}
-                      className={`w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg text-xs transition cursor-pointer ${
+                      className={`relative w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg text-xs transition-colors cursor-pointer ${
                         isActive
-                          ? 'bg-blue-50/80 dark:bg-blue-950/50 text-blue-700 dark:text-blue-400 font-semibold border border-blue-200/80 dark:border-blue-800/60'
-                          : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-100/80 dark:hover:bg-slate-800/60 border border-transparent font-medium'
+                          ? 'text-blue-700 dark:text-blue-400 font-semibold'
+                          : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-100/80 dark:hover:bg-slate-800/60 font-medium'
                       }`}
                     >
-                      <span className="flex items-center gap-2.5 min-w-0">
+                      {isActive && (
+                        <GlidingIndicator
+                          layoutId="superadmin-sidebar-pill"
+                          className="absolute inset-0 rounded-lg bg-blue-50/90 dark:bg-blue-950/60 border border-blue-200/80 dark:border-blue-800/60"
+                        />
+                      )}
+                      <span className="relative z-10 flex items-center gap-2.5 min-w-0">
                         <Icon
                           className={`w-4 h-4 shrink-0 ${
                             isActive
@@ -737,7 +743,7 @@ export const SuperAdminDashboardModal: React.FC<SuperAdminDashboardModalProps> =
                         />
                         <span className="truncate">{item.label}</span>
                       </span>
-                      <span className="shrink-0">{getSidebarTrailingMeta(item.id)}</span>
+                      <span className="relative z-10 shrink-0">{getSidebarTrailingMeta(item.id)}</span>
                     </button>
                   );
                 })}
@@ -782,7 +788,7 @@ export const SuperAdminDashboardModal: React.FC<SuperAdminDashboardModalProps> =
 
         {/* Scrollable Main Content Canvas */}
         <div className="flex-1 overflow-y-auto p-4 sm:p-6 lg:p-8 bg-slate-50 dark:bg-slate-950 modal-scrollbar overscroll-contain">
-          <div className="max-w-6xl mx-auto">
+          <SubTabTransitionPanel transitionKey={`superadmin-${activeTab}`} className="max-w-6xl mx-auto">
             {/* ============================================================== */}
             {/* TAB 1: BUSINESS TENANTS                                        */}
             {/* ============================================================== */}
@@ -3050,7 +3056,7 @@ export const SuperAdminDashboardModal: React.FC<SuperAdminDashboardModalProps> =
             {/* TAB 10: ACCOUNT SECURITY POLICY                                */}
             {/* ============================================================== */}
             {activeTab === 'security' && <SuperAdminAccountSecurityTab />}
-          </div>
+          </SubTabTransitionPanel>
         </div>
       </div>
 

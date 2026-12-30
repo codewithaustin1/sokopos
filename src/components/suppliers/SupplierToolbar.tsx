@@ -1,5 +1,6 @@
 import React, { useId } from 'react';
 import { Search, X } from 'lucide-react';
+import { GlidingIndicator } from '../common/MotionPrimitives';
 
 export type SupplierStatusFilter = 'all' | 'active' | 'inactive';
 
@@ -104,13 +105,19 @@ export const SupplierToolbar: React.FC<SupplierToolbarProps> = React.memo(
                   role="tab"
                   aria-selected={isSelected}
                   onClick={() => onStatusFilterChange(tab.id)}
-                  className={`min-h-[34px] px-3 py-1 rounded-md text-xs font-semibold transition cursor-pointer whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-blue-600 ${
+                  className={`relative min-h-[34px] px-3 py-1 rounded-md text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-blue-600 ${
                     isSelected
-                      ? 'bg-white text-slate-900 border border-slate-200'
-                      : 'text-slate-600 hover:text-slate-900 border border-transparent'
+                      ? 'text-slate-900'
+                      : 'text-slate-600 hover:text-slate-900'
                   }`}
                 >
-                  {tab.label}
+                  {isSelected && (
+                    <GlidingIndicator
+                      layoutId="supplier-status-filter-pill"
+                      className="absolute inset-0 rounded-md bg-white border border-slate-200 shadow-xs"
+                    />
+                  )}
+                  <span className="relative z-10">{tab.label}</span>
                 </button>
               );
             })}

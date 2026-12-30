@@ -17,10 +17,17 @@ import {
   Share2,
   Lock,
 } from 'lucide-react';
+import { motion, AnimatePresence } from 'framer-motion';
 import { AnalyticsIcon } from './icons/AnalyticsIcon';
 import { usePos } from '../context/PosContext';
 import { useCheckout } from '../context/CheckoutContext';
 import { SectionResizer, useResizablePaneSize } from './common/SectionResizer';
+import {
+  GlidingIndicator,
+  INDICATOR_GLIDE_SPRING,
+  ELASTIC_SUBTAB_SPRING,
+} from './common/MotionPrimitives';
+import { prefetchTabChunk } from '../utils/chunkPrefetch';
 
 interface SidebarNavProps {
   currentTab: 'register' | 'inventory' | 'suppliers' | 'analytics' | 'reports' | 'activity-history' | 'cloud-sync' | 'staff' | 'shifts' | 'customers' | 'settings' | 'super-admin';
@@ -232,29 +239,42 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({
             const Icon = item.icon;
             const isActive = currentTab === item.tab;
             return (
-              <button
+              <motion.button
                 key={item.id}
                 type="button"
                 id={`sidebar-nav-${item.id}`}
+                whileTap={{ scale: 0.975 }}
+                transition={ELASTIC_SUBTAB_SPRING}
+                onPointerEnter={() => prefetchTabChunk(item.tab)}
+                onPointerDown={() => prefetchTabChunk(item.tab)}
+                onFocus={() => prefetchTabChunk(item.tab)}
                 onClick={() => setCurrentTab(item.tab)}
-                className={`w-full min-h-[44px] flex items-center gap-3 px-3 py-2 rounded-lg text-xs font-semibold transition-colors duration-150 cursor-pointer group whitespace-nowrap focus-visible:outline-2 focus-visible:outline-blue-600 focus-visible:outline-offset-1 ${
+                aria-current={isActive ? 'page' : undefined}
+                className={`relative w-full min-h-[44px] flex items-center gap-3 px-3 py-2 rounded-lg text-xs font-semibold transition-colors duration-150 cursor-pointer group whitespace-nowrap focus-visible:outline-2 focus-visible:outline-blue-600 focus-visible:outline-offset-1 ${
                   isActive
-                    ? 'bg-blue-600 text-white'
+                    ? 'text-white'
                     : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100'
                 } ${isCollapsed ? 'justify-center px-2' : ''}`}
                 title={item.label}
               >
+                {isActive && (
+                  <GlidingIndicator
+                    layoutId={isCollapsed ? 'sidebar-active-collapsed' : 'sidebar-active-expanded'}
+                    className="absolute inset-0 rounded-lg bg-blue-600"
+                    transition={INDICATOR_GLIDE_SPRING}
+                  />
+                )}
                 <Icon
-                  className={`w-4 h-4 shrink-0 transition-colors duration-150 ${
+                  className={`relative z-10 w-4 h-4 shrink-0 transition-colors duration-150 ${
                     isActive ? 'text-white' : 'text-slate-400 group-hover:text-slate-700'
                   }`}
                 />
                 {!isCollapsed && (
-                  <span className="flex-1 text-left truncate">{item.label}</span>
+                  <span className="relative z-10 flex-1 text-left truncate">{item.label}</span>
                 )}
                 {!isCollapsed && item.tierLocked && (
                   <Lock
-                    className={`w-3.5 h-3.5 shrink-0 ${
+                    className={`relative z-10 w-3.5 h-3.5 shrink-0 ${
                       isActive ? 'text-white/80' : 'text-slate-400'
                     }`}
                     aria-label="Requires plan upgrade"
@@ -262,14 +282,14 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({
                 )}
                 {!isCollapsed && item.badge && (
                   <span
-                    className={`text-[11px] font-mono tabular-nums font-bold leading-none shrink-0 ${
+                    className={`relative z-10 text-[11px] font-mono tabular-nums font-bold leading-none shrink-0 ${
                       isActive ? 'text-blue-100' : 'text-slate-500'
                     }`}
                   >
                     {item.badge}
                   </span>
                 )}
-              </button>
+              </motion.button>
             );
           })}
         </nav>
@@ -304,96 +324,122 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({
             </button>
           )}
 
-          {(isBackOfficeExpanded || isCollapsed) && (
-            <nav className="space-y-1 mt-1">
-              {/* Returns & Refunds Modal Action */}
-              <button
-                type="button"
-                id="sidebar-nav-returns"
-                onClick={() => openReturnsModal(null)}
-                className={`w-full min-h-[40px] flex items-center gap-3 px-3 py-2 rounded-lg text-xs font-medium transition-colors duration-150 cursor-pointer text-slate-600 hover:text-slate-900 hover:bg-slate-100 group whitespace-nowrap focus-visible:outline-2 focus-visible:outline-blue-600 focus-visible:outline-offset-1 ${
-                  isCollapsed ? 'justify-center px-2' : ''
-                }`}
-                title="Returns"
+          <AnimatePresence initial={false}>
+            {(isBackOfficeExpanded || isCollapsed) && (
+              <motion.nav
+                key="sidebar-backoffice-nav"
+                initial={{ opacity: 0, y: -6 }}
+                animate={{ opacity: 1, y: 0 }}
+                exit={{ opacity: 0, y: -4 }}
+                transition={{ duration: 0.16, ease: [0.16, 1, 0.3, 1] }}
+                className="space-y-1 mt-1"
               >
-                <RotateCcw className="w-4 h-4 shrink-0 text-slate-400 group-hover:text-slate-700 transition-colors duration-150" />
-                {!isCollapsed && (
-                  <span className="flex-1 text-left truncate">
-                    {t('nav_returns', 'Returns')}
-                  </span>
-                )}
-                {!isCollapsed && !isSuperAdmin && !entitlements.capabilities.returnsAndRefunds && (
-                  <Lock className="w-3.5 h-3.5 shrink-0 text-slate-400" aria-label="Requires plan upgrade" />
-                )}
-              </button>
-
-              {backOfficeTabItems.map((item) => {
-                const Icon = item.icon;
-                const isActive = currentTab === item.tab;
-                return (
-                  <button
-                    key={item.id}
-                    type="button"
-                    id={`sidebar-nav-${item.id}`}
-                    onClick={() => setCurrentTab(item.tab)}
-                    className={`w-full min-h-[40px] flex items-center gap-3 px-3 py-2 rounded-lg text-xs font-medium transition-colors duration-150 cursor-pointer group whitespace-nowrap focus-visible:outline-2 focus-visible:outline-blue-600 focus-visible:outline-offset-1 ${
-                      isActive
-                        ? 'bg-blue-600 text-white font-semibold'
-                        : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100'
-                    } ${isCollapsed ? 'justify-center px-2' : ''}`}
-                    title={item.label}
-                  >
-                    <Icon
-                      className={`w-4 h-4 shrink-0 transition-colors duration-150 ${
-                        isActive ? 'text-white' : 'text-slate-400 group-hover:text-slate-700'
-                      }`}
-                    />
-                    {!isCollapsed && (
-                      <span className="flex-1 text-left truncate">{item.label}</span>
-                    )}
-                    {!isCollapsed && item.tierLocked && (
-                      <Lock
-                        className={`w-3.5 h-3.5 shrink-0 ${
-                          isActive ? 'text-white/80' : 'text-slate-400'
-                        }`}
-                        aria-label="Requires plan upgrade"
-                      />
-                    )}
-                    {!isCollapsed && item.badge && (
-                      <span
-                        className={`text-[11px] font-mono tabular-nums font-bold leading-none shrink-0 ${
-                          isActive
-                            ? 'text-blue-100'
-                            : item.badgeTone === 'warning'
-                            ? 'text-amber-700'
-                            : 'text-slate-500'
-                        }`}
-                      >
-                        {item.badge}
-                      </span>
-                    )}
-                  </button>
-                );
-              })}
-
-              {isOwnerOrAdmin && (
-                <button
+                {/* Returns & Refunds Modal Action */}
+                <motion.button
                   type="button"
-                  id="sidebar-nav-affiliates"
-                  onClick={() => setIsAffiliateModalOpen(true)}
-                  className={`w-full min-h-[40px] flex items-center gap-3 px-3 py-2 rounded-lg text-xs font-medium transition-colors duration-150 cursor-pointer group text-slate-600 hover:text-slate-900 hover:bg-slate-100 whitespace-nowrap focus-visible:outline-2 focus-visible:outline-blue-600 focus-visible:outline-offset-1 ${
+                  id="sidebar-nav-returns"
+                  whileTap={{ scale: 0.975 }}
+                  transition={ELASTIC_SUBTAB_SPRING}
+                  onClick={() => openReturnsModal(null)}
+                  className={`w-full min-h-[40px] flex items-center gap-3 px-3 py-2 rounded-lg text-xs font-medium transition-colors duration-150 cursor-pointer text-slate-600 hover:text-slate-900 hover:bg-slate-100 group whitespace-nowrap focus-visible:outline-2 focus-visible:outline-blue-600 focus-visible:outline-offset-1 ${
                     isCollapsed ? 'justify-center px-2' : ''
                   }`}
-                  title="Refer & Earn (20% Recurring)"
+                  title="Returns"
                 >
-                  <Share2 className="w-4 h-4 shrink-0 text-slate-400 group-hover:text-slate-700 transition-colors duration-150" />
+                  <RotateCcw className="w-4 h-4 shrink-0 text-slate-400 group-hover:text-slate-700 transition-colors duration-150" />
                   {!isCollapsed && (
-                    <span className="flex-1 text-left truncate">Refer &amp; Earn</span>
+                    <span className="flex-1 text-left truncate">
+                      {t('nav_returns', 'Returns')}
+                    </span>
                   )}
-                </button>
-              )}
-            </nav>
-          )}
+                  {!isCollapsed && !isSuperAdmin && !entitlements.capabilities.returnsAndRefunds && (
+                    <Lock className="w-3.5 h-3.5 shrink-0 text-slate-400" aria-label="Requires plan upgrade" />
+                  )}
+                </motion.button>
+
+                {backOfficeTabItems.map((item) => {
+                  const Icon = item.icon;
+                  const isActive = currentTab === item.tab;
+                  return (
+                    <motion.button
+                      key={item.id}
+                      type="button"
+                      id={`sidebar-nav-${item.id}`}
+                      whileTap={{ scale: 0.975 }}
+                      transition={ELASTIC_SUBTAB_SPRING}
+                      onPointerEnter={() => prefetchTabChunk(item.tab)}
+                      onPointerDown={() => prefetchTabChunk(item.tab)}
+                      onFocus={() => prefetchTabChunk(item.tab)}
+                      onClick={() => setCurrentTab(item.tab)}
+                      aria-current={isActive ? 'page' : undefined}
+                      className={`relative w-full min-h-[40px] flex items-center gap-3 px-3 py-2 rounded-lg text-xs font-medium transition-colors duration-150 cursor-pointer group whitespace-nowrap focus-visible:outline-2 focus-visible:outline-blue-600 focus-visible:outline-offset-1 ${
+                        isActive
+                          ? 'text-white font-semibold'
+                          : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100'
+                      } ${isCollapsed ? 'justify-center px-2' : ''}`}
+                      title={item.label}
+                    >
+                      {isActive && (
+                        <GlidingIndicator
+                          layoutId={isCollapsed ? 'sidebar-active-collapsed' : 'sidebar-active-expanded'}
+                          className="absolute inset-0 rounded-lg bg-blue-600"
+                          transition={INDICATOR_GLIDE_SPRING}
+                        />
+                      )}
+                      <Icon
+                        className={`relative z-10 w-4 h-4 shrink-0 transition-colors duration-150 ${
+                          isActive ? 'text-white' : 'text-slate-400 group-hover:text-slate-700'
+                        }`}
+                      />
+                      {!isCollapsed && (
+                        <span className="relative z-10 flex-1 text-left truncate">{item.label}</span>
+                      )}
+                      {!isCollapsed && item.tierLocked && (
+                        <Lock
+                          className={`relative z-10 w-3.5 h-3.5 shrink-0 ${
+                            isActive ? 'text-white/80' : 'text-slate-400'
+                          }`}
+                          aria-label="Requires plan upgrade"
+                        />
+                      )}
+                      {!isCollapsed && item.badge && (
+                        <span
+                          className={`relative z-10 text-[11px] font-mono tabular-nums font-bold leading-none shrink-0 ${
+                            isActive
+                              ? 'text-blue-100'
+                              : item.badgeTone === 'warning'
+                              ? 'text-amber-700'
+                              : 'text-slate-500'
+                          }`}
+                        >
+                          {item.badge}
+                        </span>
+                      )}
+                    </motion.button>
+                  );
+                })}
+
+                {isOwnerOrAdmin && (
+                  <motion.button
+                    type="button"
+                    id="sidebar-nav-affiliates"
+                    whileTap={{ scale: 0.975 }}
+                    transition={ELASTIC_SUBTAB_SPRING}
+                    onClick={() => setIsAffiliateModalOpen(true)}
+                    className={`w-full min-h-[40px] flex items-center gap-3 px-3 py-2 rounded-lg text-xs font-medium transition-colors duration-150 cursor-pointer group text-slate-600 hover:text-slate-900 hover:bg-slate-100 whitespace-nowrap focus-visible:outline-2 focus-visible:outline-blue-600 focus-visible:outline-offset-1 ${
+                      isCollapsed ? 'justify-center px-2' : ''
+                    }`}
+                    title="Refer & Earn (20% Recurring)"
+                  >
+                    <Share2 className="w-4 h-4 shrink-0 text-slate-400 group-hover:text-slate-700 transition-colors duration-150" />
+                    {!isCollapsed && (
+                      <span className="flex-1 text-left truncate">Refer &amp; Earn</span>
+                    )}
+                  </motion.button>
+                )}
+              </motion.nav>
+            )}
+          </AnimatePresence>
         </div>
       </div>
 

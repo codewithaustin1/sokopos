@@ -10,6 +10,8 @@ import {
 } from 'lucide-react';
 import { usePos } from '../context/PosContext';
 import { useCheckout } from '../context/CheckoutContext';
+import { GlidingIndicator, ELASTIC_SUBTAB_SPRING } from './common/MotionPrimitives';
+import { prefetchTabChunk } from '../utils/chunkPrefetch';
 
 interface MobileBottomNavProps {
   currentTab: 'register' | 'inventory' | 'suppliers' | 'analytics' | 'reports' | 'activity-history' | 'cloud-sync' | 'staff' | 'shifts' | 'customers' | 'settings' | 'super-admin';
@@ -57,8 +59,13 @@ export const MobileBottomNav: React.FC<MobileBottomNavProps> = ({
       className="fixed bottom-0 inset-x-0 z-40 bg-white/95 dark:bg-slate-900/95 backdrop-blur-md border-t border-slate-200 dark:border-slate-800 lg:hidden flex items-center justify-around px-1.5 py-1 safe-bottom"
     >
       {/* Register Tab */}
-      <button
+      <motion.button
         type="button"
+        whileTap={{ scale: 0.93 }}
+        transition={ELASTIC_SUBTAB_SPRING}
+        onPointerEnter={() => prefetchTabChunk('register')}
+        onPointerDown={() => prefetchTabChunk('register')}
+        onFocus={() => prefetchTabChunk('register')}
         onClick={() => handleNavClick('register')}
         aria-label={registerLabel}
         aria-current={currentTab === 'register' ? 'page' : undefined}
@@ -69,6 +76,12 @@ export const MobileBottomNav: React.FC<MobileBottomNavProps> = ({
             : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
         }`}
       >
+        {currentTab === 'register' && (
+          <GlidingIndicator
+            layoutId="mobile-bottom-nav-indicator"
+            className="absolute top-0 inset-x-3 h-[2.5px] rounded-full bg-blue-600 dark:bg-blue-400"
+          />
+        )}
         <div className="relative">
           <ShoppingCart className={`w-5 h-5 ${currentTab === 'register' ? 'stroke-[2.25]' : 'stroke-[1.75]'}`} aria-hidden="true" />
           {totalCartItems > 0 && (
@@ -80,30 +93,46 @@ export const MobileBottomNav: React.FC<MobileBottomNavProps> = ({
         <span className="text-[10px] font-semibold leading-tight tracking-tight truncate max-w-full">
           {registerLabel}
         </span>
-      </button>
+      </motion.button>
 
       {/* Inventory Tab */}
-      <button
+      <motion.button
         type="button"
+        whileTap={{ scale: 0.93 }}
+        transition={ELASTIC_SUBTAB_SPRING}
+        onPointerEnter={() => prefetchTabChunk('inventory')}
+        onPointerDown={() => prefetchTabChunk('inventory')}
+        onFocus={() => prefetchTabChunk('inventory')}
         onClick={() => handleNavClick('inventory')}
         aria-label={inventoryLabel}
         aria-current={currentTab === 'inventory' ? 'page' : undefined}
         title={inventoryLabel}
-        className={`flex-1 min-h-[48px] flex flex-col items-center justify-center gap-0.5 py-1 px-1 rounded-lg transition-colors duration-150 cursor-pointer ${
+        className={`relative flex-1 min-h-[48px] flex flex-col items-center justify-center gap-0.5 py-1 px-1 rounded-lg transition-colors duration-150 cursor-pointer ${
           currentTab === 'inventory'
             ? 'text-blue-600 dark:text-blue-400'
             : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
         }`}
       >
+        {currentTab === 'inventory' && (
+          <GlidingIndicator
+            layoutId="mobile-bottom-nav-indicator"
+            className="absolute top-0 inset-x-3 h-[2.5px] rounded-full bg-blue-600 dark:bg-blue-400"
+          />
+        )}
         <Package className={`w-5 h-5 ${currentTab === 'inventory' ? 'stroke-[2.25]' : 'stroke-[1.75]'}`} aria-hidden="true" />
         <span className="text-[10px] font-semibold leading-tight tracking-tight truncate max-w-full">
           {inventoryLabel}
         </span>
-      </button>
+      </motion.button>
 
       {/* Analytics Tab */}
-      <button
+      <motion.button
         type="button"
+        whileTap={{ scale: 0.93 }}
+        transition={ELASTIC_SUBTAB_SPRING}
+        onPointerEnter={() => prefetchTabChunk('analytics')}
+        onPointerDown={() => prefetchTabChunk('analytics')}
+        onFocus={() => prefetchTabChunk('analytics')}
         onClick={() => handleNavClick('analytics')}
         aria-label={analyticsLabel}
         aria-current={currentTab === 'analytics' ? 'page' : undefined}
@@ -114,6 +143,12 @@ export const MobileBottomNav: React.FC<MobileBottomNavProps> = ({
             : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
         }`}
       >
+        {currentTab === 'analytics' && (
+          <GlidingIndicator
+            layoutId="mobile-bottom-nav-indicator"
+            className="absolute top-0 inset-x-3 h-[2.5px] rounded-full bg-blue-600 dark:bg-blue-400"
+          />
+        )}
         <div className="relative">
           <BarChart3 className={`w-5 h-5 ${currentTab === 'analytics' ? 'stroke-[2.25]' : 'stroke-[1.75]'}`} aria-hidden="true" />
           {!isSuperAdmin && !entitlements.capabilities.analytics && (
@@ -123,11 +158,16 @@ export const MobileBottomNav: React.FC<MobileBottomNavProps> = ({
         <span className="text-[10px] font-semibold leading-tight tracking-tight truncate max-w-full">
           {analyticsLabel}
         </span>
-      </button>
+      </motion.button>
 
       {/* Cloud Sync Tab */}
-      <button
+      <motion.button
         type="button"
+        whileTap={{ scale: 0.93 }}
+        transition={ELASTIC_SUBTAB_SPRING}
+        onPointerEnter={() => prefetchTabChunk('cloud-sync')}
+        onPointerDown={() => prefetchTabChunk('cloud-sync')}
+        onFocus={() => prefetchTabChunk('cloud-sync')}
         onClick={() => handleNavClick('cloud-sync')}
         aria-label={syncLabel}
         aria-current={currentTab === 'cloud-sync' ? 'page' : undefined}
@@ -140,6 +180,12 @@ export const MobileBottomNav: React.FC<MobileBottomNavProps> = ({
             : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
         }`}
       >
+        {currentTab === 'cloud-sync' && (
+          <GlidingIndicator
+            layoutId="mobile-bottom-nav-indicator"
+            className="absolute top-0 inset-x-3 h-[2.5px] rounded-full bg-blue-600 dark:bg-blue-400"
+          />
+        )}
         <div className="relative">
           <motion.div
             animate={syncStatus === 'syncing' ? { opacity: [0.4, 1, 0.4] } : { opacity: 1 }}
@@ -161,26 +207,34 @@ export const MobileBottomNav: React.FC<MobileBottomNavProps> = ({
         <span className="text-[10px] font-semibold leading-tight tracking-tight truncate max-w-full">
           {syncLabel}
         </span>
-      </button>
+      </motion.button>
 
       {/* More Menu Drawer Trigger */}
-      <button
+      <motion.button
         type="button"
+        whileTap={{ scale: 0.93 }}
+        transition={ELASTIC_SUBTAB_SPRING}
         onClick={toggleMobileMenu}
         aria-label={menuLabel}
         aria-expanded={isMobileMenuOpen}
         title={menuLabel}
-        className={`flex-1 min-h-[48px] flex flex-col items-center justify-center gap-0.5 py-1 px-1 rounded-lg transition-colors duration-150 cursor-pointer ${
+        className={`relative flex-1 min-h-[48px] flex flex-col items-center justify-center gap-0.5 py-1 px-1 rounded-lg transition-colors duration-150 cursor-pointer ${
           isMobileMenuOpen
             ? 'text-blue-600 dark:text-blue-400'
             : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
         }`}
       >
+        {isMobileMenuOpen && (
+          <GlidingIndicator
+            layoutId="mobile-bottom-nav-indicator"
+            className="absolute top-0 inset-x-3 h-[2.5px] rounded-full bg-blue-600 dark:bg-blue-400"
+          />
+        )}
         <Menu className="w-5 h-5 stroke-[1.75]" aria-hidden="true" />
         <span className="text-[10px] font-semibold leading-tight tracking-tight truncate max-w-full">
           {menuLabel}
         </span>
-      </button>
+      </motion.button>
     </nav>
   );
 };

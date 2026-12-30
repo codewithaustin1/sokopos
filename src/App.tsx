@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { Suspense, useState, useEffect, useCallback, useRef } from 'react';
+import { Suspense, useState, useEffect, useCallback, useRef, useTransition } from 'react';
 import { MotionConfig, AnimatePresence, motion } from 'framer-motion';
 import { PosProvider, usePos, STORAGE_KEYS } from './context/PosContext';
 import { Lock, AlertTriangle, RefreshCw, X } from 'lucide-react';
@@ -11,7 +11,9 @@ import {
   useLazyMount,
   SPRING_ENTER_TRANSITION,
   QUICK_EXIT_TRANSITION,
+  ViewTransitionStage,
 } from './components/common/MotionPrimitives';
+import { WorkspaceSkeletonDispatcher } from './components/common/WorkspaceSkeletons';
 import { PaymentMethod, BusinessPlanTier } from './types';
 import { useBackgroundScanner } from './hooks/useBackgroundScanner';
 import { getSystemPaths, generateSitemapJson } from './utils/sitemapManifest';
@@ -77,12 +79,7 @@ const UpgradePromptModal = lazyWithRetry(() => import('./components/common/Upgra
 const LegalConsentModal = lazyWithRetry(() => import('./components/LegalConsentModal').then((m) => ({ default: m.LegalConsentModal })));
 const OwnerPinModal = lazyWithRetry(() => import('./components/settings/OwnerPinModal').then((m) => ({ default: m.OwnerPinModal })));
 
-const PosWorkspaceFallback = () => (
-  <div className="flex-1 flex flex-col items-center justify-center p-6 text-slate-500 dark:text-slate-400">
-    <div className="w-7 h-7 rounded-full border-2 border-blue-600 border-t-transparent animate-spin mb-2.5" />
-    <span className="text-xs font-medium">Loading terminal module...</span>
-  </div>
-);
+
 
 function PosAppContent() {
   const {
@@ -482,6 +479,16 @@ function PosAppContent() {
 
   type AppTab = 'register' | 'inventory' | 'suppliers' | 'analytics' | 'reports' | 'activity-history' | 'cloud-sync' | 'staff' | 'shifts' | 'customers' | 'settings' | 'super-admin';
   const [currentTab, setCurrentTab] = useState<AppTab>('register');
+  const [pendingTab, setPendingTab] = useState<AppTab | null>(null);
+  const [isTabPending, startTabTransition] = useTransition();
+
+  useEffect(() => {
+    if (!isTabPending && pendingTab !== null) {
+      setPendingTab(null);
+    }
+  }, [isTabPending, pendingTab]);
+
+  const visualActiveTab: AppTab = isSellingMode ? 'register' : (isTabPending && pendingTab ? pendingTab : currentTab);
 
   const handleSetCurrentTab = (tab: AppTab) => {
     if (requiresLegalConsent) return;
@@ -490,12 +497,19 @@ function PosAppContent() {
     if (tab === 'activity-history' && currentUser?.role !== 'business_owner' && !isSuperAdmin) return;
     if (tab === 'suppliers' && !requireCapability('suppliers')) return;
     if (tab === 'analytics' && !requireCapability('analytics')) return;
-    setCurrentTab(tab);
+    if (tab === currentTab && !pendingTab) return;
+    setPendingTab(tab);
+    startTabTransition(() => {
+      setCurrentTab(tab);
+    });
   };
 
   const handleCloseSettings = useCallback(() => {
-    setCurrentTab('register');
-  }, []);
+    setPendingTab('register');
+    startTabTransition(() => {
+      setCurrentTab('register');
+    });
+  }, [startTabTransition]);
 
   useEffect(() => {
     if (isDemoSession && currentTab === 'super-admin') {
@@ -999,7 +1013,7 @@ function PosAppContent() {
         {!isSellingMode && (
           <Suspense fallback={<div className="hidden lg:block w-20 shrink-0 border-r border-slate-200 dark:border-slate-800" />}>
             <SidebarNav
-              currentTab={currentTab}
+              currentTab={visualActiveTab}
               setCurrentTab={handleSetCurrentTab}
               openBarcodeScanner={() => setIsScannerOpen(true)}
               openSuperAdminModal={handleOpenSuperAdmin}
@@ -1075,47 +1089,52 @@ function PosAppContent() {
               resetKey={isSellingMode ? 'register' : currentTab}
               onReturnToRegister={() => handleSetCurrentTab('register')}
             >
-              <Suspense fallback={<PosWorkspaceFallback />}>
-                {(isSellingMode || currentTab === 'register') && (
-                  <RegisterView
-                    onProceedToPayment={handleOpenPayment}
-                    openBarcodeScanner={() => setIsScannerOpen(true)}
-                    onNavigateTab={handleSetCurrentTab}
-                  />
-                )}
-                {!isSellingMode && currentTab === 'inventory' && <InventoryView />}
-                {!isSellingMode && currentTab === 'suppliers' && <SupplierManagementView />}
-                {!isSellingMode && currentTab === 'analytics' && (
-                  <AnalyticsView
-                    onNavigateToReports={() => handleSetCurrentTab('reports')}
-                    onNavigateToInventory={() => handleSetCurrentTab('inventory')}
-                    onNavigateToRegister={() => handleSetCurrentTab('register')}
-                  />
-                )}
-                {!isSellingMode && currentTab === 'reports' && <ReportsView />}
-                {!isSellingMode && currentTab === 'activity-history' && <ActivityHistoryView />}
-                {!isSellingMode && currentTab === 'cloud-sync' && <CloudSyncView />}
-                {!isSellingMode && currentTab === 'staff' && <StaffManagementView />}
-                {!isSellingMode && currentTab === 'shifts' && <ShiftManagementView />}
-                {!isSellingMode && currentTab === 'customers' && (
-                  <CustomerManagementView
-                    onAssignCustomerToCart={() => {
-                      setCurrentTab('register');
-                    }}
-                  />
-                )}
-                {!isSellingMode && currentTab === 'settings' && (
-                  <BusinessProfileSettingsModal
-                    initialTab={businessSettingsDefaultTab}
-                    onClose={handleCloseSettings}
-                  />
-                )}
-                {!isSellingMode && !isDemoSession && currentTab === 'super-admin' && isSuperAdmin && (
-                  <SuperAdminDashboardModal
-                    defaultTab={superAdminModalDefaultTab}
-                    onClose={() => setCurrentTab('register')}
-                  />
-                )}
+              <Suspense fallback={<WorkspaceSkeletonDispatcher tab={visualActiveTab} />}>
+                <ViewTransitionStage
+                  transitionKey={isSellingMode ? 'register' : currentTab}
+                  className="flex-1 flex min-w-0 min-h-0 overflow-hidden"
+                >
+                  {(isSellingMode || currentTab === 'register') && (
+                    <RegisterView
+                      onProceedToPayment={handleOpenPayment}
+                      openBarcodeScanner={() => setIsScannerOpen(true)}
+                      onNavigateTab={handleSetCurrentTab}
+                    />
+                  )}
+                  {!isSellingMode && currentTab === 'inventory' && <InventoryView />}
+                  {!isSellingMode && currentTab === 'suppliers' && <SupplierManagementView />}
+                  {!isSellingMode && currentTab === 'analytics' && (
+                    <AnalyticsView
+                      onNavigateToReports={() => handleSetCurrentTab('reports')}
+                      onNavigateToInventory={() => handleSetCurrentTab('inventory')}
+                      onNavigateToRegister={() => handleSetCurrentTab('register')}
+                    />
+                  )}
+                  {!isSellingMode && currentTab === 'reports' && <ReportsView />}
+                  {!isSellingMode && currentTab === 'activity-history' && <ActivityHistoryView />}
+                  {!isSellingMode && currentTab === 'cloud-sync' && <CloudSyncView />}
+                  {!isSellingMode && currentTab === 'staff' && <StaffManagementView />}
+                  {!isSellingMode && currentTab === 'shifts' && <ShiftManagementView />}
+                  {!isSellingMode && currentTab === 'customers' && (
+                    <CustomerManagementView
+                      onAssignCustomerToCart={() => {
+                        handleSetCurrentTab('register');
+                      }}
+                    />
+                  )}
+                  {!isSellingMode && currentTab === 'settings' && (
+                    <BusinessProfileSettingsModal
+                      initialTab={businessSettingsDefaultTab}
+                      onClose={handleCloseSettings}
+                    />
+                  )}
+                  {!isSellingMode && !isDemoSession && currentTab === 'super-admin' && isSuperAdmin && (
+                    <SuperAdminDashboardModal
+                      defaultTab={superAdminModalDefaultTab}
+                      onClose={() => handleSetCurrentTab('register')}
+                    />
+                  )}
+                </ViewTransitionStage>
               </Suspense>
             </WorkspaceTabErrorBoundary>
           </main>
@@ -1126,7 +1145,7 @@ function PosAppContent() {
       {!isSellingMode && (
         <Suspense fallback={null}>
           <MobileBottomNav
-            currentTab={currentTab}
+            currentTab={visualActiveTab}
             setCurrentTab={handleSetCurrentTab}
             openBarcodeScanner={() => setIsScannerOpen(true)}
             onRequestSignOut={() => setIsSignOutModalOpen(true)}

@@ -16,6 +16,7 @@ import {
   Clock,
 } from 'lucide-react';
 import { usePos } from '../context/PosContext';
+import { GlidingIndicator } from './common/MotionPrimitives';
 import { TaxRule, BusinessTaxSettings, TaxScope } from '../types';
 import {
   DEFAULT_TAX_SETTINGS,
@@ -751,16 +752,22 @@ export const TaxManagementPanel: React.FC = () => {
               role="tab"
               aria-selected={isActive}
               onClick={() => setActiveSubTab(tab.id)}
-              className={`min-h-[38px] px-3.5 py-1.5 rounded-lg text-xs font-semibold transition inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap tabular-nums ${
+              className={`relative min-h-[38px] px-3.5 py-1.5 rounded-lg text-xs font-semibold transition-colors inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap tabular-nums ${
                 isActive
-                  ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
+                  ? 'text-slate-900 dark:text-slate-100'
                   : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-slate-100'
               }`}
             >
-              <span>{tab.label}</span>
+              {isActive && (
+                <GlidingIndicator
+                  layoutId="tax-panel-subtab-pill"
+                  className="absolute inset-0 rounded-lg bg-white dark:bg-slate-900 shadow-xs"
+                />
+              )}
+              <span className="relative z-10">{tab.label}</span>
               {tab.count > 0 && (
                 <span
-                  className={`font-mono text-[11px] font-bold ${
+                  className={`relative z-10 font-mono text-[11px] font-bold ${
                     tab.alertTone === 'rose'
                       ? 'text-rose-700 dark:text-rose-400'
                       : 'text-amber-700 dark:text-amber-400'

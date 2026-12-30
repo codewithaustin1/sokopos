@@ -3,6 +3,7 @@ import { Users, Shield, Plus, Lock, Search, X } from 'lucide-react';
 import { usePos } from '../../context/PosContext';
 import { Cashier } from '../../types';
 import { SettingsSectionHeader } from '../common/SettingsSectionHeader';
+import { GlidingIndicator } from '../common/MotionPrimitives';
 import { RolePrivilegesPanel } from '../RolePrivilegesPanel';
 import { StaffAccountModal } from './StaffAccountModal';
 import { DeleteStaffConfirmModal } from './DeleteStaffConfirmModal';
@@ -180,15 +181,21 @@ export const StaffAndRolesTab: React.FC = React.memo(() => {
             aria-controls="staff-panel-roster"
             tabIndex={subTab === 'roster' ? 0 : -1}
             onClick={() => setSubTab('roster')}
-            className={`min-h-[38px] px-3.5 py-1.5 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 transition cursor-pointer focus-visible:outline-2 focus-visible:outline-blue-600 ${
+            className={`relative min-h-[38px] px-3.5 py-1.5 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-blue-600 ${
               subTab === 'roster'
-                ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
+                ? 'text-slate-900 dark:text-slate-100'
                 : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-slate-100'
             }`}
           >
-            <Users className="w-3.5 h-3.5" aria-hidden="true" />
-            <span>Team Roster</span>
-            <span className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
+            {subTab === 'roster' && (
+              <GlidingIndicator
+                layoutId="staff-roles-subtab-pill"
+                className="absolute inset-0 rounded-lg bg-white dark:bg-slate-900 shadow-xs"
+              />
+            )}
+            <Users className="relative z-10 w-3.5 h-3.5" aria-hidden="true" />
+            <span className="relative z-10">Team Roster</span>
+            <span className="relative z-10 text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
               ({systemUsers.length})
             </span>
           </button>
@@ -202,14 +209,20 @@ export const StaffAndRolesTab: React.FC = React.memo(() => {
             aria-controls="staff-panel-permissions"
             tabIndex={subTab === 'permissions' ? 0 : -1}
             onClick={() => setSubTab('permissions')}
-            className={`min-h-[38px] px-3.5 py-1.5 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 transition cursor-pointer focus-visible:outline-2 focus-visible:outline-blue-600 ${
+            className={`relative min-h-[38px] px-3.5 py-1.5 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-blue-600 ${
               subTab === 'permissions'
-                ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
+                ? 'text-slate-900 dark:text-slate-100'
                 : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-slate-100'
             }`}
           >
-            <Shield className="w-3.5 h-3.5" aria-hidden="true" />
-            <span>Role Permissions</span>
+            {subTab === 'permissions' && (
+              <GlidingIndicator
+                layoutId="staff-roles-subtab-pill"
+                className="absolute inset-0 rounded-lg bg-white dark:bg-slate-900 shadow-xs"
+              />
+            )}
+            <Shield className="relative z-10 w-3.5 h-3.5" aria-hidden="true" />
+            <span className="relative z-10">Role Permissions</span>
           </button>
         </div>
       </div>

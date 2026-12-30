@@ -63,6 +63,7 @@ import { ManualMpesaSettingsPanel } from './common/ManualMpesaSettingsPanel';
 import { BillingHistoryPanel } from './BillingHistoryPanel';
 import { SettingsSectionHeader } from './common/SettingsSectionHeader';
 import { SectionResizer, useResizablePaneSize } from './common/SectionResizer';
+import { GlidingIndicator, SubTabTransitionPanel } from './common/MotionPrimitives';
 import { StaffAndRolesTab } from './settings/StaffAndRolesTab';
 import { ThermalReceiptCustomizer } from './settings/ThermalReceiptCustomizer';
 import { ShiftSummarySettingsForm } from './shifts/ShiftSummarySettingsModal';
@@ -967,17 +968,27 @@ export const BusinessProfileSettingsModal: React.FC<BusinessProfileSettingsViewP
                       id={item.domId}
                       type="button"
                       onClick={() => handleSelectNavItem(item)}
-                      className={`w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg text-xs transition cursor-pointer ${
+                      className={`relative w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg text-xs transition-colors cursor-pointer ${
                         isActive
                           ? item.isDanger
-                            ? 'bg-rose-50 dark:bg-rose-950/50 text-rose-700 dark:text-rose-400 font-semibold border border-rose-200/80 dark:border-rose-800/60'
-                            : 'bg-blue-50/80 dark:bg-blue-950/50 text-blue-700 dark:text-blue-400 font-semibold border border-blue-200/80 dark:border-blue-800/60'
+                            ? 'text-rose-700 dark:text-rose-400 font-semibold'
+                            : 'text-blue-700 dark:text-blue-400 font-semibold'
                           : item.isDanger
-                          ? 'text-slate-600 dark:text-slate-400 hover:text-rose-700 dark:hover:text-rose-400 hover:bg-rose-50/60 dark:hover:bg-rose-950/30 border border-transparent font-medium'
-                          : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-100/80 dark:hover:bg-slate-800/60 border border-transparent font-medium'
+                          ? 'text-slate-600 dark:text-slate-400 hover:text-rose-700 dark:hover:text-rose-400 hover:bg-rose-50/60 dark:hover:bg-rose-950/30 font-medium'
+                          : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-100/80 dark:hover:bg-slate-800/60 font-medium'
                       }`}
                     >
-                      <span className="flex items-center gap-2.5 min-w-0">
+                      {isActive && (
+                        <GlidingIndicator
+                          layoutId="settings-sidebar-pill"
+                          className={`absolute inset-0 rounded-lg border ${
+                            item.isDanger
+                              ? 'bg-rose-50/90 dark:bg-rose-950/60 border-rose-200/80 dark:border-rose-800/60'
+                              : 'bg-blue-50/90 dark:bg-blue-950/60 border-blue-200/80 dark:border-blue-800/60'
+                          }`}
+                        />
+                      )}
+                      <span className="relative z-10 flex items-center gap-2.5 min-w-0">
                         <Icon
                           className={`w-4 h-4 shrink-0 ${
                             isActive
@@ -991,7 +1002,7 @@ export const BusinessProfileSettingsModal: React.FC<BusinessProfileSettingsViewP
                         />
                         <span className="truncate">{item.label}</span>
                       </span>
-                      <span className="shrink-0">{getSidebarTrailingMeta(item.id)}</span>
+                      <span className="relative z-10 shrink-0">{getSidebarTrailingMeta(item.id)}</span>
                     </button>
                   );
                 })}
@@ -1047,16 +1058,26 @@ export const BusinessProfileSettingsModal: React.FC<BusinessProfileSettingsViewP
                   id={`${item.domId}-mobile`}
                   type="button"
                   onClick={() => handleSelectNavItem(item)}
-                  className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs whitespace-nowrap transition cursor-pointer shrink-0 ${
+                  className={`relative flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs whitespace-nowrap transition-colors cursor-pointer shrink-0 ${
                     isActive
                       ? item.isDanger
-                        ? 'bg-rose-50 dark:bg-rose-950/50 text-rose-700 dark:text-rose-400 font-semibold border border-rose-200 dark:border-rose-800'
-                        : 'bg-blue-50 dark:bg-blue-950/50 text-blue-700 dark:text-blue-400 font-semibold border border-blue-200 dark:border-blue-800'
-                      : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 border border-transparent font-medium'
+                        ? 'text-rose-700 dark:text-rose-400 font-semibold'
+                        : 'text-blue-700 dark:text-blue-400 font-semibold'
+                      : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 font-medium'
                   }`}
                 >
-                  <Icon className="w-3.5 h-3.5" />
-                  <span>{item.label}</span>
+                  {isActive && (
+                    <GlidingIndicator
+                      layoutId="settings-mobile-nav-pill"
+                      className={`absolute inset-0 rounded-lg border ${
+                        item.isDanger
+                          ? 'bg-rose-50 dark:bg-rose-950/60 border-rose-200 dark:border-rose-800'
+                          : 'bg-blue-50 dark:bg-blue-950/60 border-blue-200 dark:border-blue-800'
+                      }`}
+                    />
+                  )}
+                  <Icon className="relative z-10 w-3.5 h-3.5" />
+                  <span className="relative z-10">{item.label}</span>
                 </button>
               );
             })}
@@ -1065,6 +1086,7 @@ export const BusinessProfileSettingsModal: React.FC<BusinessProfileSettingsViewP
 
         {/* Main Scrollable Canvas */}
         <div className="flex-1 overflow-y-auto p-4 sm:p-6 lg:p-8 bg-slate-50 dark:bg-slate-950 modal-scrollbar overscroll-contain">
+          <SubTabTransitionPanel transitionKey={`settings-${activeTab}`}>
           {/* ========================================================= */}
           {/* TAB 1: BUSINESS PROFILE */}
           {/* ========================================================= */}
@@ -3189,6 +3211,7 @@ export const BusinessProfileSettingsModal: React.FC<BusinessProfileSettingsViewP
                 </div>
               );
             })()}
+          </SubTabTransitionPanel>
         </div>
       </div>
 

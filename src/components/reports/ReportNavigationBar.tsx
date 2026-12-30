@@ -1,6 +1,7 @@
 import React, { useRef } from 'react';
 import { FileText, Lock } from 'lucide-react';
 import { ReportCategory, ReportMeta, ReportType } from '../../types/reporting';
+import { GlidingIndicator } from '../common/MotionPrimitives';
 
 interface ReportNavigationBarProps {
   phaseFilter: 'all' | ReportCategory;
@@ -94,13 +95,19 @@ export const ReportNavigationBar: React.FC<ReportNavigationBarProps> = React.mem
                       onSelectPhase(CATEGORY_TABS[nextIdx].id);
                     })
                   }
-                  className={`min-h-[40px] sm:min-h-[36px] px-3 py-1.5 rounded-md transition-colors duration-150 cursor-pointer whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 ${
+                  className={`relative min-h-[40px] sm:min-h-[36px] px-3 py-1.5 rounded-md transition-colors duration-150 cursor-pointer whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 ${
                     isSelected
-                      ? 'bg-white text-slate-900 border border-slate-200'
-                      : 'text-slate-600 hover:text-slate-900 border border-transparent'
+                      ? 'text-slate-900'
+                      : 'text-slate-600 hover:text-slate-900'
                   }`}
                 >
-                  {tab.label}
+                  {isSelected && (
+                    <GlidingIndicator
+                      layoutId="reports-category-pill"
+                      className="absolute inset-0 rounded-md bg-white border border-slate-200 shadow-xs"
+                    />
+                  )}
+                  <span className="relative z-10">{tab.label}</span>
                 </button>
               );
             })}
@@ -137,16 +144,22 @@ export const ReportNavigationBar: React.FC<ReportNavigationBarProps> = React.mem
                     }
                   })
                 }
-                className={`min-h-[40px] px-3.5 py-2 rounded-lg text-xs font-semibold whitespace-nowrap transition-colors duration-150 flex items-center gap-1.5 cursor-pointer shrink-0 border focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 ${
+                className={`relative min-h-[40px] px-3.5 py-2 rounded-lg text-xs font-semibold whitespace-nowrap transition-colors duration-150 flex items-center gap-1.5 cursor-pointer shrink-0 border focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 ${
                   isSelected
-                    ? 'bg-blue-600 text-white border-blue-600'
+                    ? 'text-white border-transparent'
                     : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100 hover:text-slate-900'
                 }`}
               >
-                <span>{report.title}</span>
+                {isSelected && (
+                  <GlidingIndicator
+                    layoutId="reports-selector-pill"
+                    className="absolute inset-0 rounded-lg bg-blue-600"
+                  />
+                )}
+                <span className="relative z-10">{report.title}</span>
                 {locked && (
                   <Lock
-                    className={`w-3.5 h-3.5 shrink-0 ${
+                    className={`relative z-10 w-3.5 h-3.5 shrink-0 ${
                       isSelected ? 'text-white/90' : 'text-slate-500'
                     }`}
                     aria-label="Subscription upgrade required"

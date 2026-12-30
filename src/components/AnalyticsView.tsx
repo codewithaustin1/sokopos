@@ -28,6 +28,7 @@ import {
   ChevronsLeft,
 } from 'lucide-react';
 import { usePos } from '../context/PosContext';
+import { GlidingIndicator } from './common/MotionPrimitives';
 import { isSuperAdminEmail } from '../data/initialData';
 import { Product, Transaction } from '../types';
 import {
@@ -1722,13 +1723,19 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
                         key={tab.id}
                         type="button"
                         onClick={() => setFocusTab(tab.id)}
-                        className={`px-3 py-1.5 text-xs font-medium rounded-md transition cursor-pointer whitespace-nowrap shrink-0 ${
+                        className={`relative px-3 py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
                           active
-                            ? 'bg-white text-slate-900 border border-slate-200 font-semibold'
+                            ? 'text-slate-900 font-semibold'
                             : 'text-slate-600 hover:text-slate-900'
                         }`}
                       >
-                        {tab.label}
+                        {active && (
+                          <GlidingIndicator
+                            layoutId="analytics-focus-tab-pill"
+                            className="absolute inset-0 rounded-md bg-white border border-slate-200 shadow-xs"
+                          />
+                        )}
+                        <span className="relative z-10">{tab.label}</span>
                       </button>
                     );
                   })}

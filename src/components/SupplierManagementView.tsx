@@ -24,6 +24,7 @@ import { SortDirection, SupplierSortKey } from './suppliers/supplierConstants';
 import { PurchaseOrdersConsole } from './suppliers/PurchaseOrdersConsole';
 import { CreatePurchaseOrderModal } from './suppliers/CreatePurchaseOrderModal';
 import { ReceiveGrnModal } from './suppliers/ReceiveGrnModal';
+import { GlidingIndicator } from './common/MotionPrimitives';
 
 export const SupplierManagementView: React.FC = () => {
   const {
@@ -347,28 +348,40 @@ export const SupplierManagementView: React.FC = () => {
               role="tab"
               aria-selected={activeSubView === 'directory'}
               onClick={() => setActiveSubView('directory')}
-              className={`min-h-[34px] px-3 py-1.5 rounded-md text-xs font-semibold transition cursor-pointer ${
+              className={`relative min-h-[34px] px-3 py-1.5 rounded-md text-xs font-semibold transition-colors cursor-pointer ${
                 activeSubView === 'directory'
-                  ? 'bg-white text-slate-900 shadow-xs'
+                  ? 'text-slate-900'
                   : 'text-slate-600 hover:text-slate-900'
               }`}
             >
-              Vendor Directory
+              {activeSubView === 'directory' && (
+                <GlidingIndicator
+                  layoutId="supplier-subview-pill"
+                  className="absolute inset-0 rounded-md bg-white shadow-xs"
+                />
+              )}
+              <span className="relative z-10">Vendor Directory</span>
             </button>
             <button
               type="button"
               role="tab"
               aria-selected={activeSubView === 'orders'}
               onClick={() => setActiveSubView('orders')}
-              className={`min-h-[34px] px-3 py-1.5 rounded-md text-xs font-semibold transition cursor-pointer inline-flex items-center gap-1.5 ${
+              className={`relative min-h-[34px] px-3 py-1.5 rounded-md text-xs font-semibold transition-colors cursor-pointer inline-flex items-center gap-1.5 ${
                 activeSubView === 'orders'
-                  ? 'bg-white text-slate-900 shadow-xs'
+                  ? 'text-slate-900'
                   : 'text-slate-600 hover:text-slate-900'
               }`}
             >
-              <span>Purchase Orders &amp; GRNs</span>
+              {activeSubView === 'orders' && (
+                <GlidingIndicator
+                  layoutId="supplier-subview-pill"
+                  className="absolute inset-0 rounded-md bg-white shadow-xs"
+                />
+              )}
+              <span className="relative z-10">Purchase Orders &amp; GRNs</span>
               {pendingPoCount > 0 && (
-                <span className="font-mono tabular-nums text-[11px] text-blue-700 font-bold">
+                <span className="relative z-10 font-mono tabular-nums text-[11px] text-blue-700 font-bold">
                   ({pendingPoCount})
                 </span>
               )}
