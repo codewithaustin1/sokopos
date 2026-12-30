@@ -240,11 +240,8 @@ export const ShiftInitializationCard: React.FC<ShiftInitializationCardProps> = (
           className="w-8 h-8 mx-auto mb-1.5 object-contain"
         />
         <h2 className="text-base sm:text-lg font-black text-[#132c54] dark:text-slate-100 text-center tracking-tight">
-          Open Shift &amp; Unlock Register
+          Start Shift
         </h2>
-        <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
-          Shift session is closed. Enter your opening float to start selling.
-        </p>
       </div>
 
       {/* Main Form Body */}
