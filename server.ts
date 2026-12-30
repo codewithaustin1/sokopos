@@ -226,6 +226,25 @@ import {
   saveSubscriptionExpiryAlertConfig,
   EmailVerificationResult,
 } from './src/server/subscriptionExpiryEmailService';
+import {
+  MARKETING_COLLECTIONS,
+  MarketingEmailScheduler,
+  addMarketingSuppression,
+  buildMarketingBootstrapStatus,
+  handleResendWebhookEvent,
+  isValidMarketingId,
+  listMarketingJobs,
+  listMarketingRuns,
+  removeMarketingSuppression,
+  resolveMarketingAudience,
+  saveMarketingCampaign,
+  sendMarketingTestEmail,
+  setMarketingCampaignAction,
+  upsertMarketingSender,
+  upsertMarketingTemplate,
+  verifyResendSvixSignature,
+  verifyUnsubscribeToken,
+} from './src/server/marketingEmailService';
 import { ShiftSummarySnapshot } from './src/types';
 
 async function startServer() {
@@ -15281,6 +15300,363 @@ Extract:
     } catch (err: any) {
       console.error('POST /api/superadmin/subscription-alerts/run error:', err);
       return res.status(500).json({ error: 'Failed to run automated expiry email check.' });
+    }
+  });
+
+  // =========================================================================
+  // SUPER ADMIN MARKETING AUTOMATION (Resend API · Verified Users Only)
+  // =========================================================================
+  const marketingEmailScheduler = new MarketingEmailScheduler({
+    lookupEmailVerified: lookupFirebaseEmailVerified,
+  });
+  marketingEmailScheduler.start();
+
+  const resolveMarketingAppBaseUrl = (req: express.Request): string | undefined => {
+    const envUrl = process.env.APP_URL;
+    if (envUrl && envUrl !== 'MY_APP_URL') return envUrl;
+    const host = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim();
+    const proto = String(req.headers['x-forwarded-proto'] || req.protocol || 'https').split(',')[0].trim();
+    if (host && (proto === 'https' || proto === 'http')) {
+      return `${proto}://${host}`;
+    }
+    return undefined;
+  };
+
+  const escapeUnsubPageHtml = (raw: unknown): string =>
+    String(raw ?? '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+
+  app.get('/api/superadmin/marketing/bootstrap', async (req, res) => {
+    try {
+      const caller = await requireSuperAdminCaller(req, res);
+      if (!caller) return;
+      const refreshDomains = req.query.refreshDomains === '1';
+      const status = await buildMarketingBootstrapStatus(refreshDomains);
+      return res.json(status);
+    } catch (err: any) {
+      console.error('GET /api/superadmin/marketing/bootstrap error:', err);
+      return res.status(500).json({ error: 'Could not load marketing campaign workspace.' });
+    }
+  });
+
+  app.post('/api/superadmin/marketing/senders', async (req, res) => {
+    try {
+      const caller = await requireSuperAdminCaller(req, res);
+      if (!caller) return;
+      const body = req.body && typeof req.body === 'object' ? req.body : {};
+      const sender = await upsertMarketingSender({
+        id: typeof body.id === 'string' ? body.id : undefined,
+        displayName: String(body.displayName || ''),
+        email: String(body.email || ''),
+        replyTo: typeof body.replyTo === 'string' ? body.replyTo : undefined,
+        isDefault: typeof body.isDefault === 'boolean' ? body.isDefault : undefined,
+        status:
+          body.status === 'disabled' || body.status === 'pending' ? body.status : 'verified',
+        actor: caller.email || caller.uid,
+      });
+      return res.json({ sender });
+    } catch (err: any) {
+      return res.status(400).json({ error: err?.message || 'Failed to save sender identity.' });
+    }
+  });
+
+  app.delete('/api/superadmin/marketing/senders/:id', async (req, res) => {
+    try {
+      const caller = await requireSuperAdminCaller(req, res);
+      if (!caller) return;
+      const id = String(req.params.id || '').trim();
+      if (!isValidMarketingId(id)) return res.status(400).json({ error: 'Invalid sender ID.' });
+      await deleteCloudDoc(MARKETING_COLLECTIONS.senders, id);
+      return res.json({ ok: true });
+    } catch (err: any) {
+      console.error('DELETE /api/superadmin/marketing/senders error:', err);
+      return res.status(500).json({ error: 'Failed to delete sender.' });
+    }
+  });
+
+  app.post('/api/superadmin/marketing/templates', async (req, res) => {
+    try {
+      const caller = await requireSuperAdminCaller(req, res);
+      if (!caller) return;
+      const body = req.body && typeof req.body === 'object' ? req.body : {};
+      const template = await upsertMarketingTemplate({
+        id: typeof body.id === 'string' ? body.id : undefined,
+        name: String(body.name || ''),
+        category: body.category,
+        subject: String(body.subject || ''),
+        preheader: typeof body.preheader === 'string' ? body.preheader : undefined,
+        htmlBody: String(body.htmlBody || ''),
+        textBody: typeof body.textBody === 'string' ? body.textBody : undefined,
+        actor: caller.email || caller.uid,
+      });
+      return res.json({ template });
+    } catch (err: any) {
+      return res.status(400).json({ error: err?.message || 'Failed to save template.' });
+    }
+  });
+
+  app.delete('/api/superadmin/marketing/templates/:id', async (req, res) => {
+    try {
+      const caller = await requireSuperAdminCaller(req, res);
+      if (!caller) return;
+      const id = String(req.params.id || '').trim();
+      if (!isValidMarketingId(id)) return res.status(400).json({ error: 'Invalid template ID.' });
+      await deleteCloudDoc(MARKETING_COLLECTIONS.templates, id);
+      return res.json({ ok: true });
+    } catch (err: any) {
+      console.error('DELETE /api/superadmin/marketing/templates error:', err);
+      return res.status(500).json({ error: 'Failed to delete template.' });
+    }
+  });
+
+  app.post('/api/superadmin/marketing/audience-preview', async (req, res) => {
+    try {
+      const caller = await requireSuperAdminCaller(req, res);
+      if (!caller) return;
+      const body = req.body && typeof req.body === 'object' ? req.body : {};
+      const { preview } = await resolveMarketingAudience({
+        filter: body.segmentFilter || {},
+        lookupEmailVerified: lookupFirebaseEmailVerified,
+      });
+      return res.json(preview);
+    } catch (err: any) {
+      console.error('POST /api/superadmin/marketing/audience-preview error:', err);
+      return res.status(500).json({ error: 'Failed to preview eligible recipients.' });
+    }
+  });
+
+  app.post('/api/superadmin/marketing/campaigns', async (req, res) => {
+    try {
+      const caller = await requireSuperAdminCaller(req, res);
+      if (!caller) return;
+      const body = req.body && typeof req.body === 'object' ? req.body : {};
+      const campaign = await saveMarketingCampaign({
+        id: typeof body.id === 'string' ? body.id : undefined,
+        name: String(body.name || ''),
+        senderId: String(body.senderId || ''),
+        templateId: typeof body.templateId === 'string' ? body.templateId : undefined,
+        contentMode: body.contentMode === 'plain' ? 'plain' : 'rich',
+        subject: String(body.subject || ''),
+        preheader: typeof body.preheader === 'string' ? body.preheader : undefined,
+        htmlBody: String(body.htmlBody || ''),
+        textBody: typeof body.textBody === 'string' ? body.textBody : undefined,
+        segmentFilter: body.segmentFilter || {},
+        schedule: body.schedule || { mode: 'once' },
+        status: body.status === 'scheduled' ? 'scheduled' : 'draft',
+        actor: caller.email || caller.uid,
+      });
+      return res.json({ campaign });
+    } catch (err: any) {
+      return res.status(400).json({ error: err?.message || 'Failed to save campaign.' });
+    }
+  });
+
+  app.post('/api/superadmin/marketing/campaigns/:id/action', async (req, res) => {
+    try {
+      const caller = await requireSuperAdminCaller(req, res);
+      if (!caller) return;
+      const id = String(req.params.id || '').trim();
+      if (!isValidMarketingId(id)) return res.status(400).json({ error: 'Invalid campaign ID.' });
+      const action = String(req.body?.action || '').trim();
+      if (!['pause', 'resume', 'cancel', 'launch_now'].includes(action)) {
+        return res.status(400).json({ error: 'Unsupported campaign action.' });
+      }
+      const campaign = await setMarketingCampaignAction(
+        id,
+        action as 'pause' | 'resume' | 'cancel' | 'launch_now',
+        caller.email || caller.uid,
+        lookupFirebaseEmailVerified,
+        resolveMarketingAppBaseUrl(req)
+      );
+      return res.json({ campaign });
+    } catch (err: any) {
+      return res.status(400).json({ error: err?.message || 'Campaign action failed.' });
+    }
+  });
+
+  app.delete('/api/superadmin/marketing/campaigns/:id', async (req, res) => {
+    try {
+      const caller = await requireSuperAdminCaller(req, res);
+      if (!caller) return;
+      const id = String(req.params.id || '').trim();
+      if (!isValidMarketingId(id)) return res.status(400).json({ error: 'Invalid campaign ID.' });
+      await deleteCloudDoc(MARKETING_COLLECTIONS.campaigns, id);
+      return res.json({ ok: true });
+    } catch (err: any) {
+      console.error('DELETE /api/superadmin/marketing/campaigns error:', err);
+      return res.status(500).json({ error: 'Failed to delete campaign.' });
+    }
+  });
+
+  app.post('/api/superadmin/marketing/test-send', async (req, res) => {
+    try {
+      const caller = await requireSuperAdminCaller(req, res);
+      if (!caller) return;
+      const body = req.body && typeof req.body === 'object' ? req.body : {};
+      const result = await sendMarketingTestEmail({
+        toEmail: caller.email,
+        senderId: String(body.senderId || ''),
+        subject: String(body.subject || ''),
+        preheader: typeof body.preheader === 'string' ? body.preheader : undefined,
+        htmlBody: String(body.htmlBody || ''),
+        textBody: typeof body.textBody === 'string' ? body.textBody : undefined,
+        contentMode: body.contentMode === 'plain' ? 'plain' : 'rich',
+        appBaseUrl: resolveMarketingAppBaseUrl(req),
+      });
+      return res.json(result);
+    } catch (err: any) {
+      return res.status(400).json({ error: err?.message || 'Failed to send test email.' });
+    }
+  });
+
+  app.get('/api/superadmin/marketing/jobs', async (req, res) => {
+    try {
+      const caller = await requireSuperAdminCaller(req, res);
+      if (!caller) return;
+      const runId = typeof req.query.runId === 'string' ? req.query.runId.trim() : undefined;
+      const campaignId =
+        typeof req.query.campaignId === 'string' ? req.query.campaignId.trim() : undefined;
+      const status = typeof req.query.status === 'string' ? req.query.status.trim() : undefined;
+      const limit = Number(req.query.limit) || 100;
+      const [jobs, runs] = await Promise.all([
+        listMarketingJobs({ runId, campaignId, status, limit }),
+        listMarketingRuns(campaignId, 40),
+      ]);
+      return res.json({ jobs, runs });
+    } catch (err: any) {
+      console.error('GET /api/superadmin/marketing/jobs error:', err);
+      return res.status(500).json({ error: 'Failed to load campaign logs.' });
+    }
+  });
+
+  app.post('/api/superadmin/marketing/suppressions', async (req, res) => {
+    try {
+      const caller = await requireSuperAdminCaller(req, res);
+      if (!caller) return;
+      const body = req.body && typeof req.body === 'object' ? req.body : {};
+      const suppression = await addMarketingSuppression({
+        email: String(body.email || ''),
+        reason:
+          body.reason === 'unsubscribe' ||
+          body.reason === 'hard_bounce' ||
+          body.reason === 'complaint'
+            ? body.reason
+            : 'admin_block',
+        note: typeof body.note === 'string' ? body.note : `Added by ${caller.email || caller.uid}`,
+      });
+      return res.json({ suppression });
+    } catch (err: any) {
+      return res.status(400).json({ error: err?.message || 'Failed to add suppression.' });
+    }
+  });
+
+  app.delete('/api/superadmin/marketing/suppressions/:id', async (req, res) => {
+    try {
+      const caller = await requireSuperAdminCaller(req, res);
+      if (!caller) return;
+      const ok = await removeMarketingSuppression(String(req.params.id || ''));
+      return res.json({ ok });
+    } catch (err: any) {
+      console.error('DELETE /api/superadmin/marketing/suppressions error:', err);
+      return res.status(500).json({ error: 'Failed to remove suppression.' });
+    }
+  });
+
+  // Public signed one-click unsubscribe (browser link + RFC 8058 mail client POST)
+  const renderUnsubPage = (title: string, message: string, ok: boolean): string =>
+    `<!doctype html><html lang="en"><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width,initial-scale=1" /><title>${escapeUnsubPageHtml(title)}</title></head>` +
+    `<body style="margin:0;padding:40px 16px;background:#f8fafc;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;color:#0f172a;">` +
+    `<div style="max-width:460px;margin:0 auto;background:#fff;border:1px solid #e2e8f0;border-radius:12px;padding:28px;text-align:center;">` +
+    `<div style="font-size:13px;font-weight:700;letter-spacing:0.04em;text-transform:uppercase;color:${ok ? '#059669' : '#dc2626'};margin-bottom:8px;">${ok ? 'Preference Updated' : 'Invalid Link'}</div>` +
+    `<h1 style="font-size:20px;margin:0 0 10px;color:#132c54;">${escapeUnsubPageHtml(title)}</h1>` +
+    `<p style="font-size:14px;line-height:1.5;color:#475569;margin:0;">${escapeUnsubPageHtml(message)}</p>` +
+    `</div></body></html>`;
+
+  app.get('/api/marketing/unsubscribe', async (req, res) => {
+    const token = String(req.query.token || '').trim();
+    const verified = await verifyUnsubscribeToken(token);
+    if (!verified.valid || !verified.email) {
+      return res
+        .status(400)
+        .type('html')
+        .send(
+          renderUnsubPage(
+            'Unable to verify unsubscribe link',
+            'This link is invalid or malformed. Reply to any campaign email and we will remove you manually.',
+            false
+          )
+        );
+    }
+    await addMarketingSuppression({
+      email: verified.email,
+      reason: 'unsubscribe',
+      sourceCampaignId: verified.campaignId,
+      note: 'One-click unsubscribe link',
+    });
+    return res
+      .status(200)
+      .type('html')
+      .send(
+        renderUnsubPage(
+          'You are unsubscribed',
+          `${verified.email} will no longer receive marketing updates from SokoPoS. Security codes, receipts, and subscription alerts are unaffected.`,
+          true
+        )
+      );
+  });
+
+  app.post('/api/marketing/unsubscribe', async (req, res) => {
+    const token = String(req.query.token || req.body?.token || '').trim();
+    const verified = await verifyUnsubscribeToken(token);
+    if (!verified.valid || !verified.email) {
+      return res.status(400).json({ ok: false, error: 'Invalid unsubscribe token.' });
+    }
+    await addMarketingSuppression({
+      email: verified.email,
+      reason: 'unsubscribe',
+      sourceCampaignId: verified.campaignId,
+      note: 'RFC 8058 one-click unsubscribe POST',
+    });
+    return res.status(200).json({ ok: true });
+  });
+
+  // Resend / Svix Webhook endpoint (verifies rawBody HMAC signature)
+  app.post('/api/webhooks/resend', async (req, res) => {
+    try {
+      const secret = (process.env.RESEND_WEBHOOK_SECRET || '').trim();
+      if (!secret) {
+        return res.status(503).json({ error: 'RESEND_WEBHOOK_SECRET is not configured.' });
+      }
+      const rawBody =
+        typeof (req as any).rawBody === 'string'
+          ? (req as any).rawBody
+          : JSON.stringify(req.body || {});
+      const svixId = String(req.headers['svix-id'] || '').trim();
+      const svixTimestamp = String(req.headers['svix-timestamp'] || '').trim();
+      const svixSignature = String(req.headers['svix-signature'] || '').trim();
+
+      const valid = verifyResendSvixSignature({
+        rawBody,
+        svixId,
+        svixTimestamp,
+        svixSignature,
+      });
+      if (!valid) {
+        return res.status(401).json({ error: 'Invalid webhook signature.' });
+      }
+
+      const result = await handleResendWebhookEvent({
+        svixId,
+        payload: req.body || {},
+      });
+      return res.status(200).json(result);
+    } catch (err: any) {
+      console.error('POST /api/webhooks/resend error:', err);
+      return res.status(500).json({ error: 'Webhook processing failed.' });
     }
   });
 

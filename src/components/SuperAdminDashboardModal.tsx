@@ -28,6 +28,7 @@ import {
   Download,
   KeyRound,
   Star,
+  Megaphone,
 } from 'lucide-react';
 import { usePos } from '../context/PosContext';
 import { triggerCsvDownload } from '../utils/inventoryCsv';
@@ -44,6 +45,7 @@ import { SuperAdminBrandingTab } from './superadmin/SuperAdminBrandingTab';
 import { SuperAdminReconciliationTab } from './superadmin/SuperAdminReconciliationTab';
 import { SuperAdminEtimsOutboxTab } from './superadmin/SuperAdminEtimsOutboxTab';
 import { SuperAdminAccountSecurityTab } from './superadmin/SuperAdminAccountSecurityTab';
+import { SuperAdminMarketingTab } from './superadmin/SuperAdminMarketingTab';
 import { PackageTierId } from '../types/pricing';
 import { normalizePlanTier } from '../utils/subscriptionEntitlements';
 import {
@@ -81,6 +83,7 @@ export type SuperAdminTabId =
   | 'branding'
   | 'security'
   | 'affiliates'
+  | 'marketing'
   | 'traffic';
 
 interface SuperAdminDashboardModalProps {
@@ -116,6 +119,7 @@ const ADMIN_NAV_GROUPS: Array<{
     items: [
       { id: 'pricing', domId: 'superadmin-tab-pricing-btn', label: 'Pricing Tiers', group: 'Commercial & Growth', icon: Tag },
       { id: 'affiliates', domId: 'superadmin-tab-affiliates-btn', label: 'Affiliates & Payouts', group: 'Commercial & Growth', icon: TrendingUp, restricted: true },
+      { id: 'marketing', domId: 'superadmin-tab-marketing-btn', label: 'Marketing Campaigns', group: 'Commercial & Growth', icon: Megaphone, restricted: true },
       { id: 'traffic', domId: 'superadmin-tab-traffic-btn', label: 'Traffic & Telemetry', group: 'Commercial & Growth', icon: Activity, restricted: true },
     ],
   },
@@ -176,6 +180,7 @@ export const SuperAdminDashboardModal: React.FC<SuperAdminDashboardModalProps> =
     tab === 'reconciliation' ||
     tab === 'etims' ||
     tab === 'affiliates' ||
+    tab === 'marketing' ||
     tab === 'traffic';
 
   const [activeTab, setActiveTab] = useState<SuperAdminTabId>(
@@ -3041,6 +3046,11 @@ export const SuperAdminDashboardModal: React.FC<SuperAdminDashboardModalProps> =
             {/* TAB 7: AFFILIATES & PAYOUTS (Restricted)                       */}
             {/* ============================================================== */}
             {activeTab === 'affiliates' && isSuperAdminUser && <SuperAdminAffiliatesTab />}
+
+            {/* ============================================================== */}
+            {/* TAB 7B: MARKETING CAMPAIGNS (Restricted)                       */}
+            {/* ============================================================== */}
+            {activeTab === 'marketing' && isSuperAdminUser && <SuperAdminMarketingTab />}
 
             {/* ============================================================== */}
             {/* TAB 8: TRAFFIC & TELEMETRY (Restricted)                        */}

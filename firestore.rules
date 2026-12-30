@@ -2644,5 +2644,38 @@ service cloud.firestore {
     match /owner_pin_audit_logs/{docId} {
       allow read, write: if false;
     }
+
+    // Marketing Automation (Server-Only; accessed via authenticated Super Admin backend routes)
+    match /marketing_senders/{docId} {
+      allow read, write: if false;
+    }
+
+    match /marketing_templates/{docId} {
+      allow read, write: if false;
+    }
+
+    match /marketing_campaigns/{docId} {
+      allow read, write: if false;
+    }
+
+    match /marketing_campaign_runs/{docId} {
+      allow read, write: if false;
+    }
+
+    match /marketing_send_jobs/{docId} {
+      allow read, write: if false;
+    }
+
+    match /marketing_suppressions/{docId} {
+      allow read, write: if false;
+    }
+
+    match /marketing_webhook_events/{docId} {
+      allow read, write: if false;
+    }
+
+    match /marketing_soft_bounces/{docId} {
+      allow read, write: if false;
+    }
   }
 }
