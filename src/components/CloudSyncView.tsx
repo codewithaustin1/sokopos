@@ -22,6 +22,7 @@ import {
 import { usePos } from '../context/PosContext';
 import { OutboxMutationEntry } from '../types/storage';
 import { OutboxPayloadDrawer } from './cloud-sync/OutboxPayloadDrawer';
+import { R2TenantBackupPanel } from './cloud-sync/R2TenantBackupPanel';
 import { ResilienceSyncBanner } from './common/ResilienceSyncBanner';
 import { isSuperAdminEmail } from '../data/initialData';
 import { calculatePerpetualMaintenanceKes } from '../types/pricing';
@@ -658,6 +659,9 @@ export const CloudSyncView: React.FC = () => {
             </>
           )}
         </section>
+
+        {/* Section 1B: Off-Google Cloud Backups (Cloudflare R2) */}
+        <R2TenantBackupPanel />
 
         {/* Section 2: OPFS Binary Snapshot Vault */}
         <section className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 overflow-hidden">

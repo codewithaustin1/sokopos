@@ -9,6 +9,7 @@ import {
   Mail,
   MessageSquare,
   Loader2,
+  Download,
 } from 'lucide-react';
 import { ShiftSession } from '../types';
 import { usePos } from '../context/PosContext';
@@ -17,6 +18,12 @@ import {
   buildShiftSummarySnapshotFromShift,
   buildWhatsAppShareUrl,
 } from '../utils/shiftSummaryFormatter';
+import { generateShiftSlipPdfAsync } from '../utils/shiftSlipPdfGenerator';
+import { printPdfBlob } from '../utils/pdfPrintHelper';
+import { extractLogoDataUrlFromElement } from '../utils/receiptLayout';
+import { BUNDLED_STATIC_LOGO_PATH, readCachedTenantLogo } from '../lib/r2StorageService';
+import { useCachedBrandingAsset } from '../hooks/useCachedBrandingAsset';
+import { isDemoBusinessId } from '../lib/firestoreService';
 
 interface ShiftReconciliationSlipModalProps {
   shift: ShiftSession | null;
@@ -42,9 +49,24 @@ export const ShiftReconciliationSlipModal: React.FC<ShiftReconciliationSlipModal
     can,
     isSuperAdmin,
     showToast,
+    receiptFormat,
   } = usePos();
   const printRef = useRef<HTMLDivElement>(null);
+  const logoImgRef = useRef<HTMLImageElement | null>(null);
   const [isSendingEmail, setIsSendingEmail] = useState(false);
+  const [isPreparingPdfPrint, setIsPreparingPdfPrint] = useState(false);
+  const [isDownloadingPdf, setIsDownloadingPdf] = useState(false);
+
+  const cachedTenantLogo =
+    currentBusiness?.id && !isDemoBusinessId(currentBusiness.id)
+      ? readCachedTenantLogo(currentBusiness.id)
+      : null;
+  const slipLogoSource =
+    currentBusiness?.brandingSettings?.logoUrl ||
+    cachedTenantLogo?.url ||
+    currentBusiness?.brandingSettings?.logoBase64 ||
+    null;
+  const resolvedSlipLogo = useCachedBrandingAsset(slipLogoSource, BUNDLED_STATIC_LOGO_PATH);
 
   useEffect(() => {
     if (isOpen) {
@@ -148,8 +170,68 @@ export const ShiftReconciliationSlipModal: React.FC<ShiftReconciliationSlipModal
     }
   };
 
-  const handlePrint = () => {
-    window.print();
+  const buildShiftSlipPdf = async () => {
+    if (!activeShift) return null;
+    return generateShiftSlipPdfAsync({
+      shift: activeShift,
+      location: currentLocation,
+      businessName: currentBusiness?.name || 'SokoPoS Store',
+      businessPhone: currentBusiness?.phone,
+      businessTaxNumber: currentBusiness?.taxNumber,
+      hardwareSettings: currentBusiness?.hardwareSettings,
+      receiptFormat: receiptFormat || '80mm',
+      isMidShiftXReport,
+      logoImage: extractLogoDataUrlFromElement(logoImgRef.current),
+    });
+  };
+
+  const handlePrint = async () => {
+    if (!activeShift || isPreparingPdfPrint) return;
+    setIsPreparingPdfPrint(true);
+    try {
+      const pdf = await buildShiftSlipPdf();
+      if (!pdf) return;
+      const result = await printPdfBlob({
+        blob: pdf.blob,
+        url: pdf.url,
+        fileName: pdf.fileName,
+      });
+      if (result.status === 'fallback_download') {
+        showToast(
+          `Direct PDF print was blocked by the browser. Downloaded ${pdf.fileName} with identical thermal formatting.`,
+          'info'
+        );
+      }
+      setTimeout(() => URL.revokeObjectURL(pdf.url), 65_000);
+    } catch (err) {
+      console.warn('Shift slip PDF print error:', err);
+      showToast('Could not prepare shift slip PDF for printing.', 'error');
+    } finally {
+      setIsPreparingPdfPrint(false);
+    }
+  };
+
+  const handleDownloadPdf = async () => {
+    if (!activeShift || isDownloadingPdf) return;
+    setIsDownloadingPdf(true);
+    try {
+      const pdf = await buildShiftSlipPdf();
+      if (!pdf) return;
+      const link = document.createElement('a');
+      link.href = pdf.url;
+      link.download = pdf.fileName;
+      link.rel = 'noopener';
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      setTimeout(() => URL.revokeObjectURL(pdf.url), 10_000);
+      showToast(`Downloaded ${pdf.fileName}`, 'success');
+    } catch (err) {
+      console.warn('Shift slip PDF download error:', err);
+      showToast('Could not generate shift slip PDF.', 'error');
+    } finally {
+      setIsDownloadingPdf(false);
+    }
   };
 
   const handleCopy = () => {
@@ -226,6 +308,16 @@ Total Transactions:       ${activeShift.transactionCount}
             >
               {/* Header */}
               <div className="text-center pb-3 border-b border-dashed border-slate-300">
+                {resolvedSlipLogo.src && (
+                  <img
+                    ref={logoImgRef}
+                    src={resolvedSlipLogo.src}
+                    onError={resolvedSlipLogo.handleImageError}
+                    alt=""
+                    crossOrigin="anonymous"
+                    className="hidden"
+                  />
+                )}
                 <h2 className="text-base font-black tracking-tight font-sans text-slate-950">
                   {currentBusiness?.name || 'SokoPoS Horizon'}
                 </h2>
@@ -555,31 +647,51 @@ Total Transactions:       ${activeShift.transactionCount}
               )}
             </div>
 
-            <div className="flex items-center justify-between gap-2">
-              <button
-                type="button"
-                onClick={handleCopy}
-                className="inline-flex items-center gap-1.5 px-3 py-2 min-h-[40px] rounded-xl text-xs font-bold text-slate-700 bg-slate-100 hover:bg-slate-200 transition cursor-pointer"
-              >
-                <Copy className="w-3.5 h-3.5" />
-                <span>Copy Text</span>
-              </button>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={handleCopy}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 min-h-[40px] rounded-xl text-xs font-bold text-slate-700 bg-slate-100 hover:bg-slate-200 transition cursor-pointer"
+                >
+                  <Copy className="w-3.5 h-3.5" />
+                  <span>Copy</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleDownloadPdf}
+                  disabled={isDownloadingPdf}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 min-h-[40px] rounded-xl text-xs font-bold text-slate-700 bg-slate-100 hover:bg-slate-200 transition cursor-pointer disabled:opacity-50"
+                >
+                  {isDownloadingPdf ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Download className="w-3.5 h-3.5" />
+                  )}
+                  <span>PDF</span>
+                </button>
+              </div>
 
               <div className="flex items-center gap-2">
                 <button
                   type="button"
                   onClick={onClose}
-                  className="px-4 py-2 min-h-[40px] rounded-xl text-xs font-bold text-slate-600 hover:bg-slate-100 transition cursor-pointer"
+                  className="px-3.5 py-2 min-h-[40px] rounded-xl text-xs font-bold text-slate-600 hover:bg-slate-100 transition cursor-pointer"
                 >
                   Done
                 </button>
                 <button
                   type="button"
                   onClick={handlePrint}
-                  className="inline-flex items-center gap-1.5 px-4 py-2 min-h-[40px] rounded-xl text-xs font-bold text-white bg-blue-600 hover:bg-blue-700 shadow-xs transition cursor-pointer"
+                  disabled={isPreparingPdfPrint}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 min-h-[40px] rounded-xl text-xs font-bold text-white bg-blue-600 hover:bg-blue-700 shadow-xs transition cursor-pointer disabled:opacity-50"
                 >
-                  <Printer className="w-4 h-4" />
-                  <span>Print Slip</span>
+                  {isPreparingPdfPrint ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <Printer className="w-4 h-4" />
+                  )}
+                  <span>{isPreparingPdfPrint ? 'Preparing...' : 'Print Slip'}</span>
                 </button>
               </div>
             </div>

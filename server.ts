@@ -46,6 +46,13 @@ import {
   uploadImageToR2,
 } from './src/server/r2Storage';
 import {
+  deleteTenantSnapshotFromR2,
+  listTenantSnapshotsFromR2,
+  readTenantSnapshotFromR2,
+  sanitizeSnapshotIdForR2,
+  saveTenantSnapshotToR2,
+} from './src/server/r2TenantSnapshot';
+import {
   ALLOWED_AVATAR_COLOR_CLASSES,
   DEFAULT_AVATAR_COLOR,
   sanitizeDisplayName,
@@ -24052,6 +24059,156 @@ Extract:
       return res.status(500).json({
         ok: false,
         error: err?.message || 'Failed to store purged sales backup in Cloudflare R2.',
+      });
+    }
+  });
+
+  // Private Off-Google Tenant Full Snapshots ({businessId}/tenant-snapshots/{snapshotId}.json + index.json)
+  app.get('/api/storage/tenant-snapshot', r2StorageLimiter, async (req, res) => {
+    try {
+      const caller = await requireVerifiedCaller(req, res);
+      if (!caller) return;
+
+      const businessId = String(req.query?.businessId || '').trim();
+      try {
+        sanitizeBusinessIdForR2(businessId);
+      } catch (err: any) {
+        return res.status(400).json({ ok: false, error: err?.message || 'Invalid businessId.' });
+      }
+
+      const access = await verifyTenantCallerAccess(caller, businessId, true, [
+        'business_owner',
+        'super_admin',
+      ]);
+      if (!access.allowed) {
+        return res.status(403).json({
+          ok: false,
+          error: 'Only store owners or Super Admin can access full tenant cloud snapshots.',
+        });
+      }
+
+      const snapshotId = String(req.query?.snapshotId || '').trim();
+      if (snapshotId) {
+        try {
+          sanitizeSnapshotIdForR2(snapshotId);
+        } catch (err: any) {
+          return res.status(400).json({ ok: false, error: err?.message || 'Invalid snapshotId.' });
+        }
+        const result = await readTenantSnapshotFromR2(businessId, snapshotId);
+        if (!result.configured) {
+          return res.json({ ok: true, configured: false, archive: null });
+        }
+        if (!result.archive) {
+          return res.status(404).json({ ok: false, error: 'Tenant snapshot not found in R2.' });
+        }
+        return res.json({ ok: true, configured: true, archive: result.archive });
+      }
+
+      const listRes = await listTenantSnapshotsFromR2(businessId);
+      return res.json({ ok: true, configured: listRes.configured, snapshots: listRes.snapshots });
+    } catch (err: any) {
+      return res.status(500).json({
+        ok: false,
+        error: err?.message || 'Failed to read tenant snapshots from Cloudflare R2.',
+      });
+    }
+  });
+
+  app.post('/api/storage/tenant-snapshot', r2StorageLimiter, async (req, res) => {
+    try {
+      const caller = await requireVerifiedCaller(req, res);
+      if (!caller) return;
+
+      const r2Config = getR2ConfigStatus();
+      if (!r2Config.configured) {
+        return res.status(503).json({
+          ok: false,
+          code: 'R2_NOT_CONFIGURED',
+          error: `Cloudflare R2 storage is not configured (${r2Config.missingVars.join(', ')}).`,
+        });
+      }
+
+      const businessId = String(req.body?.businessId || '').trim();
+      try {
+        sanitizeBusinessIdForR2(businessId);
+      } catch (err: any) {
+        return res.status(400).json({ ok: false, error: err?.message || 'Invalid businessId.' });
+      }
+
+      const trigger = req.body?.trigger === 'shift_close' ? 'shift_close' : req.body?.trigger === 'pre_restore' ? 'pre_restore' : 'manual';
+      const allowedRoles =
+        trigger === 'shift_close'
+          ? ['business_owner', 'manager', 'cashier', 'super_admin']
+          : ['business_owner', 'super_admin'];
+
+      const access = await verifyTenantCallerAccess(caller, businessId, true, allowedRoles);
+      if (!access.allowed) {
+        return res.status(403).json({
+          ok: false,
+          error: 'Only store owners or Super Admin can create manual tenant cloud backups.',
+        });
+      }
+
+      const rawData =
+        req.body?.data && typeof req.body.data === 'object' ? (req.body.data as Record<string, any>) : null;
+      if (!rawData) {
+        return res.status(400).json({ ok: false, error: 'Snapshot data payload is required.' });
+      }
+
+      const saved = await saveTenantSnapshotToR2({
+        businessId,
+        businessName: String(req.body?.businessName || businessId),
+        createdByEmail: caller.email || '',
+        createdByName: String(req.body?.createdByName || caller.email || 'Store Owner'),
+        trigger,
+        rawData,
+      });
+
+      return res.json({
+        ok: true,
+        summary: saved.summary,
+        objectKey: saved.objectKey,
+        bytes: saved.bytes,
+      });
+    } catch (err: any) {
+      return res.status(500).json({
+        ok: false,
+        error: err?.message || 'Failed to save tenant snapshot to Cloudflare R2.',
+      });
+    }
+  });
+
+  app.delete('/api/storage/tenant-snapshot', r2StorageLimiter, async (req, res) => {
+    try {
+      const caller = await requireVerifiedCaller(req, res);
+      if (!caller) return;
+
+      const businessId = String(req.query?.businessId || req.body?.businessId || '').trim();
+      const snapshotId = String(req.query?.snapshotId || req.body?.snapshotId || '').trim();
+      try {
+        sanitizeBusinessIdForR2(businessId);
+        sanitizeSnapshotIdForR2(snapshotId);
+      } catch (err: any) {
+        return res.status(400).json({ ok: false, error: err?.message || 'Invalid businessId or snapshotId.' });
+      }
+
+      const access = await verifyTenantCallerAccess(caller, businessId, true, [
+        'business_owner',
+        'super_admin',
+      ]);
+      if (!access.allowed) {
+        return res.status(403).json({
+          ok: false,
+          error: 'Only store owners or Super Admin can delete tenant cloud snapshots.',
+        });
+      }
+
+      const deleted = await deleteTenantSnapshotFromR2(businessId, snapshotId);
+      return res.json({ ok: true, deletedId: deleted.deletedId });
+    } catch (err: any) {
+      return res.status(500).json({
+        ok: false,
+        error: err?.message || 'Failed to delete tenant snapshot from Cloudflare R2.',
       });
     }
   });

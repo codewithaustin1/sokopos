@@ -479,6 +479,17 @@ import {
   exportFullStoreArchive,
   isOpfsSupported,
 } from '../lib/opfsArchive';
+import {
+  buildTenantSnapshotPayload,
+  createTenantR2Snapshot,
+} from '../lib/tenantSnapshotService';
+import type {
+  TenantR2SnapshotArchive,
+  TenantR2SnapshotData,
+  TenantR2SnapshotSummary,
+  TenantR2SnapshotTrigger,
+  TenantSnapshotMergeDiff,
+} from '../types/storage';
 import { buildDailyRollupsFromData, makeTargetDocId } from '../utils/biEngine';
 import {
   hashPinOnServer,
@@ -1312,6 +1323,14 @@ interface PosContextType {
   }>;
   downloadOpfsArchive: (fileName: string) => Promise<boolean>;
   exportFullLocalStore: () => Promise<void>;
+  getCurrentTenantSnapshotData: () => TenantR2SnapshotData;
+  createTenantCloudSnapshot: (
+    trigger?: TenantR2SnapshotTrigger,
+    options?: { silent?: boolean; shiftsOverride?: ShiftSession[] }
+  ) => Promise<{ ok: boolean; summary?: TenantR2SnapshotSummary; error?: string }>;
+  restoreTenantCloudSnapshotMerge: (
+    archive: TenantR2SnapshotArchive
+  ) => Promise<{ ok: boolean; diff?: TenantSnapshotMergeDiff; preRestoreSnapshotId?: string; error?: string }>;
 
   // Firestore Row-Level Security Scoped Database
   firestoreDbId: string;
@@ -16041,6 +16060,32 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         });
       }
 
+      // Automatic non-blocking off-Google Cloudflare R2 snapshot on Shift Close
+      if (isOnline && auth.currentUser && !isDemoBusinessId(activeBusinessId)) {
+        const shiftClosePayload = buildTenantSnapshotPayload({
+          businessId: activeBusinessId,
+          business: (businesses.find((b) => b.id === activeBusinessId) || null) as Record<string, any> | null,
+          products: allProducts as Record<string, any>[],
+          categories: allCategories as Record<string, any>[],
+          locations: allLocations as Record<string, any>[],
+          systemUsers: allSystemUsers as Record<string, any>[],
+          customers: allCustomers as Record<string, any>[],
+          suppliers: allSuppliers as Record<string, any>[],
+          transactions: allTransactions as Record<string, any>[],
+          shifts: updatedShiftsSnapshot as Record<string, any>[],
+          biRollups: allAnalyticsRollups as Record<string, any>[],
+          biTargets: allAnalyticsTargets as Record<string, any>[],
+          biSavedViews: allAnalyticsSavedViews as Record<string, any>[],
+        });
+        void createTenantR2Snapshot({
+          businessId: activeBusinessId,
+          businessName: currentBusiness?.name || activeBusinessId,
+          createdByName: currentUser?.name || currentCashier?.name || 'Cashier',
+          trigger: 'shift_close',
+          data: shiftClosePayload,
+        }).catch(() => {});
+      }
+
       return closedShift;
     },
     [
@@ -17131,6 +17176,355 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       return ok;
     },
     [showToast]
+  );
+
+  const getCurrentTenantSnapshotData = useCallback((): TenantR2SnapshotData => {
+    return buildTenantSnapshotPayload({
+      businessId: activeBusinessId,
+      business: (businesses.find((b) => b.id === activeBusinessId) || null) as Record<string, any> | null,
+      products: allProducts as Record<string, any>[],
+      categories: allCategories as Record<string, any>[],
+      locations: allLocations as Record<string, any>[],
+      systemUsers: allSystemUsers as Record<string, any>[],
+      customers: allCustomers as Record<string, any>[],
+      suppliers: allSuppliers as Record<string, any>[],
+      transactions: allTransactions as Record<string, any>[],
+      shifts: allShifts as Record<string, any>[],
+      biRollups: allAnalyticsRollups as Record<string, any>[],
+      biTargets: allAnalyticsTargets as Record<string, any>[],
+      biSavedViews: allAnalyticsSavedViews as Record<string, any>[],
+    });
+  }, [
+    activeBusinessId,
+    businesses,
+    allProducts,
+    allCategories,
+    allLocations,
+    allSystemUsers,
+    allCustomers,
+    allSuppliers,
+    allTransactions,
+    allShifts,
+    allAnalyticsRollups,
+    allAnalyticsTargets,
+    allAnalyticsSavedViews,
+  ]);
+
+  const createTenantCloudSnapshot = useCallback(
+    async (
+      trigger: TenantR2SnapshotTrigger = 'manual',
+      options?: { silent?: boolean; shiftsOverride?: ShiftSession[] }
+    ): Promise<{ ok: boolean; summary?: TenantR2SnapshotSummary; error?: string }> => {
+      if (!activeBusinessId || isDemoBusinessId(activeBusinessId)) {
+        return { ok: false, error: 'Cloud R2 backups are disabled in demo mode.' };
+      }
+      if (!isOnline) {
+        const msg = 'Connect to the internet to save a cloud backup to Cloudflare R2.';
+        if (!options?.silent) showToast(msg, 'warning');
+        return { ok: false, error: msg };
+      }
+      if (!auth.currentUser) {
+        const msg = 'Sign in with your verified owner account to save cloud backups.';
+        if (!options?.silent) showToast(msg, 'warning');
+        return { ok: false, error: msg };
+      }
+
+      const payload = buildTenantSnapshotPayload({
+        businessId: activeBusinessId,
+        business: (businesses.find((b) => b.id === activeBusinessId) || null) as Record<string, any> | null,
+        products: allProducts as Record<string, any>[],
+        categories: allCategories as Record<string, any>[],
+        locations: allLocations as Record<string, any>[],
+        systemUsers: allSystemUsers as Record<string, any>[],
+        customers: allCustomers as Record<string, any>[],
+        suppliers: allSuppliers as Record<string, any>[],
+        transactions: allTransactions as Record<string, any>[],
+        shifts: (options?.shiftsOverride || allShifts) as Record<string, any>[],
+        biRollups: allAnalyticsRollups as Record<string, any>[],
+        biTargets: allAnalyticsTargets as Record<string, any>[],
+        biSavedViews: allAnalyticsSavedViews as Record<string, any>[],
+      });
+
+      const res = await createTenantR2Snapshot({
+        businessId: activeBusinessId,
+        businessName: currentBusiness?.name || activeBusinessId,
+        createdByName: currentUser?.name || currentCashier?.name || 'Store Owner',
+        trigger,
+        data: payload,
+      });
+
+      if (res.ok && res.summary) {
+        if (!options?.silent) {
+          soundFx.playSuccess();
+          showToast(
+            `Cloud backup saved to R2 (${res.summary.counts.products} SKUs, ${res.summary.counts.transactions} sales).`,
+            'success'
+          );
+        }
+      } else if (!options?.silent) {
+        showToast(res.error || 'Could not save cloud backup to R2.', 'error');
+      }
+      return res;
+    },
+    [
+      activeBusinessId,
+      isOnline,
+      businesses,
+      allProducts,
+      allCategories,
+      allLocations,
+      allSystemUsers,
+      allCustomers,
+      allSuppliers,
+      allTransactions,
+      allShifts,
+      allAnalyticsRollups,
+      allAnalyticsTargets,
+      allAnalyticsSavedViews,
+      currentBusiness?.name,
+      currentUser?.name,
+      currentCashier?.name,
+      showToast,
+    ]
+  );
+
+  const restoreTenantCloudSnapshotMerge = useCallback(
+    async (
+      archive: TenantR2SnapshotArchive
+    ): Promise<{ ok: boolean; diff?: TenantSnapshotMergeDiff; preRestoreSnapshotId?: string; error?: string }> => {
+      if (!activeBusinessId || isDemoBusinessId(activeBusinessId)) {
+        return { ok: false, error: 'Snapshot restore is unavailable in demo mode.' };
+      }
+      if (!archive || archive.businessId !== activeBusinessId) {
+        return { ok: false, error: 'Snapshot belongs to a different store and cannot be restored here.' };
+      }
+
+      // 1. Automatic pre-restore safety snapshot to R2 before merging any records
+      const safetyRes = await createTenantCloudSnapshot('pre_restore', { silent: true });
+      if (!safetyRes.ok) {
+        return {
+          ok: false,
+          error: `Could not create pre-restore safety backup: ${safetyRes.error || 'R2 unavailable'}. Restore aborted safely.`,
+        };
+      }
+
+      const incoming = archive.data;
+      const mergeMissing = <T extends { id: string; businessId?: string }>(
+        currentList: T[],
+        incomingList: Record<string, any>[]
+      ): { next: T[]; added: T[]; keptExisting: number } => {
+        const existingIds = new Set(currentList.map((r) => String(r.id)));
+        const added: T[] = [];
+        let keptExisting = 0;
+        for (const raw of Array.isArray(incomingList) ? incomingList : []) {
+          const id = String(raw?.id || '').trim();
+          if (!id) continue;
+          if (raw.businessId && raw.businessId !== activeBusinessId) continue;
+          if (existingIds.has(id)) {
+            keptExisting += 1;
+            continue;
+          }
+          added.push({ ...(raw as any), id, businessId: activeBusinessId } as T);
+          existingIds.add(id);
+        }
+        return { next: added.length > 0 ? [...currentList, ...added] : currentList, added, keptExisting };
+      };
+
+      const mProducts = mergeMissing(allProducts, incoming.products);
+      const mCategories = mergeMissing(allCategories, incoming.categories);
+      const mLocations = mergeMissing(allLocations, incoming.locations);
+      const mUsers = mergeMissing(allSystemUsers, incoming.systemUsers);
+      const mCustomers = mergeMissing(allCustomers, incoming.customers);
+      const mSuppliers = mergeMissing(allSuppliers, incoming.suppliers);
+      const mTransactions = mergeMissing(allTransactions, incoming.transactions);
+      const mShifts = mergeMissing(allShifts, incoming.shifts);
+      const mRollups = mergeMissing(allAnalyticsRollups, incoming.biRollups);
+      const mTargets = mergeMissing(allAnalyticsTargets, incoming.biTargets);
+      const mSavedViews = mergeMissing(allAnalyticsSavedViews, incoming.biSavedViews);
+
+      // Ensure restored missing staff accounts never carry legacy/blank plaintext PINs
+      const sanitizedUsersAdded = mUsers.added.map((u) => ({
+        ...u,
+        pin: PROTECTED_PIN_MASK,
+      }));
+      const nextUsersList =
+        sanitizedUsersAdded.length > 0
+          ? [...allSystemUsers, ...sanitizedUsersAdded]
+          : allSystemUsers;
+
+      if (mProducts.added.length > 0) setAllProducts(mProducts.next);
+      if (mCategories.added.length > 0) setAllCategories(mCategories.next);
+      if (mLocations.added.length > 0) setAllLocations(mLocations.next);
+      if (sanitizedUsersAdded.length > 0) setAllSystemUsers(nextUsersList);
+      if (mCustomers.added.length > 0) setAllCustomers(mCustomers.next);
+      if (mSuppliers.added.length > 0) setAllSuppliers(mSuppliers.next);
+      if (mTransactions.added.length > 0) setAllTransactions(mTransactions.next);
+      if (mShifts.added.length > 0) setAllShifts(mShifts.next);
+      if (mRollups.added.length > 0) setAllAnalyticsRollups(mRollups.next);
+      if (mTargets.added.length > 0) setAllAnalyticsTargets(mTargets.next);
+      if (mSavedViews.added.length > 0) setAllAnalyticsSavedViews(mSavedViews.next);
+
+      // Enqueue missing records to durable sync outbox so they propagate back to Firestore safely
+      const nowIso = new Date().toISOString();
+      const nowMs = Date.now();
+      const outboxEntries: any[] = [];
+      const pushOutbox = (collectionName: string, items: any[], labelPrefix: string) => {
+        for (const rec of items) {
+          outboxEntries.push({
+            id: `restore_${collectionName}_${rec.id}_${nowMs}`,
+            businessId: activeBusinessId,
+            collectionName,
+            docId: String(rec.id),
+            operation: 'upsert',
+            payload: { ...rec, businessId: activeBusinessId, updatedAt: rec.updatedAt || nowIso },
+            status: 'pending',
+            attempts: 0,
+            maxAttempts: 5,
+            createdAt: nowIso,
+            updatedAt: nowIso,
+            nextRetryAt: nowMs,
+            label: `${labelPrefix}: ${rec.name || rec.receiptNumber || rec.id}`,
+          });
+        }
+      };
+
+      pushOutbox('categories', mCategories.added, 'Restore Category');
+      pushOutbox('locations', mLocations.added, 'Restore Branch');
+      pushOutbox('products', mProducts.added, 'Restore Product');
+      pushOutbox('customers', mCustomers.added, 'Restore Customer');
+      pushOutbox('suppliers', mSuppliers.added, 'Restore Supplier');
+      pushOutbox('transactions', mTransactions.added, 'Restore Sale');
+      pushOutbox('analytics_daily_rollups', mRollups.added, 'Restore BI Rollup');
+      pushOutbox('analytics_targets', mTargets.added, 'Restore BI Target');
+      pushOutbox('analytics_saved_views', mSavedViews.added, 'Restore BI View');
+
+      if (outboxEntries.length > 0) {
+        await enqueueOutboxMutations(outboxEntries).catch(() => {});
+        if (isOnline) {
+          void triggerCloudSync(true).catch(() => {});
+        }
+      }
+      for (const s of mShifts.added) {
+        pushShiftToCloud(s);
+      }
+
+      // Refresh R2 inventory catalog mirror if catalog/branch/staff metadata changed
+      if (
+        isOnline &&
+        (mProducts.added.length > 0 ||
+          mCategories.added.length > 0 ||
+          mLocations.added.length > 0 ||
+          sanitizedUsersAdded.length > 0)
+      ) {
+        void syncR2InventoryMirrorOnServer({
+          businessId: activeBusinessId,
+          products: mProducts.next.filter((p) => p.businessId === activeBusinessId),
+          categories: mCategories.next.filter((c) => c.businessId === activeBusinessId),
+          locations: mLocations.next.filter((l) => l.businessId === activeBusinessId),
+          cashiers: nextUsersList
+            .filter((u) => u.businessId === activeBusinessId)
+            .map((u) => ({ ...u, pin: PROTECTED_PIN_MASK })),
+          replaceCatalog: false,
+          bumpStamp: true,
+          source: 'periodic_sync',
+        }).catch(() => {});
+      }
+
+      const makeDiff = <T extends { id: string }>(m: { added: T[]; keptExisting: number }, raw: any[]) => ({
+        toAdd: m.added.length,
+        keptExisting: m.keptExisting,
+        incomingTotal: Array.isArray(raw) ? raw.length : 0,
+      });
+
+      const diff: TenantSnapshotMergeDiff = {
+        products: makeDiff(mProducts, incoming.products),
+        categories: makeDiff(mCategories, incoming.categories),
+        locations: makeDiff(mLocations, incoming.locations),
+        systemUsers: makeDiff(mUsers, incoming.systemUsers),
+        customers: makeDiff(mCustomers, incoming.customers),
+        suppliers: makeDiff(mSuppliers, incoming.suppliers),
+        transactions: makeDiff(mTransactions, incoming.transactions),
+        shifts: makeDiff(mShifts, incoming.shifts),
+        biRollups: makeDiff(mRollups, incoming.biRollups),
+        biTargets: makeDiff(mTargets, incoming.biTargets),
+        biSavedViews: makeDiff(mSavedViews, incoming.biSavedViews),
+        totalToAdd:
+          mProducts.added.length +
+          mCategories.added.length +
+          mLocations.added.length +
+          sanitizedUsersAdded.length +
+          mCustomers.added.length +
+          mSuppliers.added.length +
+          mTransactions.added.length +
+          mShifts.added.length +
+          mRollups.added.length +
+          mTargets.added.length +
+          mSavedViews.added.length,
+        totalKeptExisting:
+          mProducts.keptExisting +
+          mCategories.keptExisting +
+          mLocations.keptExisting +
+          mUsers.keptExisting +
+          mCustomers.keptExisting +
+          mSuppliers.keptExisting +
+          mTransactions.keptExisting +
+          mShifts.keptExisting +
+          mRollups.keptExisting +
+          mTargets.keptExisting +
+          mSavedViews.keptExisting,
+      };
+
+      logAdminActivity({
+        category: 'data_management',
+        action: 'R2 Snapshot Restored (Safe Merge)',
+        description: `Restored ${diff.totalToAdd} missing record(s) from ${archive.id} (${diff.totalKeptExisting} existing kept untouched). Pre-restore safety backup: ${safetyRes.summary?.id || 'saved'}.`,
+        recordType: 'tenant_snapshot',
+        recordId: archive.id,
+        afterValue: {
+          sourceSnapshotId: archive.id,
+          preRestoreSnapshotId: safetyRes.summary?.id || null,
+          totalToAdd: diff.totalToAdd,
+          totalKeptExisting: diff.totalKeptExisting,
+          productsAdded: diff.products.toAdd,
+          transactionsAdded: diff.transactions.toAdd,
+          customersAdded: diff.customers.toAdd,
+          shiftsAdded: diff.shifts.toAdd,
+        },
+      });
+
+      soundFx.playSuccess();
+      showToast(
+        diff.totalToAdd > 0
+          ? `Restored ${diff.totalToAdd.toLocaleString()} missing records (safety backup saved first).`
+          : 'All records in this snapshot already exist — nothing overwritten.',
+        'success'
+      );
+      return {
+        ok: true,
+        diff,
+        preRestoreSnapshotId: safetyRes.summary?.id,
+      };
+    },
+    [
+      activeBusinessId,
+      isOnline,
+      createTenantCloudSnapshot,
+      allProducts,
+      allCategories,
+      allLocations,
+      allSystemUsers,
+      allCustomers,
+      allSuppliers,
+      allTransactions,
+      allShifts,
+      allAnalyticsRollups,
+      allAnalyticsTargets,
+      allAnalyticsSavedViews,
+      pushShiftToCloud,
+      triggerCloudSync,
+      logAdminActivity,
+      showToast,
+    ]
   );
 
   const exportFullLocalStore = useCallback(async () => {
@@ -23136,6 +23530,9 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         verifyOpfsSnapshotIntegrity,
         downloadOpfsArchive,
         exportFullLocalStore,
+        getCurrentTenantSnapshotData,
+        createTenantCloudSnapshot,
+        restoreTenantCloudSnapshotMerge,
 
         firestoreDbId,
         seedTenantDataToFirestoreAction,

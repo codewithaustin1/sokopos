@@ -185,3 +185,88 @@ export interface HydratedTerminalDataset {
   migrationReceipt: LegacyMigrationReceipt | null;
   opfsManifests: OpfsSnapshotManifest[];
 }
+
+export type TenantR2SnapshotTrigger = 'manual' | 'shift_close' | 'pre_restore';
+
+export interface TenantR2SnapshotCounts {
+  products: number;
+  categories: number;
+  locations: number;
+  systemUsers: number;
+  customers: number;
+  suppliers: number;
+  transactions: number;
+  shifts: number;
+  biRollups: number;
+  biTargets: number;
+  biSavedViews: number;
+}
+
+export interface TenantR2SnapshotSummary {
+  id: string;
+  businessId: string;
+  businessName: string;
+  createdAt: string;
+  createdByEmail: string;
+  createdByName: string;
+  trigger: TenantR2SnapshotTrigger;
+  salesWindowDays: number;
+  byteSize: number;
+  sha256: string;
+  counts: TenantR2SnapshotCounts;
+  r2ObjectKey: string;
+  version: 1;
+}
+
+export interface TenantR2SnapshotData {
+  business: Record<string, any> | null;
+  products: Record<string, any>[];
+  categories: Record<string, any>[];
+  locations: Record<string, any>[];
+  systemUsers: Record<string, any>[];
+  customers: Record<string, any>[];
+  suppliers: Record<string, any>[];
+  transactions: Record<string, any>[];
+  shifts: Record<string, any>[];
+  biRollups: Record<string, any>[];
+  biTargets: Record<string, any>[];
+  biSavedViews: Record<string, any>[];
+}
+
+export interface TenantR2SnapshotArchive {
+  version: 1;
+  id: string;
+  businessId: string;
+  businessName: string;
+  createdAt: string;
+  createdByEmail: string;
+  createdByName: string;
+  trigger: TenantR2SnapshotTrigger;
+  salesWindowDays: number;
+  sha256: string;
+  counts: TenantR2SnapshotCounts;
+  data: TenantR2SnapshotData;
+}
+
+export interface TenantSnapshotMergeCollectionDiff {
+  toAdd: number;
+  keptExisting: number;
+  incomingTotal: number;
+}
+
+export interface TenantSnapshotMergeDiff {
+  totalToAdd: number;
+  totalKeptExisting: number;
+  products: TenantSnapshotMergeCollectionDiff;
+  categories: TenantSnapshotMergeCollectionDiff;
+  locations: TenantSnapshotMergeCollectionDiff;
+  systemUsers: TenantSnapshotMergeCollectionDiff;
+  customers: TenantSnapshotMergeCollectionDiff;
+  suppliers: TenantSnapshotMergeCollectionDiff;
+  transactions: TenantSnapshotMergeCollectionDiff;
+  shifts: TenantSnapshotMergeCollectionDiff;
+  biRollups: TenantSnapshotMergeCollectionDiff;
+  biTargets: TenantSnapshotMergeCollectionDiff;
+  biSavedViews: TenantSnapshotMergeCollectionDiff;
+}
+
