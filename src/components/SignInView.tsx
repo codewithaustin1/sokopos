@@ -2505,20 +2505,19 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
                   <div className="flex flex-wrap items-center justify-center lg:justify-start gap-3 mb-4 w-full sm:w-auto">
                     <button
                       type="button"
-                      className="inline-flex items-center justify-center gap-2 px-6 py-3 min-h-[44px] rounded-full bg-[#15803d] hover:bg-[#166534] text-white text-sm font-bold shadow-md shadow-emerald-950/15 transition cursor-pointer whitespace-nowrap shrink-0 w-full sm:w-auto"
-                      id="demo"
-                      onClick={handleLaunchDemoSandbox}
+                      className="inline-flex items-center justify-center px-6 py-3 min-h-[44px] rounded-full bg-[#15803d] hover:bg-[#166534] text-white text-sm font-bold shadow-md shadow-emerald-950/15 transition cursor-pointer whitespace-nowrap shrink-0 w-full sm:w-auto"
+                      onClick={() => openAuthModal('owner')}
                     >
-                      <Zap className="w-4 h-4 fill-white shrink-0" />
-                      <span>Try in Test Mode</span>
+                      <span>Log in</span>
                     </button>
 
                     <button
                       type="button"
                       className="inline-flex items-center justify-center px-6 py-3 min-h-[44px] rounded-full bg-white/90 hover:bg-white text-[#090d16] border border-[#090d16] text-sm font-bold transition cursor-pointer whitespace-nowrap shrink-0 w-full sm:w-auto"
-                      onClick={() => openAuthModal('owner')}
+                      id="demo"
+                      onClick={handleLaunchDemoSandbox}
                     >
-                      <span>Log in</span>
+                      <span>Try in Test Mode</span>
                     </button>
                   </div>
 
