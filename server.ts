@@ -163,11 +163,11 @@ import {
 } from './src/server/tenantSyncStamp';
 import {
   CANONICAL_ORIGIN,
-  injectRouteSeoIntoHtml,
   isCanonicalProductionHost,
   isPublicSeoPath,
   normalizePathname,
 } from './src/utils/seoConfig';
+import { injectPrerenderedRouteHtml } from './src/seo/prerenderPages';
 import {
   buildDigitaxCreditNotePayload,
   buildDigitaxSalePayload,
@@ -24249,7 +24249,7 @@ Extract:
         if (!isProdHost || !isPublicSeoPath(reqPath) || reqPath === '/sitemap') {
           res.setHeader('X-Robots-Tag', 'noindex, nofollow');
         }
-        template = injectRouteSeoIntoHtml(template, reqPath, isProdHost);
+        template = injectPrerenderedRouteHtml(template, reqPath, isProdHost);
         res.status(200).set({ 'Content-Type': 'text/html' }).end(template);
       } catch (e: any) {
         vite.ssrFixStacktrace(e);
@@ -24281,14 +24281,19 @@ Extract:
         return next();
       }
       const distIndexPath = path.join(distPath, 'index.html');
+      const distAppShellPath = path.join(distPath, 'app-shell.html');
       try {
-        let html = fs.readFileSync(distIndexPath, 'utf-8');
         const isProdHost = isCanonicalProductionHost(req.get('host'));
         const reqPath = normalizePathname(req.path || '/');
+        const templatePath =
+          (!isPublicSeoPath(reqPath) || reqPath === '/sitemap') && fs.existsSync(distAppShellPath)
+            ? distAppShellPath
+            : distIndexPath;
+        let html = fs.readFileSync(templatePath, 'utf-8');
         if (!isProdHost || !isPublicSeoPath(reqPath) || reqPath === '/sitemap') {
           res.setHeader('X-Robots-Tag', 'noindex, nofollow');
         }
-        html = injectRouteSeoIntoHtml(html, reqPath, isProdHost);
+        html = injectPrerenderedRouteHtml(html, reqPath, isProdHost);
         res.status(200).set({ 'Content-Type': 'text/html' }).end(html);
       } catch {
         res.sendFile(distIndexPath);

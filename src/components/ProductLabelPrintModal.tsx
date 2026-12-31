@@ -20,6 +20,7 @@ import { usePos } from '../context/PosContext';
 import { BarcodeRenderer } from './BarcodeRenderer';
 import { QrCodeRenderer } from './QrCodeRenderer';
 import { generateLabelsPdf, LabelPrintItem } from '../utils/labelPdfGenerator';
+import { printPdfBlob } from '../utils/pdfPrintHelper';
 import { ModalOverlay } from './common/MotionPrimitives';
 
 interface ProductLabelPrintModalProps {
@@ -53,6 +54,7 @@ export const ProductLabelPrintModal: React.FC<ProductLabelPrintModalProps> = ({
   const [labelSizeDensity, setLabelSizeDensity] = useState<'normal' | 'compact'>('normal');
 
   const [isExportingPdf, setIsExportingPdf] = useState(false);
+  const [isPreparingPdfPrint, setIsPreparingPdfPrint] = useState(false);
   const [isCopiedList, setIsCopiedList] = useState(false);
 
   // Initialize quantities whenever selected products change
@@ -142,39 +144,64 @@ export const ProductLabelPrintModal: React.FC<ProductLabelPrintModalProps> = ({
     return printItems.reduce((acc, item) => acc + item.quantity, 0);
   }, [printItems]);
 
-  const handlePrint = () => {
+  const buildLabelsPdf = async () => {
+    return generateLabelsPdf({
+      items: printItems,
+      codeType,
+      format: paperFormat,
+      currency,
+      businessName,
+      includeStoreName,
+      includePrice,
+      includeSku,
+      includeBarcodeText,
+      includeCategory,
+    });
+  };
+
+  const handlePrint = async () => {
     if (selectedProducts.length === 0) {
       showToast('No products selected for printing', 'error');
       return;
     }
-    // Browser print triggers thermal printer driver with unboxed CSS
-    window.print();
+    if (isPreparingPdfPrint) return;
+    setIsPreparingPdfPrint(true);
+    try {
+      const pdf = await buildLabelsPdf();
+      const result = await printPdfBlob({
+        blob: pdf.blob,
+        url: pdf.url,
+        fileName: pdf.fileName,
+      });
+      if (result.status === 'fallback_download') {
+        showToast(
+          `Direct PDF print was blocked on this device. Downloaded ${pdf.fileName} with identical label formatting.`,
+          'info'
+        );
+      }
+      setTimeout(() => URL.revokeObjectURL(pdf.url), 65_000);
+    } catch (err) {
+      console.error('Label PDF print error:', err);
+      showToast('Failed to prepare labels PDF for printing', 'error');
+    } finally {
+      setIsPreparingPdfPrint(false);
+    }
   };
 
   const handleDownloadPdf = async () => {
-    if (selectedProducts.length === 0) return;
+    if (selectedProducts.length === 0 || isExportingPdf) return;
     setIsExportingPdf(true);
     try {
-      const { fileName, url } = await generateLabelsPdf({
-        items: printItems,
-        codeType,
-        format: paperFormat,
-        currency,
-        businessName,
-        includeStoreName,
-        includePrice,
-        includeSku,
-        includeBarcodeText,
-        includeCategory,
-      });
+      const { fileName, url } = await buildLabelsPdf();
 
       const link = document.createElement('a');
       link.href = url;
       link.download = fileName;
+      link.rel = 'noopener';
       document.body.appendChild(link);
       link.click();
       document.body.removeChild(link);
-      setTimeout(() => URL.revokeObjectURL(url), 5000);
+      setTimeout(() => URL.revokeObjectURL(url), 10_000);
       showToast(`Labels PDF (${fileName}) downloaded`, 'success');
     } catch (err) {
       console.error('PDF export error:', err);
@@ -240,8 +267,9 @@ export const ProductLabelPrintModal: React.FC<ProductLabelPrintModalProps> = ({
           </div>
           <button
             onClick={onClose}
-            className="p-2 text-slate-400 hover:text-white rounded-xl hover:bg-slate-800 transition cursor-pointer"
+            className="min-w-[44px] min-h-[44px] flex items-center justify-center text-slate-400 hover:text-white rounded-xl hover:bg-slate-800 transition cursor-pointer shrink-0"
             title="Close modal (Esc)"
+            aria-label="Close label generator"
           >
             <X className="w-5 h-5" />
           </button>
@@ -512,10 +540,11 @@ export const ProductLabelPrintModal: React.FC<ProductLabelPrintModalProps> = ({
                           <button
                             type="button"
                             onClick={() => updateQuantity(p.id, -1)}
-                            className="w-6 h-6 rounded-md bg-white border border-slate-300 text-slate-600 flex items-center justify-center hover:bg-slate-100 font-bold cursor-pointer"
+                            className="w-9 h-9 rounded-lg bg-white border border-slate-300 text-slate-600 flex items-center justify-center hover:bg-slate-100 font-bold cursor-pointer"
                             title="Decrease labels"
+                            aria-label={`Decrease labels for ${p.name}`}
                           >
-                            <Minus className="w-3 h-3" />
+                            <Minus className="w-3.5 h-3.5" />
                           </button>
                           <input
                             type="number"
@@ -523,25 +552,28 @@ export const ProductLabelPrintModal: React.FC<ProductLabelPrintModalProps> = ({
                             max="999"
                             value={qty}
                             onChange={(e) => setExplicitQuantity(p.id, parseInt(e.target.value, 10))}
-                            className="w-10 text-center font-mono font-bold text-xs bg-white border border-slate-300 rounded-md py-0.5"
+                            aria-label={`Label quantity for ${p.name}`}
+                            className="w-11 h-9 text-center font-mono font-bold text-xs bg-white border border-slate-300 rounded-lg"
                           />
                           <button
                             type="button"
                             onClick={() => updateQuantity(p.id, 1)}
-                            className="w-6 h-6 rounded-md bg-white border border-slate-300 text-slate-600 flex items-center justify-center hover:bg-slate-100 font-bold cursor-pointer"
+                            className="w-9 h-9 rounded-lg bg-white border border-slate-300 text-slate-600 flex items-center justify-center hover:bg-slate-100 font-bold cursor-pointer"
                             title="Increase labels"
+                            aria-label={`Increase labels for ${p.name}`}
                           >
-                            <Plus className="w-3 h-3" />
+                            <Plus className="w-3.5 h-3.5" />
                           </button>
 
                           {onRemoveProduct && (
                             <button
                               type="button"
                               onClick={() => onRemoveProduct(p.id)}
-                              className="w-6 h-6 rounded-md text-slate-400 hover:text-red-600 flex items-center justify-center cursor-pointer ml-1"
+                              className="w-9 h-9 rounded-lg text-slate-400 hover:text-red-600 hover:bg-red-50 flex items-center justify-center cursor-pointer ml-0.5"
                               title="Remove from print batch"
+                              aria-label={`Remove ${p.name} from print batch`}
                             >
-                              <Trash2 className="w-3 h-3" />
+                              <Trash2 className="w-4 h-4" />
                             </button>
                           )}
                         </div>
@@ -690,11 +722,11 @@ export const ProductLabelPrintModal: React.FC<ProductLabelPrintModalProps> = ({
         </div>
 
         {/* Modal Bottom Actions Bar (Screen Only) */}
-        <div className="no-print px-5 py-3.5 bg-white border-t border-slate-200 flex flex-col sm:flex-row items-center justify-between gap-3 shrink-0">
+        <div className="no-print px-4 sm:px-5 py-3.5 bg-white border-t border-slate-200 flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3 shrink-0">
           <div className="flex items-center gap-2 text-xs text-slate-500 font-medium">
             <Info className="w-4 h-4 text-blue-600 shrink-0" />
             <span>
-              Thermal roll unboxing enabled. Direct ESC/POS silent kiosk printing supported.
+              Unified PDF printing for desktop, mobile browsers, and installed PWAs.
             </span>
           </div>
 
@@ -702,7 +734,7 @@ export const ProductLabelPrintModal: React.FC<ProductLabelPrintModalProps> = ({
             <button
               type="button"
               onClick={handleCopyBarcodeList}
-              className="px-3 py-2 rounded-xl border border-slate-300 hover:bg-slate-50 text-slate-700 font-bold text-xs transition flex items-center gap-1.5 cursor-pointer"
+              className="min-h-[42px] px-3.5 py-2 rounded-xl border border-slate-300 hover:bg-slate-50 text-slate-700 font-bold text-xs transition flex items-center justify-center gap-1.5 cursor-pointer flex-1 sm:flex-initial"
               title="Copy barcode list in TSV format for Excel/Google Sheets"
             >
               {isCopiedList ? (
@@ -722,7 +754,7 @@ export const ProductLabelPrintModal: React.FC<ProductLabelPrintModalProps> = ({
               type="button"
               onClick={handleDownloadPdf}
               disabled={isExportingPdf || selectedProducts.length === 0}
-              className="px-3.5 py-2 rounded-xl border border-slate-300 hover:bg-slate-50 text-slate-800 font-bold text-xs transition flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+              className="min-h-[42px] px-3.5 py-2 rounded-xl border border-slate-300 hover:bg-slate-50 text-slate-800 font-bold text-xs transition flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50 flex-1 sm:flex-initial"
               title="Save printable labels file as vector PDF"
             >
               {isExportingPdf ? (
@@ -737,12 +769,18 @@ export const ProductLabelPrintModal: React.FC<ProductLabelPrintModalProps> = ({
               id="btn-confirm-print-thermal-labels"
               type="button"
               onClick={handlePrint}
-              disabled={selectedProducts.length === 0}
-              className="px-5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs shadow-md shadow-emerald-600/20 transition flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
-              title="Send directly to thermal receipt or barcode label printer"
+              disabled={isPreparingPdfPrint || selectedProducts.length === 0}
+              className="min-h-[44px] px-5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs shadow-md shadow-emerald-600/20 transition flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50 w-full sm:w-auto"
+              title="Print exact label PDF on desktop or mobile"
             >
-              <Printer className="w-4 h-4" />
-              <span>Print {totalLabelCount} Labels</span>
+              {isPreparingPdfPrint ? (
+                <RefreshCw className="w-4 h-4 animate-spin" />
+              ) : (
+                <Printer className="w-4 h-4" />
+              )}
+              <span>
+                {isPreparingPdfPrint ? 'Preparing PDF...' : `Print ${totalLabelCount} Labels`}
+              </span>
             </button>
           </div>
         </div>

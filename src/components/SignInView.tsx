@@ -2544,28 +2544,28 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
           </div>
         </section>
 
-        {/* MONOCHROME KENYAN ECOSYSTEM TRUST STRIP (Desktop / Tablet) */}
-        <section aria-label="Supported Kenyan counter workflows" className="hidden md:block py-7 sm:py-9">
+        {/* MONOCHROME KENYAN ECOSYSTEM TRUST STRIP */}
+        <section aria-label="Supported Kenyan counter workflows" className="py-5 sm:py-9">
           <div className="sp-wrap">
-            <div className="flex flex-wrap items-center justify-center lg:justify-between gap-x-8 gap-y-4 text-[#475569]">
-              <div className="flex items-center gap-2 text-xs sm:text-sm font-bold tracking-tight whitespace-nowrap opacity-85">
-                <Smartphone className="w-4 h-4 shrink-0" />
+            <div className="flex flex-wrap items-center justify-center lg:justify-between gap-x-5 sm:gap-x-8 gap-y-2.5 sm:gap-y-4 text-[#475569]">
+              <div className="flex items-center gap-1.5 sm:gap-2 text-[11px] sm:text-sm font-bold tracking-tight whitespace-nowrap opacity-85">
+                <Smartphone className="w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0" />
                 <span>Safaricom M-Pesa STK &amp; Till</span>
               </div>
-              <div className="flex items-center gap-2 text-xs sm:text-sm font-bold tracking-tight whitespace-nowrap opacity-85">
-                <ShieldCheck className="w-4 h-4 shrink-0" />
+              <div className="flex items-center gap-1.5 sm:gap-2 text-[11px] sm:text-sm font-bold tracking-tight whitespace-nowrap opacity-85">
+                <ShieldCheck className="w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0" />
                 <span>KRA eTIMS · Digitax CU</span>
               </div>
-              <div className="flex items-center gap-2 text-xs sm:text-sm font-bold tracking-tight whitespace-nowrap opacity-85">
-                <WifiOff className="w-4 h-4 shrink-0" />
+              <div className="flex items-center gap-1.5 sm:gap-2 text-[11px] sm:text-sm font-bold tracking-tight whitespace-nowrap opacity-85">
+                <WifiOff className="w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0" />
                 <span>Offline IndexedDB Queue</span>
               </div>
-              <div className="flex items-center gap-2 text-xs sm:text-sm font-bold tracking-tight whitespace-nowrap opacity-85">
-                <Printer className="w-4 h-4 shrink-0" />
+              <div className="flex items-center gap-1.5 sm:gap-2 text-[11px] sm:text-sm font-bold tracking-tight whitespace-nowrap opacity-85">
+                <Printer className="w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0" />
                 <span>58mm &amp; 80mm Thermal</span>
               </div>
-              <div className="flex items-center gap-2 text-xs sm:text-sm font-bold tracking-tight whitespace-nowrap opacity-85">
-                <CreditCard className="w-4 h-4 shrink-0" />
+              <div className="flex items-center gap-1.5 sm:gap-2 text-[11px] sm:text-sm font-bold tracking-tight whitespace-nowrap opacity-85">
+                <CreditCard className="w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0" />
                 <span>Cash, Card &amp; Credit Tabs</span>
               </div>
             </div>
@@ -2582,10 +2582,10 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
           </Suspense>
         </SilentLazyBoundary>
 
-        {/* EDITORIAL PULL-QUOTE #1 (Desktop / Tablet) */}
-        <section aria-label="Merchant reconciliation story" className="hidden md:block py-12 sm:py-16">
-          <div className="sp-wrap max-w-4xl mx-auto text-center space-y-6">
-            <blockquote className="text-2xl sm:text-4xl lg:text-[2.65rem] font-extrabold tracking-[-0.03em] leading-[1.15] text-[#090d16] text-balance">
+        {/* EDITORIAL PULL-QUOTE #1 */}
+        <section aria-label="Merchant reconciliation story" className="py-9 sm:py-16">
+          <div className="sp-wrap max-w-4xl mx-auto text-center space-y-5 sm:space-y-6">
+            <blockquote className="text-xl sm:text-4xl lg:text-[2.65rem] font-extrabold tracking-[-0.03em] leading-[1.2] sm:leading-[1.15] text-[#090d16] text-balance">
               &ldquo;Cut our stock reconciliation time from 3 hours to{' '}
               <span className="text-[#28a745]">within 5 minutes</span> with real-time M-Pesa syncing. Zero discrepancies at closing time.&rdquo;
             </blockquote>
@@ -2707,9 +2707,6 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
           </div>
         </section>
 
-        {/* APP DOWNLOAD STRIP (Above Our Partners) */}
-        <AppDownloadStrip />
-
         {/* OUR PARTNERS INFINITE MOVING CARDS */}
         <section className="py-12 bg-slate-50/70 dark:bg-slate-900/50 border-y border-slate-200/80 dark:border-slate-800 overflow-hidden" id="partners">
           <div className="sp-wrap text-center mb-6">
@@ -2719,6 +2716,50 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
           </div>
           <InfiniteMovingCards items={partnerLogos} direction="left" speed="normal" />
         </section>
+
+        {/* COMPACT STARTING-PRICE STRIP */}
+        {(() => {
+          const activeTiers = (
+            pricingTiers && pricingTiers.length > 0 ? pricingTiers : DEFAULT_PRICING_TIERS
+          ).filter((t) => t.isActive !== false);
+          const paidMonthlyTiers = activeTiers
+            .filter((t) => Number(t.monthlyPrice) > 0)
+            .sort((a, b) => Number(a.monthlyPrice) - Number(b.monthlyPrice));
+          const startingMonthlyKes =
+            paidMonthlyTiers[0]?.monthlyPrice ?? 999;
+          const hasFreePlan = activeTiers.some(
+            (t) => t.id === 'free' || Number(t.monthlyPrice) === 0
+          );
+
+          return (
+            <section aria-label="Pricing overview" className="pt-8 sm:pt-12 sp-reveal">
+              <div className="sp-wrap">
+                <div className="rounded-2xl bg-white border border-[#e2e8f0] shadow-xs px-5 py-4 sm:px-7 sm:py-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                  <div className="space-y-1 text-left">
+                    <p className="text-base sm:text-lg font-extrabold tracking-tight text-[#090d16] text-balance">
+                      Plans start from{' '}
+                      <span className="font-mono tabular-nums text-[#15803d]">
+                        Ksh {Number(startingMonthlyKes).toLocaleString('en-KE')}/mo
+                      </span>
+                    </p>
+                    <p className="text-xs sm:text-[13px] text-[#475569] leading-relaxed">
+                      {hasFreePlan ? 'Free plan available · ' : ''}
+                      Save 2 months on annual billing · One-time license option · Pay via M-Pesa or card
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={navigateToPricing}
+                    className="inline-flex items-center justify-center gap-1.5 min-h-[44px] px-5 py-2.5 rounded-full bg-white hover:bg-[#f8fafc] text-[#090d16] border border-[#090d16] text-xs sm:text-sm font-bold transition cursor-pointer whitespace-nowrap shrink-0 self-start sm:self-center focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#15803d]"
+                  >
+                    <span>View pricing</span>
+                    <ArrowRight className="w-4 h-4 shrink-0" />
+                  </button>
+                </div>
+              </div>
+            </section>
+          );
+        })()}
 
         {/* SECTION 5: DUAL-PATH DECISION CARDS */}
         <section className="py-8 sm:py-16 sp-reveal" id="get-started">
@@ -2774,7 +2815,7 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
                         </button>
                         <button
                           type="button"
-                          onClick={() => openAuthModal('owner')}
+                          onClick={() => openAuthModal('register')}
                           className="px-4 py-2 min-h-[40px] rounded-full bg-white hover:bg-[#f8fafc] text-[#090d16] border border-[#090d16] text-xs font-bold transition cursor-pointer whitespace-nowrap shrink-0"
                         >
                           Create free shop account
@@ -2847,6 +2888,9 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
             </div>
           </div>
         </section>
+
+        {/* COMPACT APP INSTALL & QR HANDOFF (Above Footer) */}
+        <AppDownloadStrip />
       </main>
 
       {/* FLOATING ACTION BUTTON */}
@@ -4699,16 +4743,16 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
                       className="mt-0.5 w-4 h-4 rounded border-[#CBD5E1] accent-[#28a745] cursor-pointer shrink-0"
                     />
                     <span>
-                      I accept the Sokoplus Horizon{' '}
+                      I agree to the SokoPoS{' '}
                       <button
                         type="button"
                         onClick={(e) => {
                           e.preventDefault();
                           navigateToLegalPage('terms');
                         }}
-                        className="font-semibold text-[#28a745] hover:underline cursor-pointer"
+                        className="font-semibold text-[#15803d] hover:underline cursor-pointer"
                       >
-                        Terms &amp; 12-Month Liability Cap
+                        Terms of Service
                       </button>
                       ,{' '}
                       <button
@@ -4717,7 +4761,7 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
                           e.preventDefault();
                           navigateToLegalPage('privacy');
                         }}
-                        className="font-semibold text-[#28a745] hover:underline cursor-pointer"
+                        className="font-semibold text-[#15803d] hover:underline cursor-pointer"
                       >
                         Privacy Policy
                       </button>
@@ -4728,7 +4772,7 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
                           e.preventDefault();
                           navigateToLegalPage('ownership');
                         }}
-                        className="font-semibold text-[#28a745] hover:underline cursor-pointer"
+                        className="font-semibold text-[#15803d] hover:underline cursor-pointer"
                       >
                         IP Notice
                       </button>

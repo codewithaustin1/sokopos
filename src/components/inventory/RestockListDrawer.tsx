@@ -10,6 +10,8 @@ import {
   Plus,
   AlertTriangle,
   PackagePlus,
+  Download,
+  Loader2,
 } from 'lucide-react';
 import { DrawerOverlay } from '../common/MotionPrimitives';
 import {
@@ -21,6 +23,8 @@ import {
   formatDaysOfStockLabel,
   formatSupplierRestockText,
 } from '../../utils/restockPlanner';
+import { generateRestockListPdfAsync } from '../../utils/restockPdfGenerator';
+import { printPdfBlob } from '../../utils/pdfPrintHelper';
 import { Supplier } from '../../types';
 import { Haptics } from '../../utils/haptics';
 
@@ -58,6 +62,8 @@ export const RestockListDrawer: React.FC<RestockListDrawerProps> = ({
   const [filterMode, setFilterMode] = useState<'all' | 'out' | 'low'>('all');
   const [qtyOverrides, setQtyOverrides] = useState<Record<string, number>>({});
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [isPreparingPdfPrint, setIsPreparingPdfPrint] = useState(false);
+  const [isDownloadingPdf, setIsDownloadingPdf] = useState(false);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -121,21 +127,72 @@ export const RestockListDrawer: React.FC<RestockListDrawerProps> = ({
     }
   };
 
-  const handlePrintSheet = () => {
+  const filterLabel =
+    filterMode === 'out'
+      ? 'Out of Stock Only'
+      : filterMode === 'low'
+      ? 'Low Stock Only'
+      : 'All Restock Items';
+
+  const buildRestockPdf = async () => {
+    return generateRestockListPdfAsync({
+      groups,
+      businessName,
+      branchName,
+      currency,
+      canViewCost,
+      filterLabel,
+      velocityWindowDays,
+      hasSalesData,
+      qtyOverrides,
+    });
+  };
+
+  const handlePrintSheet = async () => {
+    if (groups.length === 0 || isPreparingPdfPrint) return;
     Haptics.light();
-    document.body.classList.add('printing-restock-sheet');
-    const cleanup = () => {
-      document.body.classList.remove('printing-restock-sheet');
-      window.removeEventListener('afterprint', cleanup);
-    };
-    window.addEventListener('afterprint', cleanup);
+    setIsPreparingPdfPrint(true);
     try {
-      window.print();
+      const pdf = await buildRestockPdf();
+      const result = await printPdfBlob({
+        blob: pdf.blob,
+        url: pdf.url,
+        fileName: pdf.fileName,
+      });
+      if (result.status === 'fallback_download') {
+        onShowToast(
+          `Direct PDF print was blocked on this device. Downloaded ${pdf.fileName} instead.`,
+          'info'
+        );
+      }
+      window.setTimeout(() => URL.revokeObjectURL(pdf.url), 65_000);
     } catch {
-      cleanup();
-      onShowToast('Print dialog could not open in this browser.', 'warning');
+      onShowToast('Could not prepare restock list PDF.', 'error');
+    } finally {
+      setIsPreparingPdfPrint(false);
     }
-    window.setTimeout(cleanup, 2500);
+  };
+
+  const handleDownloadPdf = async () => {
+    if (groups.length === 0 || isDownloadingPdf) return;
+    Haptics.light();
+    setIsDownloadingPdf(true);
+    try {
+      const pdf = await buildRestockPdf();
+      const link = document.createElement('a');
+      link.href = pdf.url;
+      link.download = pdf.fileName;
+      link.rel = 'noopener';
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      window.setTimeout(() => URL.revokeObjectURL(pdf.url), 10_000);
+      onShowToast(`Downloaded ${pdf.fileName}`, 'success');
+    } catch {
+      onShowToast('Could not generate restock list PDF.', 'error');
+    } finally {
+      setIsDownloadingPdf(false);
+    }
   };
 
   const setOrderQty = (productId: string, nextQty: number) => {
@@ -250,7 +307,7 @@ export const RestockListDrawer: React.FC<RestockListDrawerProps> = ({
               ))}
             </div>
 
-            <div className="flex items-center gap-1.5">
+            <div className="flex flex-wrap items-center gap-1.5">
               <button
                 type="button"
                 disabled={groups.length === 0}
@@ -268,7 +325,7 @@ export const RestockListDrawer: React.FC<RestockListDrawerProps> = ({
                     'all-supplier'
                   )
                 }
-                className="min-h-[38px] px-3 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-40 text-xs font-semibold text-slate-800 dark:text-slate-200 inline-flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap"
+                className="min-h-[40px] px-3 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-40 text-xs font-semibold text-slate-800 dark:text-slate-200 inline-flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap"
               >
                 {copiedKey === 'all-suppliers' ? (
                   <Check className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
@@ -280,12 +337,30 @@ export const RestockListDrawer: React.FC<RestockListDrawerProps> = ({
 
               <button
                 type="button"
-                disabled={groups.length === 0}
-                onClick={handlePrintSheet}
-                className="min-h-[38px] px-3 rounded-lg bg-slate-900 dark:bg-slate-100 hover:bg-slate-800 dark:hover:bg-white disabled:opacity-40 text-xs font-semibold text-white dark:text-slate-900 inline-flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap"
+                disabled={groups.length === 0 || isDownloadingPdf}
+                onClick={() => void handleDownloadPdf()}
+                className="min-h-[40px] px-3 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-40 text-xs font-semibold text-slate-800 dark:text-slate-200 inline-flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap"
               >
-                <Printer className="w-3.5 h-3.5 shrink-0" />
-                <span>Print Sheet</span>
+                {isDownloadingPdf ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                ) : (
+                  <Download className="w-3.5 h-3.5 shrink-0" />
+                )}
+                <span>PDF</span>
+              </button>
+
+              <button
+                type="button"
+                disabled={groups.length === 0 || isPreparingPdfPrint}
+                onClick={() => void handlePrintSheet()}
+                className="min-h-[40px] px-3 rounded-lg bg-slate-900 dark:bg-slate-100 hover:bg-slate-800 dark:hover:bg-white disabled:opacity-40 text-xs font-semibold text-white dark:text-slate-900 inline-flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap"
+              >
+                {isPreparingPdfPrint ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                ) : (
+                  <Printer className="w-3.5 h-3.5 shrink-0" />
+                )}
+                <span>{isPreparingPdfPrint ? 'Preparing...' : 'Print Sheet'}</span>
               </button>
             </div>
           </div>

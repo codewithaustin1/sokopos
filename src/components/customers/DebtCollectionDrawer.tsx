@@ -9,6 +9,8 @@ import {
   AlertTriangle,
   Clock,
   ShieldCheck,
+  Download,
+  Loader2,
 } from 'lucide-react';
 import { DrawerOverlay } from '../common/MotionPrimitives';
 import { Customer } from '../../types';
@@ -19,6 +21,8 @@ import {
   formatDebtAlertLabel,
   formatSingleDebtReminderText,
 } from '../../utils/debtReminderPlanner';
+import { generateDebtStatementPdfAsync } from '../../utils/debtStatementPdfGenerator';
+import { printPdfBlob } from '../../utils/pdfPrintHelper';
 import { isCustomerAnonymized, maskPhoneNumber } from '../../utils/privacyAndKraSecurity';
 import { Haptics } from '../../utils/haptics';
 
@@ -53,6 +57,8 @@ export const DebtCollectionDrawer: React.FC<DebtCollectionDrawerProps> = ({
 }) => {
   const [filterMode, setFilterMode] = useState<DrawerFilterMode>('all');
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [isPreparingPdfPrint, setIsPreparingPdfPrint] = useState(false);
+  const [isDownloadingPdf, setIsDownloadingPdf] = useState(false);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -104,21 +110,72 @@ export const DebtCollectionDrawer: React.FC<DebtCollectionDrawerProps> = ({
     }
   };
 
-  const handlePrintSheet = () => {
+  const filterLabel =
+    filterMode === 'over_limit'
+      ? 'Over / At Credit Limit'
+      : filterMode === 'near_limit'
+      ? 'Near Credit Limit (80%+)'
+      : filterMode === 'idle_14'
+      ? 'Idle 14+ Days'
+      : 'All Open Tabs';
+
+  const buildDebtStatementPdf = async () => {
+    return generateDebtStatementPdfAsync({
+      plans: filteredPlans,
+      businessName,
+      branchName,
+      currency,
+      filterLabel,
+      paymentInstructions,
+      isPiiRevealed,
+    });
+  };
+
+  const handlePrintSheet = async () => {
+    if (filteredPlans.length === 0 || isPreparingPdfPrint) return;
     Haptics.light();
-    document.body.classList.add('printing-debt-sheet');
-    const cleanup = () => {
-      document.body.classList.remove('printing-debt-sheet');
-      window.removeEventListener('afterprint', cleanup);
-    };
-    window.addEventListener('afterprint', cleanup);
+    setIsPreparingPdfPrint(true);
     try {
-      window.print();
+      const pdf = await buildDebtStatementPdf();
+      const result = await printPdfBlob({
+        blob: pdf.blob,
+        url: pdf.url,
+        fileName: pdf.fileName,
+      });
+      if (result.status === 'fallback_download') {
+        onShowToast(
+          `Direct PDF print was blocked on this device. Downloaded ${pdf.fileName} instead.`,
+          'info'
+        );
+      }
+      window.setTimeout(() => URL.revokeObjectURL(pdf.url), 65_000);
     } catch {
-      cleanup();
-      onShowToast('Print dialog could not open in this browser.', 'warning');
+      onShowToast('Could not prepare debt statement PDF.', 'error');
+    } finally {
+      setIsPreparingPdfPrint(false);
     }
-    window.setTimeout(cleanup, 2500);
+  };
+
+  const handleDownloadPdf = async () => {
+    if (filteredPlans.length === 0 || isDownloadingPdf) return;
+    Haptics.light();
+    setIsDownloadingPdf(true);
+    try {
+      const pdf = await buildDebtStatementPdf();
+      const link = document.createElement('a');
+      link.href = pdf.url;
+      link.download = pdf.fileName;
+      link.rel = 'noopener';
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      window.setTimeout(() => URL.revokeObjectURL(pdf.url), 10_000);
+      onShowToast(`Downloaded ${pdf.fileName}`, 'success');
+    } catch {
+      onShowToast('Could not generate debt statement PDF.', 'error');
+    } finally {
+      setIsDownloadingPdf(false);
+    }
   };
 
   return (
@@ -245,7 +302,7 @@ export const DebtCollectionDrawer: React.FC<DebtCollectionDrawerProps> = ({
               ))}
             </div>
 
-            <div className="flex items-center gap-1.5 shrink-0">
+            <div className="flex flex-wrap items-center gap-1.5 shrink-0">
               <button
                 type="button"
                 disabled={filteredPlans.length === 0}
@@ -263,7 +320,7 @@ export const DebtCollectionDrawer: React.FC<DebtCollectionDrawerProps> = ({
                     'debt collection list'
                   )
                 }
-                className="min-h-[38px] px-3 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-40 text-xs font-semibold text-slate-800 dark:text-slate-200 inline-flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap"
+                className="min-h-[40px] px-3 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-40 text-xs font-semibold text-slate-800 dark:text-slate-200 inline-flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap"
               >
                 {copiedKey === 'all-debtors' ? (
                   <Check className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
@@ -275,12 +332,30 @@ export const DebtCollectionDrawer: React.FC<DebtCollectionDrawerProps> = ({
 
               <button
                 type="button"
-                disabled={filteredPlans.length === 0}
-                onClick={handlePrintSheet}
-                className="min-h-[38px] px-3 rounded-lg bg-slate-900 dark:bg-slate-100 hover:bg-slate-800 dark:hover:bg-white disabled:opacity-40 text-xs font-semibold text-white dark:text-slate-900 inline-flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap"
+                disabled={filteredPlans.length === 0 || isDownloadingPdf}
+                onClick={() => void handleDownloadPdf()}
+                className="min-h-[40px] px-3 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-40 text-xs font-semibold text-slate-800 dark:text-slate-200 inline-flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap"
               >
-                <Printer className="w-3.5 h-3.5 shrink-0" />
-                <span>Print Sheet</span>
+                {isDownloadingPdf ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                ) : (
+                  <Download className="w-3.5 h-3.5 shrink-0" />
+                )}
+                <span>PDF</span>
+              </button>
+
+              <button
+                type="button"
+                disabled={filteredPlans.length === 0 || isPreparingPdfPrint}
+                onClick={() => void handlePrintSheet()}
+                className="min-h-[40px] px-3 rounded-lg bg-slate-900 dark:bg-slate-100 hover:bg-slate-800 dark:hover:bg-white disabled:opacity-40 text-xs font-semibold text-white dark:text-slate-900 inline-flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap"
+              >
+                {isPreparingPdfPrint ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                ) : (
+                  <Printer className="w-3.5 h-3.5 shrink-0" />
+                )}
+                <span>{isPreparingPdfPrint ? 'Preparing...' : 'Print Sheet'}</span>
               </button>
             </div>
           </div>
