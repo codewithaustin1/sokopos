@@ -462,7 +462,7 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
           setMpesaPhone(`${digits.slice(0, 3)} ${digits.slice(3, 6)} ${digits.slice(6, 9)}`);
         }
       } else {
-        setMpesaPhone('712 345 678');
+        setMpesaPhone('');
       }
     }
   }, [
@@ -529,7 +529,7 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
   const [isCopiedQrPayload, setIsCopiedQrPayload] = useState(false);
 
   // STK state
-  const [mpesaPhone, setMpesaPhone] = useState('712 345 678');
+  const [mpesaPhone, setMpesaPhone] = useState('');
   const [isSendingMpesaPrompt, setIsSendingMpesaPrompt] = useState(false);
   const [mpesaPromptSent, setMpesaPromptSent] = useState(false);
 

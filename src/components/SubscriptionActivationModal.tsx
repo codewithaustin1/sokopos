@@ -118,7 +118,7 @@ export const SubscriptionActivationModal: React.FC<SubscriptionActivationModalPr
   );
   const [confirmedChannel, setConfirmedChannel] = useState<'mpesa_stk' | 'card'>('mpesa_stk');
 
-  const [phoneNumber, setPhoneNumber] = useState(() => currentLocation?.phone || '');
+  const [phoneNumber, setPhoneNumber] = useState('');
   const [phoneTouched, setPhoneTouched] = useState(false);
   const [isProcessingPayment, setIsProcessingPayment] = useState(false);
   const [paymentStep, setPaymentStep] = useState<'select' | 'pending' | 'success'>('select');
@@ -356,9 +356,7 @@ export const SubscriptionActivationModal: React.FC<SubscriptionActivationModalPr
       setAuthRecoveryCode(null);
       setCopiedReceipt(false);
       forceNewNextAttemptRef.current = false;
-      if (currentLocation?.phone) {
-        setPhoneNumber((prev) => prev || currentLocation.phone || '');
-      }
+      setPhoneNumber('');
       if (currentUser?.email || currentBusiness?.ownerEmail) {
         setBillingEmail((prev) => prev || currentUser?.email || currentBusiness?.ownerEmail || '');
       }
