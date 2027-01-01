@@ -51,6 +51,26 @@ function deterministicNodeLatency(code: string): number {
   return 22 + hash;
 }
 
+function formatRoleLabel(role?: string | null): string {
+  switch (role) {
+    case 'business_owner':
+      return 'Business Owner';
+    case 'store_manager':
+    case 'manager':
+      return 'Store Manager';
+    case 'cashier':
+      return 'Cashier';
+    case 'super_admin':
+      return 'Platform Support';
+    default:
+      if (!role) return 'Cashier';
+      return role
+        .split('_')
+        .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
+        .join(' ');
+  }
+}
+
 export const CloudSyncView: React.FC = () => {
   const {
     locations,
@@ -129,7 +149,11 @@ export const CloudSyncView: React.FC = () => {
     [outboxItems]
   );
 
+  const isPlatformOps = Boolean(isSuperAdmin && !isDemoSession);
+  const isOwnerOrAdmin = currentUser?.role === 'business_owner' || isPlatformOps;
+
   const handleSeed = async () => {
+    if (!isPlatformOps) return;
     setIsSeeding(true);
     try {
       await seedTenantDataToFirestoreAction();
@@ -139,6 +163,7 @@ export const CloudSyncView: React.FC = () => {
   };
 
   const handleCreateSnapshot = async () => {
+    if (!isPlatformOps) return;
     setIsSnapshotting(true);
     try {
       await createManualOpfsSnapshot();
@@ -157,6 +182,7 @@ export const CloudSyncView: React.FC = () => {
   };
 
   const handleVerifySnapshot = async (fileName: string) => {
+    if (!isPlatformOps) return;
     const result = await verifyOpfsSnapshotIntegrity(fileName);
     setVerifiedSnapshots((prev) => ({
       ...prev,
@@ -171,6 +197,7 @@ export const CloudSyncView: React.FC = () => {
   };
 
   const handleDiscardRow = async (entryId: string) => {
+    if (!isPlatformOps) return;
     if (confirmDiscardId !== entryId) {
       setConfirmDiscardId(entryId);
       return;
@@ -188,13 +215,19 @@ export const CloudSyncView: React.FC = () => {
       <div className="sticky top-0 z-20 bg-white dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 px-4 sm:px-6 py-3.5 flex flex-col lg:flex-row items-stretch lg:items-center justify-between gap-3 shrink-0">
         <div className="min-w-0">
           <h2 className="text-base sm:text-lg font-bold text-slate-900 dark:text-white tracking-tight">
-            Cloud Sync & Local Vault
+            {isPlatformOps ? 'Cloud Sync & Local Vault' : 'Sync & Backups'}
           </h2>
           <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-            <span>{storageTelemetry.engine}</span>
+            <span>{isPlatformOps ? storageTelemetry.engine : 'Device & Cloud Backup'}</span>
             <span aria-hidden="true">·</span>
             <span className={isOnline ? 'text-emerald-700 dark:text-emerald-400 font-medium' : 'text-amber-700 dark:text-amber-400 font-medium'}>
-              {isOnline ? 'Cloud Pipeline Online' : 'Offline Failover Mode'}
+              {isOnline
+                ? isPlatformOps
+                  ? 'Cloud Pipeline Online'
+                  : 'Connected'
+                : isPlatformOps
+                ? 'Offline Failover Mode'
+                : 'Working Offline'}
             </span>
             <span aria-hidden="true">·</span>
             <span className="font-mono tabular-nums">
@@ -211,40 +244,50 @@ export const CloudSyncView: React.FC = () => {
             className="px-3 py-1.5 rounded-lg text-xs font-semibold transition flex items-center gap-1.5 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 cursor-pointer disabled:opacity-50 whitespace-nowrap"
           >
             <Download className="w-3.5 h-3.5" />
-            <span>{isExportingStore ? 'Exporting...' : 'Export Store (.json)'}</span>
+            <span>
+              {isExportingStore
+                ? 'Downloading...'
+                : isPlatformOps
+                ? 'Export Store (.json)'
+                : 'Download Backup (.json)'}
+            </span>
           </button>
 
-          <button
-            type="button"
-            onClick={handleCreateSnapshot}
-            disabled={isSnapshotting}
-            className="px-3 py-1.5 rounded-lg text-xs font-semibold transition flex items-center gap-1.5 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 cursor-pointer disabled:opacity-50 whitespace-nowrap"
-          >
-            <Plus className="w-3.5 h-3.5" />
-            <span>{isSnapshotting ? 'Archiving...' : 'Create Snapshot'}</span>
-          </button>
+          {isPlatformOps && (
+            <button
+              type="button"
+              onClick={handleCreateSnapshot}
+              disabled={isSnapshotting}
+              className="px-3 py-1.5 rounded-lg text-xs font-semibold transition flex items-center gap-1.5 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 cursor-pointer disabled:opacity-50 whitespace-nowrap"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              <span>{isSnapshotting ? 'Archiving...' : 'Create Snapshot'}</span>
+            </button>
+          )}
 
-          <button
-            type="button"
-            onClick={() => setIsOnline(!isOnline)}
-            className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition flex items-center gap-1.5 border cursor-pointer whitespace-nowrap ${
-              isOnline
-                ? 'bg-white dark:bg-slate-800 border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700'
-                : 'bg-amber-600 text-white border-amber-700 hover:bg-amber-700'
-            }`}
-          >
-            {isOnline ? (
-              <>
-                <CloudOff className="w-3.5 h-3.5 text-slate-500 dark:text-slate-400" />
-                <span>Go Offline</span>
-              </>
-            ) : (
-              <>
-                <Cloud className="w-3.5 h-3.5 text-white" />
-                <span>Go Online</span>
-              </>
-            )}
-          </button>
+          {isPlatformOps && (
+            <button
+              type="button"
+              onClick={() => setIsOnline(!isOnline)}
+              className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition flex items-center gap-1.5 border cursor-pointer whitespace-nowrap ${
+                isOnline
+                  ? 'bg-white dark:bg-slate-800 border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700'
+                  : 'bg-amber-600 text-white border-amber-700 hover:bg-amber-700'
+              }`}
+            >
+              {isOnline ? (
+                <>
+                  <CloudOff className="w-3.5 h-3.5 text-slate-500 dark:text-slate-400" />
+                  <span>Go Offline</span>
+                </>
+              ) : (
+                <>
+                  <Cloud className="w-3.5 h-3.5 text-white" />
+                  <span>Go Online</span>
+                </>
+              )}
+            </button>
+          )}
 
           <button
             type="button"
@@ -253,7 +296,7 @@ export const CloudSyncView: React.FC = () => {
             className="bg-blue-600 hover:bg-blue-700 disabled:bg-slate-300 dark:disabled:bg-slate-800 text-white font-semibold text-xs px-3.5 py-1.5 rounded-lg transition flex items-center gap-1.5 cursor-pointer disabled:cursor-not-allowed whitespace-nowrap"
           >
             <RefreshCw className={`w-3.5 h-3.5 ${syncStatus === 'syncing' ? 'animate-spin' : ''}`} />
-            <span>Flush Outbox</span>
+            <span>{isPlatformOps ? 'Flush Outbox' : 'Retry Sync'}</span>
           </button>
         </div>
       </div>
@@ -296,10 +339,10 @@ export const CloudSyncView: React.FC = () => {
 
         {/* 4-Column Storage & Outbox Telemetry Strip */}
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-          {/* Card 1: Browser Storage Quota */}
+          {/* Card 1: Device Storage */}
           <div className="bg-white dark:bg-slate-900 p-4 rounded-xl border border-slate-200 dark:border-slate-800">
             <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
-              <span>Local Terminal Quota</span>
+              <span>{isPlatformOps ? 'Local Terminal Quota' : 'Device Storage'}</span>
               <HardDrive className="w-4 h-4 text-slate-400" />
             </div>
             <div className="mt-1.5 text-lg font-bold text-slate-900 dark:text-white font-mono tabular-nums">
@@ -317,31 +360,37 @@ export const CloudSyncView: React.FC = () => {
               />
             </div>
             <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1.5 font-mono tabular-nums">
-              {localTxCacheStats.retentionDays}d hot cache · {localTxCacheStats.totalCount.toLocaleString()} receipts
+              {isPlatformOps
+                ? `${localTxCacheStats.retentionDays}d hot cache · ${localTxCacheStats.totalCount.toLocaleString()} receipts`
+                : `${localTxCacheStats.totalCount.toLocaleString()} receipts saved on device`}
               {localTxCacheStats.unsyncedCount > 0 ? ` (${localTxCacheStats.unsyncedCount} unsynced)` : ''}
             </p>
           </div>
 
-          {/* Card 2: Pending / Retrying Outbox */}
+          {/* Card 2: Pending / Waiting to Sync */}
           <div className="bg-white dark:bg-slate-900 p-4 rounded-xl border border-slate-200 dark:border-slate-800">
             <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
-              <span>Sync Outbox Queue</span>
+              <span>{isPlatformOps ? 'Sync Outbox Queue' : 'Waiting to Sync'}</span>
               <Database className="w-4 h-4 text-blue-600" />
             </div>
             <div className="mt-1.5 text-lg font-bold text-slate-900 dark:text-white font-mono tabular-nums">
-              {pendingOutboxCount} Queued
+              {pendingOutboxCount} {isPlatformOps ? 'Queued' : 'Pending'}
             </div>
             <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1.5">
               {pendingOutboxCount === 0
-                ? 'All register & catalog writes replicated'
-                : 'Exponential backoff retry worker active'}
+                ? isPlatformOps
+                  ? 'All register & catalog writes replicated'
+                  : 'All sales and stock updates are backed up'
+                : isPlatformOps
+                ? 'Exponential backoff retry worker active'
+                : 'Will sync automatically when connected'}
             </p>
           </div>
 
-          {/* Card 3: Dead-Letter Queue */}
+          {/* Card 3: Needs Attention / Dead-Letter Queue */}
           <div className="bg-white dark:bg-slate-900 p-4 rounded-xl border border-slate-200 dark:border-slate-800">
             <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
-              <span>Dead-Letter Queue</span>
+              <span>{isPlatformOps ? 'Dead-Letter Queue' : 'Needs Attention'}</span>
               <ShieldAlert
                 className={`w-4 h-4 ${deadLetterCount > 0 ? 'text-rose-600' : 'text-slate-400'}`}
               />
@@ -353,41 +402,53 @@ export const CloudSyncView: React.FC = () => {
                   : 'text-slate-900 dark:text-white'
               }`}
             >
-              {deadLetterCount} Blocked
+              {deadLetterCount} {isPlatformOps ? 'Blocked' : deadLetterCount === 1 ? 'Item' : 'Items'}
             </div>
             <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1.5">
               {deadLetterCount === 0
-                ? 'Zero rejected or poisoned mutations'
-                : 'Requires inspection & manual retry below'}
+                ? isPlatformOps
+                  ? 'Zero rejected or poisoned mutations'
+                  : 'No failed items right now'
+                : isPlatformOps
+                ? 'Requires inspection & manual retry below'
+                : 'Tap Retry below to try syncing again'}
             </p>
           </div>
 
-          {/* Card 4: Latest OPFS Binary Snapshot */}
+          {/* Card 4: Latest Device Backup */}
           <div className="bg-white dark:bg-slate-900 p-4 rounded-xl border border-slate-200 dark:border-slate-800">
             <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
-              <span>Latest OPFS Archive</span>
+              <span>{isPlatformOps ? 'Latest OPFS Archive' : 'Latest Device Backup'}</span>
               <Archive className="w-4 h-4 text-emerald-600" />
             </div>
             <div className="mt-1.5 text-sm font-bold text-slate-900 dark:text-white font-mono tabular-nums truncate">
-              {latestSnap ? `SHA ${latestSnap.sha256.slice(0, 12)}` : 'No Snapshot Yet'}
+              {latestSnap
+                ? isPlatformOps
+                  ? `SHA ${latestSnap.sha256.slice(0, 12)}`
+                  : new Date(latestSnap.createdAt).toLocaleDateString()
+                : 'No Backup Yet'}
             </div>
             <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1.5 font-mono tabular-nums truncate">
               {latestSnap
                 ? `${latestSnap.trigger.replace('_', ' ')} · ${formatBytes(latestSnap.byteSize)}`
-                : 'Auto-created on Shift Close or Migration'}
+                : 'Created automatically on Shift Close'}
             </p>
           </div>
         </div>
 
-        {/* Section 1: Outbox & Dead-Letter Queue Inspector */}
+        {/* Section 1: Pending & Failed Sync Items / Outbox Inspector (Super Admin) */}
         <section className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 overflow-hidden">
           <div className="px-4 sm:px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex flex-col md:flex-row md:items-center justify-between gap-3">
             <div>
               <h3 className="text-sm font-bold text-slate-900 dark:text-white">
-                Transactional Sync Outbox & Dead-Letter Inspector
+                {isPlatformOps
+                  ? 'Transactional Sync Outbox & Dead-Letter Inspector'
+                  : 'Sync Queue'}
               </h3>
               <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                Every sale, inventory change, customer update, and BI view persists in IndexedDB until acknowledged by Firestore
+                {isPlatformOps
+                  ? 'Every sale, inventory change, customer update, and BI view persists in IndexedDB until acknowledged by Firestore'
+                  : 'Sales and stock changes stay safely saved on this device until they finish syncing to your cloud backup.'}
               </p>
             </div>
 
@@ -399,7 +460,9 @@ export const CloudSyncView: React.FC = () => {
                   className="px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold transition flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
                 >
                   <RefreshCw className="w-3.5 h-3.5" />
-                  Retry All Dead-Letter ({deadLetterCount})
+                  {isPlatformOps
+                    ? `Retry All Dead-Letter (${deadLetterCount})`
+                    : `Retry All Failed (${deadLetterCount})`}
                 </button>
               )}
             </div>
@@ -411,9 +474,14 @@ export const CloudSyncView: React.FC = () => {
               {(
                 [
                   { id: 'all', label: `All (${outboxItems.length})` },
-                  { id: 'pending', label: `Pending & Retrying (${pendingOutboxCount})` },
+                  { id: 'pending', label: `Pending (${pendingOutboxCount})` },
                   { id: 'etims', label: `KRA eTIMS (${etimsOutboxCount})` },
-                  { id: 'dead_letter', label: `Dead-Letter (${deadLetterCount})` },
+                  {
+                    id: 'dead_letter',
+                    label: isPlatformOps
+                      ? `Dead-Letter (${deadLetterCount})`
+                      : `Needs Attention (${deadLetterCount})`,
+                  },
                 ] as const
               ).map((tab) => (
                 <button
@@ -437,7 +505,9 @@ export const CloudSyncView: React.FC = () => {
                 type="text"
                 value={outboxSearch}
                 onChange={(e) => setOutboxSearch(e.target.value)}
-                placeholder="Filter by doc ID, collection, error..."
+                placeholder={
+                  isPlatformOps ? 'Filter by doc ID, collection, error...' : 'Search waiting items...'
+                }
                 className="w-full pl-8 pr-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs text-slate-800 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-500"
               />
             </div>
@@ -448,13 +518,17 @@ export const CloudSyncView: React.FC = () => {
               <CheckCircle2 className="w-7 h-7 text-emerald-600 mx-auto mb-2" />
               <p className="text-sm font-semibold text-slate-800 dark:text-slate-200">
                 {outboxItems.length === 0
-                  ? 'Outbox Queue Empty'
-                  : 'No outbox entries match your current filter'}
+                  ? isPlatformOps
+                    ? 'Outbox Queue Empty'
+                    : 'Everything Is Synced'
+                  : 'No items match your current filter'}
               </p>
               <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
                 {outboxItems.length === 0
-                  ? 'All local IndexedDB mutations have been confirmed by Firestore.'
-                  : 'Switch filter tabs or clear the search query to inspect other entries.'}
+                  ? isPlatformOps
+                    ? 'All local IndexedDB mutations have been confirmed by Firestore.'
+                    : 'Your recent sales and stock updates are safely backed up.'
+                  : 'Switch filter tabs or clear the search query to see other items.'}
               </p>
             </div>
           ) : (
@@ -464,10 +538,10 @@ export const CloudSyncView: React.FC = () => {
                 <table className="w-full text-left border-collapse">
                   <thead>
                     <tr className="border-b border-slate-200 dark:border-slate-800 text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400 bg-slate-50/50 dark:bg-slate-950/30">
-                      <th className="py-2.5 px-4">Mutation</th>
-                      <th className="py-2.5 px-4">Operation</th>
-                      <th className="py-2.5 px-4">Queue State</th>
-                      <th className="py-2.5 px-4">Last Diagnostic</th>
+                      <th className="py-2.5 px-4">{isPlatformOps ? 'Mutation' : 'Item'}</th>
+                      <th className="py-2.5 px-4">{isPlatformOps ? 'Operation' : 'Type'}</th>
+                      <th className="py-2.5 px-4">{isPlatformOps ? 'Queue State' : 'Status'}</th>
+                      <th className="py-2.5 px-4">{isPlatformOps ? 'Last Diagnostic' : 'Note'}</th>
                       <th className="py-2.5 px-4 text-right">Actions</th>
                     </tr>
                   </thead>
@@ -486,16 +560,18 @@ export const CloudSyncView: React.FC = () => {
                         >
                           <td className="py-3 px-4">
                             <div className="font-semibold text-slate-900 dark:text-white flex items-center gap-1.5">
-                              <span>{item.label || item.docId}</span>
+                              <span>{item.label || (isPlatformOps ? item.docId : 'Shop update')}</span>
                               {etimsTag && (
                                 <span className="text-[11px] font-medium text-blue-700 dark:text-blue-400">
                                   · {etimsTag}
                                 </span>
                               )}
                             </div>
-                            <div className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
-                              {item.collectionName}/{item.docId}
-                            </div>
+                            {isPlatformOps && (
+                              <div className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
+                                {item.collectionName}/{item.docId}
+                              </div>
+                            )}
                           </td>
                           <td className="py-3 px-4 font-mono uppercase text-[11px] text-slate-700 dark:text-slate-300">
                             {etimsTag || item.operation}
@@ -511,7 +587,9 @@ export const CloudSyncView: React.FC = () => {
                               }`}
                             >
                               {isDead
-                                ? 'Dead-Letter'
+                                ? isPlatformOps
+                                  ? 'Dead-Letter'
+                                  : 'Needs Attention'
                                 : item.status === 'retry_scheduled'
                                 ? retryDueInSec > 0
                                   ? `Retry in ${retryDueInSec}s`
@@ -525,33 +603,43 @@ export const CloudSyncView: React.FC = () => {
                           </td>
                           <td className="py-3 px-4 max-w-xs">
                             {item.lastError ? (
-                              <div className="space-y-1">
-                                <div className="text-[11px] text-rose-700 dark:text-rose-400 truncate font-mono">
-                                  {item.errorCode ? `[${item.errorCode}] ` : ''}
-                                  {item.lastError}
-                                </div>
-                                {Array.isArray(item.conflictDetails) && item.conflictDetails.length > 0 && (
-                                  <div className="text-[10px] font-mono text-rose-800 dark:text-rose-300 truncate">
-                                    {item.conflictDetails
-                                      .map((c) => `${c.productName}: req ${c.requestedQty} vs live ${c.availableStock}`)
-                                      .join(' · ')}
+                              isPlatformOps ? (
+                                <div className="space-y-1">
+                                  <div className="text-[11px] text-rose-700 dark:text-rose-400 truncate font-mono">
+                                    {item.errorCode ? `[${item.errorCode}] ` : ''}
+                                    {item.lastError}
                                   </div>
-                                )}
-                              </div>
+                                  {Array.isArray(item.conflictDetails) && item.conflictDetails.length > 0 && (
+                                    <div className="text-[10px] font-mono text-rose-800 dark:text-rose-300 truncate">
+                                      {item.conflictDetails
+                                        .map((c) => `${c.productName}: req ${c.requestedQty} vs live ${c.availableStock}`)
+                                        .join(' · ')}
+                                    </div>
+                                  )}
+                                </div>
+                              ) : (
+                                <span className="text-[11px] text-rose-700 dark:text-rose-400">
+                                  Waiting to retry. Contact support if this persists.
+                                </span>
+                              )
                             ) : (
-                              <span className="text-[11px] text-slate-400">Awaiting flush</span>
+                              <span className="text-[11px] text-slate-400">
+                                {isPlatformOps ? 'Awaiting flush' : 'Waiting to sync'}
+                              </span>
                             )}
                           </td>
                           <td className="py-3 px-4">
                             <div className="flex items-center justify-end gap-1.5">
-                              <button
-                                type="button"
-                                onClick={() => setInspectedEntry(item)}
-                                className="px-2.5 py-1 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-[11px] font-semibold text-slate-700 dark:text-slate-200 inline-flex items-center gap-1 cursor-pointer"
-                              >
-                                <Eye className="w-3 h-3" />
-                                Inspect
-                              </button>
+                              {isPlatformOps && (
+                                <button
+                                  type="button"
+                                  onClick={() => setInspectedEntry(item)}
+                                  className="px-2.5 py-1 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-[11px] font-semibold text-slate-700 dark:text-slate-200 inline-flex items-center gap-1 cursor-pointer"
+                                >
+                                  <Eye className="w-3 h-3" />
+                                  Inspect
+                                </button>
+                              )}
                               <button
                                 type="button"
                                 onClick={() => retryOutboxItem(item.id)}
@@ -560,18 +648,20 @@ export const CloudSyncView: React.FC = () => {
                                 <RefreshCw className="w-3 h-3" />
                                 Retry
                               </button>
-                              <button
-                                type="button"
-                                onClick={() => handleDiscardRow(item.id)}
-                                className={`px-2.5 py-1 rounded-md border text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer ${
-                                  confirmDiscardId === item.id
-                                    ? 'border-rose-600 bg-rose-600 text-white'
-                                    : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-rose-700 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/30'
-                                }`}
-                              >
-                                <Trash2 className="w-3 h-3" />
-                                {confirmDiscardId === item.id ? 'Confirm?' : 'Discard'}
-                              </button>
+                              {isPlatformOps && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleDiscardRow(item.id)}
+                                  className={`px-2.5 py-1 rounded-md border text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer ${
+                                    confirmDiscardId === item.id
+                                      ? 'border-rose-600 bg-rose-600 text-white'
+                                      : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-rose-700 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/30'
+                                  }`}
+                                >
+                                  <Trash2 className="w-3 h-3" />
+                                  {confirmDiscardId === item.id ? 'Confirm?' : 'Discard'}
+                                </button>
+                              )}
                             </div>
                           </td>
                         </tr>
@@ -591,12 +681,14 @@ export const CloudSyncView: React.FC = () => {
                       <div className="flex items-start justify-between gap-2">
                         <div className="min-w-0">
                           <p className="font-semibold text-slate-900 dark:text-white truncate">
-                            {item.label || item.docId}
+                            {item.label || (isPlatformOps ? item.docId : 'Shop update')}
                             {etimsTag ? ` · ${etimsTag}` : ''}
                           </p>
-                          <p className="font-mono text-[11px] text-slate-500 dark:text-slate-400 truncate">
-                            {item.operation.toUpperCase()} · {item.collectionName}/{item.docId}
-                          </p>
+                          {isPlatformOps && (
+                            <p className="font-mono text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                              {item.operation.toUpperCase()} · {item.collectionName}/{item.docId}
+                            </p>
+                          )}
                         </div>
                         <span
                           className={`font-semibold shrink-0 ${
@@ -605,23 +697,33 @@ export const CloudSyncView: React.FC = () => {
                               : 'text-amber-700 dark:text-amber-400'
                           }`}
                         >
-                          {isDead ? 'Dead-Letter' : 'Retrying'}
+                          {isDead
+                            ? isPlatformOps
+                              ? 'Dead-Letter'
+                              : 'Needs Attention'
+                            : 'Retrying'}
                         </span>
                       </div>
 
                       {item.lastError && (
-                        <div className="space-y-1">
-                          <p className="text-[11px] font-mono text-rose-700 dark:text-rose-400 break-words">
-                            {item.lastError}
-                          </p>
-                          {Array.isArray(item.conflictDetails) && item.conflictDetails.length > 0 && (
-                            <p className="text-[10px] font-mono text-rose-800 dark:text-rose-300 break-words">
-                              {item.conflictDetails
-                                .map((c) => `${c.productName}: req ${c.requestedQty} vs live ${c.availableStock}`)
-                                .join(' · ')}
+                        isPlatformOps ? (
+                          <div className="space-y-1">
+                            <p className="text-[11px] font-mono text-rose-700 dark:text-rose-400 break-words">
+                              {item.lastError}
                             </p>
-                          )}
-                        </div>
+                            {Array.isArray(item.conflictDetails) && item.conflictDetails.length > 0 && (
+                              <p className="text-[10px] font-mono text-rose-800 dark:text-rose-300 break-words">
+                                {item.conflictDetails
+                                  .map((c) => `${c.productName}: req ${c.requestedQty} vs live ${c.availableStock}`)
+                                  .join(' · ')}
+                              </p>
+                            )}
+                          </div>
+                        ) : (
+                          <p className="text-[11px] text-rose-700 dark:text-rose-400">
+                            Waiting to retry. Contact support if this persists.
+                          </p>
+                        )
                       )}
 
                       <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
@@ -629,13 +731,15 @@ export const CloudSyncView: React.FC = () => {
                           Attempt {item.attempts}/{item.maxAttempts}
                         </span>
                         <div className="flex items-center gap-1.5">
-                          <button
-                            type="button"
-                            onClick={() => setInspectedEntry(item)}
-                            className="px-2.5 py-1 rounded-md border border-slate-200 dark:border-slate-700 text-[11px] font-semibold text-slate-700 dark:text-slate-200 cursor-pointer"
-                          >
-                            Inspect
-                          </button>
+                          {isPlatformOps && (
+                            <button
+                              type="button"
+                              onClick={() => setInspectedEntry(item)}
+                              className="px-2.5 py-1 rounded-md border border-slate-200 dark:border-slate-700 text-[11px] font-semibold text-slate-700 dark:text-slate-200 cursor-pointer"
+                            >
+                              Inspect
+                            </button>
+                          )}
                           <button
                             type="button"
                             onClick={() => retryOutboxItem(item.id)}
@@ -643,13 +747,15 @@ export const CloudSyncView: React.FC = () => {
                           >
                             Retry
                           </button>
-                          <button
-                            type="button"
-                            onClick={() => handleDiscardRow(item.id)}
-                            className="px-2.5 py-1 rounded-md border border-rose-200 dark:border-rose-900 text-rose-700 dark:text-rose-400 text-[11px] font-semibold cursor-pointer"
-                          >
-                            {confirmDiscardId === item.id ? 'Confirm?' : 'Discard'}
-                          </button>
+                          {isPlatformOps && (
+                            <button
+                              type="button"
+                              onClick={() => handleDiscardRow(item.id)}
+                              className="px-2.5 py-1 rounded-md border border-rose-200 dark:border-rose-900 text-rose-700 dark:text-rose-400 text-[11px] font-semibold cursor-pointer"
+                            >
+                              {confirmDiscardId === item.id ? 'Confirm?' : 'Discard'}
+                            </button>
+                          )}
                         </div>
                       </div>
                     </div>
@@ -663,15 +769,17 @@ export const CloudSyncView: React.FC = () => {
         {/* Section 1B: Off-Google Cloud Backups (Cloudflare R2) */}
         <R2TenantBackupPanel />
 
-        {/* Section 2: OPFS Binary Snapshot Vault */}
+        {/* Section 2: Device Backup History / OPFS Binary Snapshot Vault (Super Admin) */}
         <section className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 overflow-hidden">
           <div className="px-4 sm:px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <div>
               <h3 className="text-sm font-bold text-slate-900 dark:text-white">
-                OPFS Binary Snapshot Vault
+                {isPlatformOps ? 'OPFS Binary Snapshot Vault' : 'Device Backup History'}
               </h3>
               <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                Compressed SHA-256 verified store archives stored locally in Origin Private File System (opfs:/sokopos-snapshots/)
+                {isPlatformOps
+                  ? 'Compressed SHA-256 verified store archives stored locally in Origin Private File System (opfs:/sokopos-snapshots/)'
+                  : 'Automatic shop backup files saved on this device so you can download a copy anytime.'}
               </p>
             </div>
             <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400 font-mono tabular-nums">
@@ -683,7 +791,9 @@ export const CloudSyncView: React.FC = () => {
             <div className="px-4 sm:px-5 py-3 border-b border-amber-200 dark:border-amber-900/60 bg-amber-50/70 dark:bg-amber-950/30 flex items-center gap-2 text-xs text-amber-800 dark:text-amber-300">
               <AlertTriangle className="w-4 h-4 shrink-0" />
               <span>
-                Origin Private File System (OPFS) is unavailable in this browser context; IndexedDB remains active and one-click JSON store export works normally.
+                {isPlatformOps
+                  ? 'Origin Private File System (OPFS) is unavailable in this browser context; IndexedDB remains active and one-click JSON store export works normally.'
+                  : 'Automatic device archives are unavailable in this browser. Your Download Backup (.json) button still works normally.'}
               </span>
             </div>
           )}
@@ -692,10 +802,14 @@ export const CloudSyncView: React.FC = () => {
             <div className="p-8 text-center">
               <Archive className="w-7 h-7 text-slate-400 mx-auto mb-2" />
               <p className="text-sm font-semibold text-slate-800 dark:text-slate-200">
-                No OPFS Binary Snapshots Recorded Yet
+                {isPlatformOps
+                  ? 'No OPFS Binary Snapshots Recorded Yet'
+                  : 'No Device Backups Saved Yet'}
               </p>
               <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-                Snapshots generate automatically on Shift Close and legacy migration, or click Create Snapshot above.
+                {isPlatformOps
+                  ? 'Snapshots generate automatically on Shift Close and legacy migration, or click Create Snapshot above.'
+                  : 'A backup file is saved automatically whenever you close a shift.'}
               </p>
             </div>
           ) : (
@@ -710,7 +824,9 @@ export const CloudSyncView: React.FC = () => {
                     <div className="min-w-0 space-y-1">
                       <div className="flex flex-wrap items-center gap-2">
                         <span className="font-mono text-xs font-semibold text-slate-900 dark:text-white break-all">
-                          {snap.fileName}
+                          {isPlatformOps
+                            ? snap.fileName
+                            : `Backup · ${new Date(snap.createdAt).toLocaleDateString()}`}
                         </span>
                         <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400 capitalize">
                           · {snap.trigger.replace('_', ' ')}
@@ -720,18 +836,23 @@ export const CloudSyncView: React.FC = () => {
                         <span>{new Date(snap.createdAt).toLocaleString()}</span>
                         <span aria-hidden="true">·</span>
                         <span>
-                          {formatBytes(snap.byteSize)} ({snap.compression === 'gzip' ? 'gzip' : 'json'} from{' '}
-                          {formatBytes(snap.uncompressedSize)})
+                          {isPlatformOps
+                            ? `${formatBytes(snap.byteSize)} (${snap.compression === 'gzip' ? 'gzip' : 'json'} from ${formatBytes(snap.uncompressedSize)})`
+                            : formatBytes(snap.byteSize)}
                         </span>
                         <span aria-hidden="true">·</span>
                         <span>
-                          {snap.recordCounts.products} SKUs / {snap.recordCounts.transactions} sales /{' '}
+                          {snap.recordCounts.products} items / {snap.recordCounts.transactions} sales /{' '}
                           {snap.recordCounts.shifts} shifts
                         </span>
-                        <span aria-hidden="true">·</span>
-                        <span>SHA-256: {snap.sha256.slice(0, 14)}…</span>
+                        {isPlatformOps && (
+                          <>
+                            <span aria-hidden="true">·</span>
+                            <span>SHA-256: {snap.sha256.slice(0, 14)}…</span>
+                          </>
+                        )}
                       </div>
-                      {verifyState && (
+                      {isPlatformOps && verifyState && (
                         <p
                           className={`text-[11px] font-mono ${
                             verifyState.ok
@@ -745,14 +866,16 @@ export const CloudSyncView: React.FC = () => {
                     </div>
 
                     <div className="flex items-center gap-2 shrink-0">
-                      <button
-                        type="button"
-                        onClick={() => handleVerifySnapshot(snap.fileName)}
-                        className="px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-xs font-semibold text-slate-700 dark:text-slate-200 inline-flex items-center gap-1.5 cursor-pointer"
-                      >
-                        <ShieldCheck className="w-3.5 h-3.5 text-emerald-600" />
-                        Verify Integrity
-                      </button>
+                      {isPlatformOps && (
+                        <button
+                          type="button"
+                          onClick={() => handleVerifySnapshot(snap.fileName)}
+                          className="px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-xs font-semibold text-slate-700 dark:text-slate-200 inline-flex items-center gap-1.5 cursor-pointer"
+                        >
+                          <ShieldCheck className="w-3.5 h-3.5 text-emerald-600" />
+                          Verify Integrity
+                        </button>
+                      )}
                       <button
                         type="button"
                         onClick={() => downloadOpfsArchive(snap.fileName)}
@@ -769,19 +892,21 @@ export const CloudSyncView: React.FC = () => {
           )}
         </section>
 
-        {/* Section 3: Multi-Location Node Status Mesh */}
+        {/* Section 3: Shop Locations Sync / Multi-Location Node Status Mesh */}
         <section className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 p-4 sm:p-5">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 mb-4">
             <div>
               <h3 className="font-bold text-slate-900 dark:text-white text-sm">
-                Store Node Synchronization Mesh
+                {isPlatformOps ? 'Store Node Synchronization Mesh' : 'Shop Locations Sync'}
               </h3>
               <p className="text-xs text-slate-500 dark:text-slate-400">
-                Branch heartbeat, terminal status, and catalog synchronization across active locations
+                {isPlatformOps
+                  ? 'Branch heartbeat, terminal status, and catalog synchronization across active locations'
+                  : 'Live connection status across your shop branches.'}
               </p>
             </div>
             <span className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400">
-              {locations.length} Branch Node{locations.length === 1 ? '' : 's'}
+              {locations.length} {locations.length === 1 ? 'Branch' : 'Branches'}
             </span>
           </div>
 
@@ -817,7 +942,7 @@ export const CloudSyncView: React.FC = () => {
 
                   <div className="mt-3 space-y-1.5 text-[11px] text-slate-500 dark:text-slate-400">
                     <div className="flex justify-between">
-                      <span>Node Code</span>
+                      <span>{isPlatformOps ? 'Node Code' : 'Branch Code'}</span>
                       <span className="font-mono font-semibold text-slate-800 dark:text-slate-200">
                         {loc.code}
                       </span>
@@ -850,7 +975,7 @@ export const CloudSyncView: React.FC = () => {
           </div>
         </section>
 
-        {/* Section 4: Firestore Multi-Tenant RLS Hub */}
+        {/* Section 4: Private Shop Workspace (Merchants) / Multi-Tenant Diagnostics (Super Admin only) */}
         <section className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 p-4 sm:p-5 space-y-4">
           <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 pb-3 border-b border-slate-100 dark:border-slate-800">
             <div className="flex items-center gap-3">
@@ -859,50 +984,91 @@ export const CloudSyncView: React.FC = () => {
               </div>
               <div>
                 <h3 className="font-bold text-slate-900 dark:text-white text-sm">
-                  Firestore Multi-Tenant Row-Level Security (RLS)
+                  {isPlatformOps
+                    ? 'Firestore Multi-Tenant Row-Level Security (RLS)'
+                    : 'Private Shop Workspace'}
                 </h3>
                 <p className="text-xs text-slate-500 dark:text-slate-400">
-                  Tenant isolation enforced at database level · Signed-in mutations scoped by authenticated businessId
+                  {isPlatformOps
+                    ? 'Tenant isolation enforced at database level · Signed-in mutations scoped by authenticated businessId'
+                    : 'Your sales, stock, and customer records stay private and isolated to your business.'}
                 </p>
               </div>
             </div>
 
-            <button
-              type="button"
-              onClick={handleSeed}
-              disabled={isSeeding}
-              className="bg-slate-900 dark:bg-slate-800 hover:bg-slate-800 dark:hover:bg-slate-700 text-white font-semibold text-xs px-3.5 py-2 rounded-lg transition flex items-center gap-1.5 cursor-pointer disabled:opacity-50 whitespace-nowrap"
-            >
-              <RefreshCw className={`w-3.5 h-3.5 ${isSeeding ? 'animate-spin' : ''}`} />
-              <span>{isSeeding ? 'Verifying...' : 'Seed / Re-verify Firestore'}</span>
-            </button>
+            {isPlatformOps && (
+              <button
+                type="button"
+                onClick={handleSeed}
+                disabled={isSeeding}
+                className="bg-slate-900 dark:bg-slate-800 hover:bg-slate-800 dark:hover:bg-slate-700 text-white font-semibold text-xs px-3.5 py-2 rounded-lg transition flex items-center gap-1.5 cursor-pointer disabled:opacity-50 whitespace-nowrap"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${isSeeding ? 'animate-spin' : ''}`} />
+                <span>{isSeeding ? 'Verifying...' : 'Seed / Re-verify Firestore'}</span>
+              </button>
+            )}
           </div>
 
           <div className="grid grid-cols-1 md:grid-cols-3 divide-y md:divide-y-0 md:divide-x divide-slate-200 dark:divide-slate-800 border border-slate-200 dark:border-slate-800 rounded-lg">
-            <div className="p-3.5">
-              <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400 block">
-                Database Target
-              </span>
-              <div className="font-mono text-xs font-semibold text-slate-900 dark:text-white mt-1 break-all">
-                {firestoreDbId}
+            {isPlatformOps ? (
+              <div className="p-3.5">
+                <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400 block">
+                  Database Target
+                </span>
+                <div className="font-mono text-xs font-semibold text-slate-900 dark:text-white mt-1 break-all">
+                  {firestoreDbId}
+                </div>
               </div>
-            </div>
+            ) : (
+              <div className="p-3.5">
+                <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400 block">
+                  Cloud Backup
+                </span>
+                <div className="text-xs font-semibold text-slate-900 dark:text-white mt-1 flex items-center gap-1.5">
+                  <span
+                    className={`w-2 h-2 rounded-full shrink-0 ${
+                      isOnline ? 'bg-emerald-500' : 'bg-amber-500'
+                    }`}
+                  />
+                  <span>{isOnline ? 'Connected' : 'Working Offline'}</span>
+                </div>
+                <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                  {isOnline
+                    ? 'Automatic backup is active'
+                    : 'Sales will sync when back online'}
+                </div>
+              </div>
+            )}
 
             <div className="p-3.5">
               <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400 block">
-                Active Tenant Scope
+                {isPlatformOps ? 'Active Tenant Scope' : 'Active Shop'}
               </span>
               <div className="text-xs font-semibold text-slate-900 dark:text-white mt-1">
-                {currentBusiness?.name || 'Unknown Tenant'}
+                {currentBusiness?.name || currentLocation?.name || 'Current Shop'}
               </div>
-              <div className="font-mono text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
-                {currentBusiness?.id}
-              </div>
+              {isPlatformOps ? (
+                <div className="font-mono text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                  {currentBusiness?.id}
+                </div>
+              ) : (
+                isOwnerOrAdmin &&
+                currentBusiness?.id && (
+                  <details className="mt-1">
+                    <summary className="text-[11px] text-slate-500 dark:text-slate-400 cursor-pointer select-none hover:text-slate-700 dark:hover:text-slate-200">
+                      Support Reference ID
+                    </summary>
+                    <div className="font-mono text-[11px] text-slate-600 dark:text-slate-300 mt-0.5 break-all">
+                      {currentBusiness.id}
+                    </div>
+                  </details>
+                )
+              )}
             </div>
 
             <div className="p-3.5">
               <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400 block">
-                Session Authority
+                {isPlatformOps ? 'Session Authority' : 'Signed-In Account'}
               </span>
               <div className="text-xs font-semibold text-slate-900 dark:text-white mt-1 flex items-center gap-1.5">
                 <KeyRound className="w-3.5 h-3.5 text-blue-600 shrink-0" />
@@ -920,7 +1086,7 @@ export const CloudSyncView: React.FC = () => {
                   ? isDemoSession
                     ? 'Store Manager'
                     : 'Platform Support'
-                  : currentUser?.role || 'cashier'}
+                  : formatRoleLabel(currentUser?.role)}
               </div>
             </div>
           </div>
@@ -931,10 +1097,12 @@ export const CloudSyncView: React.FC = () => {
           <div className="flex items-center justify-between mb-3">
             <div>
               <h3 className="font-bold text-slate-900 dark:text-white text-sm">
-                Cloud Replication Audit Stream
+                {isPlatformOps ? 'Cloud Replication Audit Stream' : 'Recent Sync Activity'}
               </h3>
               <p className="text-xs text-slate-500 dark:text-slate-400">
-                Recent sales replications, stock adjustments, and branch transfers
+                {isPlatformOps
+                  ? 'Recent sales replications, stock adjustments, and branch transfers'
+                  : 'Recent sales, stock updates, and branch transfers'}
               </p>
             </div>
             <span className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400">
@@ -969,13 +1137,15 @@ export const CloudSyncView: React.FC = () => {
         </section>
       </div>
 
-      {/* Outbox Mutation Payload Inspector Drawer */}
-      <OutboxPayloadDrawer
-        entry={inspectedEntry}
-        onClose={() => setInspectedEntry(null)}
-        onRetry={retryOutboxItem}
-        onDiscard={discardOutboxItem}
-      />
+      {/* Outbox Mutation Payload Inspector Drawer (Super Admin only) */}
+      {isPlatformOps && (
+        <OutboxPayloadDrawer
+          entry={inspectedEntry}
+          onClose={() => setInspectedEntry(null)}
+          onRetry={retryOutboxItem}
+          onDiscard={discardOutboxItem}
+        />
+      )}
     </div>
   );
 };

@@ -419,14 +419,16 @@ export const MobileSlideDrawer: React.FC<MobileSlideDrawerProps> = ({
                 <span className="truncate flex-1">Customers & Daftari</span>
               </button>
 
-              <button
-                type="button"
-                onClick={() => handleItemClick(() => onNavigateTab!('cloud-sync'))}
-                className="drawer-item flex items-center gap-3 px-3.5 py-3 rounded-xl text-slate-700 font-medium hover:bg-emerald-50 hover:text-[#28a745] transition-all cursor-pointer group text-sm w-full text-left"
-              >
-                <RefreshCw className="w-5 h-5 text-slate-400 group-hover:text-[#28a745] transition-colors shrink-0" />
-                <span className="truncate flex-1">Cloud Sync Vault</span>
-              </button>
+              {isOwnerOrAdmin && (
+                <button
+                  type="button"
+                  onClick={() => handleItemClick(() => onNavigateTab!('cloud-sync'))}
+                  className="drawer-item flex items-center gap-3 px-3.5 py-3 rounded-xl text-slate-700 font-medium hover:bg-emerald-50 hover:text-[#28a745] transition-all cursor-pointer group text-sm w-full text-left"
+                >
+                  <RefreshCw className="w-5 h-5 text-slate-400 group-hover:text-[#28a745] transition-colors shrink-0" />
+                  <span className="truncate flex-1">Sync &amp; Backups</span>
+                </button>
+              )}
 
               <button
                 type="button"

@@ -175,11 +175,11 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({
     {
       id: 'cloud-sync',
       tab: 'cloud-sync' as const,
-      label: t('nav_cloud_sync', 'Sync'),
+      label: t('nav_cloud_sync', 'Sync & Backups'),
       icon: Radio,
       badge: pendingOfflineCount > 0 ? `${pendingOfflineCount}` : null,
       badgeTone: 'warning' as const,
-      allowed: true,
+      allowed: isOwnerOrAdmin,
       tierLocked: false,
     },
     {

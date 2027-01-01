@@ -67,8 +67,9 @@ export const R2TenantBackupPanel: React.FC = () => {
 
   const businessId = currentBusiness?.id || '';
   const isDemo = Boolean(isDemoSession || !businessId || isDemoBusinessId(businessId));
+  const isPlatformOps = Boolean(isSuperAdmin && !isDemoSession);
   const isOwnerOrAdmin = Boolean(
-    isSuperAdmin ||
+    isPlatformOps ||
       currentUser?.role === 'business_owner' ||
       (currentUser?.email &&
         currentBusiness?.ownerEmail &&
@@ -118,7 +119,7 @@ export const R2TenantBackupPanel: React.FC = () => {
   }, [refreshList]);
 
   const handleCreateBackup = async () => {
-    if (isCreating || !isOwnerOrAdmin || isDemo) return;
+    if (isCreating || !isPlatformOps || isDemo) return;
     setIsCreating(true);
     try {
       const res = await createTenantCloudSnapshot('manual');
@@ -133,6 +134,7 @@ export const R2TenantBackupPanel: React.FC = () => {
   };
 
   const handleVerify = async (summary: TenantR2SnapshotSummary) => {
+    if (!isPlatformOps) return;
     setBusySnapshotId(summary.id);
     try {
       const res = await fetchTenantR2Snapshot(businessId, summary.id);
@@ -163,6 +165,7 @@ export const R2TenantBackupPanel: React.FC = () => {
   };
 
   const handleDownload = async (summary: TenantR2SnapshotSummary) => {
+    if (!isOwnerOrAdmin) return;
     setBusySnapshotId(summary.id);
     try {
       const res = await fetchTenantR2Snapshot(businessId, summary.id);
@@ -178,6 +181,7 @@ export const R2TenantBackupPanel: React.FC = () => {
   };
 
   const handlePrepareRestore = async (summary: TenantR2SnapshotSummary) => {
+    if (!isPlatformOps) return;
     setBusySnapshotId(summary.id);
     try {
       const res = await fetchTenantR2Snapshot(businessId, summary.id);
@@ -200,6 +204,10 @@ export const R2TenantBackupPanel: React.FC = () => {
   };
 
   const handleLocalFileSelected = async (event: React.ChangeEvent<HTMLInputElement>) => {
+    if (!isPlatformOps) {
+      event.target.value = '';
+      return;
+    }
     const file = event.target.files?.[0];
     event.target.value = '';
     if (!file) return;
@@ -239,7 +247,7 @@ export const R2TenantBackupPanel: React.FC = () => {
   };
 
   const handleConfirmRestore = async () => {
-    if (!pendingRestore || isRestoring) return;
+    if (!isPlatformOps || !pendingRestore || isRestoring) return;
     setIsRestoring(true);
     try {
       const res = await restoreTenantCloudSnapshotMerge(pendingRestore.archive);
@@ -262,6 +270,7 @@ export const R2TenantBackupPanel: React.FC = () => {
   };
 
   const handleDelete = async (summary: TenantR2SnapshotSummary) => {
+    if (!isPlatformOps) return;
     if (confirmDeleteId !== summary.id) {
       setConfirmDeleteId(summary.id);
       return;
@@ -314,34 +323,42 @@ export const R2TenantBackupPanel: React.FC = () => {
         <div className="min-w-0">
           <div className="flex flex-wrap items-center gap-2">
             <h3 className="text-sm font-bold text-slate-900 dark:text-white">
-              Off-Google Cloud Backups (Cloudflare R2)
+              {isPlatformOps
+                ? 'Off-Google Cloud Backups (Cloudflare R2)'
+                : 'Off-Site Cloud Backups'}
             </h3>
             <span className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
               {snapshots.length} / 20 Retained
             </span>
           </div>
           <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-            Full catalog, customers, suppliers, shifts, and last 90 days of sales stored outside Google. Automatic backup runs on every shift close. PINs and API keys are never stored.
+            {isPlatformOps
+              ? 'Full catalog, customers, suppliers, shifts, and last 90 days of sales stored outside Google. Automatic backup runs on every shift close. PINs and API keys are never stored.'
+              : 'Your catalog, customers, suppliers, shifts, and recent sales are backed up automatically in secure off-site storage on every shift close. PINs and keys are never included.'}
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2 shrink-0">
-          <input
-            ref={fileInputRef}
-            type="file"
-            accept=".json,application/json"
-            onChange={(e) => void handleLocalFileSelected(e)}
-            className="hidden"
-          />
-          <button
-            type="button"
-            onClick={() => fileInputRef.current?.click()}
-            disabled={isDemo || !isOwnerOrAdmin || !isOnline || busySnapshotId === 'local_file'}
-            className="px-3 py-1.5 min-h-[36px] rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-xs font-semibold text-slate-700 dark:text-slate-200 inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
-          >
-            <Upload className="w-3.5 h-3.5" />
-            Import File
-          </button>
+          {isPlatformOps && (
+            <>
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept=".json,application/json"
+                onChange={(e) => void handleLocalFileSelected(e)}
+                className="hidden"
+              />
+              <button
+                type="button"
+                onClick={() => fileInputRef.current?.click()}
+                disabled={isDemo || !isOnline || busySnapshotId === 'local_file'}
+                className="px-3 py-1.5 min-h-[36px] rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-xs font-semibold text-slate-700 dark:text-slate-200 inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
+              >
+                <Upload className="w-3.5 h-3.5" />
+                Import File
+              </button>
+            </>
+          )}
           <button
             type="button"
             onClick={() => void refreshList()}
@@ -351,19 +368,21 @@ export const R2TenantBackupPanel: React.FC = () => {
             <RefreshCw className={`w-3.5 h-3.5 ${isLoading ? 'animate-spin' : ''}`} />
             Refresh
           </button>
-          <button
-            type="button"
-            onClick={() => void handleCreateBackup()}
-            disabled={isCreating || isDemo || !isOwnerOrAdmin || !isOnline || !isConfigured}
-            className="px-3.5 py-1.5 min-h-[36px] rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
-          >
-            {isCreating ? (
-              <Loader2 className="w-3.5 h-3.5 animate-spin" />
-            ) : (
-              <CloudUpload className="w-3.5 h-3.5" />
-            )}
-            {isCreating ? 'Backing up...' : 'Create Cloud Backup'}
-          </button>
+          {isPlatformOps && (
+            <button
+              type="button"
+              onClick={() => void handleCreateBackup()}
+              disabled={isCreating || isDemo || !isOnline || !isConfigured}
+              className="px-3.5 py-1.5 min-h-[36px] rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
+            >
+              {isCreating ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <CloudUpload className="w-3.5 h-3.5" />
+              )}
+              {isCreating ? 'Backing up...' : 'Create Cloud Backup'}
+            </button>
+          )}
         </div>
       </div>
 
@@ -423,25 +442,27 @@ export const R2TenantBackupPanel: React.FC = () => {
 
       {isDemo ? (
         <div className="px-4 sm:px-5 py-6 text-center text-xs text-slate-500 dark:text-slate-400">
-          Off-Google R2 backups are available for live signed-in stores. Use local JSON export while exploring demo mode.
+          Off-site cloud backups are available for live signed-in stores. Use Download Backup (.json) while exploring Test Mode.
         </div>
       ) : !isOwnerOrAdmin ? (
         <div className="px-4 sm:px-5 py-4 flex items-center gap-2.5 text-xs text-slate-600 dark:text-slate-300 bg-slate-50/70 dark:bg-slate-800/30">
           <ShieldAlert className="w-4 h-4 text-slate-500 shrink-0" />
           <span>
-            Automatic shift-close backups run in the background. Viewing, downloading, and restoring cloud backups are restricted to the business owner.
+            Automatic shift-close backups run in the background. Viewing and downloading cloud backups are restricted to the business owner.
           </span>
         </div>
       ) : !isConfigured ? (
         <div className="px-4 sm:px-5 py-4 flex items-center gap-2.5 text-xs text-amber-800 dark:text-amber-300 bg-amber-50/70 dark:bg-amber-950/30">
           <AlertTriangle className="w-4 h-4 shrink-0" />
           <span>
-            Cloudflare R2 storage is not configured on the server yet. Local OPFS snapshots and JSON export remain available.
+            {isPlatformOps
+              ? 'Cloudflare R2 storage is not configured on the server yet. Local OPFS snapshots and JSON export remain available.'
+              : 'Off-site cloud backup is temporarily unavailable. Device backups and Download Backup (.json) remain available.'}
           </span>
         </div>
       ) : loadError ? (
         <div className="px-4 sm:px-5 py-4 flex items-center justify-between gap-3 text-xs text-rose-700 dark:text-rose-300 bg-rose-50/70 dark:bg-rose-950/30">
-          <span className="truncate">{loadError}</span>
+          <span className="truncate">{isPlatformOps ? loadError : 'Could not load cloud backups right now.'}</span>
           <button
             type="button"
             onClick={() => void refreshList()}
@@ -453,16 +474,22 @@ export const R2TenantBackupPanel: React.FC = () => {
       ) : isLoading && snapshots.length === 0 ? (
         <div className="px-4 sm:px-5 py-8 flex items-center justify-center gap-2 text-xs text-slate-500 dark:text-slate-400">
           <Loader2 className="w-4 h-4 animate-spin" />
-          <span>Loading cloud backups from Cloudflare R2...</span>
+          <span>
+            {isPlatformOps
+              ? 'Loading cloud backups from Cloudflare R2...'
+              : 'Loading off-site cloud backups...'}
+          </span>
         </div>
       ) : snapshots.length === 0 ? (
         <div className="px-4 sm:px-5 py-8 text-center">
           <CloudUpload className="w-7 h-7 text-slate-400 mx-auto mb-2" />
           <p className="text-sm font-semibold text-slate-800 dark:text-slate-200">
-            No Off-Google Cloud Backups Yet
+            {isPlatformOps ? 'No Off-Google Cloud Backups Yet' : 'No Cloud Backups Yet'}
           </p>
           <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-            Click Create Cloud Backup above to store a full verified snapshot in Cloudflare R2, or close a shift to trigger one automatically.
+            {isPlatformOps
+              ? 'Click Create Cloud Backup above to store a full verified snapshot in Cloudflare R2, or close a shift to trigger one automatically.'
+              : 'Your first off-site backup will appear here automatically after you close a shift.'}
           </p>
         </div>
       ) : (
@@ -478,7 +505,9 @@ export const R2TenantBackupPanel: React.FC = () => {
                 <div className="min-w-0 space-y-1">
                   <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
                     <span className="font-mono text-xs font-semibold text-slate-900 dark:text-white break-all">
-                      {snap.id}
+                      {isPlatformOps
+                        ? snap.id
+                        : `Backup · ${new Date(snap.createdAt).toLocaleDateString()}`}
                     </span>
                     <span className="text-[11px] font-medium text-slate-600 dark:text-slate-300">
                       · {formatTriggerLabel(snap.trigger)}
@@ -491,13 +520,17 @@ export const R2TenantBackupPanel: React.FC = () => {
                     <span>{formatBytes(snap.byteSize)}</span>
                     <span aria-hidden="true">·</span>
                     <span>
-                      {snap.counts.products} SKUs / {snap.counts.transactions} sales /{' '}
+                      {snap.counts.products} items / {snap.counts.transactions} sales /{' '}
                       {snap.counts.customers} customers / {snap.counts.shifts} shifts
                     </span>
-                    <span aria-hidden="true">·</span>
-                    <span>SHA-256: {snap.sha256.slice(0, 12)}...</span>
+                    {isPlatformOps && (
+                      <>
+                        <span aria-hidden="true">·</span>
+                        <span>SHA-256: {snap.sha256.slice(0, 12)}...</span>
+                      </>
+                    )}
                   </div>
-                  {verify && (
+                  {isPlatformOps && verify && (
                     <p
                       className={`text-[11px] font-mono ${
                         verify.ok
@@ -511,15 +544,17 @@ export const R2TenantBackupPanel: React.FC = () => {
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2 shrink-0">
-                  <button
-                    type="button"
-                    disabled={isBusy}
-                    onClick={() => void handleVerify(snap)}
-                    className="px-2.5 py-1.5 min-h-[34px] rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-xs font-semibold text-slate-700 dark:text-slate-200 inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
-                  >
-                    <ShieldCheck className="w-3.5 h-3.5 text-emerald-600" />
-                    Verify
-                  </button>
+                  {isPlatformOps && (
+                    <button
+                      type="button"
+                      disabled={isBusy}
+                      onClick={() => void handleVerify(snap)}
+                      className="px-2.5 py-1.5 min-h-[34px] rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-xs font-semibold text-slate-700 dark:text-slate-200 inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                    >
+                      <ShieldCheck className="w-3.5 h-3.5 text-emerald-600" />
+                      Verify
+                    </button>
+                  )}
                   <button
                     type="button"
                     disabled={isBusy}
@@ -529,32 +564,36 @@ export const R2TenantBackupPanel: React.FC = () => {
                     <Download className="w-3.5 h-3.5" />
                     Download
                   </button>
-                  <button
-                    type="button"
-                    disabled={isBusy || !isOnline}
-                    onClick={() => void handlePrepareRestore(snap)}
-                    className="px-2.5 py-1.5 min-h-[34px] rounded-lg border border-blue-200 dark:border-blue-800 bg-blue-50 dark:bg-blue-950/40 hover:bg-blue-100 dark:hover:bg-blue-900/50 text-xs font-semibold text-blue-700 dark:text-blue-300 inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
-                  >
-                    {isBusy ? (
-                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                    ) : (
-                      <RotateCcw className="w-3.5 h-3.5" />
-                    )}
-                    Restore
-                  </button>
-                  <button
-                    type="button"
-                    disabled={isBusy}
-                    onClick={() => void handleDelete(snap)}
-                    className={`px-2.5 py-1.5 min-h-[34px] rounded-lg border text-xs font-semibold inline-flex items-center gap-1 cursor-pointer disabled:opacity-50 ${
-                      confirmDeleteId === snap.id
-                        ? 'border-rose-600 bg-rose-600 text-white hover:bg-rose-700'
-                        : 'border-rose-200 dark:border-rose-900 bg-white dark:bg-slate-800 text-rose-700 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40'
-                    }`}
-                  >
-                    <Trash2 className="w-3.5 h-3.5" />
-                    {confirmDeleteId === snap.id ? 'Confirm?' : 'Delete'}
-                  </button>
+                  {isPlatformOps && (
+                    <>
+                      <button
+                        type="button"
+                        disabled={isBusy || !isOnline}
+                        onClick={() => void handlePrepareRestore(snap)}
+                        className="px-2.5 py-1.5 min-h-[34px] rounded-lg border border-blue-200 dark:border-blue-800 bg-blue-50 dark:bg-blue-950/40 hover:bg-blue-100 dark:hover:bg-blue-900/50 text-xs font-semibold text-blue-700 dark:text-blue-300 inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                      >
+                        {isBusy ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <RotateCcw className="w-3.5 h-3.5" />
+                        )}
+                        Restore
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() => void handleDelete(snap)}
+                        className={`px-2.5 py-1.5 min-h-[34px] rounded-lg border text-xs font-semibold inline-flex items-center gap-1 cursor-pointer disabled:opacity-50 ${
+                          confirmDeleteId === snap.id
+                            ? 'border-rose-600 bg-rose-600 text-white hover:bg-rose-700'
+                            : 'border-rose-200 dark:border-rose-900 bg-white dark:bg-slate-800 text-rose-700 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40'
+                        }`}
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        {confirmDeleteId === snap.id ? 'Confirm?' : 'Delete'}
+                      </button>
+                    </>
+                  )}
                 </div>
               </div>
             );
@@ -562,9 +601,9 @@ export const R2TenantBackupPanel: React.FC = () => {
         </div>
       )}
 
-      {/* Safe-Merge Restore Confirmation Modal */}
+      {/* Safe-Merge Restore Confirmation Modal (Super Admin only) */}
       <ModalOverlay
-        isOpen={Boolean(pendingRestore)}
+        isOpen={isPlatformOps && Boolean(pendingRestore)}
         onBackdropClick={() => {
           if (!isRestoring) setPendingRestore(null);
         }}

@@ -495,6 +495,7 @@ function PosAppContent() {
     if (isSellingMode && tab !== 'register') return;
     if (tab === 'super-admin' && (!isSuperAdmin || isDemoSession)) return;
     if (tab === 'activity-history' && currentUser?.role !== 'business_owner' && !isSuperAdmin) return;
+    if (tab === 'cloud-sync' && currentUser?.role !== 'business_owner' && !isSuperAdmin) return;
     if (tab === 'suppliers' && !requireCapability('suppliers')) return;
     if (tab === 'analytics' && !requireCapability('analytics')) return;
     if (tab === currentTab && !pendingTab) return;
@@ -516,6 +517,9 @@ function PosAppContent() {
       setCurrentTab('register');
     }
     if (currentTab === 'activity-history' && currentUser?.role !== 'business_owner' && !isSuperAdmin) {
+      setCurrentTab('register');
+    }
+    if (currentTab === 'cloud-sync' && currentUser?.role !== 'business_owner' && !isSuperAdmin) {
       setCurrentTab('register');
     }
   }, [isDemoSession, currentTab, currentUser?.role, isSuperAdmin]);

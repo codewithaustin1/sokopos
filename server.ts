@@ -436,13 +436,9 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
 </urlset>`);
   });
 
-  // API health
-  app.get('/api/health', (req, res) => {
-    res.json({
-      status: 'ok',
-      service: 'sokopos-api',
-      features: ['bcrypt-pin-hashing', 'multi-tenant-pos', 'rate-limited-auth'],
-    });
+  // API health (minimal public response)
+  app.get('/api/health', (_req, res) => {
+    res.json({ status: 'ok' });
   });
 
   // -------------------------------------------------------------
@@ -23610,6 +23606,9 @@ Extract:
     try {
       const caller = await requireVerifiedCaller(req, res);
       if (!caller) return;
+      if (!caller.isSuperAdmin) {
+        return res.status(403).json({ error: 'Super Admin privileges required.' });
+      }
 
       const health = await checkR2BucketHealth();
       const keysParam = String(req.query?.keys || '').trim();
@@ -23621,9 +23620,6 @@ Extract:
       if (keysParam && health.configured && health.reachable) {
         if (scopeParam !== 'platform' && scopeParam !== 'tenant' && scopeParam !== 'product') {
           return res.status(400).json({ error: 'Query parameter "scope" must be "platform", "tenant", or "product" when checking keys.' });
-        }
-        if (scopeParam === 'platform' && !caller.isSuperAdmin) {
-          return res.status(403).json({ error: 'Super Admin privileges required for platform R2 object verification.' });
         }
         if (scopeParam === 'tenant' || scopeParam === 'product') {
           const access = await verifyTenantCallerAccess(caller, businessId, false);
@@ -23658,13 +23654,11 @@ Extract:
         objects,
       });
     } catch (err: any) {
+      console.error('Storage health check error:', err);
       return res.status(500).json({
         ok: false,
-        configured: getR2ConfigStatus().configured,
         reachable: false,
-        missingVars: getR2ConfigStatus().missingVars,
-        publicBaseUrl: getR2ConfigStatus().publicBaseUrl,
-        error: err?.message || 'R2 health check failed.',
+        error: 'Storage health check failed.',
       });
     }
   });
