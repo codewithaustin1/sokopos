@@ -18,8 +18,6 @@ interface PublicSiteHeaderProps {
 
 const SECTION_NAV_ITEMS: { id: string; label: string }[] = [
   { id: 'solutions', label: 'Solutions' },
-  { id: 'payments', label: 'Platform' },
-  { id: 'hardware', label: 'Hardware' },
 ];
 
 export const PublicSiteHeader: React.FC<PublicSiteHeaderProps> = ({
