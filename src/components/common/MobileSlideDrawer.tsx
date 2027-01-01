@@ -7,8 +7,6 @@ import {
   ArrowRight,
   Home,
   Layers,
-  Smartphone,
-  Cpu,
   CreditCard,
   ShoppingCart,
   Package,
@@ -482,24 +480,6 @@ export const MobileSlideDrawer: React.FC<MobileSlideDrawerProps> = ({
 
               <button
                 type="button"
-                onClick={() => handleSectionNav('payments')}
-                className="drawer-item flex items-center gap-3 px-3.5 py-3 min-h-[44px] rounded-xl text-[#090d16] font-bold hover:bg-emerald-50 hover:text-[#28a745] transition-colors cursor-pointer group text-sm w-full text-left"
-              >
-                <Smartphone className="w-5 h-5 text-slate-400 group-hover:text-[#28a745] transition-colors shrink-0" />
-                <span className="truncate flex-1">Platform</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => handleSectionNav('hardware')}
-                className="hidden md:flex drawer-item items-center gap-3 px-3.5 py-3 min-h-[44px] rounded-xl text-[#090d16] font-bold hover:bg-emerald-50 hover:text-[#28a745] transition-colors cursor-pointer group text-sm w-full text-left"
-              >
-                <Cpu className="w-5 h-5 text-slate-400 group-hover:text-[#28a745] transition-colors shrink-0" />
-                <span className="truncate flex-1">Hardware</span>
-              </button>
-
-              <button
-                type="button"
                 onClick={handleHowItWorksNav}
                 className={`drawer-item flex items-center gap-3 px-3.5 py-3 min-h-[44px] rounded-xl font-bold hover:bg-emerald-50 hover:text-[#28a745] transition-colors cursor-pointer group text-sm w-full text-left ${
                   currentPage === 'how-it-works' ? 'bg-emerald-50 text-[#15803d]' : 'text-[#090d16]'
@@ -524,24 +504,17 @@ export const MobileSlideDrawer: React.FC<MobileSlideDrawerProps> = ({
                 <span className="truncate flex-1">Pricing</span>
               </button>
 
-              <button
-                type="button"
-                onClick={() => handleItemClick(() => posContext?.setIsAffiliateModalOpen(true))}
-                className="drawer-item flex items-center gap-3 px-3.5 py-3 min-h-[44px] rounded-xl text-[#090d16] font-bold hover:bg-emerald-50 hover:text-emerald-700 transition-colors cursor-pointer group text-sm w-full text-left"
-              >
-                <Gift className="w-5 h-5 text-emerald-600 group-hover:text-emerald-700 transition-colors shrink-0" />
-                <span className="truncate flex-1">Partners</span>
-              </button>
-
               {!isInstalled && (
-                <button
-                  type="button"
-                  onClick={handleGetAppClick}
-                  className="drawer-item flex items-center gap-3 px-3.5 py-3 min-h-[44px] rounded-xl text-[#090d16] font-bold hover:bg-blue-50 hover:text-[#0067b8] transition-colors cursor-pointer group text-sm w-full text-left"
-                >
-                  <Download className="w-5 h-5 text-[#0067b8] transition-colors shrink-0" />
-                  <span className="truncate flex-1">Get the App</span>
-                </button>
+                <div className="pt-2 mt-2 border-t border-slate-100">
+                  <button
+                    type="button"
+                    onClick={handleGetAppClick}
+                    className="drawer-item flex items-center gap-3 px-3.5 py-3 min-h-[44px] rounded-xl text-slate-700 font-semibold hover:bg-blue-50 hover:text-[#0067b8] transition-colors cursor-pointer group text-sm w-full text-left"
+                  >
+                    <Download className="w-5 h-5 text-[#0067b8] transition-colors shrink-0" />
+                    <span className="truncate flex-1">Get the App</span>
+                  </button>
+                </div>
               )}
             </>
           )}
