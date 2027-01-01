@@ -21,6 +21,7 @@ import {
   Moon,
   Sun,
   Palette,
+  SlidersHorizontal,
   Monitor,
   Sparkles,
   RotateCcw,
@@ -68,6 +69,7 @@ import { StaffAndRolesTab } from './settings/StaffAndRolesTab';
 import { ThermalReceiptCustomizer } from './settings/ThermalReceiptCustomizer';
 import { ShiftSummarySettingsForm } from './shifts/ShiftSummarySettingsModal';
 import { LowStockDigestSettingsForm } from './settings/LowStockDigestSettingsForm';
+import { PosSoundLibraryPanel } from './settings/PosSoundLibraryPanel';
 import {
   generateTotpSecret,
   generateOtpAuthUrl,
@@ -189,9 +191,9 @@ const NAV_GROUPS: Array<{
       {
         id: 'appearance',
         domId: 'tab-appearance-btn',
-        label: 'Appearance',
+        label: 'Personalisation',
         group: 'Hardware & System',
-        icon: Palette,
+        icon: SlidersHorizontal,
       },
       {
         id: 'hardware',
@@ -2663,6 +2665,8 @@ export const BusinessProfileSettingsModal: React.FC<BusinessProfileSettingsViewP
                   </div>
                 </div>
               </div>
+
+              <PosSoundLibraryPanel />
             </div>
           )}
 
