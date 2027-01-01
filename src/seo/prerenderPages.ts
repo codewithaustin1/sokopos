@@ -1,5 +1,14 @@
 import { FAQ_CATEGORIES, FAQ_ITEMS } from '../data/faqData';
 import {
+  HOW_IT_WORKS_DAY_ONE_READY,
+  HOW_IT_WORKS_HERO,
+  HOW_IT_WORKS_MINI_FAQS,
+  HOW_IT_WORKS_OPTIONAL_ADDONS,
+  HOW_IT_WORKS_RESILIENCE_ITEMS,
+  HOW_IT_WORKS_SETUP_STEPS,
+  HOW_IT_WORKS_SHIFT_STAGES,
+} from '../data/howItWorksContent';
+import {
   LEGAL_ENTITY,
   LegalClauseSection,
   OWNERSHIP_IP_SECTIONS,
@@ -15,6 +24,7 @@ import {
 
 export const PUBLIC_PRERENDER_ROUTES = [
   '/',
+  '/how-it-works',
   '/pricing',
   '/faq',
   '/terms',
@@ -40,6 +50,7 @@ function esc(value: string): string {
 function renderHeader(activePath: string): string {
   const navItems: Array<{ href: string; label: string }> = [
     { href: '/', label: 'Home' },
+    { href: '/how-it-works', label: 'How It Works' },
     { href: '/pricing', label: 'Pricing' },
     { href: '/faq', label: 'FAQs' },
     { href: '/compliance', label: 'Security & eTIMS' },
@@ -80,6 +91,7 @@ function renderFooter(): string {
       <p style="margin:10px 0 0;color:#64748b;">${esc(LEGAL_ENTITY.copyrightNotice)}</p>
     </div>
     <nav aria-label="Footer navigation" style="display:flex;flex-wrap:wrap;gap:18px;align-items:flex-start;">
+      <a href="/how-it-works" style="color:#090d16;text-decoration:none;font-weight:600;">How It Works</a>
       <a href="/pricing" style="color:#090d16;text-decoration:none;font-weight:600;">Pricing &amp; Plans</a>
       <a href="/faq" style="color:#090d16;text-decoration:none;font-weight:600;">FAQs</a>
       <a href="/terms" style="color:#090d16;text-decoration:none;font-weight:600;">Terms of Service</a>
@@ -269,6 +281,135 @@ function renderPricingPageBody(): string {
 </main>`;
 }
 
+function renderHowItWorksPageBody(): string {
+  const setupCards = HOW_IT_WORKS_SETUP_STEPS.map(
+    (step) => `<article id="setup-step-${esc(
+      step.number
+    )}" style="background:#ffffff;border:1px solid #e2e8f0;border-radius:18px;padding:24px;">
+      <p style="margin:0 0 8px;font-size:13px;font-weight:800;color:#15803d;">${esc(
+        step.number
+      )} &middot; ${esc(step.duration)}</p>
+      <h3 style="margin:0 0 8px;font-size:20px;font-weight:800;color:#090d16;">${esc(
+        step.title
+      )}</h3>
+      <p style="margin:0 0 12px;font-size:15px;line-height:1.65;color:#475569;">${esc(
+        step.summary
+      )}</p>
+      <ul style="margin:0;padding-left:18px;color:#334155;font-size:14px;line-height:1.6;">
+        ${step.details.map((d) => `<li style="margin-bottom:6px;">${esc(d)}</li>`).join('')}
+      </ul>
+    </article>`
+  ).join('');
+
+  const shiftCards = HOW_IT_WORKS_SHIFT_STAGES.map(
+    (stage) => `<article style="background:#ffffff;border:1px solid #e2e8f0;border-radius:18px;padding:22px;">
+      <p style="margin:0 0 6px;font-size:12px;font-weight:700;color:#15803d;text-transform:uppercase;letter-spacing:0.06em;">${esc(
+        stage.stage
+      )} &middot; ${esc(stage.timeHint)}</p>
+      <h3 style="margin:0 0 8px;font-size:18px;font-weight:800;color:#090d16;">${esc(
+        stage.title
+      )}</h3>
+      <p style="margin:0 0 10px;font-size:14px;line-height:1.6;color:#475569;">${esc(
+        stage.summary
+      )}</p>
+      <ul style="margin:0;padding-left:18px;color:#334155;font-size:14px;line-height:1.6;">
+        ${stage.highlights.map((h) => `<li style="margin-bottom:5px;">${esc(h)}</li>`).join('')}
+      </ul>
+    </article>`
+  ).join('');
+
+  const resilienceRows = HOW_IT_WORKS_RESILIENCE_ITEMS.map(
+    (item) => `<article style="padding:18px 0;border-bottom:1px solid #e2e8f0;">
+      <h3 style="margin:0 0 6px;font-size:17px;font-weight:700;color:#090d16;">${esc(
+        item.scenario
+      )}</h3>
+      <p style="margin:0 0 6px;font-size:15px;line-height:1.65;color:#475569;">${esc(
+        item.answer
+      )}</p>
+      <p style="margin:0;font-size:14px;font-weight:600;color:#15803d;">${esc(item.outcome)}</p>
+    </article>`
+  ).join('');
+
+  const dayOneList = HOW_IT_WORKS_DAY_ONE_READY.map(
+    (item) => `<li style="margin-bottom:10px;font-size:14px;line-height:1.6;color:#334155;"><strong>${esc(
+      item.label
+    )}:</strong> ${esc(item.detail)}</li>`
+  ).join('');
+
+  const addOnList = HOW_IT_WORKS_OPTIONAL_ADDONS.map(
+    (item) => `<li style="margin-bottom:10px;font-size:14px;line-height:1.6;color:#334155;"><strong>${esc(
+      item.label
+    )}:</strong> ${esc(item.detail)}</li>`
+  ).join('');
+
+  const faqBlocks = HOW_IT_WORKS_MINI_FAQS.map(
+    (faq) => `<article style="padding:16px 0;border-bottom:1px solid #e2e8f0;">
+      <h3 style="margin:0 0 6px;font-size:16px;font-weight:700;color:#090d16;">${esc(
+        faq.question
+      )}</h3>
+      <p style="margin:0;font-size:14px;line-height:1.65;color:#475569;">${esc(faq.answer)}</p>
+    </article>`
+  ).join('');
+
+  return `<main style="max-width:1120px;margin:0 auto;padding:36px 20px 0;">
+  <section style="background:#ffffff;border:1px solid #e2e8f0;border-radius:24px;padding:36px 28px;margin-bottom:36px;">
+    <h1 style="margin:0 0 12px;font-size:clamp(28px,4.2vw,46px);line-height:1.08;letter-spacing:-0.03em;font-weight:800;color:#090d16;max-width:20ch;">
+      ${esc(HOW_IT_WORKS_HERO.title)}
+    </h1>
+    <p style="margin:0;font-size:16px;line-height:1.65;color:#475569;max-width:62ch;">
+      ${esc(HOW_IT_WORKS_HERO.subtitle)}
+    </p>
+  </section>
+
+  <section style="margin-bottom:44px;">
+    <h2 style="margin:0 0 18px;font-size:26px;font-weight:800;color:#090d16;letter-spacing:-0.02em;">01. Your first 15 minutes</h2>
+    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:16px;">
+      ${setupCards}
+    </div>
+  </section>
+
+  <section style="margin-bottom:44px;">
+    <h2 style="margin:0 0 18px;font-size:26px;font-weight:800;color:#090d16;letter-spacing:-0.02em;">02. A normal day at the counter</h2>
+    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:16px;">
+      ${shiftCards}
+    </div>
+  </section>
+
+  <section style="background:#ffffff;border:1px solid #e2e8f0;border-radius:22px;padding:28px;margin-bottom:44px;">
+    <h2 style="margin:0 0 8px;font-size:26px;font-weight:800;color:#090d16;letter-spacing:-0.02em;">03. When things go wrong</h2>
+    <p style="margin:0 0 12px;font-size:15px;color:#475569;">Real Kenyan shops deal with network dips, mistaken scans, and direct Till transfers. Here is how SokoPoS handles them calmly.</p>
+    ${resilienceRows}
+  </section>
+
+  <section style="display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:18px;margin-bottom:44px;">
+    <div style="background:#ffffff;border:1px solid #e2e8f0;border-radius:20px;padding:24px;">
+      <h2 style="margin:0 0 12px;font-size:22px;font-weight:800;color:#090d16;">04. Ready on day one</h2>
+      <ul style="margin:0;padding-left:18px;">${dayOneList}</ul>
+    </div>
+    <div style="background:#ffffff;border:1px solid #e2e8f0;border-radius:20px;padding:24px;">
+      <h2 style="margin:0 0 12px;font-size:22px;font-weight:800;color:#090d16;">Add later when ready</h2>
+      <ul style="margin:0;padding-left:18px;">${addOnList}</ul>
+    </div>
+  </section>
+
+  <section style="margin-bottom:44px;">
+    <h2 style="margin:0 0 12px;font-size:26px;font-weight:800;color:#090d16;letter-spacing:-0.02em;">Quick answers</h2>
+    ${faqBlocks}
+    <p style="margin:16px 0 0;"><a href="/faq" style="color:#15803d;font-weight:700;font-size:14px;text-decoration:underline;">See all SokoPoS FAQs &rarr;</a></p>
+  </section>
+
+  <section style="background:#ffffff;border:1px solid #e2e8f0;border-radius:24px;padding:32px 24px;text-align:center;">
+    <h2 style="margin:0 0 8px;font-size:26px;font-weight:800;color:#090d16;">Ready to see it on your counter?</h2>
+    <p style="margin:0 auto 20px;max-width:52ch;font-size:15px;color:#475569;">Try a real checkout inside Test Mode, or create your free shop account in two minutes.</p>
+    <div style="display:flex;flex-wrap:wrap;justify-content:center;gap:12px;margin-bottom:14px;">
+      <a href="/pos" style="display:inline-flex;align-items:center;justify-content:center;padding:12px 26px;border-radius:999px;background:#15803d;color:#ffffff;font-weight:700;font-size:14px;text-decoration:none;">Try in Test Mode</a>
+      <a href="/" style="display:inline-flex;align-items:center;justify-content:center;padding:12px 26px;border-radius:999px;background:#ffffff;color:#090d16;border:1px solid #090d16;font-weight:700;font-size:14px;text-decoration:none;">Create free shop account</a>
+    </div>
+    <p style="margin:0;font-size:14px;color:#475569;"><a href="/pricing" style="color:#15803d;font-weight:700;text-decoration:underline;">Compare plans &amp; pricing &rarr;</a></p>
+  </section>
+</main>`;
+}
+
 function renderFaqPageBody(): string {
   const categories = FAQ_CATEGORIES.filter((cat) => cat !== 'All');
   const sections = categories
@@ -352,6 +493,9 @@ export function buildPrerenderedBodyHtml(rawPath: string): string | null {
   switch (path) {
     case '/':
       mainHtml = renderHomePageBody();
+      break;
+    case '/how-it-works':
+      mainHtml = renderHowItWorksPageBody();
       break;
     case '/pricing':
       mainHtml = renderPricingPageBody();

@@ -48,6 +48,9 @@ import { lazyWithRetry, SilentLazyBoundary } from '../utils/lazyWithRetry';
 const LegalPageView = lazyWithRetry(() =>
   import('./LegalPageView').then((m) => ({ default: m.LegalPageView }))
 );
+const HowItWorksPageView = lazyWithRetry(() =>
+  import('./HowItWorksPageView').then((m) => ({ default: m.HowItWorksPageView }))
+);
 const AffiliatePortalModal = lazyWithRetry(() =>
   import('./AffiliatePortalModal').then((m) => ({ default: m.AffiliatePortalModal }))
 );
@@ -165,6 +168,12 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
       return getLegalTabFromPath(window.location.pathname);
     }
     return null;
+  });
+  const [isHowItWorksPage, setIsHowItWorksPage] = useState<boolean>(() => {
+    if (typeof window !== 'undefined') {
+      return normalizePathname(window.location.pathname) === '/how-it-works';
+    }
+    return false;
   });
   const [isDemoModeActive, setIsDemoModeActive] = useState<boolean>(false);
   const [capturedReferral, setCapturedReferral] = useState<StoredReferralAttribution | null>(() =>
@@ -919,7 +928,7 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
   const [acceptedShopTerms, setAcceptedShopTerms] = useState<boolean>(false);
   const [acceptedPartnerTerms, setAcceptedPartnerTerms] = useState<boolean>(false);
 
-  // Synchronize clean pathname URLs (/terms, /privacy, /faq, /ownership, /compliance) and legacy hashes
+  // Synchronize clean pathname URLs (/terms, /privacy, /faq, /ownership, /compliance, /how-it-works) and legacy hashes
   useEffect(() => {
     const syncRoute = () => {
       if (typeof window === 'undefined') return;
@@ -928,16 +937,22 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
         window.history.replaceState(null, '', legacyTarget);
         if (legacyTarget === '/pricing') {
           setActiveLegalPage(null);
+          setIsHowItWorksPage(false);
           openPricingPage();
+        } else if (legacyTarget === '/how-it-works') {
+          setActiveLegalPage(null);
+          setIsHowItWorksPage(true);
         } else {
+          setIsHowItWorksPage(false);
           setActiveLegalPage(getLegalTabFromPath(legacyTarget));
         }
         window.dispatchEvent(new Event('sokopos-route-change'));
         return;
       }
 
-      const legalTab = getLegalTabFromPath(window.location.pathname);
-      setActiveLegalPage(legalTab);
+      const normPath = normalizePathname(window.location.pathname);
+      setIsHowItWorksPage(normPath === '/how-it-works');
+      setActiveLegalPage(getLegalTabFromPath(window.location.pathname));
     };
 
     syncRoute();
@@ -953,6 +968,7 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
 
   const navigateToLegalPage = (tab: LegalTab) => {
     closePricingPage();
+    setIsHowItWorksPage(false);
     setActiveLegalPage(tab);
     if (typeof window !== 'undefined') {
       const target = `/${tab}`;
@@ -963,14 +979,29 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
     }
   };
 
+  const navigateToHowItWorks = () => {
+    closePricingPage();
+    setActiveLegalPage(null);
+    setIsHowItWorksPage(true);
+    if (typeof window !== 'undefined') {
+      if (normalizePathname(window.location.pathname) !== '/how-it-works') {
+        window.history.pushState(null, '', '/how-it-works');
+        window.dispatchEvent(new Event('sokopos-route-change'));
+      }
+    }
+    scrollToTop(false);
+  };
+
   const navigateToPricing = () => {
     setActiveLegalPage(null);
+    setIsHowItWorksPage(false);
     openPricingPage();
     scrollToTop(false);
   };
 
   const returnToLogin = () => {
     setActiveLegalPage(null);
+    setIsHowItWorksPage(false);
     closePricingPage();
     if (typeof window !== 'undefined' && normalizePathname(window.location.pathname) !== '/') {
       window.history.pushState(null, '', '/');
@@ -1740,6 +1771,80 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
     );
   }
 
+  // Render Full-Page /how-it-works Editorial Guide
+  if (isHowItWorksPage) {
+    return (
+      <SilentLazyBoundary
+        fallback={
+          <div className="min-h-screen w-full flex flex-col items-center justify-center bg-[#f4f7f6] px-4 text-center">
+            <div className="max-w-md w-full rounded-2xl border border-slate-200 bg-white p-6 shadow-sm space-y-4">
+              <h2 className="text-base font-bold text-slate-900">Unable to load page</h2>
+              <p className="text-xs text-slate-600 leading-relaxed">
+                A temporary connection issue interrupted loading this guide. Please reload or return to the home page.
+              </p>
+              <div className="flex items-center justify-center gap-3">
+                <button
+                  type="button"
+                  onClick={() => window.location.reload()}
+                  className="px-4 py-2 rounded-xl bg-[#15803d] hover:bg-[#166534] text-white text-xs font-bold transition cursor-pointer"
+                >
+                  Reload Page
+                </button>
+                <button
+                  type="button"
+                  onClick={returnToLogin}
+                  className="px-4 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold transition cursor-pointer"
+                >
+                  Back to Home
+                </button>
+              </div>
+            </div>
+          </div>
+        }
+      >
+        <Suspense
+          fallback={
+            <div className="min-h-screen w-full flex items-center justify-center bg-[#f4f7f6] text-slate-600 text-sm font-medium">
+              <div className="w-7 h-7 rounded-full border-2 border-[#15803d] border-t-transparent animate-spin" />
+            </div>
+          }
+        >
+          <HowItWorksPageView
+            isLoggedIn={Boolean(currentUser)}
+            onBackHome={() => {
+              returnToLogin();
+              scrollToTop(true);
+            }}
+            onNavigateSection={(sectionId) => {
+              returnToLogin();
+              setTimeout(() => {
+                scrollToSection(sectionId);
+              }, 80);
+            }}
+            onNavigatePricing={navigateToPricing}
+            onNavigateLegal={navigateToLegalPage}
+            onLaunchDemo={() => {
+              returnToLogin();
+              handleLaunchDemoSandbox();
+            }}
+            onCreateAccount={() => {
+              returnToLogin();
+              openAuthModal('register');
+            }}
+            onAuthAction={() => {
+              if (currentUser) {
+                onLoginSuccess?.();
+              } else {
+                returnToLogin();
+                openAuthModal('owner');
+              }
+            }}
+          />
+        </Suspense>
+      </SilentLazyBoundary>
+    );
+  }
+
   return (
     <div
       id="pos-landing-root"
@@ -2471,6 +2576,7 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
         isLoggedIn={Boolean(currentUser)}
         onBrandClick={() => scrollToTop(true)}
         onNavigateSection={scrollToSection}
+        onNavigateHowItWorks={navigateToHowItWorks}
         onNavigatePricing={navigateToPricing}
         onAuthAction={() => {
           if (currentUser) {
@@ -2902,6 +3008,7 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
       {/* PRESERVED BENCHMARK FOOTER (Rendered in matching light mode) */}
       <AppFooter
         onBackToLogin={() => scrollToTop(true)}
+        onNavigateHowItWorks={navigateToHowItWorks}
         onNavigatePricing={navigateToPricing}
         onNavigatePartners={() => setIsAffiliateModalOpen(true)}
         onNavigateLegal={navigateToLegalPage}

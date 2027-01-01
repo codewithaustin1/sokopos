@@ -354,6 +354,7 @@ async function startServer() {
     res.send(`# robots.txt for SokoPoS Point of Sale (${CANONICAL_ORIGIN})
 User-agent: *
 Allow: /
+Allow: /how-it-works
 Allow: /pricing
 Allow: /faq
 Allow: /terms
@@ -389,6 +390,12 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
     <lastmod>${today}</lastmod>
     <changefreq>daily</changefreq>
     <priority>1.0</priority>
+  </url>
+  <url>
+    <loc>${CANONICAL_ORIGIN}/how-it-works</loc>
+    <lastmod>${today}</lastmod>
+    <changefreq>weekly</changefreq>
+    <priority>0.9</priority>
   </url>
   <url>
     <loc>${CANONICAL_ORIGIN}/pricing</loc>

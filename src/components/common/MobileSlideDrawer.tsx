@@ -25,6 +25,7 @@ import {
   Gift,
   Lock,
   Download,
+  BookOpen,
 } from 'lucide-react';
 import { usePos } from '../../context/PosContext';
 import { scrollToTop } from '../../utils/scrollUtils';
@@ -35,6 +36,7 @@ export interface MobileSlideDrawerProps {
   isOpen: boolean;
   onClose: () => void;
   onNavigateSection?: (sectionId: string) => void;
+  onNavigateHowItWorks?: () => void;
   onNavigatePricing?: () => void;
   onAuthAction?: () => void;
   onNavigateTab?: (
@@ -53,7 +55,7 @@ export interface MobileSlideDrawerProps {
       | 'super-admin'
   ) => void;
   isLoggedIn?: boolean;
-  currentPage?: 'landing' | 'pricing';
+  currentPage?: 'landing' | 'pricing' | 'how-it-works';
   triggerButtonRef?: React.RefObject<HTMLButtonElement | null>;
 }
 
@@ -61,6 +63,7 @@ export const MobileSlideDrawer: React.FC<MobileSlideDrawerProps> = ({
   isOpen,
   onClose,
   onNavigateSection,
+  onNavigateHowItWorks,
   onNavigatePricing,
   onAuthAction,
   onNavigateTab,
@@ -202,6 +205,24 @@ export const MobileSlideDrawer: React.FC<MobileSlideDrawerProps> = ({
           el.scrollIntoView({ behavior: 'smooth' });
         } else {
           window.location.hash = `#${sectionId}`;
+        }
+      }
+    });
+  };
+
+  const handleHowItWorksNav = () => {
+    handleItemClick(() => {
+      if (currentPage === 'how-it-works') {
+        scrollToTop(true);
+      } else if (onNavigateHowItWorks) {
+        onNavigateHowItWorks();
+      } else {
+        if (isCurrentlyPricing) {
+          posContext?.closePricingPage();
+        }
+        if (typeof window !== 'undefined') {
+          window.history.pushState(null, '', '/how-it-works');
+          window.dispatchEvent(new Event('sokopos-route-change'));
         }
       }
     });
@@ -475,6 +496,23 @@ export const MobileSlideDrawer: React.FC<MobileSlideDrawerProps> = ({
               >
                 <Cpu className="w-5 h-5 text-slate-400 group-hover:text-[#28a745] transition-colors shrink-0" />
                 <span className="truncate flex-1">Hardware</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={handleHowItWorksNav}
+                className={`drawer-item flex items-center gap-3 px-3.5 py-3 min-h-[44px] rounded-xl font-bold hover:bg-emerald-50 hover:text-[#28a745] transition-colors cursor-pointer group text-sm w-full text-left ${
+                  currentPage === 'how-it-works' ? 'bg-emerald-50 text-[#15803d]' : 'text-[#090d16]'
+                }`}
+              >
+                <BookOpen
+                  className={`w-5 h-5 transition-colors shrink-0 ${
+                    currentPage === 'how-it-works'
+                      ? 'text-[#15803d]'
+                      : 'text-slate-400 group-hover:text-[#28a745]'
+                  }`}
+                />
+                <span className="truncate flex-1">How It Works</span>
               </button>
 
               <button

@@ -145,6 +145,12 @@ export const LegalPageView: React.FC<LegalPageViewProps> = ({
                 }
               }, 80);
             }}
+            onNavigateHowItWorks={() => {
+              if (typeof window !== 'undefined') {
+                window.history.pushState(null, '', '/how-it-works');
+                window.dispatchEvent(new Event('sokopos-route-change'));
+              }
+            }}
             onNavigatePricing={() => {
               if (typeof window !== 'undefined') {
                 window.history.pushState(null, '', '/pricing');
@@ -719,6 +725,12 @@ export const LegalPageView: React.FC<LegalPageViewProps> = ({
       {/* Benchmark System Footer in Light Mode */}
       <AppFooter
         onBackToLogin={onBackToLogin}
+        onNavigateHowItWorks={() => {
+          if (typeof window !== 'undefined') {
+            window.history.pushState(null, '', '/how-it-works');
+            window.dispatchEvent(new Event('sokopos-route-change'));
+          }
+        }}
         onNavigatePricing={() => {
           if (typeof window !== 'undefined') {
             window.history.pushState(null, '', '/pricing');

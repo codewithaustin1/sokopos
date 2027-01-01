@@ -3,15 +3,17 @@ import { MobileSlideDrawer } from './MobileSlideDrawer';
 
 export interface MobileHeaderNavProps {
   onNavigateSection: (sectionId: string) => void;
+  onNavigateHowItWorks?: () => void;
   onNavigatePricing?: () => void;
   onAuthAction?: () => void;
   isLoggedIn?: boolean;
-  currentPage?: 'landing' | 'pricing';
+  currentPage?: 'landing' | 'pricing' | 'how-it-works';
   theme?: 'slate' | 'forest' | 'light';
 }
 
 export const MobileHeaderNav: React.FC<MobileHeaderNavProps> = ({
   onNavigateSection,
+  onNavigateHowItWorks,
   onNavigatePricing,
   onAuthAction,
   isLoggedIn = false,
@@ -53,6 +55,7 @@ export const MobileHeaderNav: React.FC<MobileHeaderNavProps> = ({
         isOpen={isOpen}
         onClose={closeMenu}
         onNavigateSection={onNavigateSection}
+        onNavigateHowItWorks={onNavigateHowItWorks}
         onNavigatePricing={onNavigatePricing}
         onAuthAction={onAuthAction}
         isLoggedIn={isLoggedIn}

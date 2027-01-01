@@ -236,6 +236,16 @@ export const PricingPageView: React.FC<PricingPageViewProps> = ({
     }, 60);
   };
 
+  const navigateToHowItWorks = () => {
+    onBackToLogin();
+    setTimeout(() => {
+      if (typeof window !== 'undefined') {
+        window.history.pushState(null, '', '/how-it-works');
+        window.dispatchEvent(new Event('sokopos-route-change'));
+      }
+    }, 60);
+  };
+
   const navigateToLegal = (tab: string) => {
     onBackToLogin();
     setTimeout(() => {
@@ -506,6 +516,7 @@ export const PricingPageView: React.FC<PricingPageViewProps> = ({
         isLoggedIn={Boolean(currentUser)}
         onBrandClick={onBackToLogin}
         onNavigateSection={navigateToSection}
+        onNavigateHowItWorks={navigateToHowItWorks}
         onNavigatePricing={() => scrollToTop(true)}
         onAuthAction={onBackToLogin}
         loginButtonId="pricing-top-nav-login-btn"
@@ -868,6 +879,7 @@ export const PricingPageView: React.FC<PricingPageViewProps> = ({
       {/* Benchmark Footer in Light Mode */}
       <AppFooter
         onBackToLogin={onBackToLogin}
+        onNavigateHowItWorks={navigateToHowItWorks}
         onNavigatePricing={() => scrollToTop(true)}
         onNavigateLegal={navigateToLegal}
         activePage="pricing"

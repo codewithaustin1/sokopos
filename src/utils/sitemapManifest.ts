@@ -27,6 +27,17 @@ export const SYSTEM_SITEMAP_ENTRIES: SitemapEntry[] = [
       'Cloud & offline Point of Sale for Kenyan supermarkets, agrovets, hardware, wholesale shops, bars, and restaurants across Nairobi, Mombasa, Kisumu, Nakuru, and Eldoret.',
   },
   {
+    path: '/how-it-works',
+    title: 'How SokoPoS Works – Set Up Your Kenyan POS in 15 Min',
+    category: 'public_landing',
+    priority: 0.9,
+    changeFreq: 'weekly',
+    authRequired: false,
+    robotsDirective: 'index, follow',
+    description:
+      'Step-by-step guide to setting up SokoPoS in 15 minutes: upload stock, connect M-Pesa and printers, add cashier PINs, sell offline, and close daily shifts cleanly.',
+  },
+  {
     path: '/pricing',
     title: 'SokoPoS Pricing Kenya – Plans from KES 999/mo',
     category: 'public_landing',

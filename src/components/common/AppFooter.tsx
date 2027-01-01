@@ -5,10 +5,11 @@ import { scrollToTop } from '../../utils/scrollUtils';
 
 export interface AppFooterProps {
   onBackToLogin?: () => void;
+  onNavigateHowItWorks?: () => void;
   onNavigatePricing?: () => void;
   onNavigatePartners?: () => void;
   onNavigateLegal?: (tab: 'terms' | 'privacy' | 'faq' | 'ownership' | 'compliance') => void;
-  activePage?: 'pricing' | 'terms' | 'privacy' | 'faq' | 'ownership' | 'compliance' | 'landing';
+  activePage?: 'pricing' | 'how-it-works' | 'terms' | 'privacy' | 'faq' | 'ownership' | 'compliance' | 'landing';
   idPrefix?: string;
   className?: string;
   loginBgGraphic?: string | null;
@@ -17,6 +18,7 @@ export interface AppFooterProps {
 
 export const AppFooter: React.FC<AppFooterProps> = ({
   onBackToLogin,
+  onNavigateHowItWorks,
   onNavigatePricing,
   onNavigatePartners,
   onNavigateLegal,
@@ -28,6 +30,18 @@ export const AppFooter: React.FC<AppFooterProps> = ({
 }) => {
   const { loginBgGraphic: contextLoginBgGraphic, t, setIsAffiliateModalOpen } = usePos();
   const loginBgGraphic = propLoginBgGraphic ?? contextLoginBgGraphic;
+
+  const handleHowItWorksClick = () => {
+    if (activePage === 'how-it-works') {
+      scrollToTop(true);
+    } else if (onNavigateHowItWorks) {
+      onNavigateHowItWorks();
+    } else {
+      window.history.pushState(null, '', '/how-it-works');
+      window.dispatchEvent(new Event('sokopos-route-change'));
+      scrollToTop(true);
+    }
+  };
 
   const handlePricingClick = () => {
     if (activePage === 'pricing') {
@@ -83,6 +97,22 @@ export const AppFooter: React.FC<AppFooterProps> = ({
 
         {/* Legal & Pricing Navigation Links (Crawlable <a href> clean paths) */}
         <div className="flex items-center gap-2.5 sm:gap-4 flex-wrap justify-center font-medium">
+          <a
+            href="/how-it-works"
+            id={`${idPrefix}-how-it-works-btn`}
+            onClick={(e) => {
+              e.preventDefault();
+              handleHowItWorksClick();
+            }}
+            className={`transition cursor-pointer ${
+              activePage === 'how-it-works'
+                ? isLight ? 'text-[#15803d] font-bold' : 'text-[#4CC38A] font-bold'
+                : isLight ? 'text-[#4c5a6b] hover:text-[#15803d]' : 'text-[#9FB2A7] hover:text-[#4CC38A]'
+            }`}
+          >
+            {t('footer_how_it_works', 'How It Works')}
+          </a>
+          <span className={isLight ? 'text-[#d9e1e6]' : 'text-[#2B3A32]'}>•</span>
           <a
             href="/pricing"
             id={`${idPrefix}-pricing-btn`}

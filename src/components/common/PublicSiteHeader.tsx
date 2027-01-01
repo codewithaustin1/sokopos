@@ -5,10 +5,11 @@ import { MobileHeaderNav } from './MobileHeaderNav';
 import { PWAInstallButton } from '../PWAInstallButton';
 
 interface PublicSiteHeaderProps {
-  currentPage: 'landing' | 'pricing';
+  currentPage: 'landing' | 'pricing' | 'how-it-works';
   isLoggedIn: boolean;
   onBrandClick: () => void;
   onNavigateSection: (sectionId: string) => void;
+  onNavigateHowItWorks?: () => void;
   onNavigatePricing: () => void;
   onAuthAction: () => void;
   loginButtonId?: string;
@@ -26,13 +27,24 @@ export const PublicSiteHeader: React.FC<PublicSiteHeaderProps> = ({
   isLoggedIn,
   onBrandClick,
   onNavigateSection,
+  onNavigateHowItWorks,
   onNavigatePricing,
   onAuthAction,
   loginButtonId = 'top-nav-login-btn',
   terminalButtonId = 'top-nav-pos-terminal-btn',
 }) => {
   const isPricingActive = currentPage === 'pricing';
+  const isHowItWorksActive = currentPage === 'how-it-works';
   const isFixed = !isLoggedIn;
+
+  const handleHowItWorksClick = () => {
+    if (onNavigateHowItWorks) {
+      onNavigateHowItWorks();
+    } else if (typeof window !== 'undefined') {
+      window.history.pushState(null, '', '/how-it-works');
+      window.dispatchEvent(new Event('sokopos-route-change'));
+    }
+  };
   const headerRef = useRef<HTMLElement>(null);
   const [headerHeight, setHeaderHeight] = useState<number>(69);
 
@@ -91,6 +103,22 @@ export const PublicSiteHeader: React.FC<PublicSiteHeaderProps> = ({
           ))}
 
           <a
+            href="/how-it-works"
+            aria-current={isHowItWorksActive ? 'page' : undefined}
+            onClick={(e) => {
+              e.preventDefault();
+              handleHowItWorksClick();
+            }}
+            className={`relative py-1 transition-colors duration-150 cursor-pointer whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[#28a745] after:content-[''] after:absolute after:inset-x-0 after:bottom-0 after:h-[2px] after:rounded-full after:bg-[#28a745] after:origin-left after:transition-transform after:duration-150 motion-reduce:after:transition-none ${
+              isHowItWorksActive
+                ? 'text-[#28a745] after:scale-x-100'
+                : 'text-[#090d16] hover:text-[#28a745] after:scale-x-0 hover:after:scale-x-100 focus-visible:after:scale-x-100'
+            }`}
+          >
+            How It Works
+          </a>
+
+          <a
             href="/pricing"
             aria-current={isPricingActive ? 'page' : undefined}
             onClick={(e) => {
@@ -128,6 +156,7 @@ export const PublicSiteHeader: React.FC<PublicSiteHeaderProps> = ({
           {/* Mobile Hamburger Menu */}
           <MobileHeaderNav
             onNavigateSection={onNavigateSection}
+            onNavigateHowItWorks={handleHowItWorksClick}
             onNavigatePricing={onNavigatePricing}
             onAuthAction={onAuthAction}
             isLoggedIn={isLoggedIn}

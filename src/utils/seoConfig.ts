@@ -1,3 +1,8 @@
+import {
+  HOW_IT_WORKS_MINI_FAQS,
+  HOW_IT_WORKS_SETUP_STEPS,
+} from '../data/howItWorksContent';
+
 export const CANONICAL_ORIGIN =
   (typeof process !== 'undefined' && process.env?.CANONICAL_ORIGIN?.replace(/\/+$/, '')) ||
   'https://sokopos.co.ke';
@@ -39,6 +44,18 @@ export const ROUTE_SEO_MAP: Record<string, RouteSeoMeta> = {
     robots: 'index, follow',
     ogType: 'website',
     breadcrumbName: 'Pricing & Plans',
+  },
+  '/how-it-works': {
+    path: '/how-it-works',
+    canonicalPath: '/how-it-works',
+    title: 'How SokoPoS Works – Set Up Your Kenyan POS in 15 Min',
+    description:
+      'See how Kenyan shops go live on SokoPoS in 15 minutes: upload stock, connect M-Pesa & printers, assign cashier PINs, sell offline, and close daily shifts cleanly.',
+    keywords:
+      'how sokopos works, pos setup guide kenya, mpesa pos onboarding, offline pos workflow kenya, retail shift closing kenya, start pos shop nairobi',
+    robots: 'index, follow',
+    ogType: 'website',
+    breadcrumbName: 'How It Works',
   },
   '/faq': {
     path: '/faq',
@@ -119,6 +136,7 @@ export function resolveLegacyHashToPath(rawHash: string): string | null {
   const hash = (rawHash || '').replace(/^#/, '').toLowerCase().trim();
   if (!hash) return null;
   if (hash === 'pricing' || hash === 'plans' || hash === 'price') return '/pricing';
+  if (hash === 'how-it-works' || hash === 'howitworks' || hash === 'guide') return '/how-it-works';
   if (hash === 'terms' || hash === 'tos') return '/terms';
   if (hash === 'privacy') return '/privacy';
   if (hash === 'faq' || hash === 'faqs') return '/faq';
@@ -142,6 +160,7 @@ export function isPublicSeoPath(rawPath: string): boolean {
   return (
     p === '/' ||
     p === '/pricing' ||
+    p === '/how-it-works' ||
     p === '/faq' ||
     p === '/terms' ||
     p === '/privacy' ||
@@ -379,6 +398,38 @@ export function buildRouteJsonLd(rawPath: string): Record<string, unknown> {
         },
       ],
     });
+  }
+
+  if (meta.canonicalPath === '/how-it-works') {
+    graph.push(
+      {
+        '@type': 'HowTo',
+        '@id': `${CANONICAL_ORIGIN}/how-it-works#howto`,
+        name: 'How to set up SokoPoS for your Kenyan retail shop',
+        description:
+          'Step-by-step guide to creating a shop account, loading stock, connecting M-Pesa and printers, adding cashier PINs, and opening your first shift on SokoPoS.',
+        totalTime: 'PT15M',
+        step: HOW_IT_WORKS_SETUP_STEPS.map((step, index) => ({
+          '@type': 'HowToStep',
+          position: index + 1,
+          name: step.title,
+          text: `${step.summary} ${step.details.join(' ')}`,
+          url: `${CANONICAL_ORIGIN}/how-it-works#setup-step-${step.number}`,
+        })),
+      },
+      {
+        '@type': 'FAQPage',
+        '@id': `${CANONICAL_ORIGIN}/how-it-works#faqpage`,
+        mainEntity: HOW_IT_WORKS_MINI_FAQS.map((item) => ({
+          '@type': 'Question',
+          name: item.question,
+          acceptedAnswer: {
+            '@type': 'Answer',
+            text: item.answer,
+          },
+        })),
+      }
+    );
   }
 
   return {

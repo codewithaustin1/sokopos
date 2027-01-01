@@ -1,6 +1,7 @@
 # robots.txt for SokoPoS Point of Sale (https://sokopos.co.ke)
 User-agent: *
 Allow: /
+Allow: /how-it-works
 Allow: /pricing
 Allow: /faq
 Allow: /terms
