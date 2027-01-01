@@ -1,6 +1,6 @@
 import {
   HOW_IT_WORKS_MINI_FAQS,
-  HOW_IT_WORKS_SETUP_STEPS,
+  HOW_IT_WORKS_STEPS,
 } from '../data/howItWorksContent';
 
 export const CANONICAL_ORIGIN =
@@ -405,15 +405,15 @@ export function buildRouteJsonLd(rawPath: string): Record<string, unknown> {
       {
         '@type': 'HowTo',
         '@id': `${CANONICAL_ORIGIN}/how-it-works#howto`,
-        name: 'How to set up SokoPoS for your Kenyan retail shop',
+        name: 'How to start selling with SokoPoS in Kenya',
         description:
-          'Step-by-step guide to creating a shop account, loading stock, connecting M-Pesa and printers, adding cashier PINs, and opening your first shift on SokoPoS.',
-        totalTime: 'PT15M',
-        step: HOW_IT_WORKS_SETUP_STEPS.map((step, index) => ({
+          'Four simple steps: add products, connect M-Pesa, sell and print clean receipts, and keep sales synced — with Digitax eTIMS built in and optional whenever you are ready.',
+        totalTime: 'PT10M',
+        step: HOW_IT_WORKS_STEPS.map((step, index) => ({
           '@type': 'HowToStep',
           position: index + 1,
-          name: step.title,
-          text: `${step.summary} ${step.details.join(' ')}`,
+          name: step.boldLead,
+          text: `${step.shortLine} ${step.caption}`,
           url: `${CANONICAL_ORIGIN}/how-it-works#setup-step-${step.number}`,
         })),
       },
