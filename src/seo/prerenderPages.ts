@@ -343,7 +343,7 @@ function renderHowItWorksPageBody(): string {
   ).join('');
 
   const faqBlocks = HOW_IT_WORKS_MINI_FAQS.map(
-    (faq) => `<article style="padding:16px 0;border-bottom:1px solid #e2e8f0;">
+    (faq) => `<article id="hiw-faq-${esc(faq.id)}" style="padding:16px 0;border-bottom:1px solid #e2e8f0;">
       <h3 style="margin:0 0 6px;font-size:16px;font-weight:700;color:#090d16;">${esc(
         faq.question
       )}</h3>
@@ -392,7 +392,7 @@ function renderHowItWorksPageBody(): string {
     </div>
   </section>
 
-  <section style="margin-bottom:44px;">
+  <section id="hiw-faq" style="margin-bottom:44px;">
     <h2 style="margin:0 0 12px;font-size:26px;font-weight:800;color:#090d16;letter-spacing:-0.02em;">Quick answers</h2>
     ${faqBlocks}
     <p style="margin:16px 0 0;"><a href="/faq" style="color:#15803d;font-weight:700;font-size:14px;text-decoration:underline;">See all SokoPoS FAQs &rarr;</a></p>

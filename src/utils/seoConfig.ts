@@ -420,9 +420,16 @@ export function buildRouteJsonLd(rawPath: string): Record<string, unknown> {
       {
         '@type': 'FAQPage',
         '@id': `${CANONICAL_ORIGIN}/how-it-works#faqpage`,
+        url: `${CANONICAL_ORIGIN}/how-it-works#hiw-faq`,
+        name: 'SokoPoS How It Works – Frequently Asked Questions',
+        inLanguage: 'en-KE',
+        isPartOf: { '@id': `${CANONICAL_ORIGIN}/#website` },
+        publisher: { '@id': `${CANONICAL_ORIGIN}/#organization` },
         mainEntity: HOW_IT_WORKS_MINI_FAQS.map((item) => ({
           '@type': 'Question',
           name: item.question,
+          url: `${CANONICAL_ORIGIN}/how-it-works#hiw-faq-${item.id}`,
+          answerCount: 1,
           acceptedAnswer: {
             '@type': 'Answer',
             text: item.answer,

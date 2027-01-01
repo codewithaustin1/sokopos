@@ -327,7 +327,7 @@ export const HowItWorksPageView: React.FC<HowItWorksPageViewProps> = ({
         </section>
 
         {/* Short Collapsible Mini-FAQ */}
-        <section aria-labelledby="hiw-faq-heading" className="mb-14 sm:mb-20">
+        <section id="hiw-faq" aria-labelledby="hiw-faq-heading" className="mb-14 sm:mb-20">
           <div className="flex flex-col sm:flex-row sm:items-end sm:justify-between gap-2 mb-5">
             <div>
               <h2
@@ -358,7 +358,7 @@ export const HowItWorksPageView: React.FC<HowItWorksPageViewProps> = ({
               const panelId = `hiw-faq-panel-${faq.id}`;
               const triggerId = `hiw-faq-trigger-${faq.id}`;
               return (
-                <div key={faq.id}>
+                <div key={faq.id} id={`hiw-faq-${faq.id}`}>
                   <button
                     id={triggerId}
                     type="button"
@@ -376,16 +376,15 @@ export const HowItWorksPageView: React.FC<HowItWorksPageViewProps> = ({
                       }`}
                     />
                   </button>
-                  {isOpen && (
-                    <div
-                      id={panelId}
-                      role="region"
-                      aria-labelledby={triggerId}
-                      className="px-5 sm:px-6 pb-5 pt-0 text-sm sm:text-[15px] text-[#475569] leading-relaxed max-w-[68ch]"
-                    >
-                      {faq.answer}
-                    </div>
-                  )}
+                  <div
+                    id={panelId}
+                    role="region"
+                    aria-labelledby={triggerId}
+                    hidden={!isOpen}
+                    className="px-5 sm:px-6 pb-5 pt-0 text-sm sm:text-[15px] text-[#475569] leading-relaxed max-w-[68ch]"
+                  >
+                    {faq.answer}
+                  </div>
                 </div>
               );
             })}
