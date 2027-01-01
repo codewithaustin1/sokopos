@@ -9,7 +9,8 @@ export interface AppFooterProps {
   onNavigatePricing?: () => void;
   onNavigatePartners?: () => void;
   onNavigateLegal?: (tab: 'terms' | 'privacy' | 'faq' | 'ownership' | 'compliance') => void;
-  activePage?: 'pricing' | 'how-it-works' | 'terms' | 'privacy' | 'faq' | 'ownership' | 'compliance' | 'landing';
+  onNavigateEtimsLookup?: () => void;
+  activePage?: 'pricing' | 'how-it-works' | 'etims-lookup' | 'terms' | 'privacy' | 'faq' | 'ownership' | 'compliance' | 'landing';
   idPrefix?: string;
   className?: string;
   loginBgGraphic?: string | null;
@@ -22,6 +23,7 @@ export const AppFooter: React.FC<AppFooterProps> = ({
   onNavigatePricing,
   onNavigatePartners,
   onNavigateLegal,
+  onNavigateEtimsLookup,
   activePage,
   idPrefix = 'footer',
   className = '',
@@ -50,6 +52,18 @@ export const AppFooter: React.FC<AppFooterProps> = ({
       onNavigatePricing();
     } else {
       window.history.pushState(null, '', '/pricing');
+      window.dispatchEvent(new Event('sokopos-route-change'));
+      scrollToTop(true);
+    }
+  };
+
+  const handleEtimsLookupClick = () => {
+    if (activePage === 'etims-lookup') {
+      scrollToTop(true);
+    } else if (onNavigateEtimsLookup) {
+      onNavigateEtimsLookup();
+    } else {
+      window.history.pushState(null, '', '/tools/kra-etims-code-lookup');
       window.dispatchEvent(new Event('sokopos-route-change'));
       scrollToTop(true);
     }
@@ -127,6 +141,22 @@ export const AppFooter: React.FC<AppFooterProps> = ({
             }`}
           >
             {t('footer_pricing', 'Pricing')}
+          </a>
+          <span className={isLight ? 'text-[#d9e1e6]' : 'text-[#2B3A32]'}>•</span>
+          <a
+            href="/tools/kra-etims-code-lookup"
+            id={`${idPrefix}-etims-lookup-btn`}
+            onClick={(e) => {
+              e.preventDefault();
+              handleEtimsLookupClick();
+            }}
+            className={`transition cursor-pointer ${
+              activePage === 'etims-lookup'
+                ? isLight ? 'text-[#15803d] font-bold' : 'text-[#4CC38A] font-bold'
+                : isLight ? 'text-[#4c5a6b] hover:text-[#15803d]' : 'text-[#9FB2A7] hover:text-[#4CC38A]'
+            }`}
+          >
+            {t('footer_etims_lookup', 'eTIMS Code Lookup')}
           </a>
           <span className={isLight ? 'text-[#d9e1e6]' : 'text-[#2B3A32]'}>•</span>
           <button

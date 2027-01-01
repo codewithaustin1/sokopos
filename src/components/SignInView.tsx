@@ -51,6 +51,9 @@ const LegalPageView = lazyWithRetry(() =>
 const HowItWorksPageView = lazyWithRetry(() =>
   import('./HowItWorksPageView').then((m) => ({ default: m.HowItWorksPageView }))
 );
+const KraEtimsCodeLookupPageView = lazyWithRetry(() =>
+  import('./KraEtimsCodeLookupPageView').then((m) => ({ default: m.KraEtimsCodeLookupPageView }))
+);
 const AffiliatePortalModal = lazyWithRetry(() =>
   import('./AffiliatePortalModal').then((m) => ({ default: m.AffiliatePortalModal }))
 );
@@ -172,6 +175,12 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
   const [isHowItWorksPage, setIsHowItWorksPage] = useState<boolean>(() => {
     if (typeof window !== 'undefined') {
       return normalizePathname(window.location.pathname) === '/how-it-works';
+    }
+    return false;
+  });
+  const [isEtimsLookupPage, setIsEtimsLookupPage] = useState<boolean>(() => {
+    if (typeof window !== 'undefined') {
+      return normalizePathname(window.location.pathname) === '/tools/kra-etims-code-lookup';
     }
     return false;
   });
@@ -928,7 +937,7 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
   const [acceptedShopTerms, setAcceptedShopTerms] = useState<boolean>(false);
   const [acceptedPartnerTerms, setAcceptedPartnerTerms] = useState<boolean>(false);
 
-  // Synchronize clean pathname URLs (/terms, /privacy, /faq, /ownership, /compliance, /how-it-works) and legacy hashes
+  // Synchronize clean pathname URLs (/terms, /privacy, /faq, /ownership, /compliance, /how-it-works, /tools/kra-etims-code-lookup) and legacy hashes
   useEffect(() => {
     const syncRoute = () => {
       if (typeof window === 'undefined') return;
@@ -938,12 +947,19 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
         if (legacyTarget === '/pricing') {
           setActiveLegalPage(null);
           setIsHowItWorksPage(false);
+          setIsEtimsLookupPage(false);
           openPricingPage();
         } else if (legacyTarget === '/how-it-works') {
           setActiveLegalPage(null);
+          setIsEtimsLookupPage(false);
           setIsHowItWorksPage(true);
+        } else if (legacyTarget === '/tools/kra-etims-code-lookup') {
+          setActiveLegalPage(null);
+          setIsHowItWorksPage(false);
+          setIsEtimsLookupPage(true);
         } else {
           setIsHowItWorksPage(false);
+          setIsEtimsLookupPage(false);
           setActiveLegalPage(getLegalTabFromPath(legacyTarget));
         }
         window.dispatchEvent(new Event('sokopos-route-change'));
@@ -952,6 +968,7 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
 
       const normPath = normalizePathname(window.location.pathname);
       setIsHowItWorksPage(normPath === '/how-it-works');
+      setIsEtimsLookupPage(normPath === '/tools/kra-etims-code-lookup');
       setActiveLegalPage(getLegalTabFromPath(window.location.pathname));
     };
 
@@ -969,6 +986,7 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
   const navigateToLegalPage = (tab: LegalTab) => {
     closePricingPage();
     setIsHowItWorksPage(false);
+    setIsEtimsLookupPage(false);
     setActiveLegalPage(tab);
     if (typeof window !== 'undefined') {
       const target = `/${tab}`;
@@ -982,6 +1000,7 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
   const navigateToHowItWorks = () => {
     closePricingPage();
     setActiveLegalPage(null);
+    setIsEtimsLookupPage(false);
     setIsHowItWorksPage(true);
     if (typeof window !== 'undefined') {
       if (normalizePathname(window.location.pathname) !== '/how-it-works') {
@@ -992,9 +1011,24 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
     scrollToTop(false);
   };
 
+  const navigateToEtimsLookup = () => {
+    closePricingPage();
+    setActiveLegalPage(null);
+    setIsHowItWorksPage(false);
+    setIsEtimsLookupPage(true);
+    if (typeof window !== 'undefined') {
+      if (normalizePathname(window.location.pathname) !== '/tools/kra-etims-code-lookup') {
+        window.history.pushState(null, '', '/tools/kra-etims-code-lookup');
+        window.dispatchEvent(new Event('sokopos-route-change'));
+      }
+    }
+    scrollToTop(false);
+  };
+
   const navigateToPricing = () => {
     setActiveLegalPage(null);
     setIsHowItWorksPage(false);
+    setIsEtimsLookupPage(false);
     openPricingPage();
     scrollToTop(false);
   };
@@ -1002,6 +1036,7 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
   const returnToLogin = () => {
     setActiveLegalPage(null);
     setIsHowItWorksPage(false);
+    setIsEtimsLookupPage(false);
     closePricingPage();
     if (typeof window !== 'undefined' && normalizePathname(window.location.pathname) !== '/') {
       window.history.pushState(null, '', '/');
@@ -1827,6 +1862,77 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
               returnToLogin();
               handleLaunchDemoSandbox();
             }}
+            onCreateAccount={() => {
+              returnToLogin();
+              openAuthModal('register');
+            }}
+            onAuthAction={() => {
+              if (currentUser) {
+                onLoginSuccess?.();
+              } else {
+                returnToLogin();
+                openAuthModal('owner');
+              }
+            }}
+          />
+        </Suspense>
+      </SilentLazyBoundary>
+    );
+  }
+
+  // Render Full-Page /tools/kra-etims-code-lookup Free Tool
+  if (isEtimsLookupPage) {
+    return (
+      <SilentLazyBoundary
+        fallback={
+          <div className="min-h-screen w-full flex flex-col items-center justify-center bg-[#f4f7f6] px-4 text-center">
+            <div className="max-w-md w-full rounded-2xl border border-slate-200 bg-white p-6 shadow-sm space-y-4">
+              <h2 className="text-base font-bold text-slate-900">Unable to load page</h2>
+              <p className="text-xs text-slate-600 leading-relaxed">
+                A temporary connection issue interrupted loading the eTIMS code lookup tool. Please reload or return to the home page.
+              </p>
+              <div className="flex items-center justify-center gap-3">
+                <button
+                  type="button"
+                  onClick={() => window.location.reload()}
+                  className="px-4 py-2 rounded-xl bg-[#15803d] hover:bg-[#166534] text-white text-xs font-bold transition cursor-pointer"
+                >
+                  Reload Page
+                </button>
+                <button
+                  type="button"
+                  onClick={returnToLogin}
+                  className="px-4 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold transition cursor-pointer"
+                >
+                  Back to Home
+                </button>
+              </div>
+            </div>
+          </div>
+        }
+      >
+        <Suspense
+          fallback={
+            <div className="min-h-screen w-full flex items-center justify-center bg-[#f4f7f6] text-slate-600 text-sm font-medium">
+              <div className="w-7 h-7 rounded-full border-2 border-[#15803d] border-t-transparent animate-spin" />
+            </div>
+          }
+        >
+          <KraEtimsCodeLookupPageView
+            isLoggedIn={Boolean(currentUser)}
+            onBackHome={() => {
+              returnToLogin();
+              scrollToTop(true);
+            }}
+            onNavigateSection={(sectionId) => {
+              returnToLogin();
+              setTimeout(() => {
+                scrollToSection(sectionId);
+              }, 80);
+            }}
+            onNavigateHowItWorks={navigateToHowItWorks}
+            onNavigatePricing={navigateToPricing}
+            onNavigateLegal={navigateToLegalPage}
             onCreateAccount={() => {
               returnToLogin();
               openAuthModal('register');
@@ -3010,6 +3116,7 @@ export const SignInView: React.FC<SignInViewProps> = ({ onLoginSuccess }) => {
         onBackToLogin={() => scrollToTop(true)}
         onNavigateHowItWorks={navigateToHowItWorks}
         onNavigatePricing={navigateToPricing}
+        onNavigateEtimsLookup={navigateToEtimsLookup}
         onNavigatePartners={() => setIsAffiliateModalOpen(true)}
         onNavigateLegal={navigateToLegalPage}
         activePage="landing"

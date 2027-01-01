@@ -270,9 +270,15 @@ import {
   INITIAL_CUSTOMERS,
   INITIAL_SUPPLIERS,
   DEFAULT_LOYALTY_SETTINGS,
-  SUPER_ADMIN_EMAIL,
+  PLATFORM_SUPPORT_EMAIL,
   DEFAULT_APPOINTED_DEMO_CASHIER_ID,
 } from '../data/initialData';
+import {
+  clearCachedSuperAdminSession,
+  isVerifiedSuperAdminEmail,
+  isVerifiedSuperAdminForUid,
+  verifySuperAdminSessionWithServer,
+} from '../lib/superAdminSession';
 import { LEGAL_ENTITY, hasValidBusinessLegalConsent } from '../data/legalContent';
 import { soundFx } from '../utils/audio';
 import { Haptics } from '../utils/haptics';
@@ -1405,7 +1411,6 @@ export const STORAGE_KEYS = {
     `sokopos_held_orders_${bizId || 'default'}_${locId || 'default'}_v1`,
 };
 
-const SUPER_ADMIN_UID = 'ulGLrKgcsrWyqcGRJ6DzvHoEYY12';
 
 const BANNED_MOCK_EMAIL_DOMAINS = new Set([
   'sokopos.co.ke',
@@ -1435,7 +1440,7 @@ export function isGoogleEmailAccount(email?: string | null): boolean {
   if (
     normalized.endsWith('@gmail.com') ||
     normalized.endsWith('@googlemail.com') ||
-    normalized === SUPER_ADMIN_EMAIL.toLowerCase()
+    isVerifiedSuperAdminEmail(normalized)
   ) {
     return true;
   }
@@ -1457,7 +1462,7 @@ export function isRealGoogleAccount(email?: string | null): boolean {
 
 export function getStableBusinessIdForEmail(email: string): string {
   const normalized = email.toLowerCase().trim();
-  if (normalized === SUPER_ADMIN_EMAIL.toLowerCase()) {
+  if (isVerifiedSuperAdminEmail(normalized)) {
     return 'biz-upfront';
   }
   const cleanPrefix = normalized.replace(/[^a-z0-9]/g, '').substring(0, 12);
@@ -2159,7 +2164,9 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     options?: { ignoreCachedBusinesses?: boolean; cachedBusinesses?: Business[] }
   ): Promise<{ winner: Business; purgedCount: number; isExistingAccount: boolean }> => {
     const normalizedEmail = userEmail.toLowerCase().trim();
-    const isSuperAdminEmail = normalizedEmail === SUPER_ADMIN_EMAIL.toLowerCase();
+    const isSuperAdminEmail =
+      isVerifiedSuperAdminForUid(auth.currentUser?.uid) ||
+      isVerifiedSuperAdminEmail(normalizedEmail);
     const now = new Date().toISOString();
 
     const fallbackCached = Array.isArray(options?.cachedBusinesses)
@@ -2395,6 +2402,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       setFirebaseUser(fbUser);
       setFirebaseEmailVerifiedState(Boolean(fbUser?.emailVerified));
       if (!fbUser || !fbUser.email) {
+        clearCachedSuperAdminSession();
         const isStaffCustomToken = Boolean(fbUser && fbUser.uid.startsWith('staff:'));
         if (!isStaffCustomToken && currentUserRef.current?.authProvider === 'firebase') {
           setCurrentUser(null);
@@ -2416,10 +2424,14 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       setIsFirebaseAuthLoading(true);
       try {
         const normalizedEmail = fbUser.email.toLowerCase().trim();
-        const isSuperAdminEmail = normalizedEmail === SUPER_ADMIN_EMAIL.toLowerCase();
+        const serverRole = await verifySuperAdminSessionWithServer(fbUser);
+        if (authTransitionEpochRef.current !== eventEpoch || isTearingDownSessionRef.current || activeManualLoginRef.current) {
+          return;
+        }
+        const isSuperAdminEmail = serverRole.isSuperAdmin;
 
         // Enforce email verification gate before granting tenant/super-admin access or querying Firestore
-        if (!fbUser.emailVerified && fbUser.uid !== SUPER_ADMIN_UID) {
+        if (!fbUser.emailVerified && !isSuperAdminEmail) {
           setPendingVerificationEmail(fbUser.email);
           return;
         }
@@ -2758,8 +2770,8 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
           await fbUser.getIdToken(true).catch(() => {});
         }
         const normalizedEmail = fbUser.email.trim().toLowerCase();
-        const isSuperAdminEmail = normalizedEmail === SUPER_ADMIN_EMAIL.toLowerCase();
-        if (!fbUser.emailVerified && !isSuperAdminEmail && fbUser.uid !== SUPER_ADMIN_UID) {
+        const isSuperAdminEmail = isVerifiedSuperAdminForUid(fbUser.uid);
+        if (!fbUser.emailVerified && !isSuperAdminEmail) {
           return false;
         }
         const activeBiz =
@@ -2852,7 +2864,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       return false;
     }
     const isSA =
-      firebaseEmail === SUPER_ADMIN_EMAIL.toLowerCase() || currentUserRole === 'super_admin';
+      isVerifiedSuperAdminForUid(firebaseUid) || currentUserRole === 'super_admin';
     if (isSA) return true;
     if (!firebaseEmailVerified) return false;
     if (activeBusinessId === 'biz-upfront') return false;
@@ -3017,7 +3029,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       setPricingSyncError(null);
       const res = await savePricingTiersToFirestore(
         tiersToSave,
-        auth.currentUser?.email || currentUser?.email || SUPER_ADMIN_EMAIL
+        auth.currentUser?.email || currentUser?.email || PLATFORM_SUPPORT_EMAIL
       );
       if (res.ok) {
         setPricingSyncStatus('synced');
@@ -3237,7 +3249,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       const newEntry: SuperAdminAuditEntry = {
         id: `audit-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
         timestamp: new Date().toISOString(),
-        adminEmail: currentUser?.email || (isSuperAdmin ? SUPER_ADMIN_EMAIL : 'owner@sokopos.co.ke'),
+        adminEmail: currentUser?.email || (isSuperAdmin ? PLATFORM_SUPPORT_EMAIL : 'owner@sokopos.co.ke'),
         businessId,
         businessName: targetBiz?.name || businessId,
         action,
@@ -3286,7 +3298,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         action: params.action,
         description: redactPiiInText(params.description),
         adminId: params.adminId || currentUser?.id || 'admin-system',
-        adminEmail: params.adminEmail || currentUser?.email || (isSuperAdmin ? SUPER_ADMIN_EMAIL : 'admin@sokopos.co.ke'),
+        adminEmail: params.adminEmail || currentUser?.email || (isSuperAdmin ? PLATFORM_SUPPORT_EMAIL : 'admin@sokopos.co.ke'),
         adminName: params.adminName || currentUser?.name || 'Administrator',
         adminRole: params.adminRole || currentUser?.role || 'business_owner',
         recordType: params.recordType || 'general',
@@ -3437,7 +3449,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         }
       }
 
-      const actor = currentUser?.email || (isSuperAdmin ? SUPER_ADMIN_EMAIL : 'super_admin');
+      const actor = currentUser?.email || (isSuperAdmin ? PLATFORM_SUPPORT_EMAIL : 'super_admin');
       const cloudResult = await savePartnerLogosToFirestore(sanitized, actor);
 
       logSuperAdminAction(
@@ -3750,7 +3762,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         height: cleanUrl ? meta?.height : undefined,
         format: cleanUrl ? meta?.format : undefined,
         updatedAt: nowIso,
-        updatedBy: currentUser?.email || (isSuperAdmin ? SUPER_ADMIN_EMAIL : 'super_admin'),
+        updatedBy: currentUser?.email || (isSuperAdmin ? PLATFORM_SUPPORT_EMAIL : 'super_admin'),
       });
 
       logSuperAdminAction(
@@ -3833,7 +3845,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         height: cleanUrl ? meta?.height : undefined,
         format: cleanUrl ? meta?.format : undefined,
         updatedAt: nowIso,
-        updatedBy: currentUser?.email || (isSuperAdmin ? SUPER_ADMIN_EMAIL : 'super_admin'),
+        updatedBy: currentUser?.email || (isSuperAdmin ? PLATFORM_SUPPORT_EMAIL : 'super_admin'),
       });
 
       logSuperAdminAction(
@@ -3916,7 +3928,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         height: cleanUrl ? meta?.height : undefined,
         format: cleanUrl ? meta?.format : undefined,
         updatedAt: nowIso,
-        updatedBy: currentUser?.email || (isSuperAdmin ? SUPER_ADMIN_EMAIL : 'super_admin'),
+        updatedBy: currentUser?.email || (isSuperAdmin ? PLATFORM_SUPPORT_EMAIL : 'super_admin'),
       });
 
       logSuperAdminAction(
@@ -4008,7 +4020,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         height: cleanUrl ? meta?.height : undefined,
         format: cleanUrl ? meta?.format : undefined,
         updatedAt: nowIso,
-        updatedBy: currentUser?.email || (isSuperAdmin ? SUPER_ADMIN_EMAIL : 'super_admin'),
+        updatedBy: currentUser?.email || (isSuperAdmin ? PLATFORM_SUPPORT_EMAIL : 'super_admin'),
       });
 
       logSuperAdminAction(
@@ -4143,7 +4155,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         height: cleanUrl ? meta?.height : undefined,
         format: cleanUrl ? meta?.format : undefined,
         updatedAt: nowIso,
-        updatedBy: currentUser?.email || (isSuperAdmin ? SUPER_ADMIN_EMAIL : 'super_admin'),
+        updatedBy: currentUser?.email || (isSuperAdmin ? PLATFORM_SUPPORT_EMAIL : 'super_admin'),
       });
 
       logSuperAdminAction(
@@ -4231,7 +4243,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         r2ObjectKey: null,
         assetName: '',
         updatedAt: nowIso,
-        updatedBy: currentUser?.email || (isSuperAdmin ? SUPER_ADMIN_EMAIL : 'super_admin'),
+        updatedBy: currentUser?.email || (isSuperAdmin ? PLATFORM_SUPPORT_EMAIL : 'super_admin'),
       });
 
       if (!cloudResult.ok) {
@@ -4267,7 +4279,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       writeCachedBrandingSlot(slotId, null);
       await saveLargeKvAsset(`section_media_${slotId}`, null).catch(() => {});
 
-      const actor = currentUser?.email || (isSuperAdmin ? SUPER_ADMIN_EMAIL : 'super_admin');
+      const actor = currentUser?.email || (isSuperAdmin ? PLATFORM_SUPPORT_EMAIL : 'super_admin');
       const cloudResult = await deleteSectionSlotInCloud(slotId, actor);
 
       logSuperAdminAction(
@@ -4514,7 +4526,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       const nextDiagnostics: Partial<Record<BrandingSlotId, BrandingSlotDiagnosticResult>> = {};
       let repairedCount = 0;
       let brokenCount = 0;
-      const actor = currentUser?.email || (isSuperAdmin ? SUPER_ADMIN_EMAIL : 'super_admin');
+      const actor = currentUser?.email || (isSuperAdmin ? PLATFORM_SUPPORT_EMAIL : 'super_admin');
       const nowIso = new Date().toISOString();
 
       for (const res of results) {
@@ -4648,7 +4660,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     ]);
 
     const cloudResult = await clearAllBrandingSlotsInFirestore(
-      currentUser?.email || (isSuperAdmin ? SUPER_ADMIN_EMAIL : 'super_admin')
+      currentUser?.email || (isSuperAdmin ? PLATFORM_SUPPORT_EMAIL : 'super_admin')
     );
 
     if (hadAny) {
@@ -5233,12 +5245,12 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         lastSynced: new Date().toISOString(),
         terminalName: 'Terminal #01 (Main)',
       };
+      const isCurrentSA = isVerifiedSuperAdminForUid(auth.currentUser?.uid);
       const canWriteTenantDefaults = Boolean(
         isOnline &&
           auth.currentUser &&
-          (auth.currentUser.emailVerified ||
-            auth.currentUser.email?.toLowerCase() === SUPER_ADMIN_EMAIL.toLowerCase()) &&
-          (auth.currentUser.email?.toLowerCase() === SUPER_ADMIN_EMAIL.toLowerCase() ||
+          (auth.currentUser.emailVerified || isCurrentSA) &&
+          (isCurrentSA ||
             biz.ownerEmail?.toLowerCase() === auth.currentUser.email?.toLowerCase())
       );
       if (canWriteTenantDefaults) {
@@ -5259,7 +5271,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
 
         const ownerStaff = buildOwnerCashierRecord(biz, currentUserRef.current);
         const fbEmail = auth.currentUser?.email?.toLowerCase().trim() || '';
-        const isSA = fbEmail === SUPER_ADMIN_EMAIL.toLowerCase();
+        const isSA = isVerifiedSuperAdminForUid(auth.currentUser?.uid);
         const canWriteCashier = Boolean(
           isOnlineRef.current &&
             auth.currentUser &&
@@ -18021,9 +18033,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       if (!auth.currentUser || isTearingDownSessionRef.current) {
         return businessesRef.current;
       }
-      const email = (auth.currentUser.email || '').trim().toLowerCase();
-      const isSuperAdminCaller =
-        email === SUPER_ADMIN_EMAIL.toLowerCase() || auth.currentUser.uid === SUPER_ADMIN_UID;
+      const isSuperAdminCaller = isVerifiedSuperAdminForUid(auth.currentUser.uid);
       if (!isSuperAdminCaller) {
         return businessesRef.current;
       }
@@ -18564,8 +18574,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
 
   // Test Firestore Connection once per signed-in user identity and load scoped business profile (no full-collection scan)
   useEffect(() => {
-    const activeEmail = firebaseEmail || (auth.currentUser?.email || '').toLowerCase().trim();
-    const isSA = activeEmail === SUPER_ADMIN_EMAIL.toLowerCase();
+    const isSA = isVerifiedSuperAdminForUid(firebaseUid || auth.currentUser?.uid);
     if (
       !firebaseUid ||
       !auth.currentUser ||
@@ -18592,8 +18601,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       const userEmail = firebaseEmail || (auth.currentUser.email || '').toLowerCase().trim();
       if (!userEmail) return;
 
-      const isSuperAdminAccount =
-        userEmail === SUPER_ADMIN_EMAIL.toLowerCase() || auth.currentUser.uid === SUPER_ADMIN_UID;
+      const isSuperAdminAccount = isVerifiedSuperAdminForUid(auth.currentUser.uid);
       if (!isSuperAdminAccount && !auth.currentUser.emailVerified) {
         return;
       }
@@ -18664,7 +18672,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     return () => {
       cancelled = true;
     };
-  }, [firebaseUid, firebaseEmail, firebaseEmailVerified, isAuthTransitioning]);
+  }, [firebaseUid, firebaseEmail, firebaseEmailVerified, isAuthTransitioning, isSuperAdmin]);
 
   // R2-First Web Owner Bootstrap + Strict Zero-Overlap Cursors (replaces persistent Firestore onSnapshot streams)
   // Subsequent live updates arrive via unified SSE dirtyVersion invalidation + /api/tenant/sync-pull.
@@ -19016,7 +19024,8 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
           : Date.now() + 3600 * 1000;
 
         const normalizedEmail = firebaseUser.email.toLowerCase().trim();
-        const isSuperAdminEmail = normalizedEmail === SUPER_ADMIN_EMAIL.toLowerCase();
+        const serverRole = await verifySuperAdminSessionWithServer(firebaseUser, true);
+        const isSuperAdminEmail = serverRole.isSuperAdmin;
 
         const { winner: matchedBiz, isExistingAccount } = await prioritizeAccountAndPurgeConflicts(
           normalizedEmail,
@@ -19303,10 +19312,11 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         localStorage.removeItem(STORAGE_KEYS.IS_LOGGED_OUT);
         const loginEpoch = authTransitionEpochRef.current;
 
-        const isSuperAdminEmail = normalizedEmail === SUPER_ADMIN_EMAIL.toLowerCase();
+        const serverRole = await verifySuperAdminSessionWithServer(firebaseUser, true);
+        const isSuperAdminEmail = serverRole.isSuperAdmin;
 
         // Enforce Email Verification Gate for Email/Password accounts (including super-admin unless canonical UID)
-        if (!firebaseUser.emailVerified && firebaseUser.uid !== SUPER_ADMIN_UID) {
+        if (!firebaseUser.emailVerified && !isSuperAdminEmail) {
           if (customStoreName) {
             sessionStorage.setItem('sokopos_pending_store_name', customStoreName);
           }
@@ -19540,7 +19550,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
               (b) => b.ownerEmail && b.ownerEmail.toLowerCase().trim() === email
             );
             const targetOfflineBizId =
-              email === SUPER_ADMIN_EMAIL.toLowerCase()
+              isVerifiedSuperAdminEmail(email)
                 ? 'biz-upfront'
                 : matchedOfflineBiz?.id || getStableBusinessIdForEmail(email);
 
@@ -19624,7 +19634,8 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         const loginEpoch = authTransitionEpochRef.current;
 
         const normalizedEmail = firebaseUser.email.toLowerCase().trim();
-        const isSuperAdminEmail = normalizedEmail === SUPER_ADMIN_EMAIL.toLowerCase();
+        const serverRole = await verifySuperAdminSessionWithServer(firebaseUser, true);
+        const isSuperAdminEmail = serverRole.isSuperAdmin;
 
         setPendingVerificationEmail(null);
         if (sessionStorage.getItem('sokopos_pending_store_name')) {
@@ -19865,7 +19876,8 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         uid: refreshedUser.uid,
         authTime: tokenResult?.authTime,
       });
-      const isSuperAdminEmail = normalizedEmail === SUPER_ADMIN_EMAIL.toLowerCase();
+      const serverRole = await verifySuperAdminSessionWithServer(refreshedUser, true);
+      const isSuperAdminEmail = serverRole.isSuperAdmin;
       const pendingStoreName = sessionStorage.getItem('sokopos_pending_store_name') || undefined;
       if (pendingStoreName) {
         sessionStorage.removeItem('sokopos_pending_store_name');
@@ -20008,11 +20020,11 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       return false;
     }
 
-    // Check 1: Is this the seeded Platform Super-Admin?
-    if (normalizedEmail === SUPER_ADMIN_EMAIL.toLowerCase()) {
+    // Check 1: Is this a server-verified Platform Super-Admin session?
+    if (isVerifiedSuperAdminEmail(normalizedEmail)) {
       const superAdminUser: AuthUser = {
         ...INITIAL_SUPER_ADMIN_USER,
-        email: SUPER_ADMIN_EMAIL,
+        email: normalizedEmail,
         name: name || 'Platform Support',
         businessId: 'biz-upfront',
         businessName: 'Upfront Retail Solutions',
@@ -20100,7 +20112,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     const conflictIds = new Set(uniqueConflicts.map((c) => c.id));
 
     setBusinesses((prev) => {
-      if (normalizedEmail !== SUPER_ADMIN_EMAIL.toLowerCase()) {
+      if (!isVerifiedSuperAdminEmail(normalizedEmail)) {
         return [matchedBiz];
       }
       const base = options?.cachedBusinesses && options.cachedBusinesses.length > 0 ? options.cachedBusinesses : prev;
@@ -20950,7 +20962,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     const auditEntry: SuperAdminAuditEntry = {
       id: `audit-cleanup-${Date.now()}`,
       timestamp: new Date().toISOString(),
-      adminEmail: currentUser?.email || SUPER_ADMIN_EMAIL,
+      adminEmail: currentUser?.email || PLATFORM_SUPPORT_EMAIL,
       businessId: 'biz-upfront',
       businessName: 'Upfront Retail Solutions',
       action: 'system_cleanup' as any,
@@ -21981,8 +21993,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     if (!auth.currentUser) {
       throw new Error('Verified cloud authentication is required before recording legal consent. Please sign in with your merchant Google or email account.');
     }
-    const isAdminEmail =
-      (auth.currentUser.email || '').toLowerCase() === SUPER_ADMIN_EMAIL.toLowerCase();
+    const isAdminEmail = isVerifiedSuperAdminForUid(auth.currentUser.uid);
     if (!auth.currentUser.emailVerified && !isAdminEmail) {
       throw new Error('Please verify your email address before completing initial legal setup.');
     }
@@ -22170,7 +22181,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
           plan,
           subscription: updatedSubscription || null,
           reason: cleanReason || 'Super Admin manual plan tier override',
-          overriddenBy: currentUser?.email || SUPER_ADMIN_EMAIL,
+          overriddenBy: currentUser?.email || PLATFORM_SUPPORT_EMAIL,
         }
       );
     }
@@ -22659,7 +22670,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
   const isPendingPaymentAuthorized = useMemo(() => {
     if (!firebaseUid || !hasAuthenticatedUser || !pendingCheckoutRef) return false;
     const isSA =
-      firebaseEmail === SUPER_ADMIN_EMAIL.toLowerCase() || currentUserRole === 'super_admin';
+      isVerifiedSuperAdminForUid(firebaseUid) || currentUserRole === 'super_admin';
     if (isSA) return true;
     if (!firebaseEmailVerified) return false;
     if (currentUserProvider !== 'firebase' || currentUserFirebaseUid !== firebaseUid) {
@@ -22878,7 +22889,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     try {
       await fbUser.reload().catch(() => {});
       const fbEmail = String(fbUser.email || '').trim().toLowerCase();
-      const isSuperAdminFb = fbEmail === SUPER_ADMIN_EMAIL.toLowerCase();
+      const isSuperAdminFb = isVerifiedSuperAdminForUid(fbUser.uid);
 
       if (!fbUser.emailVerified && !isSuperAdminFb) {
         return {
@@ -22960,6 +22971,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
 
         // 2. Clear auth identity, staff token, and pagination/search caches prior to Firebase sign-out
         clearStaffTerminalToken();
+        clearCachedSuperAdminSession();
         clearAllPasswordOtpSessionMarkers(options?.preserveOtpSessionForEmail);
         setFirebaseUser(null);
         setFirebaseEmailVerifiedState(false);

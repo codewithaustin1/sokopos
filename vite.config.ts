@@ -52,7 +52,6 @@ export default defineConfig(() => {
             'assets/*.css',
             'assets/index-*.js',
             'assets/vendor-react-*.js',
-            'assets/vendor-firebase-*.js',
             'assets/vendor-icons-*.js',
             'assets/vendor-motion-*.js',
           ],

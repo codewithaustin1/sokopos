@@ -162,12 +162,16 @@ import {
   type TenantDirtyScope,
 } from './src/server/tenantSyncStamp';
 import {
+  buildSitemapXml,
   CANONICAL_ORIGIN,
   isCanonicalProductionHost,
   isPublicSeoPath,
   normalizePathname,
 } from './src/utils/seoConfig';
-import { injectPrerenderedRouteHtml } from './src/seo/prerenderPages';
+import {
+  buildNotFoundPageHtml,
+  injectPrerenderedRouteHtml,
+} from './src/seo/prerenderPages';
 import {
   buildDigitaxCreditNotePayload,
   buildDigitaxSalePayload,
@@ -356,6 +360,7 @@ User-agent: *
 Allow: /
 Allow: /how-it-works
 Allow: /pricing
+Allow: /tools/kra-etims-code-lookup
 Allow: /faq
 Allow: /terms
 Allow: /privacy
@@ -379,61 +384,8 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
     if (!isProdHost) {
       res.setHeader('X-Robots-Tag', 'noindex, nofollow');
     }
-    const today = new Date().toISOString().split('T')[0];
     res.type('application/xml');
-    res.send(`<?xml version="1.0" encoding="UTF-8"?>
-<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"
-        xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
-        xsi:schemaLocation="http://www.sitemaps.org/schemas/sitemap/0.9 http://www.sitemaps.org/schemas/sitemap/0.9/sitemap.xsd">
-  <url>
-    <loc>${CANONICAL_ORIGIN}/</loc>
-    <lastmod>${today}</lastmod>
-    <changefreq>daily</changefreq>
-    <priority>1.0</priority>
-  </url>
-  <url>
-    <loc>${CANONICAL_ORIGIN}/how-it-works</loc>
-    <lastmod>${today}</lastmod>
-    <changefreq>weekly</changefreq>
-    <priority>0.9</priority>
-  </url>
-  <url>
-    <loc>${CANONICAL_ORIGIN}/pricing</loc>
-    <lastmod>${today}</lastmod>
-    <changefreq>weekly</changefreq>
-    <priority>0.9</priority>
-  </url>
-  <url>
-    <loc>${CANONICAL_ORIGIN}/faq</loc>
-    <lastmod>${today}</lastmod>
-    <changefreq>weekly</changefreq>
-    <priority>0.8</priority>
-  </url>
-  <url>
-    <loc>${CANONICAL_ORIGIN}/terms</loc>
-    <lastmod>${today}</lastmod>
-    <changefreq>monthly</changefreq>
-    <priority>0.6</priority>
-  </url>
-  <url>
-    <loc>${CANONICAL_ORIGIN}/privacy</loc>
-    <lastmod>${today}</lastmod>
-    <changefreq>monthly</changefreq>
-    <priority>0.6</priority>
-  </url>
-  <url>
-    <loc>${CANONICAL_ORIGIN}/ownership</loc>
-    <lastmod>${today}</lastmod>
-    <changefreq>monthly</changefreq>
-    <priority>0.5</priority>
-  </url>
-  <url>
-    <loc>${CANONICAL_ORIGIN}/compliance</loc>
-    <lastmod>${today}</lastmod>
-    <changefreq>monthly</changefreq>
-    <priority>0.6</priority>
-  </url>
-</urlset>`);
+    res.send(buildSitemapXml());
   });
 
   // API health (minimal public response)
@@ -459,8 +411,26 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
     console.warn('Could not read firebase-applet-config.json on server:', err);
   }
 
-  const SUPER_ADMIN_EMAIL = 'upfrontretaile@gmail.com';
-  const SUPER_ADMIN_UID = 'ulGLrKgcsrWyqcGRJ6DzvHoEYY12';
+  const SUPER_ADMIN_EMAIL = (
+    process.env.SUPER_ADMIN_EMAIL || 'upfrontretaile@gmail.com'
+  )
+    .trim()
+    .toLowerCase();
+  const SUPER_ADMIN_UID = (
+    process.env.SUPER_ADMIN_UID || 'ulGLrKgcsrWyqcGRJ6DzvHoEYY12'
+  ).trim();
+
+  function isSuperAdminIdentity(
+    user: { uid: string; email: string; emailVerified: boolean } | null | undefined
+  ): boolean {
+    if (!user) return false;
+    if (SUPER_ADMIN_UID && user.uid === SUPER_ADMIN_UID) return true;
+    return Boolean(
+      SUPER_ADMIN_EMAIL &&
+        user.emailVerified &&
+        user.email.trim().toLowerCase() === SUPER_ADMIN_EMAIL
+    );
+  }
 
   // Shared HMAC key for signing Daraja callback URLs across horizontally scaled containers
   async function getDarajaCallbackHmacKey(): Promise<string> {
@@ -551,9 +521,7 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
       });
       return null;
     }
-    const isSuperAdmin =
-      verified.uid === SUPER_ADMIN_UID ||
-      (verified.email === SUPER_ADMIN_EMAIL && verified.emailVerified);
+    const isSuperAdmin = isSuperAdminIdentity(verified);
     if (!verified.emailVerified && !isSuperAdmin) {
       res.status(options?.unverifiedStatus ?? 403).json({
         code: 'EMAIL_VERIFICATION_REQUIRED',
@@ -567,6 +535,31 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
       isSuperAdmin,
     };
   }
+
+  // Minimal server-verified session role check so the client never needs hardcoded admin identifiers
+  app.get('/api/auth/session-role', async (req, res) => {
+    const bearerToken = extractBearerToken(req);
+    if (!bearerToken) {
+      return res.status(401).json({
+        isSuperAdmin: false,
+        emailVerified: false,
+        error: 'Authentication required.',
+      });
+    }
+    const verified = await verifyFirebaseIdToken(bearerToken);
+    if (!verified) {
+      return res.status(401).json({
+        isSuperAdmin: false,
+        emailVerified: false,
+        error: 'Invalid or expired session.',
+      });
+    }
+    res.setHeader('Cache-Control', 'no-store');
+    return res.json({
+      isSuperAdmin: isSuperAdminIdentity(verified),
+      emailVerified: Boolean(verified.emailVerified),
+    });
+  });
 
   async function requireSuperAdminCaller(
     req: express.Request,
@@ -3005,9 +2998,7 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
             });
           }
         } else if (firebaseCaller) {
-          const isSuperAdminCaller =
-            firebaseCaller.uid === SUPER_ADMIN_UID ||
-            (firebaseCaller.email === SUPER_ADMIN_EMAIL && firebaseCaller.emailVerified);
+          const isSuperAdminCaller = isSuperAdminIdentity(firebaseCaller);
           const tenantCheck = await verifyTenantCallerAccess(
             {
               ...firebaseCaller,
@@ -3041,9 +3032,7 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
             cleanManagerId.startsWith('super-admin-');
           if (isExplicitOwnerTarget) {
             if (cleanManagerId.startsWith('super-admin-') && firebaseCaller) {
-              const isSuperAdminCaller =
-                firebaseCaller.uid === SUPER_ADMIN_UID ||
-                (firebaseCaller.email === SUPER_ADMIN_EMAIL && firebaseCaller.emailVerified);
+              const isSuperAdminCaller = isSuperAdminIdentity(firebaseCaller);
               if (isSuperAdminCaller) {
                 const saPin = await loadOwnerPinCredential(firebaseCaller.uid);
                 if (saPin && (await bcrypt.compare(String(pin), saPin.hash).catch(() => false))) {
@@ -3109,11 +3098,7 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
         }
 
         // Check verified Super Admin's personal PIN when operating from a Super Admin session
-        if (
-          firebaseCaller &&
-          (firebaseCaller.uid === SUPER_ADMIN_UID ||
-            (firebaseCaller.email === SUPER_ADMIN_EMAIL && firebaseCaller.emailVerified))
-        ) {
+        if (firebaseCaller && isSuperAdminIdentity(firebaseCaller)) {
           const saPin = await loadOwnerPinCredential(firebaseCaller.uid);
           if (saPin && (await bcrypt.compare(String(pin), saPin.hash).catch(() => false))) {
             return res.json({
@@ -18348,7 +18333,7 @@ Extract:
         verifiedCaller = {
           ...tokenUser,
           bearerToken,
-          isSuperAdmin: tokenUser.email === SUPER_ADMIN_EMAIL && tokenUser.emailVerified,
+          isSuperAdmin: isSuperAdminIdentity(tokenUser),
         };
         const cleanPosBizId = String(businessId || '').trim();
         if (cleanPosBizId && cleanPosBizId !== 'biz-demo') {
@@ -22936,7 +22921,7 @@ Extract:
       const authHeader = req.headers.authorization;
       const bearerToken = authHeader?.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
       const verified = await verifyFirebaseIdToken(bearerToken);
-      if (!verified || verified.email !== SUPER_ADMIN_EMAIL.toLowerCase() || !verified.emailVerified) {
+      if (!verified || !isSuperAdminIdentity(verified)) {
         return res.status(403).json({ error: 'Super Admin authentication required for platform traffic telemetry.' });
       }
 
@@ -24247,6 +24232,16 @@ Extract:
         template = template.replace(/<script\s+type="module"\s+src="\/@vite\/client"><\/script>\s*/g, '');
         const isProdHost = isCanonicalProductionHost(req.get('host'));
         const reqPath = normalizePathname(req.path || '/');
+        const isSpaAppPath =
+          reqPath === '/pos' ||
+          reqPath.startsWith('/pos/') ||
+          reqPath === '/app' ||
+          reqPath.startsWith('/app/');
+        const hasFileExtension = /\.[a-z0-9]{1,8}$/i.test(reqPath);
+        if (!isPublicSeoPath(reqPath) && !isSpaAppPath && !hasFileExtension) {
+          res.setHeader('X-Robots-Tag', 'noindex, follow');
+          return res.status(404).set({ 'Content-Type': 'text/html' }).end(buildNotFoundPageHtml());
+        }
         if (!isProdHost || !isPublicSeoPath(reqPath) || reqPath === '/sitemap') {
           res.setHeader('X-Robots-Tag', 'noindex, nofollow');
         }
@@ -24286,6 +24281,19 @@ Extract:
       try {
         const isProdHost = isCanonicalProductionHost(req.get('host'));
         const reqPath = normalizePathname(req.path || '/');
+        const isSpaAppPath =
+          reqPath === '/pos' ||
+          reqPath.startsWith('/pos/') ||
+          reqPath === '/app' ||
+          reqPath.startsWith('/app/');
+        if (!isPublicSeoPath(reqPath) && !isSpaAppPath) {
+          const dist404Path = path.join(distPath, '404.html');
+          res.setHeader('X-Robots-Tag', 'noindex, follow');
+          const notFoundHtml = fs.existsSync(dist404Path)
+            ? fs.readFileSync(dist404Path, 'utf-8')
+            : buildNotFoundPageHtml();
+          return res.status(404).set({ 'Content-Type': 'text/html' }).end(notFoundHtml);
+        }
         const templatePath =
           (!isPublicSeoPath(reqPath) || reqPath === '/sitemap') && fs.existsSync(distAppShellPath)
             ? distAppShellPath

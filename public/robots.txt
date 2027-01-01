@@ -3,6 +3,7 @@ User-agent: *
 Allow: /
 Allow: /how-it-works
 Allow: /pricing
+Allow: /tools/kra-etims-code-lookup
 Allow: /faq
 Allow: /terms
 Allow: /privacy

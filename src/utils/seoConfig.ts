@@ -1,3 +1,4 @@
+import { FAQ_ITEMS } from '../data/faqData';
 import {
   HOW_IT_WORKS_MINI_FAQS,
   HOW_IT_WORKS_STEPS,
@@ -113,17 +114,86 @@ export const ROUTE_SEO_MAP: Record<string, RouteSeoMeta> = {
     ogType: 'article',
     breadcrumbName: 'Compliance & Security',
   },
+  '/tools/kra-etims-code-lookup': {
+    path: '/tools/kra-etims-code-lookup',
+    canonicalPath: '/tools/kra-etims-code-lookup',
+    title: 'KRA eTIMS Item Code Lookup Tool (1,000 Codes) – SokoPoS',
+    description:
+      'Free searchable lookup for 1,000 official KRA eTIMS 8-digit item classification codes used in Kenya. Filter by category, copy codes in one click, and speed up setup.',
+    keywords: '',
+    robots: 'index, follow',
+    ogType: 'website',
+    breadcrumbName: 'KRA eTIMS Code Lookup',
+  },
   '/pos': {
     path: '/pos',
     canonicalPath: '/pos',
     title: 'SokoPoS Terminal Workspace',
     description: 'Authenticated SokoPoS point-of-sale checkout, inventory, and shift workspace.',
-    keywords: 'sokopos terminal',
+    keywords: '',
     robots: 'noindex, nofollow',
     ogType: 'website',
     breadcrumbName: 'POS Terminal',
   },
 };
+
+export interface SitemapRouteEntry {
+  path: string;
+  changefreq: 'daily' | 'weekly' | 'monthly';
+  priority: string;
+}
+
+export const PUBLIC_SITEMAP_ENTRIES: readonly SitemapRouteEntry[] = [
+  { path: '/', changefreq: 'daily', priority: '1.0' },
+  { path: '/how-it-works', changefreq: 'weekly', priority: '0.9' },
+  { path: '/pricing', changefreq: 'weekly', priority: '0.9' },
+  { path: '/tools/kra-etims-code-lookup', changefreq: 'weekly', priority: '0.9' },
+  { path: '/faq', changefreq: 'weekly', priority: '0.8' },
+  { path: '/compliance', changefreq: 'monthly', priority: '0.6' },
+  { path: '/terms', changefreq: 'monthly', priority: '0.5' },
+  { path: '/privacy', changefreq: 'monthly', priority: '0.5' },
+  { path: '/ownership', changefreq: 'monthly', priority: '0.4' },
+];
+
+export function buildSitemapXml(lastmod?: string): string {
+  const date = lastmod || new Date().toISOString().split('T')[0];
+  const urlNodes = PUBLIC_SITEMAP_ENTRIES.map(
+    (entry) => `  <url>
+    <loc>${CANONICAL_ORIGIN}${entry.path}</loc>
+    <lastmod>${date}</lastmod>
+    <changefreq>${entry.changefreq}</changefreq>
+    <priority>${entry.priority}</priority>
+  </url>`
+  ).join('\n');
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"
+        xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+        xsi:schemaLocation="http://www.sitemaps.org/schemas/sitemap/0.9 http://www.sitemaps.org/schemas/sitemap/0.9/sitemap.xsd">
+${urlNodes}
+</urlset>
+`;
+}
+
+export const KRA_LOOKUP_FAQS = [
+  {
+    id: 'etims-code-what',
+    question: 'What is a KRA eTIMS 8-digit item classification code?',
+    answer:
+      'Every product or service submitted through KRA eTIMS must map to an official 8-digit item classification code (UNSPSC-based) so invoices report standardized categories accurately.',
+  },
+  {
+    id: 'etims-code-free',
+    question: 'Is this KRA eTIMS code lookup tool free to use?',
+    answer:
+      'Yes. You can search, filter by main category, and copy any of the 1,000 official 8-digit codes free with no sign-in required.',
+  },
+  {
+    id: 'etims-code-verify',
+    question: 'Should I double-check my item code before issuing live tax invoices?',
+    answer:
+      'Yes. This tool is an educational reference based on the official 1,000-entry classification catalog. Always confirm final item codes and VAT status inside your official KRA eTIMS portal or Digitax account.',
+  },
+] as const;
 
 export function normalizePathname(rawPath: string): string {
   const clean = (rawPath || '/').split('?')[0].split('#')[0].trim();
@@ -161,6 +231,7 @@ export function isPublicSeoPath(rawPath: string): boolean {
     p === '/' ||
     p === '/pricing' ||
     p === '/how-it-works' ||
+    p === '/tools/kra-etims-code-lookup' ||
     p === '/faq' ||
     p === '/terms' ||
     p === '/privacy' ||
@@ -204,7 +275,7 @@ export function buildRouteJsonLd(rawPath: string): Record<string, unknown> {
     },
     url: `${CANONICAL_ORIGIN}/`,
     email: 'support@sokoplushorizon.com',
-    logo: `${CANONICAL_ORIGIN}/og-image.jpg`,
+    logo: `${CANONICAL_ORIGIN}/pwa-512x512.png`,
     areaServed: [
       { '@type': 'Country', name: 'Kenya' },
       { '@type': 'City', name: 'Nairobi' },
@@ -341,8 +412,8 @@ export function buildRouteJsonLd(rawPath: string): Record<string, unknown> {
       },
       featureList: [
         'Safaricom M-Pesa STK Push, Till & Paybill Reconciliation',
-        'KRA eTIMS Tax Compliance & Standard 16% VAT Categorization via Digitax',
-        '100% Offline Cashiering with IndexedDB Sync Vault',
+        'Optional KRA eTIMS Tax Compliance & Standard 16% VAT Categorization',
+        '100% Offline Selling with Automatic Cloud Sync',
         '58mm & 80mm ESC/POS Thermal Receipt Printing & Cash Drawer Kickout',
         'Supermarket, Agrovet, Hardware, Wholesale & Wines & Spirits Workflows',
         'Multi-Branch Inventory Tracking & Inter-Store Stock Transfers',
@@ -352,52 +423,55 @@ export function buildRouteJsonLd(rawPath: string): Record<string, unknown> {
   }
 
   if (meta.canonicalPath === '/' || meta.canonicalPath === '/faq') {
+    const schemaFaqs =
+      meta.canonicalPath === '/faq' ? FAQ_ITEMS : FAQ_ITEMS.slice(0, 6);
     graph.push({
       '@type': 'FAQPage',
-      '@id': `${CANONICAL_ORIGIN}/faq#faqpage`,
-      mainEntity: [
-        {
-          '@type': 'Question',
-          name: 'How does M-Pesa integration work on SokoPoS?',
-          acceptedAnswer: {
-            '@type': 'Answer',
-            text: 'SokoPoS supports direct Safaricom M-Pesa STK Push, dynamic customer QR codes, Buy Goods Till numbers, and Paybill matching so every mobile payment ties directly to its till receipt.',
-          },
+      '@id': `${CANONICAL_ORIGIN}${meta.canonicalPath === '/' ? '' : meta.canonicalPath}#faqpage`,
+      mainEntity: schemaFaqs.map((item) => ({
+        '@type': 'Question',
+        name: item.question,
+        acceptedAnswer: {
+          '@type': 'Answer',
+          text: item.answer,
         },
-        {
-          '@type': 'Question',
-          name: 'Does SokoPoS continue selling when the internet drops in Kenya?',
-          acceptedAnswer: {
-            '@type': 'Answer',
-            text: 'Yes. Every sale completed offline is saved in an encrypted local queue and automatically synchronizes back to the cloud as soon as Wi-Fi or mobile data reconnects.',
-          },
-        },
-        {
-          '@type': 'Question',
-          name: 'Is SokoPoS compliant with KRA eTIMS tax invoicing?',
-          acceptedAnswer: {
-            '@type': 'Answer',
-            text: 'Yes. SokoPoS integrates KRA eTIMS receipt workflows via Digitax with 16% VAT, zero-rated and exempt item mapping, buyer PIN capture, and scannable verification QR codes.',
-          },
-        },
-        {
-          '@type': 'Question',
-          name: 'Which Kenyan retail businesses and cities does SokoPoS support?',
-          acceptedAnswer: {
-            '@type': 'Answer',
-            text: 'SokoPoS serves supermarkets, minimarts, agrovets, hardware and wholesale shops, pharmacies, bars, wines and spirits outlets, and restaurants across Nairobi, Mombasa, Kisumu, Nakuru, Eldoret, and nationwide.',
-          },
-        },
-        {
-          '@type': 'Question',
-          name: 'How much does SokoPoS cost per month in Kenya?',
-          acceptedAnswer: {
-            '@type': 'Answer',
-            text: 'SokoPoS offers a Free software tier (with optional KES 1,999 one-time setup advisory), Starter at KES 999/month, Business at KES 1,999/month, and Premium multi-branch at KES 2,999/month.',
-          },
-        },
-      ],
+      })),
     });
+  }
+
+  if (meta.canonicalPath === '/tools/kra-etims-code-lookup') {
+    graph.push(
+      {
+        '@type': 'WebApplication',
+        '@id': `${CANONICAL_ORIGIN}/tools/kra-etims-code-lookup#tool`,
+        name: 'KRA eTIMS 8-Digit Item Classification Code Lookup',
+        url: `${CANONICAL_ORIGIN}/tools/kra-etims-code-lookup`,
+        applicationCategory: 'BusinessApplication',
+        operatingSystem: 'All',
+        inLanguage: 'en-KE',
+        description:
+          'Free searchable reference tool for 1,000 official KRA eTIMS 8-digit item classification codes used by Kenyan shops and accountants.',
+        isAccessibleForFree: true,
+        offers: {
+          '@type': 'Offer',
+          price: '0',
+          priceCurrency: 'KES',
+        },
+        publisher: { '@id': `${CANONICAL_ORIGIN}/#organization` },
+      },
+      {
+        '@type': 'FAQPage',
+        '@id': `${CANONICAL_ORIGIN}/tools/kra-etims-code-lookup#faqpage`,
+        mainEntity: KRA_LOOKUP_FAQS.map((item) => ({
+          '@type': 'Question',
+          name: item.question,
+          acceptedAnswer: {
+            '@type': 'Answer',
+            text: item.answer,
+          },
+        })),
+      }
+    );
   }
 
   if (meta.canonicalPath === '/how-it-works') {
@@ -463,7 +537,6 @@ export function injectRouteSeoIntoHtml(
   const effectiveRobots = isProductionHost ? meta.robots : 'noindex, nofollow';
   const safeTitle = escapeHtmlAttr(meta.title);
   const safeDesc = escapeHtmlAttr(meta.description);
-  const safeKeywords = escapeHtmlAttr(meta.keywords);
   const safeCanonical = escapeHtmlAttr(canonicalUrl);
   const jsonLdString = JSON.stringify(buildRouteJsonLd(rawPath)).replace(/<\//g, '<\\/');
 
@@ -474,10 +547,7 @@ export function injectRouteSeoIntoHtml(
     /<meta\s+name="description"\s+content="[^"]*"\s*\/?>/i,
     `<meta name="description" content="${safeDesc}" />`
   );
-  out = out.replace(
-    /<meta\s+name="keywords"\s+content="[^"]*"\s*\/?>/i,
-    `<meta name="keywords" content="${safeKeywords}" />`
-  );
+  out = out.replace(/\s*<meta\s+name="keywords"\s+content="[^"]*"\s*\/?>/i, '');
   out = out.replace(
     /<meta\s+name="robots"\s+content="[^"]*"\s*\/?>/i,
     `<meta name="robots" content="${effectiveRobots}, max-snippet:-1, max-image-preview:large, max-video-preview:-1" />`
@@ -545,7 +615,6 @@ export function syncDocumentHeadSeo(rawPath: string): void {
   };
 
   setMetaContent('meta[name="description"]', meta.description);
-  setMetaContent('meta[name="keywords"]', meta.keywords);
   setMetaContent(
     'meta[name="robots"]',
     `${effectiveRobots}, max-snippet:-1, max-image-preview:large, max-video-preview:-1`

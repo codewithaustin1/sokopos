@@ -1,1 +1,4 @@
-/*    /    200
+/pos/*    /pos/index.html    200
+/pos      /pos/index.html    200
+/app/*    /app-shell.html    200
+/app      /app-shell.html    200

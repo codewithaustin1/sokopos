@@ -999,7 +999,7 @@ function PosAppContent() {
             >
               Toggle Access ON
             </button>
-            {isSuperAdminEmail(currentUser?.email) && (
+            {isSuperAdmin && !isDemoSession && isSuperAdminEmail(currentUser?.email) && (
               <button
                 onClick={() => handleOpenSuperAdmin('subscriptions')}
                 className="bg-rose-950 hover:bg-black/40 text-rose-200 font-semibold px-2.5 py-1 rounded-lg text-xs transition border border-rose-700 cursor-pointer"

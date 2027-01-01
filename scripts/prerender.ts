@@ -1,10 +1,11 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import {
+  buildNotFoundPageHtml,
   injectPrerenderedRouteHtml,
   PUBLIC_PRERENDER_ROUTES,
 } from '../src/seo/prerenderPages';
-import { injectRouteSeoIntoHtml } from '../src/utils/seoConfig';
+import { buildSitemapXml, injectRouteSeoIntoHtml } from '../src/utils/seoConfig';
 
 const distDir = path.resolve(process.cwd(), 'dist');
 const distIndexPath = path.join(distDir, 'index.html');
@@ -24,6 +25,13 @@ const posDir = path.join(distDir, 'pos');
 fs.mkdirSync(posDir, { recursive: true });
 fs.writeFileSync(path.join(posDir, 'index.html'), appShellHtml, 'utf-8');
 
+// Emit branded real 404.html so static edge hosts return HTTP 404 instead of soft-404 200
+fs.writeFileSync(path.join(distDir, '404.html'), buildNotFoundPageHtml(), 'utf-8');
+
+// Emit single-source sitemap.xml into dist/ (prevents stale static dates)
+const sitemapXml = buildSitemapXml();
+fs.writeFileSync(path.join(distDir, 'sitemap.xml'), sitemapXml, 'utf-8');
+
 // Emit production-ready prerendered HTML files for every public SEO route
 for (const route of PUBLIC_PRERENDER_ROUTES) {
   const renderedHtml = injectPrerenderedRouteHtml(baseTemplate, route, true);
@@ -39,5 +47,5 @@ for (const route of PUBLIC_PRERENDER_ROUTES) {
 }
 
 console.log(
-  `[prerender] completed ${PUBLIC_PRERENDER_ROUTES.length} public routes + dist/pos/index.html + dist/app-shell.html`
+  `[prerender] completed ${PUBLIC_PRERENDER_ROUTES.length} public routes + dist/sitemap.xml + dist/404.html + dist/pos/index.html + dist/app-shell.html`
 );

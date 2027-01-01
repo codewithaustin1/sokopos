@@ -16,23 +16,25 @@ import {
 import { DEFAULT_TAX_SETTINGS } from '../utils/taxResolver';
 import { DEFAULT_ROLE_PERMISSIONS } from '../types/permissions';
 
-export const SUPER_ADMIN_EMAIL = 'upfrontretaile@gmail.com';
+import { PLATFORM_SUPPORT_EMAIL, isVerifiedSuperAdminEmail } from '../lib/superAdminSession';
+
+export { PLATFORM_SUPPORT_EMAIL };
 
 export const isSuperAdminEmail = (email?: string | null): boolean =>
-  (email || '').trim().toLowerCase() === SUPER_ADMIN_EMAIL.toLowerCase();
+  isVerifiedSuperAdminEmail(email);
 
 export const DEFAULT_SECURITY_SETTINGS: BusinessSecuritySettings = {
   twoFactorEnabled: true,
   twoFactorMethod: 'email_otp',
   totpEnabled: false,
   enforceForStaff: false,
-  targetEmail: SUPER_ADMIN_EMAIL,
+  targetEmail: PLATFORM_SUPPORT_EMAIL,
   updatedAt: '2026-01-01T08:00:00.000Z',
 };
 
 export const INITIAL_SUPER_ADMIN_USER: AuthUser = {
   id: 'usr-superadmin-01',
-  email: SUPER_ADMIN_EMAIL,
+  email: PLATFORM_SUPPORT_EMAIL,
   name: 'Platform Support',
   initials: 'PS',
   authProvider: 'google',
@@ -84,7 +86,7 @@ export const INITIAL_BUSINESSES: Business[] = [
     id: 'biz-upfront',
     name: 'Upfront Retail Solutions',
     code: 'UPFRONT',
-    ownerEmail: SUPER_ADMIN_EMAIL,
+    ownerEmail: PLATFORM_SUPPORT_EMAIL,
     ownerName: 'Store Manager',
     createdAt: '2026-01-01T08:00:00.000Z',
     plan: 'enterprise',
@@ -752,7 +754,7 @@ export const INITIAL_SUPER_ADMIN_AUDIT_LOGS: SuperAdminAuditEntry[] = [
   {
     id: "audit-001",
     timestamp: new Date(Date.now() - 24 * 3600000).toISOString(),
-    adminEmail: SUPER_ADMIN_EMAIL,
+    adminEmail: PLATFORM_SUPPORT_EMAIL,
     businessId: "biz-upfront",
     businessName: "Upfront Retail Solutions",
     action: "provision_business",
@@ -760,7 +762,7 @@ export const INITIAL_SUPER_ADMIN_AUDIT_LOGS: SuperAdminAuditEntry[] = [
     recordId: "biz-upfront",
     description: "Platform Support verified tenant Upfront Retail Solutions account configuration",
     beforeValue: null,
-    afterValue: { name: "Upfront Retail Solutions", ownerEmail: SUPER_ADMIN_EMAIL },
+    afterValue: { name: "Upfront Retail Solutions", ownerEmail: PLATFORM_SUPPORT_EMAIL },
   },
 ];
 

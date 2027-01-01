@@ -14,8 +14,11 @@ import {
 } from '../data/legalContent';
 import { DEFAULT_PRICING_TIERS, ONE_TIME_ADD_ON_CATALOG } from '../types/pricing';
 import {
+  buildRouteJsonLd,
+  CANONICAL_ORIGIN,
   injectRouteSeoIntoHtml,
   isPublicSeoPath,
+  KRA_LOOKUP_FAQS,
   normalizePathname,
 } from '../utils/seoConfig';
 
@@ -23,6 +26,7 @@ export const PUBLIC_PRERENDER_ROUTES = [
   '/',
   '/how-it-works',
   '/pricing',
+  '/tools/kra-etims-code-lookup',
   '/faq',
   '/terms',
   '/privacy',
@@ -90,6 +94,7 @@ function renderFooter(): string {
     <nav aria-label="Footer navigation" style="display:flex;flex-wrap:wrap;gap:18px;align-items:flex-start;">
       <a href="/how-it-works" style="color:#090d16;text-decoration:none;font-weight:600;">How It Works</a>
       <a href="/pricing" style="color:#090d16;text-decoration:none;font-weight:600;">Pricing &amp; Plans</a>
+      <a href="/tools/kra-etims-code-lookup" style="color:#090d16;text-decoration:none;font-weight:600;">eTIMS Code Lookup</a>
       <a href="/faq" style="color:#090d16;text-decoration:none;font-weight:600;">FAQs</a>
       <a href="/terms" style="color:#090d16;text-decoration:none;font-weight:600;">Terms of Service</a>
       <a href="/privacy" style="color:#090d16;text-decoration:none;font-weight:600;">Privacy Policy</a>
@@ -410,9 +415,69 @@ function renderCompliancePageBody(): string {
   </article>
   <article style="padding:18px 0;border-bottom:1px solid #e2e8f0;">
     <h2 style="margin:0 0 8px;font-size:20px;font-weight:700;color:#090d16;">Kenya Data Protection Act 2019 &amp; Portability</h2>
-    <p style="margin:0;font-size:15px;line-height:1.7;color:#334155;">Merchants retain 100% ownership of store catalogs, sales logs, and customer credit ledgers, with full CSV/JSON export and off-Google Cloudflare R2 snapshot backup tools available at any time.</p>
+    <p style="margin:0;font-size:15px;line-height:1.7;color:#334155;">Merchants retain 100% ownership of store catalogs, sales logs, and customer credit ledgers, with full CSV/JSON export and encrypted off-site cloud backup tools available at any time.</p>
   </article>
 </main>`;
+}
+
+function renderKraLookupPageBody(): string {
+  const faqHtml = KRA_LOOKUP_FAQS.map(
+    (item) => `<article style="padding:14px 0;border-bottom:1px solid #e2e8f0;">
+      <h3 style="margin:0 0 6px;font-size:16px;font-weight:700;color:#090d16;">${esc(item.question)}</h3>
+      <p style="margin:0;font-size:15px;line-height:1.65;color:#334155;">${esc(item.answer)}</p>
+    </article>`
+  ).join('');
+
+  return `<main style="max-width:980px;margin:0 auto;padding:36px 20px 0;">
+  <h1 style="margin:0 0 10px;font-size:clamp(28px,4vw,42px);font-weight:800;letter-spacing:-0.03em;color:#090d16;">KRA eTIMS 8-Digit Item Code Lookup</h1>
+  <p style="margin:0 0 24px;font-size:16px;color:#475569;line-height:1.6;">
+    Search and copy from 1,000 official KRA eTIMS item classification codes used by Kenyan supermarkets, agrovets, hardware shops, wholesalers, and accountants. Free, instant, and no sign-in required.
+  </p>
+  <section style="background:#ffffff;border:1px solid #e2e8f0;border-radius:16px;padding:24px;margin-bottom:28px;">
+    <h2 style="margin:0 0 8px;font-size:18px;font-weight:700;color:#090d16;">Common Reference Categories</h2>
+    <p style="margin:0;font-size:14px;line-height:1.7;color:#475569;">
+      Includes live animals &amp; animal feed, agricultural supplies, food &amp; beverages, building &amp; hardware materials, fuels &amp; lubricants, pharmaceuticals, cleaning &amp; household goods, electronics, apparel, and business services. Always verify final tax codes and VAT status inside your official KRA eTIMS portal or Digitax account.
+    </p>
+  </section>
+  <section style="margin-bottom:28px;">
+    <h2 style="margin:0 0 12px;font-size:22px;font-weight:800;color:#090d16;">Frequently Asked Questions</h2>
+    ${faqHtml}
+  </section>
+  <section style="background:#ffffff;border:1px solid #e2e8f0;border-radius:16px;padding:24px;text-align:center;">
+    <h2 style="margin:0 0 8px;font-size:20px;font-weight:800;color:#090d16;">Found your codes? Load them into SokoPoS.</h2>
+    <p style="margin:0 0 16px;font-size:14px;color:#475569;">Sell with M-Pesa, track stock, and turn on optional KRA eTIMS when your shop is ready.</p>
+    <a href="/pricing" style="display:inline-block;padding:12px 24px;border-radius:999px;background:#15803d;color:#ffffff;font-weight:700;font-size:14px;text-decoration:none;">Start Free</a>
+  </section>
+</main>`;
+}
+
+export function buildNotFoundPageHtml(): string {
+  const jsonLd = JSON.stringify(buildRouteJsonLd('/'));
+  return `<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Page Not Found – SokoPoS Kenya</title>
+    <meta name="robots" content="noindex, follow" />
+    <link rel="icon" type="image/svg+xml" href="/icon.svg" />
+    <script type="application/ld+json">${jsonLd.replace(/<\//g, '<\\/')}</script>
+  </head>
+  <body style="margin:0;background:#f4f7f6;color:#090d16;font-family:'Figtree',-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;min-height:100vh;display:flex;flex-direction:column;">
+    ${renderHeader('/')}
+    <main style="flex:1;max-width:680px;margin:0 auto;padding:64px 20px;text-align:center;">
+      <p style="margin:0 0 8px;font-size:14px;font-weight:700;color:#15803d;letter-spacing:0.06em;text-transform:uppercase;">404</p>
+      <h1 style="margin:0 0 12px;font-size:clamp(28px,4vw,42px);font-weight:800;letter-spacing:-0.03em;color:#090d16;">We could not find that page</h1>
+      <p style="margin:0 0 28px;font-size:16px;color:#475569;line-height:1.6;">The link may have moved or been typed incorrectly. Jump back to a helpful SokoPoS page below.</p>
+      <div style="display:flex;flex-wrap:wrap;gap:12px;justify-content:center;">
+        <a href="${esc(CANONICAL_ORIGIN)}/" style="padding:12px 22px;border-radius:999px;background:#15803d;color:#ffffff;font-weight:700;font-size:14px;text-decoration:none;">Go to Home</a>
+        <a href="/tools/kra-etims-code-lookup" style="padding:12px 22px;border-radius:999px;background:#ffffff;border:1px solid #cbd5e1;color:#090d16;font-weight:700;font-size:14px;text-decoration:none;">eTIMS Code Lookup</a>
+        <a href="/pricing" style="padding:12px 22px;border-radius:999px;background:#ffffff;border:1px solid #cbd5e1;color:#090d16;font-weight:700;font-size:14px;text-decoration:none;">View Pricing</a>
+      </div>
+    </main>
+    ${renderFooter()}
+  </body>
+</html>`;
 }
 
 export function buildPrerenderedBodyHtml(rawPath: string): string | null {
@@ -431,6 +496,9 @@ export function buildPrerenderedBodyHtml(rawPath: string): string | null {
       break;
     case '/pricing':
       mainHtml = renderPricingPageBody();
+      break;
+    case '/tools/kra-etims-code-lookup':
+      mainHtml = renderKraLookupPageBody();
       break;
     case '/faq':
       mainHtml = renderFaqPageBody();

@@ -54,7 +54,7 @@ import { resizeImageToStandardAspectRatio } from '../utils/imageOptimizer';
 import { BUNDLED_STATIC_LOGO_PATH, readCachedTenantLogo } from '../lib/r2StorageService';
 import { useCachedBrandingAsset } from '../hooks/useCachedBrandingAsset';
 import { RETAIL_THEMES } from '../data/retailThemes';
-import { SUPER_ADMIN_EMAIL, isSuperAdminEmail } from '../data/initialData';
+import { PLATFORM_SUPPORT_EMAIL, isSuperAdminEmail } from '../data/initialData';
 import { ResetStoreModal } from './ResetStoreModal';
 import { TaxManagementPanel } from './TaxManagementPanel';
 import { LoyaltySettingsPanel } from './LoyaltySettingsPanel';
@@ -642,7 +642,7 @@ export const BusinessProfileSettingsModal: React.FC<BusinessProfileSettingsViewP
     const newSecret = generateTotpSecret(20);
     const otpAuthUri = generateOtpAuthUrl(
       newSecret,
-      currentBusiness?.ownerEmail || SUPER_ADMIN_EMAIL,
+      currentBusiness?.ownerEmail || currentUser?.email || PLATFORM_SUPPORT_EMAIL,
       currentBusiness?.name || 'SokoPoS'
     );
     try {
@@ -786,7 +786,7 @@ export const BusinessProfileSettingsModal: React.FC<BusinessProfileSettingsViewP
       !isDemoSession &&
       currentBusiness &&
       currentBusiness.ownerEmail &&
-      currentBusiness.ownerEmail.toLowerCase().trim() !== (currentUser?.email || SUPER_ADMIN_EMAIL).toLowerCase().trim()
+      currentBusiness.ownerEmail.toLowerCase().trim() !== (currentUser?.email || PLATFORM_SUPPORT_EMAIL).toLowerCase().trim()
   );
 
   const activeNavMeta = ALL_NAV_ITEMS.find((item) => item.id === activeTab) || ALL_NAV_ITEMS[0];

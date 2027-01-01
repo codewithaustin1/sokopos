@@ -23,6 +23,7 @@ import {
 } from 'firebase/firestore';
 import { db, auth } from './firebase';
 import { scheduleOwnerTenantDirtyPing } from './tenantSyncPing';
+import { isVerifiedSuperAdminForUid } from './superAdminSession';
 import {
   Business,
   BusinessLegalConsent,
@@ -365,16 +366,12 @@ export function isDemoRecordId(id?: string | null): boolean {
   );
 }
 
-const SUPER_ADMIN_EMAIL = 'upfrontretaile@gmail.com';
-const SUPER_ADMIN_UID = 'ulGLrKgcsrWyqcGRJ6DzvHoEYY12';
 const FIRESTORE_BATCH_LIMIT = 400;
 
 export function isCurrentUserSuperAdmin(): boolean {
   const user = auth.currentUser;
   if (!user) return false;
-  if (user.uid === SUPER_ADMIN_UID) return true;
-  const cleanEmail = (user.email || '').trim().toLowerCase();
-  return Boolean(user.emailVerified && cleanEmail === SUPER_ADMIN_EMAIL);
+  return isVerifiedSuperAdminForUid(user.uid);
 }
 
 export function isCurrentUserEmailVerifiedOrSuperAdmin(): boolean {
@@ -899,7 +896,7 @@ export async function ensureBusinessDocInFirestore(
     if (existing) {
       const existingOwner = String(existing.ownerEmail || '').trim().toLowerCase();
       const callerEmail = String(auth.currentUser.email || '').trim().toLowerCase();
-      if (existingOwner && existingOwner !== normalizedOwnerEmail && callerEmail !== 'upfrontretaile@gmail.com') {
+      if (existingOwner && existingOwner !== normalizedOwnerEmail && !isCurrentUserSuperAdmin()) {
         return {
           ok: false,
           error: `Store "${biz.name}" is registered under a different owner (${existingOwner}).`,
