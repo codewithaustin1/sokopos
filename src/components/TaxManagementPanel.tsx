@@ -41,14 +41,6 @@ import {
 import { SettingsSectionHeader } from './common/SettingsSectionHeader';
 import { TenantDigitaxCredentialsPanel } from './common/TenantDigitaxCredentialsPanel';
 import { validateKraPinStrict } from '../utils/privacyAndKraSecurity';
-import {
-  KraPinVerificationRecord,
-  applyKraPinResetOnEdit,
-  normalizeKraPinKey,
-  resolveKraPinVerificationForPin,
-} from '../utils/kraPinVerification';
-import { verifyKraPinWithKra } from '../services/kraPinVerificationService';
-import { KraPinVerificationControl } from './common/KraPinVerificationControl';
 import { ModalOverlay } from './common/MotionPrimitives';
 import { KraClassificationSelector } from './common/KraClassificationSelector';
 import { MerchantEtimsRetryQueue } from './etims/MerchantEtimsRetryQueue';
@@ -104,15 +96,6 @@ export const TaxManagementPanel: React.FC = () => {
   };
 
   const [taxSettings, setTaxSettings] = useState<BusinessTaxSettings>(initialSettings);
-  const [storeKraVerification, setStoreKraVerification] = useState<
-    KraPinVerificationRecord | undefined
-  >(() =>
-    resolveKraPinVerificationForPin(
-      initialSettings.taxNumber,
-      currentBusiness?.kraPinVerification
-    ) || undefined
-  );
-  const [isVerifyingStoreKra, setIsVerifyingStoreKra] = useState(false);
   const [isEditingRule, setIsEditingRule] = useState<boolean>(false);
   const [ruleToEdit, setRuleToEdit] = useState<TaxRule | null>(null);
   const [isSaving, setIsSaving] = useState<boolean>(false);
@@ -633,49 +616,6 @@ export const TaxManagementPanel: React.FC = () => {
         pinCheck.isPlaceholder ? 'sandbox_placeholder' : 'unverified';
       let verifiedAt: string | undefined = taxSettings.taxPinVerifiedAt;
       let verifiedCuPin: string | undefined = taxSettings.taxPinVerifiedCuPin;
-      let nextKraRecord: KraPinVerificationRecord | undefined = cleanPin
-        ? applyKraPinResetOnEdit(
-            cleanPin,
-            currentBusiness?.kraPinVerification,
-            storeKraVerification
-          )
-        : undefined;
-
-      if (cleanPin && !pinCheck.isPlaceholder && !nextKraRecord) {
-        try {
-          const { response: kraRes, record: kraRec } = await verifyKraPinWithKra({
-            taxPin: cleanPin,
-            businessId: currentBusiness?.id,
-            subjectType: 'store',
-            allowPlaceholderInSandbox: digitaxEnv === 'sandbox',
-          });
-          if (kraRec) {
-            nextKraRecord = kraRec;
-            setStoreKraVerification(kraRec);
-          }
-          if (digitaxEnv === 'production' && kraRes.status === 'invalid') {
-            showToast(
-              kraRes.message || 'Store KRA PIN was flagged as invalid or inactive by KRA.',
-              'error'
-            );
-            setIsSaving(false);
-            return;
-          }
-        } catch {
-          // Soft failure on unreachable check
-        }
-      } else if (
-        digitaxEnv === 'production' &&
-        cleanPin &&
-        nextKraRecord?.status === 'invalid'
-      ) {
-        showToast(
-          nextKraRecord.message || 'Store KRA PIN was flagged as invalid or inactive by KRA.',
-          'error'
-        );
-        setIsSaving(false);
-        return;
-      }
 
       if (cleanPin && remoteCuPin) {
         if (cleanPin === remoteCuPin) {
@@ -725,7 +665,6 @@ export const TaxManagementPanel: React.FC = () => {
       await updateBusinessProfile({
         taxSettings: updatedTaxSettings,
         taxNumber: cleanPin,
-        kraPinVerification: nextKraRecord,
       });
 
       logAdminActivity({
@@ -960,48 +899,9 @@ export const TaxManagementPanel: React.FC = () => {
               type="text"
               maxLength={11}
               value={taxSettings.taxNumber}
-              onChange={(e) => {
-                const next = e.target.value.toUpperCase();
-                setTaxSettings({ ...taxSettings, taxNumber: next });
-                if (normalizeKraPinKey(next) !== normalizeKraPinKey(storeKraVerification?.pin)) {
-                  setStoreKraVerification(undefined);
-                }
-              }}
+              onChange={(e) => setTaxSettings({ ...taxSettings, taxNumber: e.target.value.toUpperCase() })}
               placeholder="e.g. A011001890C"
               className="w-full bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg px-3 py-2 text-xs font-mono tabular-nums font-semibold uppercase text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-500"
-            />
-            <KraPinVerificationControl
-              pin={taxSettings.taxNumber}
-              record={storeKraVerification}
-              isVerifying={isVerifyingStoreKra}
-              allowPlaceholderInSandbox={digitaxEnv === 'sandbox'}
-              compact
-              onVerify={() => {
-                const check = validateKraPinStrict(taxSettings.taxNumber, {
-                  required: true,
-                  allowPlaceholderInSandbox: digitaxEnv === 'sandbox',
-                });
-                if (!check.isValid || !check.normalized) return;
-                setIsVerifyingStoreKra(true);
-                void verifyKraPinWithKra({
-                  taxPin: check.normalized,
-                  businessId: currentBusiness?.id,
-                  subjectType: 'store',
-                  allowPlaceholderInSandbox: digitaxEnv === 'sandbox',
-                })
-                  .then(({ response, record }) => {
-                    if (record) setStoreKraVerification(record);
-                    showToast(
-                      response.message,
-                      response.status === 'verified'
-                        ? 'success'
-                        : response.status === 'invalid'
-                        ? 'error'
-                        : 'info'
-                    );
-                  })
-                  .finally(() => setIsVerifyingStoreKra(false));
-              }}
             />
             {(() => {
               const liveCheck = validateKraPinStrict(taxSettings.taxNumber, {

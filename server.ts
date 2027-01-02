@@ -200,11 +200,6 @@ import {
   redactPiiInText,
   validateKraPinStrict,
 } from './src/utils/privacyAndKraSecurity';
-import {
-  getGavaConnectConfig,
-  verifyKraPinWithGavaConnect,
-} from './src/server/kraPinVerifier';
-import { isKraPinConfirmedInvalid } from './src/utils/kraPinVerification';
 import { searchTenantProductsServer } from './src/server/productSearchServer';
 import { searchTenantCustomersServer } from './src/server/customerSearchServer';
 import { withNormalizedCustomerSearchFields } from './src/lib/customerSearchUtils';
@@ -11320,34 +11315,19 @@ Extract:
         });
       }
 
-      const kraCheck = await verifyKraPinWithGavaConnect({
-        taxPin: pinCheck.normalized,
-        allowPlaceholderInSandbox: environment === 'sandbox',
-      });
-
       if (!apiKey) {
         return res.json({
-          success: kraCheck.status !== 'invalid',
+          success: true,
           validFormat: true,
           isPlaceholder: false,
           matchedCuPin: false,
           remoteCuPin: null,
-          status:
-            kraCheck.status === 'verified'
-              ? 'unverified'
-              : kraCheck.status === 'invalid'
-              ? 'mismatch'
-              : 'unverified',
+          status: 'unverified',
           environment,
           credentialSource: resolved.credentialSource,
           normalizedPin: pinCheck.normalized,
-          kraVerification: kraCheck,
           message:
-            kraCheck.status === 'verified'
-              ? `${kraCheck.message}. Save this store’s DigiTax API key to cross-check the Control Unit PIN.`
-              : kraCheck.status === 'invalid'
-              ? kraCheck.message
-              : environment === 'production'
+            environment === 'production'
               ? 'Format verified. Save this store’s live DigiTax API key to cross-check the Control Unit PIN.'
               : 'Format verified. Configure DigiTax sandbox API key to cross-check Control Unit PIN.',
         });
@@ -11365,7 +11345,6 @@ Extract:
           environment,
           credentialSource: resolved.credentialSource,
           normalizedPin: pinCheck.normalized,
-          kraVerification: kraCheck,
           code: 'TAX_PIN_MISMATCH',
           error: `Entered KRA PIN (${pinCheck.normalized}) does not match active Digitax Control Unit PIN (${remotePin}).`,
         });
@@ -11383,11 +11362,7 @@ Extract:
           environment,
           credentialSource: resolved.credentialSource,
           normalizedPin: pinCheck.normalized,
-          kraVerification: kraCheck,
-          message:
-            kraCheck.status === 'verified' && kraCheck.taxpayerName
-              ? `Verified with KRA (${kraCheck.taxpayerName}) and Digitax Control Unit (${remotePin}).`
-              : `Verified against Digitax Control Unit PIN (${remotePin}).`,
+          message: `Verified against Digitax Control Unit PIN (${remotePin}).`,
         });
       }
 
@@ -11401,74 +11376,11 @@ Extract:
         environment,
         credentialSource: resolved.credentialSource,
         normalizedPin: pinCheck.normalized,
-        kraVerification: kraCheck,
         message: 'KRA PIN format validated. Digitax Control Unit PIN lookup unavailable right now.',
       });
     } catch (err: any) {
       console.error('Error in /api/digitax/verify-tax-pin:', redactPiiInText(String(err?.message || err)));
       return res.status(500).json({ success: false, error: 'Failed to verify store KRA PIN.' });
-    }
-  });
-
-  const kraPinVerifyLimiter = rateLimit({
-    windowMs: 60 * 1000,
-    max: 30,
-    standardHeaders: true,
-    legacyHeaders: false,
-    message: {
-      success: false,
-      code: 'RATE_LIMITED',
-      message: 'Too many KRA PIN checks. Please wait a minute and try again.',
-    },
-  });
-
-  app.post('/api/kyc/kra-pin/verify', kraPinVerifyLimiter, async (req, res) => {
-    try {
-      const caller = await requireVerifiedCaller(req, res);
-      if (!caller) return;
-
-      const rawBizId = String(
-        req.body?.businessId || req.headers['x-business-id'] || ''
-      ).trim();
-      if (rawBizId && rawBizId !== 'biz-demo') {
-        const access = await verifyTenantCallerAccess(caller, rawBizId, false);
-        if (!access.allowed && access.reason !== 'store_not_synced') {
-          return res.status(403).json({
-            success: false,
-            code: 'TENANT_ACCESS_DENIED',
-            message: 'You do not have access to verify KRA PINs for this store.',
-          });
-        }
-      }
-
-      const rawTaxPin = typeof req.body?.taxPin === 'string' ? req.body.taxPin : '';
-      const subjectType =
-        req.body?.subjectType === 'customer' || req.body?.subjectType === 'supplier'
-          ? req.body.subjectType
-          : 'store';
-      const allowPlaceholderInSandbox =
-        subjectType === 'store'
-          ? Boolean(req.body?.allowPlaceholderInSandbox)
-          : false;
-
-      const result = await verifyKraPinWithGavaConnect({
-        taxPin: rawTaxPin,
-        allowPlaceholderInSandbox,
-        skipCache: Boolean(req.body?.skipCache),
-      });
-
-      const httpStatus = result.status === 'invalid' ? 422 : 200;
-      return res.status(httpStatus).json({
-        ...result,
-        gavaConnectConfigured: getGavaConnectConfig().configured,
-      });
-    } catch (err: any) {
-      console.error('Error in /api/kyc/kra-pin/verify:', redactPiiInText(String(err?.message || err)));
-      return res.status(500).json({
-        success: false,
-        status: 'unavailable',
-        message: 'Failed to verify KRA PIN.',
-      });
     }
   });
 
@@ -11957,35 +11869,6 @@ Extract:
           environment,
           credentialSource: resolved.credentialSource,
         });
-      }
-
-      // Block live production eTIMS submission if store or buyer KRA PIN is confirmed invalid
-      if (environment === 'production') {
-        const storePin = String(
-          bizDocForPin?.taxSettings?.taxNumber || bizDocForPin?.taxNumber || ''
-        ).trim();
-        if (storePin && isKraPinConfirmedInvalid(storePin, bizDocForPin?.kraPinVerification)) {
-          return res.status(422).json({
-            error:
-              'Store KRA PIN was flagged as invalid or inactive by KRA. Verify and update it in Store Settings before transmitting live eTIMS receipts.',
-            code: 'KRA_PIN_INVALID',
-          });
-        }
-        const buyerPin = String(
-          req.body?.customer_tin || req.body?.customer_pin || ''
-        ).trim();
-        if (buyerPin && getGavaConnectConfig().configured) {
-          const buyerCheck = await verifyKraPinWithGavaConnect({
-            taxPin: buyerPin,
-            allowPlaceholderInSandbox: false,
-          });
-          if (buyerCheck.status === 'invalid') {
-            return res.status(422).json({
-              error: buyerCheck.message || 'Buyer KRA PIN is invalid or inactive according to KRA.',
-              code: 'KRA_PIN_INVALID',
-            });
-          }
-        }
       }
 
       const validation = verifyDigitaxSalePayloadServerSide(req.body);

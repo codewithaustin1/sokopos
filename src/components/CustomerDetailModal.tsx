@@ -25,7 +25,6 @@ import {
 } from 'lucide-react';
 import { Customer, CustomerCreditLedgerEntry } from '../types';
 import { usePos } from '../context/PosContext';
-import { resolveKraPinVerificationForPin } from '../utils/kraPinVerification';
 import { auth } from '../lib/firebase';
 import {
   getCustomerCreditLedgerFromFirestore,
@@ -304,28 +303,12 @@ export const CustomerDetailModal: React.FC<CustomerDetailModalProps> = ({
                       {displayAddress}
                     </span>
                   )}
-                  {displayKraPin && (() => {
-                    const kraMatch = resolveKraPinVerificationForPin(
-                      activeCustomer.kraPin,
-                      activeCustomer.kraPinVerification
-                    );
-                    return (
-                      <span className="flex items-center gap-1 font-mono">
-                        <FileCheck className="w-3.5 h-3.5 text-blue-300" />
-                        PIN: {displayKraPin}
-                        {kraMatch?.status === 'verified' && (
-                          <span className="font-sans text-[10px] font-semibold text-emerald-300">
-                            · KRA Verified{showUnmasked && kraMatch.taxpayerName ? ` (${kraMatch.taxpayerName})` : ''}
-                          </span>
-                        )}
-                        {kraMatch?.status === 'invalid' && (
-                          <span className="font-sans text-[10px] font-semibold text-rose-300">
-                            · Invalid PIN
-                          </span>
-                        )}
-                      </span>
-                    );
-                  })()}
+                  {displayKraPin && (
+                    <span className="flex items-center gap-1 font-mono">
+                      <FileCheck className="w-3.5 h-3.5 text-blue-300" />
+                      PIN: {displayKraPin}
+                    </span>
+                  )}
                 </div>
               </div>
             </div>

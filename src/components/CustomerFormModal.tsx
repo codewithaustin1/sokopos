@@ -12,16 +12,9 @@ import {
   AlertCircle,
   BookOpen,
 } from 'lucide-react';
-import { Customer, KraPinVerificationRecord } from '../types';
+import { Customer } from '../types';
 import { usePos } from '../context/PosContext';
 import { validateKraPinStrict } from '../utils/privacyAndKraSecurity';
-import {
-  applyKraPinResetOnEdit,
-  normalizeKraPinKey,
-  resolveKraPinVerificationForPin,
-} from '../utils/kraPinVerification';
-import { verifyKraPinWithKra } from '../services/kraPinVerificationService';
-import { KraPinVerificationControl } from './common/KraPinVerificationControl';
 import { ModalOverlay } from './common/MotionPrimitives';
 
 interface CustomerFormModalProps {
@@ -39,7 +32,7 @@ export const CustomerFormModal: React.FC<CustomerFormModalProps> = ({
   initialCustomer,
   onSuccess,
 }) => {
-  const { addCustomer, updateCustomer, currentBusiness, currentLocation, showToast } = usePos();
+  const { addCustomer, updateCustomer, currentLocation, showToast } = usePos();
 
   const isEditing = Boolean(initialCustomer);
 
@@ -48,10 +41,6 @@ export const CustomerFormModal: React.FC<CustomerFormModalProps> = ({
   const [email, setEmail] = useState('');
   const [address, setAddress] = useState('');
   const [kraPin, setKraPin] = useState('');
-  const [kraPinVerification, setKraPinVerification] = useState<KraPinVerificationRecord | undefined>(
-    undefined
-  );
-  const [isVerifyingKraPin, setIsVerifyingKraPin] = useState(false);
   const [notes, setNotes] = useState('');
   const [tags, setTags] = useState<string[]>([]);
   const [customTagInput, setCustomTagInput] = useState('');
@@ -69,12 +58,6 @@ export const CustomerFormModal: React.FC<CustomerFormModalProps> = ({
       setEmail(initialCustomer.email || '');
       setAddress(initialCustomer.address || '');
       setKraPin(initialCustomer.kraPin || '');
-      setKraPinVerification(
-        resolveKraPinVerificationForPin(
-          initialCustomer.kraPin,
-          initialCustomer.kraPinVerification
-        ) || undefined
-      );
       setNotes(initialCustomer.notes || '');
       setTags(initialCustomer.tags || []);
       setIsCreditAllowed(initialCustomer.isCreditAllowed ?? true);
@@ -86,43 +69,14 @@ export const CustomerFormModal: React.FC<CustomerFormModalProps> = ({
       setEmail('');
       setAddress('');
       setKraPin('');
-      setKraPinVerification(undefined);
       setNotes('');
       setTags(['Regular']);
       setIsCreditAllowed(true);
       setCreditLimit('10000');
       setStoreCreditBalance('0');
     }
-    setIsVerifyingKraPin(false);
     setErrorMessage('');
   }, [initialCustomer, isOpen]);
-
-  const handleVerifyCustomerKraPin = async () => {
-    const pinCheck = validateKraPinStrict(kraPin, {
-      required: true,
-      allowPlaceholderInSandbox: false,
-    });
-    if (!pinCheck.isValid || !pinCheck.normalized) return;
-    setIsVerifyingKraPin(true);
-    try {
-      const { response, record } = await verifyKraPinWithKra({
-        taxPin: pinCheck.normalized,
-        businessId: currentBusiness?.id,
-        subjectType: 'customer',
-        allowPlaceholderInSandbox: false,
-      });
-      if (record) setKraPinVerification(record);
-      if (response.status === 'verified') {
-        showToast(response.message, 'success');
-      } else if (response.status === 'invalid') {
-        showToast(response.message, 'error');
-      } else {
-        showToast(response.message, 'info');
-      }
-    } finally {
-      setIsVerifyingKraPin(false);
-    }
-  };
 
   const handleNativeContactImport = async () => {
     setErrorMessage('');
@@ -258,20 +212,6 @@ export const CustomerFormModal: React.FC<CustomerFormModalProps> = ({
 
     setIsSubmitting(true);
     try {
-      const finalKraRecord = pinCheck.normalized
-        ? applyKraPinResetOnEdit(
-            pinCheck.normalized,
-            initialCustomer?.kraPinVerification,
-            kraPinVerification
-          )
-        : undefined;
-      if (pinCheck.normalized && finalKraRecord?.status === 'invalid') {
-        showToast(
-          'Customer saved with an invalid KRA PIN warning. Live B2B eTIMS submission will be blocked until corrected.',
-          'warning'
-        );
-      }
-
       if (isEditing && initialCustomer) {
         await updateCustomer(initialCustomer.id, {
           name: name.trim(),
@@ -279,7 +219,6 @@ export const CustomerFormModal: React.FC<CustomerFormModalProps> = ({
           email: email.trim() || undefined,
           address: address.trim() || undefined,
           kraPin: pinCheck.normalized,
-          kraPinVerification: finalKraRecord,
           notes: notes.trim() || undefined,
           tags,
           isCreditAllowed,
@@ -293,7 +232,6 @@ export const CustomerFormModal: React.FC<CustomerFormModalProps> = ({
           email: email.trim() || undefined,
           address: address.trim() || undefined,
           kraPin: pinCheck.normalized,
-          kraPinVerification: finalKraRecord,
           notes: notes.trim() || undefined,
           tags,
           isCreditAllowed,
@@ -308,7 +246,6 @@ export const CustomerFormModal: React.FC<CustomerFormModalProps> = ({
           email: email.trim() || undefined,
           address: address.trim() || undefined,
           kraPin: pinCheck.normalized,
-          kraPinVerification: finalKraRecord,
           notes: notes.trim() || undefined,
           tags,
           isCreditAllowed,
@@ -471,35 +408,18 @@ export const CustomerFormModal: React.FC<CustomerFormModalProps> = ({
               type="text"
               maxLength={11}
               value={kraPin}
-              onChange={(e) => {
-                const next = e.target.value.toUpperCase();
-                setKraPin(next);
-                if (normalizeKraPinKey(next) !== normalizeKraPinKey(kraPinVerification?.pin)) {
-                  setKraPinVerification(undefined);
-                }
-              }}
-              onBlur={() => {
-                const check = validateKraPinStrict(kraPin, {
-                  required: false,
-                  allowPlaceholderInSandbox: false,
-                });
-                if (
-                  check.isValid &&
-                  check.normalized &&
-                  !resolveKraPinVerificationForPin(check.normalized, kraPinVerification)
-                ) {
-                  void handleVerifyCustomerKraPin();
-                }
-              }}
+              onChange={(e) => setKraPin(e.target.value.toUpperCase())}
               placeholder="e.g. A011001890C (leave blank for walk-in)"
               className="w-full px-3 py-2 text-xs font-mono uppercase font-medium rounded-xl border border-slate-300 focus:outline-none focus:border-blue-600 focus:ring-1 focus:ring-blue-600"
             />
-            <KraPinVerificationControl
-              pin={kraPin}
-              record={kraPinVerification}
-              isVerifying={isVerifyingKraPin}
-              onVerify={() => void handleVerifyCustomerKraPin()}
-            />
+            {kraPin.trim() && (() => {
+              const check = validateKraPinStrict(kraPin, { required: false, allowPlaceholderInSandbox: false });
+              return !check.isValid ? (
+                <p className="mt-1 text-[11px] font-medium text-red-600">{check.reason}</p>
+              ) : (
+                <p className="mt-1 text-[11px] font-medium text-emerald-700">Valid KRA PIN format</p>
+              );
+            })()}
           </div>
 
           {/* Tags */}

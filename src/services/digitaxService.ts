@@ -424,17 +424,6 @@ class DigitaxService {
     status: 'verified' | 'mismatch' | 'unverified' | 'sandbox_placeholder';
     verifiedAt?: string;
     normalizedPin?: string;
-    kraVerification?: {
-      status: 'verified' | 'invalid' | 'unverified' | 'unconfigured' | 'unavailable' | 'sandbox_placeholder';
-      taxpayerName: string | null;
-      taxpayerType: string | null;
-      obligationStatus: string | null;
-      source: 'gavaconnect' | 'local_format';
-      environment: 'sandbox' | 'production';
-      verifiedAt?: string;
-      checkedAt: string;
-      message: string;
-    };
     message?: string;
   }> {
     return this.requestJson(

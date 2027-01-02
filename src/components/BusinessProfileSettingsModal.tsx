@@ -49,14 +49,7 @@ import {
   CreditCard,
 } from 'lucide-react';
 import { usePos } from '../context/PosContext';
-import { Location, BusinessSecuritySettings, KraPinVerificationRecord } from '../types';
-import {
-  applyKraPinResetOnEdit,
-  normalizeKraPinKey,
-  resolveKraPinVerificationForPin,
-} from '../utils/kraPinVerification';
-import { verifyKraPinWithKra } from '../services/kraPinVerificationService';
-import { KraPinVerificationControl } from './common/KraPinVerificationControl';
+import { Location, BusinessSecuritySettings } from '../types';
 import { resizeImageToStandardAspectRatio } from '../utils/imageOptimizer';
 import { BUNDLED_STATIC_LOGO_PATH, readCachedTenantLogo } from '../lib/r2StorageService';
 import { useCachedBrandingAsset } from '../hooks/useCachedBrandingAsset';
@@ -329,13 +322,6 @@ export const BusinessProfileSettingsModal: React.FC<BusinessProfileSettingsViewP
     message?: string;
     verifiedAt?: string;
   } | null>(null);
-  const [storeKraRecord, setStoreKraRecord] = useState<KraPinVerificationRecord | undefined>(() =>
-    resolveKraPinVerificationForPin(
-      currentBusiness?.taxNumber,
-      currentBusiness?.kraPinVerification
-    ) || undefined
-  );
-  const [isCheckingStoreKra, setIsCheckingStoreKra] = useState(false);
 
   // Store Branding Logo Upload State & Cached R2 Delivery
   const brandLogoInputRef = React.useRef<HTMLInputElement>(null);
@@ -392,12 +378,6 @@ export const BusinessProfileSettingsModal: React.FC<BusinessProfileSettingsViewP
       setProfileName(currentBusiness.name);
       setProfileCode(currentBusiness.code);
       setProfileTaxNumber(currentBusiness.taxNumber || '');
-      setStoreKraRecord(
-        resolveKraPinVerificationForPin(
-          currentBusiness.taxNumber,
-          currentBusiness.kraPinVerification
-        ) || undefined
-      );
       setProfileCurrency(currentBusiness.currency || 'KES');
     }
   }, [currentBusiness]);
@@ -484,13 +464,6 @@ export const BusinessProfileSettingsModal: React.FC<BusinessProfileSettingsViewP
     setIsSavingProfile(true);
     try {
       const cleanPin = pinCheck.normalized || '';
-      const nextKraRecord = cleanPin
-        ? applyKraPinResetOnEdit(
-            cleanPin,
-            currentBusiness?.kraPinVerification,
-            storeKraRecord
-          )
-        : undefined;
       const nextStatus =
         cuPinResult?.status === 'verified' && cuPinResult.remoteCuPin === cleanPin
           ? 'verified'
@@ -501,7 +474,6 @@ export const BusinessProfileSettingsModal: React.FC<BusinessProfileSettingsViewP
         name: profileName.trim(),
         code: profileCode.trim().toUpperCase(),
         taxNumber: cleanPin,
-        kraPinVerification: nextKraRecord,
         currency: profileCurrency,
         ...(currentBusiness?.taxSettings
           ? {
@@ -1190,58 +1162,12 @@ export const BusinessProfileSettingsModal: React.FC<BusinessProfileSettingsViewP
                         maxLength={11}
                         value={profileTaxNumber}
                         onChange={(e) => {
-                          const next = e.target.value.toUpperCase();
-                          setProfileTaxNumber(next);
+                          setProfileTaxNumber(e.target.value.toUpperCase());
                           setTaxPinError(null);
                           setCuPinResult(null);
-                          if (normalizeKraPinKey(next) !== normalizeKraPinKey(storeKraRecord?.pin)) {
-                            setStoreKraRecord(undefined);
-                          }
                         }}
                         className="w-full px-3 py-2 bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg text-sm text-slate-900 dark:text-slate-100 font-mono focus:outline-none focus:ring-2 focus:ring-blue-500 uppercase"
                         placeholder="e.g., A011001890C"
-                      />
-                      <KraPinVerificationControl
-                        pin={profileTaxNumber}
-                        record={storeKraRecord}
-                        isVerifying={isCheckingStoreKra}
-                        allowPlaceholderInSandbox={
-                          (currentBusiness?.taxSettings?.digitaxEnvironment || 'sandbox') === 'sandbox'
-                        }
-                        compact
-                        onVerify={() => {
-                          const env = currentBusiness?.taxSettings?.digitaxEnvironment || 'sandbox';
-                          const check = validateKraPinStrict(profileTaxNumber, {
-                            required: true,
-                            allowPlaceholderInSandbox: env === 'sandbox',
-                          });
-                          if (!check.isValid || !check.normalized) return;
-                          setIsCheckingStoreKra(true);
-                          void verifyKraPinWithKra({
-                            taxPin: check.normalized,
-                            businessId: currentBusiness?.id,
-                            subjectType: 'store',
-                            allowPlaceholderInSandbox: env === 'sandbox',
-                          })
-                            .then(({ response, record }) => {
-                              if (record) {
-                                setStoreKraRecord(record);
-                                updateBusinessProfile({
-                                  taxNumber: check.normalized,
-                                  kraPinVerification: record,
-                                });
-                              }
-                              showToast(
-                                response.message,
-                                response.status === 'verified'
-                                  ? 'success'
-                                  : response.status === 'invalid'
-                                  ? 'error'
-                                  : 'info'
-                              );
-                            })
-                            .finally(() => setIsCheckingStoreKra(false));
-                        }}
                       />
                       {taxPinError && (
                         <p className="mt-1 text-[11px] font-medium text-rose-600 dark:text-rose-400 flex items-center gap-1">

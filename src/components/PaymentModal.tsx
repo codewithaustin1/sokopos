@@ -42,13 +42,6 @@ import { SaleStockConflictError, usePos } from '../context/PosContext';
 import { useCheckout } from '../context/CheckoutContext';
 import type { SaleStockConflict } from '../lib/posServerApi';
 import { maskPhoneNumber, validateKraPinStrict } from '../utils/privacyAndKraSecurity';
-import {
-  KraPinVerificationRecord,
-  normalizeKraPinKey,
-  resolveKraPinVerificationForPin,
-} from '../utils/kraPinVerification';
-import { verifyKraPinWithKra } from '../services/kraPinVerificationService';
-import { KraPinVerificationControl } from './common/KraPinVerificationControl';
 import { auth } from '../lib/firebase';
 import { calculatePaymentGuardrails, roundCashHalfUp } from '../utils/cashRounding';
 import { CustomerFacingMpesaQrModal } from './CustomerFacingMpesaQrModal';
@@ -204,10 +197,6 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
   const [isB2BTaxInvoice, setIsB2BTaxInvoice] = useState(false);
   const [buyerKraPin, setBuyerKraPin] = useState('');
   const [buyerLegalName, setBuyerLegalName] = useState('');
-  const [buyerKraVerification, setBuyerKraVerification] = useState<
-    KraPinVerificationRecord | undefined
-  >(undefined);
-  const [isVerifyingBuyerPin, setIsVerifyingBuyerPin] = useState(false);
   const [saveBuyerPinToCustomer, setSaveBuyerPinToCustomer] = useState(true);
   const [b2bPinError, setB2BPinError] = useState<string | null>(null);
 
@@ -216,8 +205,6 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
       setIsB2BTaxInvoice(false);
       setBuyerKraPin('');
       setBuyerLegalName('');
-      setBuyerKraVerification(undefined);
-      setIsVerifyingBuyerPin(false);
       setSaveBuyerPinToCustomer(true);
       setB2BPinError(null);
       return;
@@ -225,12 +212,6 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
     if (selectedCustomer?.kraPin) {
       setIsB2BTaxInvoice(true);
       setBuyerKraPin(selectedCustomer.kraPin.toUpperCase());
-      setBuyerKraVerification(
-        resolveKraPinVerificationForPin(
-          selectedCustomer.kraPin,
-          selectedCustomer.kraPinVerification
-        ) || undefined
-      );
       setBuyerLegalName(selectedCustomer.name || '');
     } else if (selectedCustomer) {
       setBuyerLegalName((prev) => prev || selectedCustomer.name || '');
@@ -1591,15 +1572,8 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
                         maxLength={11}
                         value={buyerKraPin}
                         onChange={(e) => {
-                          const next = e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, '');
-                          setBuyerKraPin(next);
+                          setBuyerKraPin(e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, ''));
                           setB2BPinError(null);
-                          if (
-                            normalizeKraPinKey(next) !==
-                            normalizeKraPinKey(buyerKraVerification?.pin)
-                          ) {
-                            setBuyerKraVerification(undefined);
-                          }
                         }}
                         placeholder="e.g. P051234567X"
                         className="w-full min-h-[44px] px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono uppercase tabular-nums text-base sm:text-xs font-semibold text-slate-900 dark:text-slate-100 focus:outline-hidden focus:border-blue-600"
@@ -1623,42 +1597,6 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
                       />
                     </div>
                   </div>
-
-                  <KraPinVerificationControl
-                    pin={buyerKraPin}
-                    record={buyerKraVerification}
-                    isVerifying={isVerifyingBuyerPin}
-                    compact
-                    onVerify={() => {
-                      const check = validateKraPinStrict(buyerKraPin, {
-                        required: true,
-                        allowPlaceholderInSandbox: false,
-                      });
-                      if (!check.isValid || !check.normalized) return;
-                      setIsVerifyingBuyerPin(true);
-                      void verifyKraPinWithKra({
-                        taxPin: check.normalized,
-                        businessId: currentBusiness?.id,
-                        subjectType: 'customer',
-                        allowPlaceholderInSandbox: false,
-                      })
-                        .then(({ response, record }) => {
-                          if (record) setBuyerKraVerification(record);
-                          if (response.status === 'verified' && response.taxpayerName && !buyerLegalName.trim()) {
-                            setBuyerLegalName(response.taxpayerName);
-                          }
-                          showToast(
-                            response.message,
-                            response.status === 'verified'
-                              ? 'success'
-                              : response.status === 'invalid'
-                              ? 'error'
-                              : 'info'
-                          );
-                        })
-                        .finally(() => setIsVerifyingBuyerPin(false));
-                    }}
-                  />
 
                   {b2bPinError && (
                     <p className="text-[11px] font-semibold text-rose-700 dark:text-rose-400">

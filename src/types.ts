@@ -1,10 +1,4 @@
 import type { PricingTier } from './types/pricing';
-import type {
-  KraPinVerificationRecord,
-  KraPinVerificationStatus,
-} from './utils/kraPinVerification';
-
-export type { KraPinVerificationRecord, KraPinVerificationStatus };
 
 export type PaymentMethod = 'mpesa' | 'cash' | 'card' | 'split' | 'store_credit' | 'loyalty_points';
 
@@ -42,7 +36,6 @@ export interface Customer {
   firstVisitAt: string;
   lastVisitAt: string;
   kraPin?: string; // KRA Tax PIN for eTIMS customer invoices
-  kraPinVerification?: KraPinVerificationRecord;
   ledger?: CustomerCreditLedgerEntry[];
   isAnonymized?: boolean; // True when personal identifiers were scrubbed under Kenya DPA 2019
   anonymizedAt?: string;
@@ -370,7 +363,6 @@ export interface Business {
   status: 'active' | 'suspended';
   currency: string;
   taxNumber: string;
-  kraPinVerification?: KraPinVerificationRecord;
   phone?: string;
   hardwareSettings?: BusinessHardwareSettings;
   brandingSettings?: BusinessBrandingSettings;
@@ -677,7 +669,6 @@ export interface Supplier {
   address?: string; // Physical warehouse / street
   city?: string;
   kraPin?: string; // KRA PIN (e.g. P051234567X)
-  kraPinVerification?: KraPinVerificationRecord;
   paymentTerms: SupplierPaymentTerms; // 'cod' | 'net_7' | 'net_14' | 'net_30' | 'consignment' | 'prepaid'
   bankName?: string;
   bankAccount?: string;

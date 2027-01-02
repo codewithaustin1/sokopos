@@ -12,16 +12,9 @@ import {
   AlertCircle,
   Loader2,
 } from 'lucide-react';
-import { KraPinVerificationRecord, Supplier, SupplierPaymentTerms } from '../types';
+import { Supplier, SupplierPaymentTerms } from '../types';
 import { usePos } from '../context/PosContext';
 import { validateKraPinStrict } from '../utils/privacyAndKraSecurity';
-import {
-  applyKraPinResetOnEdit,
-  normalizeKraPinKey,
-  resolveKraPinVerificationForPin,
-} from '../utils/kraPinVerification';
-import { verifyKraPinWithKra } from '../services/kraPinVerificationService';
-import { KraPinVerificationControl } from './common/KraPinVerificationControl';
 import { ModalOverlay } from './common/MotionPrimitives';
 
 interface SupplierFormModalProps {
@@ -47,10 +40,6 @@ export const SupplierFormModal: React.FC<SupplierFormModalProps> = ({
   const [address, setAddress] = useState('');
   const [city, setCity] = useState('Nairobi');
   const [kraPin, setKraPin] = useState('');
-  const [kraPinVerification, setKraPinVerification] = useState<KraPinVerificationRecord | undefined>(
-    undefined
-  );
-  const [isVerifyingKraPin, setIsVerifyingKraPin] = useState(false);
   const [paymentTerms, setPaymentTerms] = useState<SupplierPaymentTerms>('net_14');
   const [bankName, setBankName] = useState('');
   const [bankAccount, setBankAccount] = useState('');
@@ -100,12 +89,6 @@ export const SupplierFormModal: React.FC<SupplierFormModalProps> = ({
         setAddress(supplierToEdit.address || '');
         setCity(supplierToEdit.city || 'Nairobi');
         setKraPin(supplierToEdit.kraPin || '');
-        setKraPinVerification(
-          resolveKraPinVerificationForPin(
-            supplierToEdit.kraPin,
-            supplierToEdit.kraPinVerification
-          ) || undefined
-        );
         setPaymentTerms(supplierToEdit.paymentTerms || 'net_14');
         setBankName(supplierToEdit.bankName || '');
         setBankAccount(supplierToEdit.bankAccount || '');
@@ -319,19 +302,6 @@ export const SupplierFormModal: React.FC<SupplierFormModalProps> = ({
     try {
       const parsedLead = parseInt(leadTimeDays, 10);
       const leadDays = Number.isFinite(parsedLead) && parsedLead >= 0 ? parsedLead : 2;
-      const finalKraRecord = pinCheck.normalized
-        ? applyKraPinResetOnEdit(
-            pinCheck.normalized,
-            supplierToEdit?.kraPinVerification,
-            kraPinVerification
-          )
-        : undefined;
-      if (pinCheck.normalized && finalKraRecord?.status === 'invalid') {
-        showToast(
-          'Supplier saved with an invalid KRA PIN warning. Verify before claiming input VAT.',
-          'warning'
-        );
-      }
 
       const payload = {
         name: trimmedName,
@@ -342,7 +312,6 @@ export const SupplierFormModal: React.FC<SupplierFormModalProps> = ({
         address: address.trim() || undefined,
         city: city.trim() || undefined,
         kraPin: pinCheck.normalized,
-        kraPinVerification: finalKraRecord,
         paymentTerms,
         bankName: bankName.trim() || undefined,
         bankAccount: bankAccount.trim() || undefined,
@@ -665,70 +634,16 @@ export const SupplierFormModal: React.FC<SupplierFormModalProps> = ({
                     maxLength={11}
                     placeholder="A011001890C"
                     value={kraPin}
-                    onChange={(e) => {
-                      const next = e.target.value.toUpperCase();
-                      setKraPin(next);
-                      if (normalizeKraPinKey(next) !== normalizeKraPinKey(kraPinVerification?.pin)) {
-                        setKraPinVerification(undefined);
-                      }
-                    }}
-                    onBlur={() => {
-                      const check = validateKraPinStrict(kraPin, {
-                        required: false,
-                        allowPlaceholderInSandbox: false,
-                      });
-                      if (
-                        check.isValid &&
-                        check.normalized &&
-                        !resolveKraPinVerificationForPin(check.normalized, kraPinVerification)
-                      ) {
-                        setIsVerifyingKraPin(true);
-                        void verifyKraPinWithKra({
-                          taxPin: check.normalized,
-                          businessId: currentBusiness?.id,
-                          subjectType: 'supplier',
-                          allowPlaceholderInSandbox: false,
-                        })
-                          .then(({ record }) => {
-                            if (record) setKraPinVerification(record);
-                          })
-                          .finally(() => setIsVerifyingKraPin(false));
-                      }
-                    }}
+                    onChange={(e) => setKraPin(e.target.value.toUpperCase())}
                     className="w-full min-h-[42px] bg-slate-50 border border-slate-300 rounded-lg pl-9 pr-3 py-2 text-xs sm:text-sm font-mono font-semibold uppercase text-slate-900 focus:outline-none focus:border-blue-600 focus:bg-white focus-visible:outline-2 focus-visible:outline-blue-600"
                   />
                 </div>
-                <KraPinVerificationControl
-                  pin={kraPin}
-                  record={kraPinVerification}
-                  isVerifying={isVerifyingKraPin}
-                  onVerify={() => {
-                    const check = validateKraPinStrict(kraPin, {
-                      required: true,
-                      allowPlaceholderInSandbox: false,
-                    });
-                    if (!check.isValid || !check.normalized) return;
-                    setIsVerifyingKraPin(true);
-                    void verifyKraPinWithKra({
-                      taxPin: check.normalized,
-                      businessId: currentBusiness?.id,
-                      subjectType: 'supplier',
-                      allowPlaceholderInSandbox: false,
-                    })
-                      .then(({ response, record }) => {
-                        if (record) setKraPinVerification(record);
-                        showToast(
-                          response.message,
-                          response.status === 'verified'
-                            ? 'success'
-                            : response.status === 'invalid'
-                            ? 'error'
-                            : 'info'
-                        );
-                      })
-                      .finally(() => setIsVerifyingKraPin(false));
-                  }}
-                />
+                {kraPin.trim() && (() => {
+                  const check = validateKraPinStrict(kraPin, { required: false, allowPlaceholderInSandbox: false });
+                  return !check.isValid ? (
+                    <p className="mt-1 text-[11px] text-red-600 font-medium">{check.reason}</p>
+                  ) : null;
+                })()}
               </div>
             </div>
 
