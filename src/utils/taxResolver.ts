@@ -64,8 +64,6 @@ export const DEFAULT_TAX_SETTINGS: BusinessTaxSettings = {
   pricingType: 'inclusive',
   enableDynamicCategoryTax: true,
   enableDynamicRegionalTax: true,
-  autoTransmitEtims: false,
-  generateKraQr: false,
   rules: DEFAULT_TAX_RULES,
 };
 

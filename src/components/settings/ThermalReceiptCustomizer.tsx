@@ -31,7 +31,6 @@ import { validateKraPinStrict } from '../../utils/privacyAndKraSecurity';
 import { resizeImageToStandardAspectRatio } from '../../utils/imageOptimizer';
 import { BUNDLED_STATIC_LOGO_PATH, readCachedTenantLogo } from '../../lib/r2StorageService';
 import { useCachedBrandingAsset } from '../../hooks/useCachedBrandingAsset';
-import { isEtimsRelayEnabled } from '../../utils/etimsDisplay';
 
 const LOGO_POSITION_OPTIONS: Array<{
   id: ReceiptLogoPosition;
@@ -1048,7 +1047,7 @@ export const ThermalReceiptCustomizer: React.FC = () => {
               </div>
 
               <p className="text-center text-[9px] text-slate-400 pt-0.5">
-                {isEtimsRelayEnabled(currentBusiness?.taxSettings, currentBusiness)
+                {currentBusiness?.taxSettings?.autoTransmitEtims !== false
                   ? 'Powered by SokoPoS · Digitax eTIMS'
                   : 'Powered by SokoPoS'}
               </p>

@@ -89,8 +89,8 @@ export const ReceiptModal: React.FC = () => {
       currentUser?.isDemoSession ||
       (displayReceipt && isDemoBusinessId(displayReceipt.businessId))
   );
-  const etimsRelayEnabled = isEtimsRelayEnabled(currentBusiness?.taxSettings, currentBusiness);
-  const kraQrEnabled = isKraQrEnabled(currentBusiness?.taxSettings, currentBusiness);
+  const etimsRelayEnabled = isEtimsRelayEnabled(currentBusiness?.taxSettings);
+  const kraQrEnabled = isKraQrEnabled(currentBusiness?.taxSettings);
 
   const cachedTenantLogo =
     !isDemoReceipt && currentBusiness?.id && !isDemoBusinessId(currentBusiness.id)

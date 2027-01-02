@@ -229,7 +229,7 @@ class BluetoothPrinterService {
     }
 
     printData += COMMANDS.ALIGN_CENTER;
-    const etimsRelayEnabled = options.etimsRelayEnabled === true;
+    const etimsRelayEnabled = options.etimsRelayEnabled !== false;
     const etims = transaction.etimsData;
     const isEtimsVerified = isTransactionEtimsVerified(etims);
 

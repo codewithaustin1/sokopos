@@ -86,8 +86,8 @@ export const RefundReceiptModal: React.FC = () => {
     currentBusiness?.brandingSettings?.logoBase64 ||
     null;
   const resolvedReceiptLogo = useCachedBrandingAsset(receiptLogoSource, BUNDLED_STATIC_LOGO_PATH);
-  const etimsRelayEnabled = isEtimsRelayEnabled(currentBusiness?.taxSettings, currentBusiness);
-  const kraQrEnabled = isKraQrEnabled(currentBusiness?.taxSettings, currentBusiness);
+  const etimsRelayEnabled = isEtimsRelayEnabled(currentBusiness?.taxSettings);
+  const kraQrEnabled = isKraQrEnabled(currentBusiness?.taxSettings);
   const etimsCn = refund?.etimsCreditNote;
   const isCnVerified = Boolean(!isDemoRefund && isCreditNoteEtimsVerified(etimsCn));
   const isCnFailed = Boolean(!isDemoRefund && etimsCn?.status === 'FAILED');

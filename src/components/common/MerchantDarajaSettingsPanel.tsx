@@ -1147,7 +1147,7 @@ export const MerchantDarajaSettingsPanel: React.FC<MerchantDarajaSettingsPanelPr
   return (
     <div className="space-y-5">
       <SettingsSectionHeader
-        title="M-Pesa STK Push (Daraja & IntaSend)"
+        title="M-Pesa Live Checkout (Daraja & IntaSend)"
         description="Connect your Safaricom Daraja or IntaSend merchant credentials so POS registers dispatch M-Pesa STK Push prompts straight to your store or branch account."
         meta={
           <span className="inline-flex items-center gap-1.5 font-mono text-xs">

@@ -9,7 +9,6 @@ export type SubscriptionCapabilityKey =
   | 'suppliers'
   | 'loyaltyAndStoreCredit'
   | 'advancedTaxRules'
-  | 'etimsTransmission'
   | 'advancedReportsAndExport'
   | 'returnsAndRefunds'
   | 'analytics'
@@ -68,7 +67,6 @@ export const CAPABILITY_MIN_TIER: Record<SubscriptionCapabilityKey, CanonicalTie
   suppliers: 'business',
   loyaltyAndStoreCredit: 'business',
   advancedTaxRules: 'business',
-  etimsTransmission: 'business',
   advancedReportsAndExport: 'business',
   returnsAndRefunds: 'business',
   analytics: 'business',
@@ -111,11 +109,6 @@ export const CAPABILITY_LABELS: Record<
     title: 'Dynamic VAT & KRA Tax Rules',
     description:
       'Create custom category-level and regional VAT/eTIMS tax rules and automated tax overrides on Business or Premium.',
-  },
-  etimsTransmission: {
-    title: 'KRA eTIMS Receipt Transmission',
-    description:
-      'eTIMS receipt transmission is disabled by default and may only be enabled and configured on an active Business (Pro) or Premium (Enterprise) subscription.',
   },
   advancedReportsAndExport: {
     title: '15+ Advanced Reports & CSV/PDF Export',
@@ -299,10 +292,6 @@ export function resolveBusinessEntitlements(
     suppliers: hasCap('suppliers'),
     loyaltyAndStoreCredit: hasCap('loyaltyAndStoreCredit'),
     advancedTaxRules: hasCap('advancedTaxRules'),
-    etimsTransmission:
-      !isSuspended &&
-      !isExpired &&
-      isTierAtLeast(effectiveTierId, CAPABILITY_MIN_TIER.etimsTransmission),
     advancedReportsAndExport: hasCap('advancedReportsAndExport'),
     returnsAndRefunds: hasCap('returnsAndRefunds'),
     analytics: hasCap('analytics'),

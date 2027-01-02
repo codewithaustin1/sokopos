@@ -297,7 +297,7 @@ export const MerchantEtimsRetryQueue: React.FC = () => {
 
   const businessId = currentBusiness?.id || '';
   const isDemoStore = isDemoSession || businessId === 'biz-demo';
-  const relayEnabled = isEtimsRelayEnabled(currentBusiness?.taxSettings, currentBusiness);
+  const relayEnabled = isEtimsRelayEnabled(currentBusiness?.taxSettings);
   const etimsEnv: 'sandbox' | 'production' =
     currentBusiness?.taxSettings?.digitaxEnvironment === 'production' ? 'production' : 'sandbox';
   const configuredTaxPin = String(

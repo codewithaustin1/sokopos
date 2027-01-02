@@ -214,7 +214,7 @@ import {
   roundCurrency2,
   sanitizeKraPinForFirestore,
 } from '../utils/etimsFiscalMapper';
-import { isEtimsRelayEnabled, isTenantEtimsEligible } from '../utils/etimsDisplay';
+import { isEtimsRelayEnabled } from '../utils/etimsDisplay';
 import { buildShiftSummarySnapshotFromShift } from '../utils/shiftSummaryFormatter';
 import {
   receiveGrnOnServer,
@@ -7418,8 +7418,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         isOnline &&
         !isDemoBusinessId(activeBusinessId) &&
         auth.currentUser &&
-        !newProduct.digitaxItemId &&
-        isEtimsRelayEnabled(currentBusiness?.taxSettings, currentBusiness, pricingTiersRef.current)
+        !newProduct.digitaxItemId
       ) {
         const env =
           currentLocation?.digitaxOverrideEnabled && currentLocation?.digitaxEnvironment
@@ -7673,8 +7672,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       isOnline &&
       !isDemoBusinessId(oldProduct.businessId || activeBusinessId) &&
       auth.currentUser &&
-      !updated.digitaxItemId &&
-      isEtimsRelayEnabled(currentBusiness?.taxSettings, currentBusiness, pricingTiersRef.current)
+      !updated.digitaxItemId
     ) {
       const targetBizId = oldProduct.businessId || activeBusinessId;
       const env =
@@ -7764,7 +7762,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       auth.currentUser &&
       updated.digitaxItemId &&
       updates.stockByLocation &&
-      isEtimsRelayEnabled(currentBusiness?.taxSettings, currentBusiness, pricingTiersRef.current)
+      currentBusiness?.taxSettings?.autoTransmitEtims !== false
     ) {
       const targetBizId = oldProduct.businessId || activeBusinessId;
       const prevQty = Number(oldProduct.stockByLocation?.[currentLocation.id] ?? 0);
@@ -8466,7 +8464,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       !isDemoBusinessId(target.businessId || activeBusinessId) &&
       auth.currentUser &&
       target.digitaxItemId &&
-      isEtimsRelayEnabled(currentBusiness?.taxSettings, currentBusiness, pricingTiersRef.current)
+      currentBusiness?.taxSettings?.autoTransmitEtims !== false
     ) {
       const targetLoc = locations.find((l) => l.id === locationId);
       const env =
@@ -9789,11 +9787,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
 
   const etimsAttentionStats = useMemo(() => {
     const isDemo = Boolean(currentUser?.isDemoSession || isDemoBusinessId(activeBusinessId));
-    const relayEnabled = isEtimsRelayEnabled(
-      currentBusiness?.taxSettings,
-      currentBusiness,
-      pricingTiers
-    );
+    const relayEnabled = isEtimsRelayEnabled(currentBusiness?.taxSettings);
     if (isDemo || !relayEnabled) {
       return { failedCount: 0, pendingCount: 0, waitingSaleCount: 0, totalAttention: 0 };
     }
@@ -9834,11 +9828,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
 
   const skuKraAuditStats = useMemo(() => {
     const isDemo = Boolean(currentUser?.isDemoSession || isDemoBusinessId(activeBusinessId));
-    const relayEnabled = isEtimsRelayEnabled(
-      currentBusiness?.taxSettings,
-      currentBusiness,
-      pricingTiers
-    );
+    const relayEnabled = isEtimsRelayEnabled(currentBusiness?.taxSettings);
     if (isDemo || !relayEnabled) {
       return {
         totalSkus: 0,
@@ -11729,7 +11719,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         isOnline &&
         !isDemoBusinessId(activeBusinessId) &&
         auth.currentUser &&
-        isEtimsRelayEnabled(currentBusiness?.taxSettings, currentBusiness, pricingTiersRef.current)
+        currentBusiness?.taxSettings?.autoTransmitEtims !== false
       ) {
         const env =
           targetLoc?.digitaxOverrideEnabled && targetLoc?.digitaxEnvironment
@@ -12223,7 +12213,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         isOnline &&
         !isDemoBusinessId(activeBusinessId) &&
         auth.currentUser &&
-        isEtimsRelayEnabled(currentBusiness?.taxSettings, currentBusiness, pricingTiersRef.current)
+        currentBusiness?.taxSettings?.autoTransmitEtims !== false
       ) {
         const targetLoc = locations.find((l) => l.id === target.locationId);
         const env =
@@ -13125,9 +13115,6 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       }
 
       const biz = currentBusinessRef.current;
-      if (!isEtimsRelayEnabled(biz?.taxSettings, biz, pricingTiersRef.current)) {
-        return { status: 'acked' };
-      }
       const txLoc = allLocationsRef.current.find((l) => l.id === latestTx.locationId);
       const env =
         txLoc?.digitaxOverrideEnabled && txLoc?.digitaxEnvironment
@@ -13414,9 +13401,6 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       }
 
       const biz = currentBusinessRef.current;
-      if (!isEtimsRelayEnabled(biz?.taxSettings, biz, pricingTiersRef.current)) {
-        return { status: 'acked' };
-      }
       const txLoc = allLocationsRef.current.find((l) => l.id === latestTx.locationId);
       const env =
         txLoc?.digitaxOverrideEnabled && txLoc?.digitaxEnvironment
@@ -14111,11 +14095,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
 
     const traderInvNum = formatTraderInvoiceNumber(receiptNum);
     const isSandboxEtims = Boolean(currentUser?.isDemoSession || isDemoBusinessId(activeBusinessId));
-    const shouldAutoTransmitEtims = isEtimsRelayEnabled(
-      currentBusiness?.taxSettings,
-      currentBusiness,
-      pricingTiersRef.current
-    );
+    const shouldAutoTransmitEtims = currentBusiness?.taxSettings?.autoTransmitEtims !== false;
     const configuredTaxPin = sanitizeKraPinForFirestore(
       currentBusiness?.taxSettings?.taxNumber || currentBusiness?.taxNumber
     );
@@ -14146,6 +14126,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
           taxPin: configuredTaxPin,
           customerTin: sanitizedCustomerTin,
           customerName: resolvedBuyerLegalName,
+          status: 'PENDING',
           attemptCount: 0,
           isPartnerVerified: false,
         }
@@ -15373,11 +15354,7 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       const refundRefNumber = `REF-${Date.now().toString().slice(-6)}`;
       const timestamp = new Date().toISOString();
       const isSandboxRefund = Boolean(currentUser?.isDemoSession || isDemoBusinessId(activeBusinessId));
-      const shouldAutoTransmitCn = isEtimsRelayEnabled(
-        currentBusiness?.taxSettings,
-        currentBusiness,
-        pricingTiersRef.current
-      );
+      const shouldAutoTransmitCn = currentBusiness?.taxSettings?.autoTransmitEtims !== false;
       const anyNonRestocked = refundItemsRecord.some((ri) => !ri.restockToInventory);
       const initialCreditNote: DigitaxCreditNoteData | undefined =
         !isSandboxRefund && shouldAutoTransmitCn
@@ -15706,9 +15683,6 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       showToast,
       currentUser,
       currentBusiness?.taxSettings?.autoTransmitEtims,
-      currentBusiness?.plan,
-      currentBusiness?.status,
-      currentBusiness?.subscription,
       transmitCreditNoteToDigitax,
       queueMutationToOutbox,
     ]
@@ -21389,21 +21363,6 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
           Boolean(updates.taxSettings.enableDynamicRegionalTax) ||
           (updates.taxSettings.rules?.some((r) => !r.isDefault && r.isActive) ?? false);
         if (hasDynamicRules && !requireCapability('advancedTaxRules')) {
-          return;
-        }
-        const wantsEtimsEnabled = updates.taxSettings.autoTransmitEtims === true;
-        const prevTs = currentBusiness.taxSettings;
-        const changesDigitaxConfig =
-          (updates.taxSettings.digitaxEnvironment !== undefined &&
-            updates.taxSettings.digitaxEnvironment !== (prevTs?.digitaxEnvironment || 'sandbox')) ||
-          (updates.taxSettings.digitaxBranchId !== undefined &&
-            updates.taxSettings.digitaxBranchId !== (prevTs?.digitaxBranchId || '')) ||
-          (updates.taxSettings.generateKraQr === true && prevTs?.generateKraQr !== true);
-        if (
-          (wantsEtimsEnabled || changesDigitaxConfig) &&
-          !isTenantEtimsEligible(currentBusiness, pricingTiersRef.current)
-        ) {
-          requireCapability('etimsTransmission');
           return;
         }
       }
