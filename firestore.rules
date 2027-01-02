@@ -476,10 +476,34 @@ service cloud.firestore {
              (val is string && val.size() <= 32 && val.matches('^[a-zA-Z0-9_.\\-]+$'));
     }
 
+    function isValidKraPinVerification(rec, boundPin) {
+      return rec == null || (
+        rec is map &&
+        rec.keys().hasAll(['pin', 'status', 'checkedAt']) &&
+        rec.keys().hasOnly([
+          'pin', 'status', 'taxpayerName', 'taxpayerType', 'obligationStatus',
+          'source', 'environment', 'verifiedAt', 'checkedAt', 'message'
+        ]) &&
+        rec.pin is string &&
+        isValidKraPinOrEmpty(rec.pin) &&
+        (boundPin == null || boundPin == '' || rec.pin == boundPin) &&
+        rec.status in ['verified', 'invalid', 'unverified', 'unconfigured', 'unavailable', 'sandbox_placeholder'] &&
+        rec.checkedAt is string && rec.checkedAt.size() > 0 && rec.checkedAt.size() <= 64 &&
+        (!('taxpayerName' in rec) || rec.taxpayerName == null || (rec.taxpayerName is string && rec.taxpayerName.size() <= 200)) &&
+        (!('taxpayerType' in rec) || rec.taxpayerType == null || (rec.taxpayerType is string && rec.taxpayerType.size() <= 80)) &&
+        (!('obligationStatus' in rec) || rec.obligationStatus == null || (rec.obligationStatus is string && rec.obligationStatus.size() <= 240)) &&
+        (!('source' in rec) || rec.source == null || rec.source in ['gavaconnect', 'digitax_cu', 'local_format']) &&
+        (!('environment' in rec) || rec.environment == null || rec.environment in ['sandbox', 'production']) &&
+        (!('verifiedAt' in rec) || rec.verifiedAt == null || (rec.verifiedAt is string && rec.verifiedAt.size() <= 64)) &&
+        (!('message' in rec) || rec.message == null || (rec.message is string && rec.message.size() <= 300))
+      );
+    }
+
     function isValidBusinessTaxFields(data) {
       return !('digitaxApiKey' in data) &&
              !('digitax_api_key' in data) &&
              (!('taxNumber' in data) || isValidKraPinOrEmpty(data.taxNumber)) &&
+             (!('kraPinVerification' in data) || isValidKraPinVerification(data.kraPinVerification, ('taxNumber' in data) ? data.taxNumber : null)) &&
              (!('taxSettings' in data) || (
                data.taxSettings == null ||
                (
@@ -698,6 +722,7 @@ service cloud.firestore {
                'email', 'address', 'notes', 'tags',
                'loyaltyPoints', 'storeCreditBalance', 'creditLimit', 'isCreditAllowed',
                'totalSpent', 'visitCount', 'firstVisitAt', 'lastVisitAt', 'kraPin',
+               'kraPinVerification',
                'isAnonymized', 'anonymizedAt', 'anonymizedBy', 'createdAt', 'updatedAt',
                'isPendingCloudSync'
              ]) &&
@@ -720,6 +745,7 @@ service cloud.firestore {
              (!('firstVisitAt' in data) || data.firstVisitAt == null || (data.firstVisitAt is string && data.firstVisitAt.size() <= 64)) &&
              (!('lastVisitAt' in data) || data.lastVisitAt == null || (data.lastVisitAt is string && data.lastVisitAt.size() <= 64)) &&
              (!('kraPin' in data) || isValidKraPinOrEmpty(data.kraPin)) &&
+             (!('kraPinVerification' in data) || isValidKraPinVerification(data.kraPinVerification, ('kraPin' in data) ? data.kraPin : null)) &&
              (!('isAnonymized' in data) || data.isAnonymized is bool) &&
              (!('anonymizedAt' in data) || data.anonymizedAt == null || (data.anonymizedAt is string && data.anonymizedAt.size() <= 64)) &&
              (!('anonymizedBy' in data) || data.anonymizedBy == null || (data.anonymizedBy is string && data.anonymizedBy.size() <= 160)) &&
@@ -770,7 +796,7 @@ service cloud.firestore {
       return data.keys().hasAll(['id', 'businessId', 'name', 'phone']) &&
              data.keys().hasOnly([
                'id', 'businessId', 'name', 'contactPerson', 'phone', 'email', 'category',
-               'address', 'city', 'kraPin', 'paymentTerms', 'bankName', 'bankAccount',
+               'address', 'city', 'kraPin', 'kraPinVerification', 'paymentTerms', 'bankName', 'bankAccount',
                'mpesaPaybillOrTill', 'leadTimeDays', 'notes', 'status', 'totalInvoiced',
                'ordersCount', 'lastDeliveryDate', 'createdAt', 'updatedAt', 'isPendingCloudSync'
              ]) &&
@@ -784,6 +810,7 @@ service cloud.firestore {
              (!('address' in data) || data.address == null || (data.address is string && data.address.size() <= 250)) &&
              (!('city' in data) || data.city == null || (data.city is string && data.city.size() <= 100)) &&
              (!('kraPin' in data) || isValidKraPinOrEmpty(data.kraPin)) &&
+             (!('kraPinVerification' in data) || isValidKraPinVerification(data.kraPinVerification, ('kraPin' in data) ? data.kraPin : null)) &&
              (!('paymentTerms' in data) || data.paymentTerms in ['cod', 'net_7', 'net_14', 'net_30', 'consignment', 'prepaid']) &&
              (!('bankName' in data) || data.bankName == null || (data.bankName is string && data.bankName.size() <= 120)) &&
              (!('bankAccount' in data) || data.bankAccount == null || (data.bankAccount is string && data.bankAccount.size() <= 64)) &&
@@ -833,7 +860,7 @@ service cloud.firestore {
         !request.resource.data.diff(resource.data).affectedKeys().hasAny(['legalConsent']) ||
         ('legalConsent' in request.resource.data && isValidLegalConsent(request.resource.data.legalConsent))
       ) && (
-        !request.resource.data.diff(resource.data).affectedKeys().hasAny(['taxNumber', 'taxSettings']) ||
+        !request.resource.data.diff(resource.data).affectedKeys().hasAny(['taxNumber', 'taxSettings', 'kraPinVerification']) ||
         isValidBusinessTaxFields(request.resource.data)
       ) && (
         !request.resource.data.diff(resource.data).affectedKeys().hasAny(['brandingSettings']) ||
@@ -857,7 +884,7 @@ service cloud.firestore {
             (resource != null && hasTokenEmail() && resource.data.ownerEmail is string && resource.data.ownerEmail.lower() == request.auth.token.email.lower()) ||
             isTenantManagerOrOwner(businessId)
           ) &&
-          (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['taxNumber', 'taxSettings']) || isOwnerOrBusinessOwnerRole(businessId)) &&
+          (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['taxNumber', 'taxSettings', 'kraPinVerification']) || isOwnerOrBusinessOwnerRole(businessId)) &&
           (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['taxSettings']) || !isTryingToEnableEtims(request.resource.data) || isEtimsEligibleBusinessData(resource.data, businessId)) &&
           (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['darajaConfig']) || isOwnerOrBusinessOwnerRole(businessId)) &&
           (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['intasendConfig']) || isOwnerOrBusinessOwnerRole(businessId)) &&

@@ -244,6 +244,7 @@ import {
   redactPiiInText,
   validateKraPinStrict,
 } from '../utils/privacyAndKraSecurity';
+import { applyKraPinResetOnEdit } from '../utils/kraPinVerification';
 import { withNormalizedCustomerSearchFields } from '../lib/customerSearchUtils';
 import {
   searchCustomersOnServer,
@@ -21492,10 +21493,29 @@ export const PosProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
           return rest;
         })();
 
+    const effectiveNextPin =
+      normalizedTopPin !== undefined
+        ? normalizedTopPin
+        : normalizedTaxSettings?.taxNumber !== undefined
+        ? normalizedTaxSettings.taxNumber
+        : currentBusiness.taxNumber;
+    const pinOrVerificationTouched =
+      normalizedTopPin !== undefined ||
+      normalizedTaxSettings?.taxNumber !== undefined ||
+      'kraPinVerification' in updates;
+    const nextKraVerification = pinOrVerificationTouched
+      ? applyKraPinResetOnEdit(
+          effectiveNextPin,
+          currentBusiness.kraPinVerification,
+          updates.kraPinVerification
+        )
+      : undefined;
+
     const safeUpdates: Partial<Business> = {
       ...baseSafeUpdates,
       ...(normalizedTopPin !== undefined ? { taxNumber: normalizedTopPin } : {}),
       ...(normalizedTaxSettings !== undefined ? { taxSettings: normalizedTaxSettings } : {}),
+      ...(pinOrVerificationTouched ? { kraPinVerification: nextKraVerification } : {}),
     };
 
     if (Object.keys(safeUpdates).length === 0) return;

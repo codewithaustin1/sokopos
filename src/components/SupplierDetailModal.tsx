@@ -14,6 +14,7 @@ import {
 } from 'lucide-react';
 import { Supplier } from '../types';
 import { usePos } from '../context/PosContext';
+import { resolveKraPinVerificationForPin } from '../utils/kraPinVerification';
 import { formatPaymentTermsLabel } from './suppliers/supplierConstants';
 import { ModalOverlay, FlipList, FlipItem } from './common/MotionPrimitives';
 
@@ -353,14 +354,30 @@ export const SupplierDetailModal: React.FC<SupplierDetailModalProps> = ({
                         {formatPaymentTermsLabel(activeSupplier.paymentTerms)}
                       </dd>
                     </div>
-                    {activeSupplier.kraPin && (
-                      <div className="flex items-baseline gap-2">
-                        <dt className="text-slate-600 font-medium w-24 shrink-0">KRA PIN:</dt>
-                        <dd className="font-mono font-semibold text-slate-900">
-                          {activeSupplier.kraPin}
-                        </dd>
-                      </div>
-                    )}
+                    {activeSupplier.kraPin && (() => {
+                      const kraMatch = resolveKraPinVerificationForPin(
+                        activeSupplier.kraPin,
+                        activeSupplier.kraPinVerification
+                      );
+                      return (
+                        <div className="flex items-baseline gap-2">
+                          <dt className="text-slate-600 font-medium w-24 shrink-0">KRA PIN:</dt>
+                          <dd className="font-mono font-semibold text-slate-900">
+                            {activeSupplier.kraPin}
+                            {kraMatch?.status === 'verified' && (
+                              <span className="ml-2 font-sans text-[11px] font-medium text-emerald-700">
+                                KRA Verified{kraMatch.taxpayerName ? ` · ${kraMatch.taxpayerName}` : ''}
+                              </span>
+                            )}
+                            {kraMatch?.status === 'invalid' && (
+                              <span className="ml-2 font-sans text-[11px] font-medium text-rose-700">
+                                Invalid / Inactive
+                              </span>
+                            )}
+                          </dd>
+                        </div>
+                      );
+                    })()}
                     {activeSupplier.mpesaPaybillOrTill && (
                       <div className="flex items-baseline gap-2">
                         <dt className="text-slate-600 font-medium w-24 shrink-0">M-Pesa:</dt>
