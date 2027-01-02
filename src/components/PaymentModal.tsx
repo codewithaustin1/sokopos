@@ -837,7 +837,7 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({ isOpen, onClose, ini
     if (!isAnyStkGatewayVerified) {
       setGatewayStkStatus('failed');
       setGatewayStkError(
-        'Live M-Pesa STK Push requires verified Safaricom Daraja or IntaSend credentials. Configure them in Store Settings → M-Pesa Live Checkout.'
+        'Live M-Pesa STK Push requires verified Safaricom Daraja or IntaSend credentials. Configure them in Store Settings → M-Pesa STK Push.'
       );
       return;
     }

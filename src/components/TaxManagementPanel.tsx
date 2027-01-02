@@ -46,6 +46,8 @@ import { KraClassificationSelector } from './common/KraClassificationSelector';
 import { MerchantEtimsRetryQueue } from './etims/MerchantEtimsRetryQueue';
 import { KraVat3FilingPack } from './etims/KraVat3FilingPack';
 import { KraSkuPreflightAudit } from './etims/KraSkuPreflightAudit';
+import { Lock } from 'lucide-react';
+import { isTenantEtimsEligible } from '../utils/etimsDisplay';
 
 type TaxPanelSubTab = 'setup' | 'queue' | 'vat3' | 'sku_audit';
 
@@ -62,10 +64,13 @@ export const TaxManagementPanel: React.FC = () => {
     logAdminActivity,
     soundFx,
     requireCapability,
+    pricingTiers,
     etimsAttentionStats,
     skuKraAuditStats,
     taxPanelDefaultTab,
   } = usePos();
+
+  const isEtimsEligible = isTenantEtimsEligible(currentBusiness, pricingTiers);
 
   const [activeSubTab, setActiveSubTab] = useState<TaxPanelSubTab>(taxPanelDefaultTab || 'setup');
 
@@ -133,10 +138,10 @@ export const TaxManagementPanel: React.FC = () => {
     taxPin?: string;
   } | null>(null);
   const [autoTransmitEtims, setAutoTransmitEtims] = useState(
-    initialSettings.autoTransmitEtims !== false
+    Boolean(isEtimsEligible && initialSettings.autoTransmitEtims === true)
   );
   const [generateKraQr, setGenerateKraQr] = useState(
-    initialSettings.generateKraQr !== false
+    Boolean(isEtimsEligible && initialSettings.autoTransmitEtims === true && initialSettings.generateKraQr !== false)
   );
 
   // Sync local digitax/tax form defaults when active tenant switches or saved settings change
@@ -147,18 +152,29 @@ export const TaxManagementPanel: React.FC = () => {
     };
     setTaxSettings(nextSettings);
     setDigitaxEnv(nextSettings.digitaxEnvironment || 'sandbox');
-    setAutoTransmitEtims(nextSettings.autoTransmitEtims !== false);
-    setGenerateKraQr(nextSettings.generateKraQr !== false);
+    const nextEnabled = Boolean(isEtimsEligible && nextSettings.autoTransmitEtims === true);
+    setAutoTransmitEtims(nextEnabled);
+    setGenerateKraQr(Boolean(nextEnabled && nextSettings.generateKraQr !== false));
   }, [
     currentBusiness?.id,
+    isEtimsEligible,
     currentBusiness?.taxSettings?.autoTransmitEtims,
     currentBusiness?.taxSettings?.generateKraQr,
     currentBusiness?.taxSettings?.digitaxEnvironment,
     currentBusiness?.taxSettings?.updatedAt,
   ]);
 
-  // Auto-fetch honest eTIMS connection state for selected environment & branch
+  // Auto-fetch honest eTIMS connection state only when eligible and enabled
   React.useEffect(() => {
+    if (!isEtimsEligible || !autoTransmitEtims) {
+      setEtimsInfo(null);
+      setRecentDigitaxSales([]);
+      setDigitaxTestResult(null);
+      setDigitaxStatus('unconfigured');
+      setDigitaxError(null);
+      return;
+    }
+
     let isMounted = true;
     setDigitaxStatus('checking');
     setDigitaxError(null);
@@ -210,9 +226,13 @@ export const TaxManagementPanel: React.FC = () => {
     return () => {
       isMounted = false;
     };
-  }, [digitaxEnv, currentBusiness?.id, currentLocation?.id, credRefreshTick]);
+  }, [isEtimsEligible, autoTransmitEtims, digitaxEnv, currentBusiness?.id, currentLocation?.id, credRefreshTick]);
 
   const handleTestDigitaxPing = async () => {
+    if (!isEtimsEligible) {
+      requireCapability('etimsTransmission');
+      return;
+    }
     setIsTestingDigitax(true);
     soundFx.playBarcodeBeep();
     const scope = {
@@ -260,6 +280,14 @@ export const TaxManagementPanel: React.FC = () => {
   };
 
   const handleTransmitTestSale = async () => {
+    if (!isEtimsEligible) {
+      requireCapability('etimsTransmission');
+      return;
+    }
+    if (!autoTransmitEtims) {
+      showToast('Enable eTIMS receipt transmission before running a test sale.', 'info');
+      return;
+    }
     setIsTransmittingTestSale(true);
     soundFx.playBarcodeBeep();
     const scope = {
@@ -597,7 +625,7 @@ export const TaxManagementPanel: React.FC = () => {
         } else {
           verifiedStatus = 'mismatch';
         }
-      } else if (cleanPin && !pinCheck.isPlaceholder) {
+      } else if (isEtimsEligible && cleanPin && !pinCheck.isPlaceholder) {
         try {
           const checkRes = await digitaxService.verifyTaxPin({
             taxPin: cleanPin,
@@ -617,12 +645,16 @@ export const TaxManagementPanel: React.FC = () => {
         }
       }
 
+      const effectiveAutoTransmit = Boolean(isEtimsEligible && autoTransmitEtims);
+      const effectiveGenerateQr = Boolean(effectiveAutoTransmit && generateKraQr);
       const updatedTaxSettings: BusinessTaxSettings = {
         ...taxSettings,
         taxNumber: cleanPin,
-        digitaxEnvironment: digitaxEnv,
-        autoTransmitEtims,
-        generateKraQr,
+        digitaxEnvironment: isEtimsEligible
+          ? digitaxEnv
+          : currentBusiness?.taxSettings?.digitaxEnvironment || 'sandbox',
+        autoTransmitEtims: effectiveAutoTransmit,
+        generateKraQr: effectiveGenerateQr,
         taxPinVerificationStatus: verifiedStatus,
         taxPinVerifiedAt: verifiedAt,
         taxPinVerifiedCuPin: verifiedCuPin,
@@ -656,8 +688,12 @@ export const TaxManagementPanel: React.FC = () => {
   };
 
   const activeRuleCount = taxSettings.rules.filter((r) => r.isActive).length;
-  const savedRelayEnabled = currentBusiness?.taxSettings?.autoTransmitEtims !== false;
-  const savedQrEnabled = currentBusiness?.taxSettings?.generateKraQr !== false;
+  const savedRelayEnabled = Boolean(
+    isEtimsEligible && currentBusiness?.taxSettings?.autoTransmitEtims === true
+  );
+  const savedQrEnabled = Boolean(
+    savedRelayEnabled && currentBusiness?.taxSettings?.generateKraQr !== false
+  );
   const savedDigitaxEnv = currentBusiness?.taxSettings?.digitaxEnvironment || 'sandbox';
   const hasUnsavedChanges =
     autoTransmitEtims !== savedRelayEnabled ||
@@ -1022,13 +1058,23 @@ export const TaxManagementPanel: React.FC = () => {
               id="toggle-etims-relay-btn"
               role="switch"
               aria-checked={autoTransmitEtims}
-              onClick={() => setAutoTransmitEtims((prev) => !prev)}
+              onClick={() => {
+                if (!isEtimsEligible && !autoTransmitEtims) {
+                  requireCapability('etimsTransmission');
+                  return;
+                }
+                setAutoTransmitEtims((prev) => !prev);
+              }}
               className={`px-3 py-1.5 rounded-lg border font-medium text-xs transition inline-flex items-center gap-2 cursor-pointer whitespace-nowrap ${
                 autoTransmitEtims
                   ? 'border-emerald-200 dark:border-emerald-800/80 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-800 dark:text-emerald-300 hover:bg-emerald-100/80 dark:hover:bg-emerald-950/60'
                   : 'border-slate-200 dark:border-slate-700 bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-700'
               }`}
-              title="Enable or disable relaying receipts to KRA eTIMS via Digitax"
+              title={
+                isEtimsEligible
+                  ? 'Enable or disable relaying receipts to KRA eTIMS via Digitax'
+                  : 'Requires an active Business (Pro) or Premium (Enterprise) subscription'
+              }
             >
               <span
                 className={`relative inline-flex h-4 w-7 shrink-0 items-center rounded-full transition-colors ${
@@ -1041,13 +1087,19 @@ export const TaxManagementPanel: React.FC = () => {
                   }`}
                 />
               </span>
-              <span>{autoTransmitEtims ? 'eTIMS Relay: On' : 'eTIMS Relay: Off'}</span>
+              <span>
+                {!isEtimsEligible
+                  ? 'eTIMS Relay: Locked'
+                  : autoTransmitEtims
+                    ? 'eTIMS Relay: On'
+                    : 'eTIMS Relay: Off'}
+              </span>
             </button>
 
             <button
               type="button"
               id="test-digitax-ping-btn"
-              disabled={!autoTransmitEtims || isTestingDigitax}
+              disabled={!isEtimsEligible || !autoTransmitEtims || isTestingDigitax}
               onClick={handleTestDigitaxPing}
               className="px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 disabled:opacity-50 disabled:cursor-not-allowed text-slate-700 dark:text-slate-200 font-medium text-xs transition inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
               title="Ping Digitax eTIMS server to verify KRA gateway connection"
@@ -1059,7 +1111,7 @@ export const TaxManagementPanel: React.FC = () => {
             <button
               type="button"
               id="transmit-digitax-test-sale-btn"
-              disabled={!autoTransmitEtims || isTransmittingTestSale || digitaxStatus === 'unconfigured'}
+              disabled={!isEtimsEligible || !autoTransmitEtims || isTransmittingTestSale || digitaxStatus === 'unconfigured'}
               onClick={handleTransmitTestSale}
               className="px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 disabled:opacity-50 disabled:cursor-not-allowed text-white font-medium text-xs transition inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
               title="Transmit a live compliant test sale to KRA eTIMS via Digitax"
@@ -1070,15 +1122,36 @@ export const TaxManagementPanel: React.FC = () => {
           </div>
         </div>
 
-        {!autoTransmitEtims && (
+        {!isEtimsEligible ? (
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 px-3.5 py-3 rounded-lg border border-amber-200 dark:border-amber-900/70 bg-amber-50/80 dark:bg-amber-950/30 text-xs text-amber-900 dark:text-amber-200">
+            <div className="flex items-start gap-2.5">
+              <Lock className="w-4 h-4 text-amber-700 dark:text-amber-400 shrink-0 mt-0.5" />
+              <div className="space-y-0.5">
+                <div className="font-semibold">
+                  Subscription Upgrade Required for eTIMS Transmission
+                </div>
+                <p className="text-[11px] leading-relaxed opacity-90">
+                  KRA eTIMS receipt transmission is disabled by default and may only be enabled and configured on an active Business (Pro) or Premium (Enterprise) subscription. Existing receipts remain unaffected.
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => requireCapability('etimsTransmission')}
+              className="px-3 py-1.5 rounded-lg bg-amber-700 hover:bg-amber-800 text-white text-xs font-semibold shrink-0 whitespace-nowrap cursor-pointer transition"
+            >
+              Upgrade Plan
+            </button>
+          </div>
+        ) : !autoTransmitEtims && (
           <div className="flex items-start gap-2.5 px-3.5 py-2.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 text-xs text-slate-700 dark:text-slate-300">
             <AlertTriangle className="w-4 h-4 text-slate-500 dark:text-slate-400 shrink-0 mt-0.5" />
             <div className="space-y-0.5">
               <div className="font-semibold text-slate-900 dark:text-slate-100">
-                eTIMS Receipt Relaying Paused
+                eTIMS Receipt Relaying Off (Default)
               </div>
               <p className="text-[11px] text-slate-600 dark:text-slate-400 leading-relaxed">
-                New sales and refunds will not be submitted to KRA eTIMS or queued in the Sync Outbox, and all receipt views, PDFs, Bluetooth prints, and shared text will omit eTIMS verification info on unsubmitted receipts. Previously KRA-verified receipts remain preserved. Remember to click Save Tax Configuration below to apply.
+                New sales and refunds will not be submitted to KRA eTIMS or queued in the Sync Outbox, and all receipt views, PDFs, Bluetooth prints, and shared text will omit eTIMS verification info on unsubmitted receipts. Previously KRA-verified receipts remain preserved. Enable the toggle above and click Save Tax Configuration to turn relaying on.
               </p>
             </div>
           </div>
@@ -1170,7 +1243,8 @@ export const TaxManagementPanel: React.FC = () => {
             targetBusiness={currentBusiness}
             locations={locations}
             activeLocationId={currentLocation?.id}
-            readOnly={!isOwnerActing}
+            readOnly={!isOwnerActing || !isEtimsEligible}
+            onUpgradeRequired={() => requireCapability('etimsTransmission')}
             onSaved={(res) => {
               if (res?.credential?.environment) {
                 setDigitaxEnv(res.credential.environment);
@@ -1181,19 +1255,34 @@ export const TaxManagementPanel: React.FC = () => {
         )}
 
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
-          <label className="flex items-start gap-2.5 p-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50 cursor-pointer hover:bg-slate-100/70 dark:hover:bg-slate-800/60 transition">
+          <label
+            className={`flex items-start gap-2.5 p-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50 transition ${
+              isEtimsEligible
+                ? 'cursor-pointer hover:bg-slate-100/70 dark:hover:bg-slate-800/60'
+                : 'opacity-50 cursor-not-allowed'
+            }`}
+          >
             <input
               type="checkbox"
               checked={autoTransmitEtims}
-              onChange={(e) => setAutoTransmitEtims(e.target.checked)}
-              className="w-4 h-4 mt-0.5 text-blue-600 rounded cursor-pointer"
+              disabled={!isEtimsEligible}
+              onChange={(e) => {
+                if (!isEtimsEligible) {
+                  requireCapability('etimsTransmission');
+                  return;
+                }
+                setAutoTransmitEtims(e.target.checked);
+              }}
+              className="w-4 h-4 mt-0.5 text-blue-600 rounded cursor-pointer disabled:cursor-not-allowed"
             />
             <div>
               <div className="font-semibold text-slate-800 dark:text-slate-200">
                 Relay Receipts to KRA eTIMS via Digitax API
               </div>
               <div className="text-[11px] text-slate-500 dark:text-slate-400">
-                Transmits fiscal invoices &amp; Credit Notes upon completion and shows eTIMS verification details on receipts.
+                {isEtimsEligible
+                  ? 'Transmits fiscal invoices & Credit Notes upon completion and shows eTIMS verification details on receipts.'
+                  : 'Requires an active Business (Pro) or Premium (Enterprise) subscription.'}
               </div>
             </div>
           </label>

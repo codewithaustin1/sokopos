@@ -488,7 +488,7 @@ export class DarajaAdapter implements PaymentProviderAdapter {
           data?.ResponseDescription ||
           `Daraja STK Push failed (${resp.status}).`;
         const errMsg = /invalid transactiontype/i.test(rawErrMsg)
-          ? `${rawErrMsg}. Verify whether shortcode ${shortCode} is a Buy Goods Till or Paybill in Store Settings → M-Pesa Live Checkout.`
+          ? `${rawErrMsg}. Verify whether shortcode ${shortCode} is a Buy Goods Till or Paybill in Store Settings → M-Pesa STK Push.`
           : rawErrMsg;
         return {
           success: false,

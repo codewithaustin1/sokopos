@@ -166,7 +166,7 @@ export function formatTransactionReceiptText(
   }
 
   lines.push('----------------------------------------');
-  const etimsRelayEnabled = options?.etimsRelayEnabled !== false;
+  const etimsRelayEnabled = options?.etimsRelayEnabled === true;
   const etims = transaction.etimsData;
   const isEtimsVerified = isTransactionEtimsVerified(etims);
 
@@ -279,7 +279,7 @@ export function formatRefundVoucherText(
   lines.push('----------------------------------------');
   lines.push(`TOTAL REFUNDED: -${currency} ${refund.totalRefund.toFixed(2)}`);
   lines.push('----------------------------------------');
-  const etimsRelayEnabled = options?.etimsRelayEnabled !== false;
+  const etimsRelayEnabled = options?.etimsRelayEnabled === true;
   const cn = refund.etimsCreditNote;
   const isCnVerified = isCreditNoteEtimsVerified(cn);
   if (isCnVerified && cn) {

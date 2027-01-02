@@ -820,6 +820,7 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
     | 'suppliers'
     | 'loyaltyAndStoreCredit'
     | 'advancedTaxRules'
+    | 'etimsTransmission'
     | 'advancedReportsAndExport'
     | 'returnsAndRefunds'
     | 'analytics'
@@ -927,6 +928,7 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
     suppliers: 'business',
     loyaltyAndStoreCredit: 'business',
     advancedTaxRules: 'business',
+    etimsTransmission: 'business',
     advancedReportsAndExport: 'business',
     returnsAndRefunds: 'business',
     analytics: 'business',
@@ -1446,10 +1448,18 @@ Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
     const addOnSet = new Set<string>(resolved.purchasedAddOns);
     const capabilities = {} as Record<ServerCapabilityKey, boolean>;
     (Object.keys(SERVER_CAPABILITY_MIN_TIER) as ServerCapabilityKey[]).forEach((cap) => {
-      capabilities[cap] =
-        resolved.isPrivileged ||
-        SERVER_TIER_RANK[resolved.tierId] >= SERVER_TIER_RANK[SERVER_CAPABILITY_MIN_TIER[cap]] ||
-        (resolved.licenseType === 'perpetual' && addOnSet.has(cap));
+      if (cap === 'etimsTransmission') {
+        capabilities[cap] =
+          !resolved.isSuspended &&
+          !resolved.isExpired &&
+          (resolved.isPrivileged ||
+            SERVER_TIER_RANK[resolved.tierId] >= SERVER_TIER_RANK.business);
+      } else {
+        capabilities[cap] =
+          resolved.isPrivileged ||
+          SERVER_TIER_RANK[resolved.tierId] >= SERVER_TIER_RANK[SERVER_CAPABILITY_MIN_TIER[cap]] ||
+          (resolved.licenseType === 'perpetual' && addOnSet.has(cap));
+      }
     });
     return {
       ...resolved,
@@ -10598,6 +10608,62 @@ Extract:
     };
   }
 
+  function isServerBizEtimsEligible(bizDoc?: Record<string, any> | null): boolean {
+    if (!bizDoc || bizDoc.id === 'biz-demo' || bizDoc.isDemo === true) return false;
+    const resolved = resolveEffectiveServerPlanTier(bizDoc);
+    if (resolved.isSuspended || resolved.isExpired) return false;
+    return (
+      resolved.isPrivileged ||
+      SERVER_TIER_RANK[resolved.tierId] >= SERVER_TIER_RANK.business
+    );
+  }
+
+  function assertTenantEtimsPolicy(params: {
+    bizDoc?: Record<string, any> | null;
+    businessId?: string;
+    requireEnabled: boolean;
+  }): { ok: boolean; httpStatus: number; code: string; error: string; requiredTier?: CanonicalServerTier } {
+    const { bizDoc, businessId, requireEnabled } = params;
+    if (businessId === 'biz-demo' || bizDoc?.isDemo === true) {
+      return {
+        ok: false,
+        httpStatus: 403,
+        code: 'ETIMS_DEMO_DISABLED',
+        error: 'Demo sandbox stores cannot configure or transmit live KRA eTIMS invoices.',
+      };
+    }
+    if (!bizDoc) {
+      return {
+        ok: false,
+        httpStatus: 403,
+        code: 'ETIMS_PLAN_INELIGIBLE',
+        requiredTier: 'business',
+        error:
+          'Unable to verify tenant subscription eligibility for KRA eTIMS. Sync your store profile and ensure an active Business (Pro) or Premium (Enterprise) plan.',
+      };
+    }
+    if (!isServerBizEtimsEligible(bizDoc)) {
+      return {
+        ok: false,
+        httpStatus: 403,
+        code: 'ETIMS_PLAN_INELIGIBLE',
+        requiredTier: 'business',
+        error:
+          'KRA eTIMS receipt transmission and configuration require an active Business (Pro) or Premium (Enterprise) subscription.',
+      };
+    }
+    if (requireEnabled && bizDoc?.taxSettings?.autoTransmitEtims !== true) {
+      return {
+        ok: false,
+        httpStatus: 403,
+        code: 'ETIMS_DISABLED',
+        error:
+          'KRA eTIMS receipt transmission is disabled by default. Enable it in Store Settings before transmitting receipts.',
+      };
+    }
+    return { ok: true, httpStatus: 200, code: 'OK', error: '' };
+  }
+
   // Per-Tenant & Per-Branch DigiTax Credential Management (Store Owner & Super Admin Only)
   app.get('/api/digitax/tenant-credentials', async (req, res) => {
     try {
@@ -10704,6 +10770,23 @@ Extract:
       }
 
       const bizDoc = ownerCheck.bizDoc;
+      const isCleanupOnlyAction =
+        (body.removeOverride === true && Boolean(locationId)) || body.clearApiKey === true;
+      if (!isCleanupOnlyAction) {
+        const etimsPolicy = assertTenantEtimsPolicy({
+          bizDoc,
+          businessId,
+          requireEnabled: false,
+        });
+        if (!etimsPolicy.ok) {
+          return res.status(etimsPolicy.httpStatus).json({
+            success: false,
+            code: etimsPolicy.code,
+            ...(etimsPolicy.requiredTier ? { requiredTier: etimsPolicy.requiredTier } : {}),
+            error: etimsPolicy.error,
+          });
+        }
+      }
       const scope: 'business' | 'branch' = locationId ? 'branch' : 'business';
       const credId = `${businessId}__${locationId || 'default'}`;
       const vault = await hydrateDigitaxCredentialsForBusiness(businessId, caller.bearerToken);
@@ -10993,6 +11076,20 @@ Extract:
         });
       }
 
+      const testPolicy = assertTenantEtimsPolicy({
+        bizDoc: ownerCheck.bizDoc,
+        businessId,
+        requireEnabled: false,
+      });
+      if (!testPolicy.ok) {
+        return res.status(testPolicy.httpStatus).json({
+          success: false,
+          code: testPolicy.code,
+          ...(testPolicy.requiredTier ? { requiredTier: testPolicy.requiredTier } : {}),
+          error: testPolicy.error,
+        });
+      }
+
       const candidateKey = typeof body.apiKey === 'string' ? body.apiKey.trim() : '';
       const requestedEnv = body.environment ? normalizeDigitaxEnv(body.environment) : undefined;
 
@@ -11076,6 +11173,7 @@ Extract:
       if (!caller) return;
 
       const { businessId, locationId, requestedEnv } = extractDigitaxScopeFromRequest(req);
+      let infoBizDoc: Record<string, any> | null = null;
       if (businessId && businessId !== 'biz-demo') {
         const access = await verifyTenantCallerAccess(caller, businessId, false);
         if (!access.allowed && access.reason !== 'store_not_synced') {
@@ -11084,6 +11182,19 @@ Extract:
             code: 'TENANT_ACCESS_DENIED',
           });
         }
+        infoBizDoc = access.bizDoc || null;
+      }
+      const infoPolicy = assertTenantEtimsPolicy({
+        bizDoc: infoBizDoc,
+        businessId,
+        requireEnabled: false,
+      });
+      if (!infoPolicy.ok) {
+        return res.status(infoPolicy.httpStatus).json({
+          error: infoPolicy.error,
+          code: infoPolicy.code,
+          ...(infoPolicy.requiredTier ? { requiredTier: infoPolicy.requiredTier } : {}),
+        });
       }
 
       const resolved = await resolveTenantDigitaxCredentials({
@@ -11145,6 +11256,20 @@ Extract:
           });
         }
         scopedBizDoc = access.bizDoc;
+      }
+
+      const pinPolicy = assertTenantEtimsPolicy({
+        bizDoc: scopedBizDoc,
+        businessId: cleanBizId,
+        requireEnabled: false,
+      });
+      if (!pinPolicy.ok) {
+        return res.status(pinPolicy.httpStatus).json({
+          success: false,
+          code: pinPolicy.code,
+          ...(pinPolicy.requiredTier ? { requiredTier: pinPolicy.requiredTier } : {}),
+          error: pinPolicy.error,
+        });
       }
 
       const resolved = await resolveTenantDigitaxCredentials({
@@ -11276,6 +11401,18 @@ Extract:
         businessId && businessId !== 'biz-demo'
           ? await getFirestoreDoc('businesses', businessId, caller.bearerToken).catch(() => null)
           : null;
+      const itemsGetPolicy = assertTenantEtimsPolicy({
+        bizDoc: bizDocForPin,
+        businessId,
+        requireEnabled: false,
+      });
+      if (!itemsGetPolicy.ok) {
+        return res.status(itemsGetPolicy.httpStatus).json({
+          error: itemsGetPolicy.error,
+          code: itemsGetPolicy.code,
+          ...(itemsGetPolicy.requiredTier ? { requiredTier: itemsGetPolicy.requiredTier } : {}),
+        });
+      }
 
       const resolved = await resolveTenantDigitaxCredentials({
         businessId,
@@ -11348,6 +11485,18 @@ Extract:
         businessId && businessId !== 'biz-demo'
           ? await getFirestoreDoc('businesses', businessId, caller.bearerToken).catch(() => null)
           : null;
+      const itemsPostPolicy = assertTenantEtimsPolicy({
+        bizDoc: bizDocForPin,
+        businessId,
+        requireEnabled: true,
+      });
+      if (!itemsPostPolicy.ok) {
+        return res.status(itemsPostPolicy.httpStatus).json({
+          error: itemsPostPolicy.error,
+          code: itemsPostPolicy.code,
+          ...(itemsPostPolicy.requiredTier ? { requiredTier: itemsPostPolicy.requiredTier } : {}),
+        });
+      }
 
       const resolved = await resolveTenantDigitaxCredentials({
         businessId,
@@ -11507,6 +11656,18 @@ Extract:
         businessId && businessId !== 'biz-demo'
           ? await getFirestoreDoc('businesses', businessId, caller.bearerToken).catch(() => null)
           : null;
+      const stockPolicy = assertTenantEtimsPolicy({
+        bizDoc: bizDocForPin,
+        businessId,
+        requireEnabled: true,
+      });
+      if (!stockPolicy.ok) {
+        return res.status(stockPolicy.httpStatus).json({
+          error: stockPolicy.error,
+          code: stockPolicy.code,
+          ...(stockPolicy.requiredTier ? { requiredTier: stockPolicy.requiredTier } : {}),
+        });
+      }
 
       const resolved = await resolveTenantDigitaxCredentials({
         businessId,
@@ -11613,11 +11774,25 @@ Extract:
       if (!caller) return;
 
       const { businessId, locationId, requestedEnv } = extractDigitaxScopeFromRequest(req);
+      let salesBizDoc: Record<string, any> | null = null;
       if (businessId && businessId !== 'biz-demo') {
         const access = await verifyTenantCallerAccess(caller, businessId, false);
         if (!access.allowed && access.reason !== 'store_not_synced') {
           return res.status(403).json({ error: 'Tenant access denied.', code: 'TENANT_ACCESS_DENIED' });
         }
+        salesBizDoc = access.bizDoc || null;
+      }
+      const salesGetPolicy = assertTenantEtimsPolicy({
+        bizDoc: salesBizDoc,
+        businessId,
+        requireEnabled: false,
+      });
+      if (!salesGetPolicy.ok) {
+        return res.status(salesGetPolicy.httpStatus).json({
+          error: salesGetPolicy.error,
+          code: salesGetPolicy.code,
+          ...(salesGetPolicy.requiredTier ? { requiredTier: salesGetPolicy.requiredTier } : {}),
+        });
       }
 
       const resolved = await resolveTenantDigitaxCredentials({
@@ -11666,6 +11841,18 @@ Extract:
         headerBizId && headerBizId !== 'biz-demo'
           ? await getFirestoreDoc('businesses', headerBizId, caller.bearerToken).catch(() => null)
           : null;
+      const salePolicy = assertTenantEtimsPolicy({
+        bizDoc: bizDocForPin,
+        businessId: headerBizId,
+        requireEnabled: true,
+      });
+      if (!salePolicy.ok) {
+        return res.status(salePolicy.httpStatus).json({
+          error: salePolicy.error,
+          code: salePolicy.code,
+          ...(salePolicy.requiredTier ? { requiredTier: salePolicy.requiredTier } : {}),
+        });
+      }
 
       const resolved = await resolveTenantDigitaxCredentials({
         businessId: headerBizId,
@@ -11833,6 +12020,18 @@ Extract:
         headerBizId && headerBizId !== 'biz-demo'
           ? await getFirestoreDoc('businesses', headerBizId, caller.bearerToken).catch(() => null)
           : null;
+      const cnPolicy = assertTenantEtimsPolicy({
+        bizDoc: bizDocForPin,
+        businessId: headerBizId,
+        requireEnabled: true,
+      });
+      if (!cnPolicy.ok) {
+        return res.status(cnPolicy.httpStatus).json({
+          error: cnPolicy.error,
+          code: cnPolicy.code,
+          ...(cnPolicy.requiredTier ? { requiredTier: cnPolicy.requiredTier } : {}),
+        });
+      }
 
       const resolved = await resolveTenantDigitaxCredentials({
         businessId: headerBizId,
@@ -12207,7 +12406,8 @@ Extract:
         fallbackPin: tx.etimsData?.taxPin,
       });
 
-      const tenantRelayEnabled = biz?.taxSettings?.autoTransmitEtims !== false;
+      const tenantRelayEnabled =
+        isServerBizEtimsEligible(biz) && biz?.taxSettings?.autoTransmitEtims === true;
       const env = credMeta.environment;
       const configuredTaxPin = credMeta.configuredTaxPin;
       const businessName = String(biz?.name || bizId);
@@ -13040,6 +13240,19 @@ Extract:
     bearerToken?: string;
   }) {
     const { tx, refundId, biz, bearerToken } = params;
+    const retryPolicy = assertTenantEtimsPolicy({
+      bizDoc: biz,
+      businessId: tx.businessId ? String(tx.businessId) : undefined,
+      requireEnabled: true,
+    });
+    if (!retryPolicy.ok) {
+      return {
+        ok: false,
+        httpStatus: retryPolicy.httpStatus,
+        code: retryPolicy.code,
+        error: retryPolicy.error,
+      };
+    }
     const resolvedCreds = await resolveTenantDigitaxCredentials({
       businessId: tx.businessId ? String(tx.businessId) : undefined,
       locationId: tx.locationId ? String(tx.locationId) : undefined,
@@ -14194,6 +14407,19 @@ Extract:
       }
 
       const biz = access.bizDoc;
+      const tenantRetryPolicy = assertTenantEtimsPolicy({
+        bizDoc: biz,
+        businessId: String(tx.businessId),
+        requireEnabled: true,
+      });
+      if (!tenantRetryPolicy.ok) {
+        return res.status(tenantRetryPolicy.httpStatus).json({
+          success: false,
+          code: tenantRetryPolicy.code,
+          ...(tenantRetryPolicy.requiredTier ? { requiredTier: tenantRetryPolicy.requiredTier } : {}),
+          error: tenantRetryPolicy.error,
+        });
+      }
       const hasBuyerPinEdit = req.body?.customerTin !== undefined;
       const hasBuyerNameEdit = req.body?.customerName !== undefined;
 
@@ -14309,6 +14535,20 @@ Extract:
         return res.status(403).json({
           success: false,
           error: 'Manager or owner privileges for this store are required for bulk eTIMS replay.',
+        });
+      }
+
+      const bulkPolicy = assertTenantEtimsPolicy({
+        bizDoc: access.bizDoc,
+        businessId,
+        requireEnabled: true,
+      });
+      if (!bulkPolicy.ok) {
+        return res.status(bulkPolicy.httpStatus).json({
+          success: false,
+          code: bulkPolicy.code,
+          ...(bulkPolicy.requiredTier ? { requiredTier: bulkPolicy.requiredTier } : {}),
+          error: bulkPolicy.error,
         });
       }
 
@@ -18409,7 +18649,7 @@ Extract:
             success: false,
             code: 'DARAJA_NOT_CONFIGURED',
             error:
-              'Neither Safaricom Daraja nor IntaSend is connected for this store or branch yet. Configure a gateway in Store Settings → M-Pesa Live Checkout, or switch to Dynamic QR Scan.',
+              'Neither Safaricom Daraja nor IntaSend is connected for this store or branch yet. Configure a gateway in Store Settings → M-Pesa STK Push, or switch to Dynamic QR Scan.',
           });
         }
 
@@ -18419,7 +18659,7 @@ Extract:
               success: false,
               code: 'INTASEND_NOT_CONFIGURED',
               error:
-                'IntaSend is not connected for this store or branch yet. Configure it in Store Settings → M-Pesa Live Checkout → IntaSend.',
+                'IntaSend is not connected for this store or branch yet. Configure it in Store Settings → M-Pesa STK Push → IntaSend.',
             });
           }
           adapter = new IntaSendAdapter(resolvedIntaSend.credentials);
@@ -18431,7 +18671,7 @@ Extract:
               success: false,
               code: 'DARAJA_NOT_CONFIGURED',
               error:
-                'Safaricom Daraja is not connected for this store or branch yet. Configure it in Store Settings → M-Pesa Live Checkout, or switch to IntaSend / Dynamic QR Scan.',
+                'Safaricom Daraja is not connected for this store or branch yet. Configure it in Store Settings → M-Pesa STK Push, or switch to IntaSend / Dynamic QR Scan.',
             });
           }
           adapter = new DarajaAdapter(resolvedDaraja.credentials);

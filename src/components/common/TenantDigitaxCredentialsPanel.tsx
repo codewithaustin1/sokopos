@@ -24,12 +24,14 @@ import {
   UpsertTenantDigitaxCredentialResponse,
 } from '../../services/digitaxService';
 import { validateKraPinStrict } from '../../utils/privacyAndKraSecurity';
+import { isTenantEtimsEligible } from '../../utils/etimsDisplay';
 
 interface TenantDigitaxCredentialsPanelProps {
   targetBusiness: Business;
   locations?: Location[];
   activeLocationId?: string;
   readOnly?: boolean;
+  onUpgradeRequired?: () => void;
   onSaved?: (res?: UpsertTenantDigitaxCredentialResponse) => void;
 }
 
@@ -59,11 +61,14 @@ export const TenantDigitaxCredentialsPanel: React.FC<TenantDigitaxCredentialsPan
   locations = [],
   activeLocationId,
   readOnly = false,
+  onUpgradeRequired,
   onSaved,
 }) => {
-  const { applyBusinessLocalUpdate, showToast } = usePos();
+  const { applyBusinessLocalUpdate, showToast, pricingTiers } = usePos();
 
   const isDemoBiz = targetBusiness.id === 'biz-demo';
+  const isEtimsEligible = isTenantEtimsEligible(targetBusiness, pricingTiers);
+  const effectiveReadOnly = readOnly || !isEtimsEligible;
 
   const [isLoading, setIsLoading] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -124,7 +129,7 @@ export const TenantDigitaxCredentialsPanel: React.FC<TenantDigitaxCredentialsPan
   );
 
   const loadCredentials = useCallback(async () => {
-    if (readOnly || isDemoBiz) return;
+    if (effectiveReadOnly || isDemoBiz) return;
     setIsLoading(true);
     setLoadError(null);
     try {
@@ -138,7 +143,7 @@ export const TenantDigitaxCredentialsPanel: React.FC<TenantDigitaxCredentialsPan
     } finally {
       setIsLoading(false);
     }
-  }, [readOnly, isDemoBiz, targetBusiness.id, syncDefaultFormFromSummary]);
+  }, [effectiveReadOnly, isDemoBiz, targetBusiness.id, syncDefaultFormFromSummary]);
 
   useEffect(() => {
     setServerData(null);
@@ -154,12 +159,12 @@ export const TenantDigitaxCredentialsPanel: React.FC<TenantDigitaxCredentialsPan
     setDefaultApiKeyInput('');
     setConfirmClearDefaultKey(false);
 
-    if (!readOnly && !isDemoBiz) {
+    if (!effectiveReadOnly && !isDemoBiz) {
       void loadCredentials();
     }
   }, [
     targetBusiness.id,
-    readOnly,
+    effectiveReadOnly,
     isDemoBiz,
     loadCredentials,
     targetBusiness.taxNumber,
@@ -608,6 +613,33 @@ export const TenantDigitaxCredentialsPanel: React.FC<TenantDigitaxCredentialsPan
         <p className="mt-1">
           The demo store runs local fiscal simulation only. Sign in with a live store owner account to bind per-tenant or per-branch DigiTax KRA eTIMS API keys.
         </p>
+      </div>
+    );
+  }
+
+  if (!isEtimsEligible) {
+    return (
+      <div className="rounded-xl border border-amber-200 dark:border-amber-900/70 bg-amber-50/70 dark:bg-amber-950/30 p-4 text-xs text-amber-900 dark:text-amber-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div className="flex items-start gap-2.5">
+          <Lock className="w-4 h-4 shrink-0 mt-0.5 text-amber-700 dark:text-amber-400" />
+          <div>
+            <div className="font-semibold">
+              eTIMS Credential Configuration Locked
+            </div>
+            <p className="mt-0.5 text-[11px] opacity-90">
+              Your current subscription does not include KRA eTIMS receipt transmission. Upgrade to an active Business (Pro) or Premium (Enterprise) plan to configure DigiTax API keys and branch overrides.
+            </p>
+          </div>
+        </div>
+        {onUpgradeRequired && (
+          <button
+            type="button"
+            onClick={onUpgradeRequired}
+            className="px-3 py-1.5 rounded-lg bg-amber-700 hover:bg-amber-800 text-white text-xs font-semibold shrink-0 whitespace-nowrap cursor-pointer transition"
+          >
+            Upgrade Plan
+          </button>
+        )}
       </div>
     );
   }

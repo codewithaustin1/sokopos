@@ -199,7 +199,7 @@ export const InventoryCsvModal: React.FC<InventoryCsvModalProps> = ({ isOpen, on
     isOnline &&
     Boolean(auth.currentUser) &&
     !isDemoBusinessId(currentBusiness?.id) &&
-    isEtimsRelayEnabled(currentBusiness?.taxSettings);
+    isEtimsRelayEnabled(currentBusiness?.taxSettings, currentBusiness);
 
   const validateCsvContentLimits = (text: string): string | null => {
     const byteSize = new Blob([text]).size;

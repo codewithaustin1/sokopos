@@ -239,8 +239,8 @@ export function generateReceiptPdf(options: GenerateReceiptPdfOptions): Generate
     location,
     businessName,
     businessTaxNumber,
-    etimsRelayEnabled = true,
-    kraQrEnabled = true,
+    etimsRelayEnabled = false,
+    kraQrEnabled = false,
     isDemoReceipt = false,
     hardwareSettings,
     receiptFormat,
@@ -330,8 +330,8 @@ export async function generateReceiptPdfAsync(
     transaction: options.transaction,
     refund: options.refund,
     isDemoReceipt: Boolean(options.isDemoReceipt),
-    etimsRelayEnabled: options.etimsRelayEnabled !== false,
-    kraQrEnabled: options.kraQrEnabled !== false,
+    etimsRelayEnabled: options.etimsRelayEnabled === true,
+    kraQrEnabled: options.kraQrEnabled === true,
   });
 
   const [barcodeImage, qrCodeDataUrl] = await Promise.all([

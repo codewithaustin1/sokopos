@@ -1,22 +1,53 @@
 import {
+  Business,
   BusinessTaxSettings,
   DigitaxCreditNoteData,
   DigitaxEtimsData,
+  PricingTier,
 } from '../types';
+import { resolveBusinessEntitlements } from './subscriptionEntitlements';
+
+/**
+ * Returns whether the tenant's subscription type is eligible to enable and configure
+ * KRA eTIMS receipt transmission (active Business or Premium plan, not suspended/expired).
+ */
+export function isTenantEtimsEligible(
+  business?: Business | null,
+  pricingTiers?: PricingTier[]
+): boolean {
+  if (!business) return false;
+  return resolveBusinessEntitlements(business, pricingTiers).capabilities.etimsTransmission;
+}
 
 /**
  * Returns whether automated KRA eTIMS receipt relaying is enabled for a business.
- * Enabled by default (`autoTransmitEtims !== false`) unless explicitly turned off.
+ * Disabled by default (`autoTransmitEtims === true` required) and, when `business`
+ * is provided, allowed only for eligible subscription types.
  */
-export function isEtimsRelayEnabled(taxSettings?: BusinessTaxSettings | null): boolean {
-  return taxSettings?.autoTransmitEtims !== false;
+export function isEtimsRelayEnabled(
+  taxSettings?: BusinessTaxSettings | null,
+  business?: Business | null,
+  pricingTiers?: PricingTier[]
+): boolean {
+  const effectiveSettings = taxSettings ?? business?.taxSettings;
+  if (effectiveSettings?.autoTransmitEtims !== true) return false;
+  if (business !== undefined && !isTenantEtimsEligible(business, pricingTiers)) return false;
+  return true;
 }
 
 /**
  * Returns whether KRA verification QR embedding is enabled for a business.
  */
-export function isKraQrEnabled(taxSettings?: BusinessTaxSettings | null): boolean {
-  return isEtimsRelayEnabled(taxSettings) && taxSettings?.generateKraQr !== false;
+export function isKraQrEnabled(
+  taxSettings?: BusinessTaxSettings | null,
+  business?: Business | null,
+  pricingTiers?: PricingTier[]
+): boolean {
+  const effectiveSettings = taxSettings ?? business?.taxSettings;
+  return (
+    isEtimsRelayEnabled(effectiveSettings, business, pricingTiers) &&
+    effectiveSettings?.generateKraQr !== false
+  );
 }
 
 /**

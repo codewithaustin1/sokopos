@@ -487,6 +487,8 @@ service cloud.firestore {
                  !('digitaxApiKey' in data.taxSettings) &&
                  !('digitax_api_key' in data.taxSettings) &&
                  (!('taxNumber' in data.taxSettings) || isValidKraPinOrEmpty(data.taxSettings.taxNumber)) &&
+                 (!('autoTransmitEtims' in data.taxSettings) || data.taxSettings.autoTransmitEtims is bool) &&
+                 (!('generateKraQr' in data.taxSettings) || data.taxSettings.generateKraQr is bool) &&
                  (!('digitaxEnvironment' in data.taxSettings) || data.taxSettings.digitaxEnvironment in ['sandbox', 'production']) &&
                  (!('digitaxBranchId' in data.taxSettings) || isValidDigitaxBranchIdOrEmpty(data.taxSettings.digitaxBranchId)) &&
                  (!('digitaxHasApiKey' in data.taxSettings) || data.taxSettings.digitaxHasApiKey is bool) &&
@@ -495,6 +497,30 @@ service cloud.firestore {
                  (!('digitaxCredentialMode' in data.taxSettings) || data.taxSettings.digitaxCredentialMode in ['tenant_key', 'platform_fallback', 'unconfigured'])
                )
              ));
+    }
+
+    function isEtimsEligiblePlanValue(val) {
+      return val is string && val.lower() in ['business', 'professional', 'pro', 'premium', 'enterprise'];
+    }
+
+    function isEtimsEligibleBusinessData(bizData, bizId) {
+      return bizData != null &&
+             bizId != 'biz-demo' &&
+             (!('isDemo' in bizData) || bizData.isDemo != true) &&
+             (!('status' in bizData) || bizData.status != 'suspended') &&
+             (!('subscription' in bizData) || bizData.subscription == null || !('status' in bizData.subscription) || bizData.subscription.status != 'expired') &&
+             (
+               bizId == 'biz-upfront' ||
+               ('plan' in bizData && isEtimsEligiblePlanValue(bizData.plan)) ||
+               ('subscription' in bizData && bizData.subscription is map && 'planId' in bizData.subscription && isEtimsEligiblePlanValue(bizData.subscription.planId))
+             );
+    }
+
+    function isTryingToEnableEtims(data) {
+      return 'taxSettings' in data &&
+             data.taxSettings is map &&
+             'autoTransmitEtims' in data.taxSettings &&
+             data.taxSettings.autoTransmitEtims == true;
     }
 
     function isValidLocationDigitaxFields(data) {
@@ -797,6 +823,7 @@ service cloud.firestore {
           (!('plan' in request.resource.data) || request.resource.data.plan == 'free') &&
           (!('status' in request.resource.data) || request.resource.data.status == 'active') &&
           !('subscription' in request.resource.data) &&
+          !isTryingToEnableEtims(request.resource.data) &&
           (!('paystackSubaccountStatus' in request.resource.data) || request.resource.data.paystackSubaccountStatus != 'verified') &&
           (!('darajaConfig' in request.resource.data) || request.resource.data.darajaConfig == null || !('status' in request.resource.data.darajaConfig) || request.resource.data.darajaConfig.status != 'verified') &&
           (!('intasendConfig' in request.resource.data) || request.resource.data.intasendConfig == null || !('status' in request.resource.data.intasendConfig) || request.resource.data.intasendConfig.status != 'verified')
@@ -831,6 +858,7 @@ service cloud.firestore {
             isTenantManagerOrOwner(businessId)
           ) &&
           (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['taxNumber', 'taxSettings']) || isOwnerOrBusinessOwnerRole(businessId)) &&
+          (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['taxSettings']) || !isTryingToEnableEtims(request.resource.data) || isEtimsEligibleBusinessData(resource.data, businessId)) &&
           (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['darajaConfig']) || isOwnerOrBusinessOwnerRole(businessId)) &&
           (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['intasendConfig']) || isOwnerOrBusinessOwnerRole(businessId)) &&
           (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['posStkSettings']) || isOwnerOrBusinessOwnerRole(businessId)) &&

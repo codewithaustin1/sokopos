@@ -146,14 +146,14 @@ const NAV_GROUPS: Array<{
       {
         id: 'settlement',
         domId: 'tab-settlement-btn',
-        label: 'M-Pesa Live Checkout',
+        label: 'M-Pesa STK Push',
         group: 'Payments & Compliance',
         icon: Smartphone,
       },
       {
         id: 'tax',
         domId: 'tab-tax-btn',
-        label: 'Taxes & eTIMS',
+        label: 'eTIMS',
         group: 'Payments & Compliance',
         icon: Receipt,
       },
@@ -392,6 +392,10 @@ export const BusinessProfileSettingsModal: React.FC<BusinessProfileSettingsViewP
     if (!localCheck.isValid || !localCheck.normalized) {
       setTaxPinError(localCheck.reason || 'Enter a valid Kenyan KRA PIN before verifying.');
       showToast(localCheck.reason || 'Invalid KRA PIN format.', 'error');
+      return;
+    }
+
+    if (!requireCapability('etimsTransmission')) {
       return;
     }
 
